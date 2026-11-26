@@ -18,6 +18,28 @@ def norm_cdf_arr(x: np.ndarray) -> np.ndarray:
     return 0.5 * (1.0 + np.vectorize(math.erf)(x * _INV_SQRT_2))
 
 
+def student_t_cdf(x: float, df: int = 6) -> float:
+    """Exact closed-form Student-t CDF for even df in {4, 6, 8} (machine precision, ~0.1us)."""
+    if df <= 0:
+        return norm_cdf(x)
+    if df == 6:
+        r = 6.0 + x * x
+        s = x / math.sqrt(r)
+        c2 = 6.0 / r
+        return 0.5 + 0.5 * s * (1.0 + 0.5 * c2 + 0.375 * c2 * c2)
+    if df == 4:
+        r = 4.0 + x * x
+        s = x / math.sqrt(r)
+        c2 = 4.0 / r
+        return 0.5 + 0.5 * s * (1.0 + 0.5 * c2)
+    if df == 8:
+        r = 8.0 + x * x
+        s = x / math.sqrt(r)
+        c2 = 8.0 / r
+        return 0.5 + 0.5 * s * (1.0 + 0.5 * c2 + 0.375 * c2 * c2 + 0.3125 * c2 * c2 * c2)
+    return norm_cdf(x)
+
+
 def sigmoid(x: float) -> float:
     x = max(-20.0, min(20.0, x))
     return 1.0 / (1.0 + math.exp(-x))

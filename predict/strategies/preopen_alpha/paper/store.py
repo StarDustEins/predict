@@ -111,6 +111,36 @@ class PaperStore:
             );
             CREATE INDEX IF NOT EXISTS idx_inplay_unsettled
                 ON inplay_shadow_trades(settled_at, end_epoch);
+            CREATE TABLE IF NOT EXISTS inplay_maker_shadow (
+                slug TEXT PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                start_epoch INTEGER NOT NULL,
+                end_epoch INTEGER NOT NULL,
+                placed_at TEXT NOT NULL,
+                secs_left REAL NOT NULL,
+                side TEXT NOT NULL,
+                z_v3 REAL NOT NULL,
+                p_fair REAL NOT NULL,
+                best_bid REAL NOT NULL,
+                best_ask REAL NOT NULL,
+                limit_price REAL NOT NULL,
+                shares REAL NOT NULL,
+                stake_usdc REAL NOT NULL,
+                fee_rate REAL NOT NULL,
+                touched INTEGER NOT NULL DEFAULT 0,
+                strict_filled INTEGER NOT NULL DEFAULT 0,
+                filled_at TEXT,
+                fill_secs_left REAL,
+                min_seen_ask REAL,
+                up_won INTEGER,
+                won INTEGER,
+                pnl_strict_usdc REAL,
+                pnl_touch_usdc REAL,
+                settled_at TEXT,
+                payload_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_inplay_maker_unsettled
+                ON inplay_maker_shadow(settled_at, end_epoch);
             """
         )
         self.conn.commit()
@@ -331,6 +361,7 @@ class PaperStore:
             "total_windows": len(rows),
             "by_symbol": by_symbol,
             "inplay_shadow": self.inplay_summary(),
+            "inplay_maker_shadow": self.inplay_maker_summary(),
         }
 
     def get_preopen_trade(self, slug: str) -> InPlayPreOpenPosition | None:
@@ -457,16 +488,20 @@ class PaperStore:
             settled = [r for r in sub if r["settled_at"] is not None]
             snipes = [r for r in settled if r["snipe_won"] is not None]
             wins = sum(int(r["snipe_won"] or 0) for r in snipes)
+            snipe_stake = sum(float(r["snipe_stake_usdc"] or 0.0) for r in snipes)
+            snipe_pnl = sum(float(r["snipe_pnl"] or 0.0) for r in settled)
             return {
                 "triggered": len(sub),
                 "settled": len(settled),
                 "snipe_wins": wins,
                 "snipe_losses": len(snipes) - wins,
                 "snipe_win_rate": round(wins / len(snipes), 4) if snipes else 0.0,
+                "snipe_stake_usdc": round(snipe_stake, 4),
+                "snipe_roi": round(snipe_pnl / snipe_stake, 4) if snipe_stake > 0 else 0.0,
                 "salvage_delta_pnl": round(
                     sum(float(r["salvage_delta_pnl"] or 0.0) for r in settled), 4
                 ),
-                "snipe_pnl": round(sum(float(r["snipe_pnl"] or 0.0) for r in settled), 4),
+                "snipe_pnl": round(snipe_pnl, 4),
                 "total_pnl": round(sum(float(r["total_inplay_pnl"] or 0.0) for r in settled), 4),
             }
 
@@ -479,6 +514,167 @@ class PaperStore:
                 "p50_compute_us": round(float(np.percentile(comp, 50)), 1) if comp else None,
                 "p95_compute_us": round(float(np.percentile(comp, 95)), 1) if comp else None,
             },
+        }
+
+    def has_inplay_maker(self, slug: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM inplay_maker_shadow WHERE slug = ?",
+            (slug,),
+        ).fetchone()
+        return row is not None
+
+    def get_inplay_maker(self, slug: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM inplay_maker_shadow WHERE slug = ?",
+            (slug,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def record_inplay_maker(self, row: dict[str, Any]) -> bool:
+        cols = [
+            "slug",
+            "symbol",
+            "start_epoch",
+            "end_epoch",
+            "placed_at",
+            "secs_left",
+            "side",
+            "z_v3",
+            "p_fair",
+            "best_bid",
+            "best_ask",
+            "limit_price",
+            "shares",
+            "stake_usdc",
+            "fee_rate",
+            "min_seen_ask",
+            "payload_json",
+        ]
+        placeholders = ",".join("?" for _ in cols)
+        with self.conn:
+            cur = self.conn.execute(
+                f"INSERT OR IGNORE INTO inplay_maker_shadow ({','.join(cols)}) "
+                f"VALUES ({placeholders})",
+                [row.get(c) for c in cols],
+            )
+        return cur.rowcount == 1
+
+    def update_inplay_maker_fill(
+        self,
+        slug: str,
+        *,
+        touched: bool,
+        strict_filled: bool,
+        min_seen_ask: float,
+        fill_secs_left: float | None,
+    ) -> None:
+        with self.conn:
+            self.conn.execute(
+                """
+                UPDATE inplay_maker_shadow
+                SET touched = CASE WHEN ? THEN 1 ELSE touched END,
+                    strict_filled = CASE WHEN ? THEN 1 ELSE strict_filled END,
+                    filled_at = CASE
+                        WHEN filled_at IS NULL AND (? OR ?) THEN ?
+                        ELSE filled_at
+                    END,
+                    fill_secs_left = CASE
+                        WHEN fill_secs_left IS NULL AND (? OR ?) THEN ?
+                        ELSE fill_secs_left
+                    END,
+                    min_seen_ask = CASE
+                        WHEN min_seen_ask IS NULL OR ? < min_seen_ask THEN ?
+                        ELSE min_seen_ask
+                    END
+                WHERE slug = ? AND settled_at IS NULL
+                """,
+                (
+                    int(touched),
+                    int(strict_filled),
+                    int(touched),
+                    int(strict_filled),
+                    _utc_iso(),
+                    int(touched),
+                    int(strict_filled),
+                    fill_secs_left,
+                    min_seen_ask,
+                    min_seen_ask,
+                    slug,
+                ),
+            )
+
+    def unsettled_inplay_makers(self, now_epoch: int) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT * FROM inplay_maker_shadow
+            WHERE settled_at IS NULL AND end_epoch + 10 <= ?
+            ORDER BY end_epoch ASC
+            """,
+            (now_epoch,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def settle_inplay_maker(
+        self,
+        slug: str,
+        *,
+        up_won: bool,
+        won: int,
+        pnl_strict_usdc: float,
+        pnl_touch_usdc: float,
+    ) -> None:
+        with self.conn:
+            self.conn.execute(
+                """
+                UPDATE inplay_maker_shadow
+                SET up_won = ?, won = ?, pnl_strict_usdc = ?, pnl_touch_usdc = ?, settled_at = ?
+                WHERE slug = ? AND settled_at IS NULL
+                """,
+                (
+                    int(up_won),
+                    won,
+                    round(pnl_strict_usdc, 4),
+                    round(pnl_touch_usdc, 4),
+                    _utc_iso(),
+                    slug,
+                ),
+            )
+
+    def inplay_maker_summary(self) -> dict[str, Any]:
+        rows = [
+            dict(r)
+            for r in self.conn.execute(
+                "SELECT * FROM inplay_maker_shadow ORDER BY start_epoch ASC"
+            ).fetchall()
+        ]
+        if not rows:
+            return {"placed": 0, "settled": 0, "strict_fills": 0, "touch_fills": 0}
+        settled = [r for r in rows if r["settled_at"] is not None]
+        strict_s = [r for r in settled if int(r["strict_filled"] or 0) == 1]
+        touch_s = [r for r in settled if int(r["touched"] or 0) == 1]
+        s_wins = sum(int(r["won"] or 0) for r in strict_s)
+        t_wins = sum(int(r["won"] or 0) for r in touch_s)
+        s_stake = sum(float(r["stake_usdc"] or 0.0) for r in strict_s)
+        t_stake = sum(float(r["stake_usdc"] or 0.0) for r in touch_s)
+        s_pnl = sum(float(r["pnl_strict_usdc"] or 0.0) for r in strict_s)
+        t_pnl = sum(float(r["pnl_touch_usdc"] or 0.0) for r in touch_s)
+        return {
+            "placed": len(rows),
+            "settled": len(settled),
+            "strict_fills": len(strict_s),
+            "strict_fill_rate": round(len(strict_s) / len(settled), 4) if settled else 0.0,
+            "strict_wins": s_wins,
+            "strict_losses": len(strict_s) - s_wins,
+            "strict_win_rate": round(s_wins / len(strict_s), 4) if strict_s else 0.0,
+            "strict_pnl_usdc": round(s_pnl, 4),
+            "strict_roi": round(s_pnl / s_stake, 4) if s_stake > 0 else 0.0,
+            "touch_fills": len(touch_s),
+            "touch_fill_rate": round(len(touch_s) / len(settled), 4) if settled else 0.0,
+            "touch_wins": t_wins,
+            "touch_losses": len(touch_s) - t_wins,
+            "touch_win_rate": round(t_wins / len(touch_s), 4) if touch_s else 0.0,
+            "touch_pnl_usdc": round(t_pnl, 4),
+            "touch_roi": round(t_pnl / t_stake, 4) if t_stake > 0 else 0.0,
         }
 
     def close(self) -> None:

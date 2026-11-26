@@ -402,15 +402,16 @@ def format_inplay_trigger_msg(*, row: dict[str, Any]) -> str:
         proc = float(row["salvage_net_proceeds"] or 0.0)
         parts.append(f"平 {fmt_side_cn(row['salvage_side'])} +{proc:.2f}u")
     if row.get("snipe_side") and row.get("snipe_shares"):
+        snipe_usdc = float(row.get("snipe_stake_usdc") or row.get("snipe_usdc") or 0.0)
         parts.append(
             f"买 {fmt_side_cn(row['snipe_side'])} "
-            f"{float(row['snipe_usdc'] or 0.0):.2f}u@{float(row['snipe_avg_price'] or 0.0):.3f}"
+            f"{snipe_usdc:.2f}u@{float(row.get('snipe_avg_price') or 0.0):.3f}"
         )
     decision_txt = " / ".join(parts) if parts else "无动作"
     ev = float(row.get("expected_ev") or 0.0) * 100
     comp = float(row.get("total_compute_us") or 0.0)
     return (
-        f"⚡ {title} {sym} · 剩{secs_left:.0f}s\n"
+        f"👻 [SHADOW] ⚡ {title} {sym} · 剩{secs_left:.0f}s\n"
         f"{decision_txt} · EV{ev:+.1f}% · {comp:.0f}us"
     )
 
@@ -438,7 +439,7 @@ def format_inplay_settlement_msg(
         parts.append(f"买 {fmt_side_cn(ip['snipe_side'])}@{avg:.3f}")
     decision_txt = " / ".join(parts) if parts else "无动作"
     return (
-        f"{icon} {title} 结算 {sym} · {outcome} {st} 合{total_pnl:+.2f}u\n"
+        f"👻 [SHADOW] {icon} {title} 结算 {sym} · {outcome} {st} 合{total_pnl:+.2f}u\n"
         f"{decision_txt} · 跳车{salvage_delta:+.2f}u / 捡漏{snipe_pnl:+.2f}u · {win_str}"
     )
 

@@ -135,8 +135,12 @@ class StatusMixin:
         comp_samples = list(self._inplay_compute_samples_us)
         inplay_telemetry = {
             "enabled": self.enable_inplay_shadow,
+            "inplay_only": self.inplay_only,
+            "profile": self.inplay_profile,
+            "symbols": list(self.inplay_symbols),
             "module_a_enabled": self.enable_inplay_module_a,
             "module_b_enabled": self.enable_inplay_module_b,
+            "maker_shadow_enabled": self.enable_inplay_maker_shadow,
             "snipe_stake_usdc": self.inplay_snipe_usdc,
             "eval_samples": len(comp_samples),
             "p50_compute_us": (
@@ -146,6 +150,9 @@ class StatusMixin:
                 round(float(np.percentile(comp_samples, 95)), 1) if comp_samples else None
             ),
             "last_status": self.inplay_last_status,
+            "maker_summary": self.store.inplay_maker_summary()
+            if self.enable_inplay_maker_shadow
+            else None,
         }
         status = {
             "mode": "paper_readonly",

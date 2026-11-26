@@ -1,4 +1,4 @@
-"""In-play last-60s shadow loop (mixin)."""
+"""In-play tail-snipe & 0%-fee passive maker shadow loop (mixin)."""
 
 from __future__ import annotations
 
@@ -6,16 +6,23 @@ import asyncio
 import json
 import math
 import time
+from typing import Any
 
 import httpx
 import numpy as np
 import pandas as pd
 
 from ....core.util import append_jsonl as _append_jsonl
-from ..execution import all_in_unit_cost
-from ..inplay import BarWindowArrays, PerpWindowArrays
+from ..execution import DepthLevel, all_in_unit_cost, walk_ask_depth
+from ..inplay import (
+    BarWindowArrays,
+    InPlayMakerShadowConfig,
+    PerpWindowArrays,
+    evaluate_inplay_maker_bid,
+)
 from ..notify import format_inplay_trigger_msg
 from .constants import LOG, SYMBOL_META, _utc_iso
+from .market import MarketMeta
 
 
 class InPlayLoopMixin:
@@ -24,7 +31,9 @@ class InPlayLoopMixin:
             return
         now = time.time()
         secs_left = ((int(now) // 300) + 1) * 300 - now
-        if 4.5 <= secs_left <= 61.0:
+        max_wake = 91.0 if self.enable_inplay_maker_shadow else 61.0
+        min_wake = 0.2 if self.enable_inplay_maker_shadow else 4.5
+        if min_wake <= secs_left <= max_wake:
             self._inplay_wakeup.set()
 
     def _build_inplay_arrays(
@@ -119,8 +128,267 @@ class InPlayLoopMixin:
             return cl.value, cl_lag_secs
         return None, cl_lag_secs
 
+    def _schedule_inplay_markout(
+        self,
+        http: httpx.AsyncClient,
+        *,
+        meta: MarketMeta,
+        side: str,
+        ref_ask: float,
+        limit_price: float,
+        target_usdc: float,
+        p_final: float,
+        expected_ev: float | None,
+    ) -> None:
+        task = asyncio.create_task(
+            self._capture_inplay_markouts(
+                http,
+                meta=meta,
+                side=side,
+                ref_ask=ref_ask,
+                limit_price=limit_price,
+                target_usdc=target_usdc,
+                p_final=p_final,
+                expected_ev=expected_ev,
+            ),
+            name=f"inplay_markout:{meta.slug}",
+        )
+        self._markout_tasks.add(task)
+        task.add_done_callback(self._markout_tasks.discard)
+        task.add_done_callback(self._log_task_crash)
+
+    async def _capture_inplay_markouts(
+        self,
+        http: httpx.AsyncClient,
+        *,
+        meta: MarketMeta,
+        side: str,
+        ref_ask: float,
+        limit_price: float,
+        target_usdc: float,
+        p_final: float,
+        expected_ev: float | None,
+    ) -> None:
+        """Capture real CLOB arrival fillability & VWAP at +0.25s, +1.0s, +5.0s after trigger."""
+        started = time.monotonic()
+        for horizon in (0.25, 1.0, 5.0):
+            await asyncio.sleep(max(0.0, horizon - (time.monotonic() - started)))
+            now_ms = int(time.time() * 1000)
+            record: dict[str, Any] = {
+                "schema_version": 1,
+                "recorded_at": _utc_iso(),
+                "slug": meta.slug,
+                "symbol": meta.symbol,
+                "side": side,
+                "horizon_secs": horizon,
+                "reference_ask": ref_ask,
+                "limit_price": limit_price,
+                "target_usdc": target_usdc,
+                "p_final": p_final,
+                "expected_ev": expected_ev,
+            }
+            try:
+                up_book, dn_book = await self._get_fresh_books(http, meta, max_age_ms=1500)
+                book = up_book if side == "YES" else dn_book
+                if book is None:
+                    record["status"] = "book_unavailable"
+                else:
+                    best_bid = book.best_bid()
+                    best_ask = book.best_ask()
+                    asks = [DepthLevel(price=lv.price, size=lv.size) for lv in book.ask_levels(8)]
+                    arrival_fill = walk_ask_depth(
+                        asks,
+                        target_usdc=target_usdc,
+                        min_shares=meta.min_shares,
+                        available_cash=1000.0,
+                        p_lead=1.0,
+                        fee_rate=meta.fee_rate,
+                        min_ev=-1.0,
+                        max_ask=limit_price,
+                        max_depth_fraction=1.0,
+                        tick_buffer=0.0,
+                        execution_buffer=0.0,
+                    )
+                    would_fill = (
+                        arrival_fill is not None and arrival_fill.limit_price <= limit_price
+                    )
+                    record.update(
+                        {
+                            "status": "ok",
+                            "book_age_ms": max(0, now_ms - book.updated_ms),
+                            "best_bid": best_bid,
+                            "best_ask": best_ask,
+                            "would_fill_fak": bool(would_fill),
+                            "arrival_vwap": (
+                                round(arrival_fill.avg_price, 5)
+                                if arrival_fill is not None
+                                else None
+                            ),
+                            "arrival_slip_px": (
+                                round(arrival_fill.avg_price - ref_ask, 5)
+                                if arrival_fill is not None
+                                else None
+                            ),
+                        }
+                    )
+            except Exception as exc:
+                record.update({"status": "capture_error", "error": str(exc)})
+            _append_jsonl(self.inplay_markouts_path, record)
+
+    def _update_maker_shadow_tick(
+        self,
+        *,
+        sym: str,
+        slug: str,
+        cur_epoch: int,
+        secs_left: float,
+        meta: MarketMeta,
+        up_best_bid: float | None,
+        up_best_ask: float | None,
+        dn_best_bid: float | None,
+        dn_best_ask: float | None,
+        open_ref: float | None,
+        open_ref_reliable: bool,
+        live_eff_px: float,
+        known_twap_points: list[float],
+        cl_lag_secs: float,
+        spot_arr: BarWindowArrays,
+    ) -> None:
+        """Place or track a 0%-fee passive maker shadow bid for the current window."""
+        active = self._inplay_maker_active.get(slug)
+        if active is None and self.store.has_inplay_maker(slug):
+            existing = self.store.get_inplay_maker(slug)
+            if existing is not None:
+                active = {
+                    "side": str(existing["side"]),
+                    "limit_price": float(existing["limit_price"]),
+                    "touched": bool(existing["touched"]),
+                    "strict_filled": bool(existing["strict_filled"]),
+                    "min_seen_ask": (
+                        float(existing["min_seen_ask"])
+                        if existing["min_seen_ask"] is not None
+                        else 1.0
+                    ),
+                }
+                self._inplay_maker_active[slug] = active
+
+        if active is not None:
+            cur_ask = up_best_ask if active["side"] == "YES" else dn_best_ask
+            if cur_ask is None or cur_ask <= 0.0:
+                return
+            lim = float(active["limit_price"])
+            touched = cur_ask <= lim + 1e-9
+            strict = cur_ask < lim - 1e-9
+            improved_min = cur_ask < float(active["min_seen_ask"]) - 1e-9
+            new_touch = touched and not active["touched"]
+            new_strict = strict and not active["strict_filled"]
+            if improved_min or new_touch or new_strict:
+                active["min_seen_ask"] = min(float(active["min_seen_ask"]), cur_ask)
+                active["touched"] = active["touched"] or touched
+                active["strict_filled"] = active["strict_filled"] or strict
+                self.store.update_inplay_maker_fill(
+                    slug,
+                    touched=touched,
+                    strict_filled=strict,
+                    min_seen_ask=cur_ask,
+                    fill_secs_left=round(secs_left, 3),
+                )
+                if new_strict or new_touch:
+                    tag = "STRICT" if strict else "TOUCH"
+                    LOG.info(
+                        "[INPLAY-MAKER %s FILL] %s | side=%s lim=%.2f cur_ask=%.3f t=%.1fs",
+                        tag,
+                        slug,
+                        active["side"],
+                        lim,
+                        cur_ask,
+                        secs_left,
+                    )
+            return
+
+        # No resting maker shadow order yet for this window: check placement in [10s, 90s]
+        cfg: InPlayMakerShadowConfig = self.inplay_maker_config
+        if not (cfg.min_secs_left <= secs_left <= cfg.max_secs_left):
+            return
+        sc = spot_arr.close
+        lr = np.log(sc[1:] / np.maximum(sc[:-1], 1e-12))
+        sig_30m = max(float(np.std(lr[-30:], ddof=1)), 1e-4)
+        sig_5m = max(float(np.std(lr[-5:], ddof=1)), 1e-4)
+        quote = evaluate_inplay_maker_bid(
+            slug=slug,
+            symbol=sym,
+            secs_left=secs_left,
+            open_ref=open_ref,
+            open_ref_reliable=open_ref_reliable,
+            live_eff_px=live_eff_px,
+            known_twap_points=known_twap_points,
+            cl_lag_secs=cl_lag_secs,
+            sig_30m_1m=sig_30m,
+            sig_5m_1m=sig_5m,
+            up_best_bid=up_best_bid,
+            up_best_ask=up_best_ask,
+            down_best_bid=dn_best_bid,
+            down_best_ask=dn_best_ask,
+            fee_rate=meta.fee_rate,
+            tick_size=meta.tick_size,
+            config=cfg,
+        )
+        if quote is None:
+            return
+        payload = {
+            "open_ref": quote.open_ref,
+            "live_eff_px": quote.live_eff_px,
+            "known_twap_secs": quote.known_twap_secs,
+            "discount": cfg.discount,
+            "p_min": cfg.p_min,
+        }
+        row = {
+            "slug": slug,
+            "symbol": sym,
+            "start_epoch": cur_epoch,
+            "end_epoch": meta.end_epoch,
+            "placed_at": _utc_iso(),
+            "secs_left": quote.secs_left,
+            "side": quote.side,
+            "z_v3": quote.z_v3,
+            "p_fair": quote.p_fair,
+            "best_bid": quote.best_bid,
+            "best_ask": quote.best_ask,
+            "limit_price": quote.limit_price,
+            "shares": quote.shares,
+            "stake_usdc": quote.stake_usdc,
+            "fee_rate": meta.fee_rate,
+            "min_seen_ask": quote.best_ask,
+            "payload_json": json.dumps(payload, ensure_ascii=False),
+        }
+        if self.store.record_inplay_maker(row):
+            self._inplay_maker_active[slug] = {
+                "side": quote.side,
+                "limit_price": quote.limit_price,
+                "touched": False,
+                "strict_filled": False,
+                "min_seen_ask": quote.best_ask,
+            }
+            _append_jsonl(
+                self.decisions_path,
+                {"record_type": "inplay_maker_shadow", **row, "payload": payload},
+            )
+            LOG.info(
+                "[INPLAY-MAKER BID] %s | t=%.1fs side=%s z_v3=%.2f p_fair=%.3f "
+                "bid=%.3f ask=%.3f -> lim=%.2f (%.2fu, 0%% fee)",
+                slug,
+                quote.secs_left,
+                quote.side,
+                quote.z_v3,
+                quote.p_fair,
+                quote.best_bid,
+                quote.best_ask,
+                quote.limit_price,
+                quote.stake_usdc,
+            )
+
     async def inplay_shadow_loop(self, http: httpx.AsyncClient) -> None:
-        """Event-driven read-only shadow loop for final-60s Module A (Salvage/Flip) & Module B."""
+        """Event-driven read-only shadow loop for Taker tail-snipe and 0%-fee Maker bids."""
         while not self._stop_event.is_set():
             try:
                 await asyncio.wait_for(self._inplay_wakeup.wait(), timeout=0.5)
@@ -134,13 +402,15 @@ class InPlayLoopMixin:
             now = time.time()
             cur_epoch = (int(now) // 300) * 300
             secs_left = float(cur_epoch + 300) - now
-            if not (5.0 <= secs_left <= 60.0):
+            max_sec_loop = 90.0 if self.enable_inplay_maker_shadow else 60.0
+            min_sec_loop = 0.5 if self.enable_inplay_maker_shadow else 5.0
+            if not (min_sec_loop <= secs_left <= max_sec_loop):
                 continue
 
             now_mono = time.monotonic()
             now_ms = int(now * 1000)
 
-            for sym in self.symbols:
+            for sym in self.inplay_symbols:
                 engine = self.inplay_engines.get(sym)
                 if engine is None:
                     continue
@@ -149,7 +419,8 @@ class InPlayLoopMixin:
                 self._inplay_last_eval_mono[sym] = now_mono
 
                 slug = f"{SYMBOL_META[sym]['slug_prefix']}-{cur_epoch}"
-                if engine.has_triggered(slug) or self.store.has_inplay_trade(slug):
+                taker_done = engine.has_triggered(slug) or self.store.has_inplay_trade(slug)
+                if taker_done and not self.enable_inplay_maker_shadow:
                     continue
 
                 meta = self.markets.get((sym, cur_epoch))
@@ -163,11 +434,15 @@ class InPlayLoopMixin:
                 if (
                     up_book is None
                     or dn_book is None
-                    or (now_ms - up_book.updated_ms) > 4000
-                    or (now_ms - dn_book.updated_ms) > 4000
+                    or (now_ms - up_book.updated_ms) > 2000
+                    or (now_ms - dn_book.updated_ms) > 2000
                 ):
-                    up_book, dn_book = await self._get_fresh_books(http, meta, max_age_ms=3000)
+                    up_book, dn_book = await self._get_fresh_books(http, meta, max_age_ms=2000)
                 if up_book is None or dn_book is None:
+                    continue
+                now_ms = int(time.time() * 1000)
+                clob_age_ms = max(now_ms - up_book.updated_ms, now_ms - dn_book.updated_ms)
+                if clob_age_ms > 2000:
                     continue
 
                 open_ref, open_ref_reliable = self.cl_open_ref.get((sym, cur_epoch), (None, False))
@@ -179,6 +454,33 @@ class InPlayLoopMixin:
                 if arrs is None:
                     continue
                 spot_arr, perp_arr = arrs
+
+                twap_map = self.cl_twap_1s.get((sym, cur_epoch), {})
+                known_twap_points = [v for _, v in sorted(twap_map.items())]
+
+                if self.enable_inplay_maker_shadow:
+                    self._update_maker_shadow_tick(
+                        sym=sym,
+                        slug=slug,
+                        cur_epoch=cur_epoch,
+                        secs_left=secs_left,
+                        meta=meta,
+                        up_best_bid=up_book.best_bid(),
+                        up_best_ask=up_book.best_ask(),
+                        dn_best_bid=dn_book.best_bid(),
+                        dn_best_ask=dn_book.best_ask(),
+                        open_ref=open_ref,
+                        open_ref_reliable=open_ref_reliable,
+                        live_eff_px=live_eff_px,
+                        known_twap_points=known_twap_points,
+                        cl_lag_secs=cl_lag_secs,
+                        spot_arr=spot_arr,
+                    )
+
+                if taker_done or not (
+                    engine.config.min_secs_left <= secs_left <= engine.config.max_secs_left
+                ):
+                    continue
 
                 cross_sym = "BTC" if sym == "ETH" else "ETH"
                 cross_arrs = (
@@ -196,9 +498,9 @@ class InPlayLoopMixin:
                     cross_open_ref = open_ref
                     cross_live_eff_px = live_eff_px
 
-                twap_map = self.cl_twap_1s.get((sym, cur_epoch), {})
-                known_twap_points = [v for _, v in sorted(twap_map.items())]
-                preopen_pos = self.store.get_preopen_trade(slug)
+                preopen_pos = (
+                    None if self.inplay_only else self.store.get_preopen_trade(slug)
+                )
 
                 up_asks = [(lv.price, lv.size) for lv in up_book.ask_levels(12)]
                 up_bids = [(lv.price, lv.size) for lv in up_book.bid_levels(12)]
@@ -246,7 +548,6 @@ class InPlayLoopMixin:
                 perp_age_ms = (
                     now_ms - self.perp_last_ms[sym] if sym in self.perp_last_ms else None
                 )
-                clob_age_ms = max(now_ms - up_book.updated_ms, now_ms - dn_book.updated_ms)
 
                 self.inplay_last_status[sym] = {
                     "slug": slug,
@@ -286,6 +587,7 @@ class InPlayLoopMixin:
                         else None
                     )
                     payload = {
+                        "profile": self.inplay_profile,
                         "open_ref": decision.open_ref,
                         "live_eff_px": decision.live_eff_px,
                         "reference_px": decision.reference_px,
@@ -348,6 +650,17 @@ class InPlayLoopMixin:
                             self.decisions_path,
                             {"record_type": "inplay_shadow", **row, "payload": payload},
                         )
+                        if snipe is not None and decision.rev_ask is not None:
+                            self._schedule_inplay_markout(
+                                http,
+                                meta=meta,
+                                side=decision.lead_side,
+                                ref_ask=decision.rev_ask,
+                                limit_price=snipe.limit_price,
+                                target_usdc=snipe.amount_usdc,
+                                p_final=decision.p_final,
+                                expected_ev=decision.expected_ev,
+                            )
                         tag = "INPLAY-A" if decision.action == "MODULE_A" else "INPLAY-B"
                         salv_txt = (
                             f"salvage={salv.side} {salv.shares:.1f}sh@{salv.avg_bid:.3f}"
@@ -400,3 +713,4 @@ class InPlayLoopMixin:
                             decision.total_compute_us,
                             perp_age_ms,
                         )
+

@@ -11,11 +11,7 @@ import pandas as pd
 
 from ..ops.live_archive import normalize_window_up_probabilities
 from ..strategies.preopen_alpha.model import (
-    DEFAULT_CONT_ALPHA,
     DEFAULT_FEE_RATES,
-    DEFAULT_HALF_LIFE_DAYS,
-    DEFAULT_L2,
-    DEFAULT_TRAIN_DAYS,
     fit_model,
     logit,
     predict_up_prob,
@@ -56,11 +52,11 @@ def evaluate_offline_models(
     folds: int = 3,
     min_ev: float = 0.02,
     assumed_ask_spread: float = 0.01,
-    train_days: int = DEFAULT_TRAIN_DAYS,
-    half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
-    l2: float = DEFAULT_L2,
-    cont_alpha: float = DEFAULT_CONT_ALPHA,
-    enable_lgbm: bool = True,
+    train_days: int | None = None,
+    half_life_days: float | None = None,
+    l2: float | None = None,
+    cont_alpha: float | None = None,
+    enable_lgbm: bool | None = None,
     data_dir: Path = DATA_DIR,
 ) -> dict[str, Any]:
     """Evaluate rolling out-of-sample folds with a fresh causal model per fold."""
@@ -308,11 +304,11 @@ def calibrate_preopen_models(
     *,
     days: int = 60,
     folds: int = 3,
-    train_days: int = DEFAULT_TRAIN_DAYS,
-    half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
-    l2: float = DEFAULT_L2,
-    cont_alpha: float = DEFAULT_CONT_ALPHA,
-    enable_lgbm: bool = True,
+    train_days: int | None = None,
+    half_life_days: float | None = None,
+    l2: float | None = None,
+    cont_alpha: float | None = None,
+    enable_lgbm: bool | None = None,
     data_dir: Path = DATA_DIR,
 ) -> dict[str, Any]:
     """Train versioned calibration sidecars from rolling OOF predictions only."""
@@ -380,6 +376,8 @@ def calibrate_preopen_models(
                 "symbol": sym,
                 "model_train_end": production.get("train_end"),
                 "model_version": production.get("version"),
+                "n_features": len(production.get("features") or ()),
+                "model_spec": production.get("model_spec"),
                 "eval_start": eval_start.isoformat(),
                 "eval_end": max_ts.isoformat(),
                 "n_folds": len(fold_rows),

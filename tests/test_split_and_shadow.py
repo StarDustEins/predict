@@ -31,8 +31,11 @@ from predict.strategies.preopen_alpha.live import (
     _classify_reject_reason,
 )
 from predict.strategies.preopen_alpha.model import (
+    BTC_FEATURES,
+    ETH_FEATURES,
     fit_fixed_offset_logistic,
     load_model,
+    model_spec_for,
     predict_tilt,
     predict_tilt_dict,
 )
@@ -107,8 +110,8 @@ class SplitAndShadowTests(unittest.TestCase):
         self.assertEqual(btc.trigger_secs, 15.0)
         self.assertEqual(eth.tick_buffer, 0.01)
         self.assertEqual(btc.tick_buffer, 0.01)
-        self.assertEqual(eth.tilt_weight, 1.0)
-        self.assertEqual(btc.tilt_weight, 1.0)
+        self.assertEqual(eth.tilt_weight, 0.65)
+        self.assertEqual(btc.tilt_weight, 0.65)
         self.assertGreater(btc.min_ev, eth.min_ev)
         for prof in (eth, btc):
             self.assertEqual(prof.sizing_mode, "fixed")
@@ -746,38 +749,103 @@ class SplitAndShadowTests(unittest.TestCase):
         self.assertAlmostEqual(tight_fill.limit_price, 0.53, places=6)
 
     def test_lgbm_tree_centering_eliminates_intercept_drift(self) -> None:
-        # Newly trained ETH & BTC v7 models store tree_centered=True and ind_mean / res_mean
-        for sym in ("ETH", "BTC"):
+        import lightgbm as lgb
+
+        rng = np.random.default_rng(7)
+        n = 400
+        x = rng.normal(size=(n, 3)).astype(np.float32)
+        y = (rng.uniform(size=n) < (0.65 + 0.15 * np.tanh(x[:, 0]))).astype(np.float32)
+        cols = ["f0", "f1", "f2"]
+        ds = lgb.Dataset(x, label=y, feature_name=cols, free_raw_data=True)
+        bst = lgb.train(
+            {
+                "objective": "binary",
+                "boosting_type": "gbdt",
+                "boost_from_average": False,
+                "num_leaves": 4,
+                "learning_rate": 0.1,
+                "verbosity": -1,
+                "seed": 7,
+            },
+            ds,
+            num_boost_round=4,
+        )
+        ind_mean = float(np.mean(bst.predict(x, raw_score=True)))
+        self.assertGreater(abs(ind_mean), 0.05)
+
+        model = {
+            "features": ["f0", "f1"],
+            "mean": {"f0": 0.0, "f1": 0.0},
+            "scale": {"f0": 1.0, "f1": 1.0},
+            "coef": {"f0": 0.05, "f1": -0.03},
+            "feature_centered": True,
+            "lgbm_fusion": {
+                "arch": "F5_ind_fusion_v7",
+                "tree_centered": True,
+                "ind_mean": ind_mean,
+                "res_mean": 0.0,
+                "tree_features": cols,
+                "lin_weight": 0.85,
+                "ind_weight": 0.15,
+                "res_weight": 0.0,
+                "ind_models": [bst.model_to_string()],
+                "res_models": [],
+            },
+        }
+        row_dict = {"f0": 0.25, "f1": -0.4, "f2": 0.1}
+        row_df = pd.DataFrame([row_dict])
+        t_dict = predict_tilt_dict(row_dict, model, apply_damping=False)
+        t_vec = float(predict_tilt(row_df, model, apply_damping=False)[0])
+        self.assertAlmostEqual(t_dict, t_vec, places=6)
+
+        uncentered = {
+            **model,
+            "lgbm_fusion": {**model["lgbm_fusion"], "ind_mean": 0.0},
+        }
+        t_uncent = predict_tilt_dict(row_dict, uncentered, apply_damping=False)
+        self.assertAlmostEqual(t_dict - t_uncent, -0.15 * ind_mean, places=6)
+
+    def test_per_symbol_model_specs_and_feature_isolation(self) -> None:
+        eth_spec = model_spec_for("ETH")
+        btc_spec = model_spec_for("BTC")
+        self.assertEqual(len(ETH_FEATURES), 60)
+        self.assertEqual(len(BTC_FEATURES), 62)
+        self.assertEqual(eth_spec.features, ETH_FEATURES)
+        self.assertEqual(btc_spec.features, BTC_FEATURES)
+        self.assertNotEqual(set(eth_spec.features), set(btc_spec.features))
+        self.assertFalse(eth_spec.enable_lgbm)
+        self.assertFalse(btc_spec.enable_lgbm)
+        self.assertEqual(eth_spec.train_days, 365)
+        self.assertEqual(btc_spec.train_days, 365)
+        self.assertEqual(eth_spec.l2, 2500.0)
+        self.assertEqual(btc_spec.l2, 2500.0)
+
+        # Neither coin uses v3 headstart interactions (already priced by real CLOB)
+        self.assertFalse(any(f.startswith("v3_") for f in eth_spec.features))
+        self.assertFalse(any(f.startswith("v3_") for f in btc_spec.features))
+        # ETH keeps key intraday quality signals & oscillators/MA, prunes noisy return bars
+        self.assertIn("m1_clv_1m", eth_spec.features)
+        self.assertIn("m1_intra5_signed_er", eth_spec.features)
+        self.assertIn("m1_clv_5m", eth_spec.features)
+        self.assertIn("crsi_14", eth_spec.features)
+        self.assertIn("ma_dev_20", eth_spec.features)
+        self.assertNotIn("tz_1m", eth_spec.features)
+        # BTC prunes redundant MA/BOLL/VWAP family while retaining return bars & orderflow
+        self.assertIn("tz_1m", btc_spec.features)
+        self.assertIn("m1_tbi_1m", btc_spec.features)
+        self.assertNotIn("ma_dev_20", btc_spec.features)
+        self.assertNotIn("boll_b_1m_20", btc_spec.features)
+        self.assertNotIn("vwap_dev_60m", btc_spec.features)
+
+        for sym, expected in (("ETH", eth_spec), ("BTC", btc_spec)):
             model = load_model(sym)
-            fusion = model.get("lgbm_fusion")
-            self.assertIsNotNone(fusion)
-            assert isinstance(fusion, dict)
-            self.assertTrue(fusion.get("tree_centered"))
-            self.assertIn("ind_mean", fusion)
-            self.assertIn("res_mean", fusion)
-
-            feats = list(model["features"])
-            t_feats = list(fusion["tree_features"])
-            mean_map = model["mean"]
-            row_dict = {f: 0.0 for f in t_feats}
-            row_dict.update({f: float(mean_map[f]) for f in feats})
-            row_df = pd.DataFrame([row_dict])
-            t_dict = predict_tilt_dict(row_dict, model, apply_damping=False)
-            t_vec = float(predict_tilt(row_df, model, apply_damping=False)[0])
-            self.assertAlmostEqual(t_dict, t_vec, places=6)
-
-            centered_ind_only = {
-                **model,
-                "lgbm_fusion": {**fusion, "res_weight": 0.0},
-            }
-            uncentered_ind_only = {
-                **model,
-                "lgbm_fusion": {**fusion, "ind_mean": 0.0, "res_weight": 0.0},
-            }
-            t_cent = predict_tilt_dict(row_dict, centered_ind_only, apply_damping=False)
-            t_uncent = predict_tilt_dict(row_dict, uncentered_ind_only, apply_damping=False)
-            expected_shift = -float(fusion["ind_weight"]) * float(fusion["ind_mean"])
-            self.assertAlmostEqual(t_cent - t_uncent, expected_shift, places=6)
+            self.assertEqual(tuple(model["features"]), expected.features)
+            self.assertIsNone(model.get("lgbm_fusion"))
+            self.assertEqual(float(model.get("l2", 0.0)), expected.l2)
+            row_dict = {f: float(model["mean"][f]) for f in model["features"]}
+            self.assertAlmostEqual(
+                predict_tilt_dict(row_dict, model, apply_damping=False), 0.0, places=9
+            )
 
     def test_directional_same_side_consecutive_loss_cooldown(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

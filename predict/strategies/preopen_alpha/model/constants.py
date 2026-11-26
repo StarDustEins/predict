@@ -1,7 +1,8 @@
-"""Model constants, feature lists, and shared booster cache."""
+"""Model constants, feature lists, per-symbol training specs, and shared booster cache."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -9,17 +10,17 @@ import lightgbm as lgb
 
 DATA_DIR = Path(__file__).resolve().parents[4] / "data"
 MODEL_VERSION = 7
-DEFAULT_TRAIN_DAYS = 180
-DEFAULT_HALF_LIFE_DAYS = 60.0
-DEFAULT_L2 = 500.0
+DEFAULT_TRAIN_DAYS = 365
+DEFAULT_HALF_LIFE_DAYS = 120.0
+DEFAULT_L2 = 2500.0
 DEFAULT_CONT_ALPHA = 0.25
 DEFAULT_CONT_L2 = 1200.0
 PROBIT_TO_LOGIT_SCALE = 1.702
 
-# v7 Dual-Fusion (F5) defaults: 5-anchor winner with cascade-safe residual gating
+# v7 Dual-Fusion (F5) defaults (optional when enable_lgbm=True)
 DEFAULT_FUSION_LIN_WEIGHT = 0.85
 DEFAULT_FUSION_IND_WEIGHT = 0.15
-DEFAULT_FUSION_RES_WEIGHT = 0.70
+DEFAULT_FUSION_RES_WEIGHT = 0.0
 DEFAULT_RES_CLIP_ABS = 0.18
 DEFAULT_RES_VOL_GATE_TAU = 1.4
 DEFAULT_RES_VOL_GATE_SCALE = 0.8
@@ -178,6 +179,121 @@ TREE_CONTEXT_FEATURES: tuple[str, ...] = (
 )
 
 TREE_FEATURES: tuple[str, ...] = FEATURES + TREE_CONTEXT_FEATURES
+
+
+def _feature_family(name: str) -> str:
+    if name.startswith("perp_"):
+        return "perp_basis"
+    if name.startswith(("toh_", "ntm_", "tbi_ret_div")):
+        return "toh_ntm"
+    if name.startswith("vs7d_x_"):
+        return "vol_shock_inter"
+    if any(
+        tok in name
+        for tok in ("pin_", "wick_", "tbi_", "signed_vol", "cvd", "vol_surge", "trade_intensity")
+    ):
+        return "orderflow_wick_pin"
+    if name.startswith("v3_"):
+        return "v3_headstart_inter"
+    if name.startswith(("kdj_", "cci_", "crsi_", "macd_", "rsi_")):
+        return "oscillators"
+    if name.startswith(("boll_", "kc_", "ma_", "cross_", "vwap_", "dist_")):
+        return "ma_boll_vwap"
+    return "price_returns_bar"
+
+
+# Per-coin empirically pruned feature sets (120d 4-fold OOS + 253 real CLOB validation):
+# - Drop v3_headstart_inter (8f) on both coins to prevent headstart double-counting vs real CLOB.
+# - ETH keeps oscillators + ma_boll_vwap + orderflow/wick/pin + perp_basis + toh/ntm + vol_shock
+#   + 3 core intra-5m location/efficiency bars (60f total).
+# - BTC drops redundant ma_boll_vwap (21f) and keeps perp_basis + price_returns_bar
+#   + orderflow/wick/pin + oscillators + toh/ntm + vol_shock (62f total).
+ETH_FEATURES: tuple[str, ...] = tuple(
+    f
+    for f in FEATURES
+    if _feature_family(f) not in ("v3_headstart_inter", "price_returns_bar")
+    or f in ("m1_clv_1m", "m1_intra5_signed_er", "m1_clv_5m")
+)
+
+BTC_FEATURES: tuple[str, ...] = tuple(
+    f
+    for f in FEATURES
+    if _feature_family(f) not in ("v3_headstart_inter", "ma_boll_vwap")
+)
+
+DEFAULT_PRUNED_FEATURES: tuple[str, ...] = tuple(
+    f for f in FEATURES if _feature_family(f) != "v3_headstart_inter"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SymbolModelSpec:
+    """Independent per-symbol training recipe (feature set, decay, regularization, fusion)."""
+
+    symbol: str
+    features: tuple[str, ...]
+    train_days: int = DEFAULT_TRAIN_DAYS
+    half_life_days: float = DEFAULT_HALF_LIFE_DAYS
+    l2: float = DEFAULT_L2
+    cont_alpha: float = DEFAULT_CONT_ALPHA
+    cont_l2: float = DEFAULT_CONT_L2
+    enable_lgbm: bool = False
+    lin_weight: float = DEFAULT_FUSION_LIN_WEIGHT
+    ind_weight: float = DEFAULT_FUSION_IND_WEIGHT
+    res_weight: float = DEFAULT_FUSION_RES_WEIGHT
+    notes: str = ""
+
+
+ETH_MODEL_SPEC = SymbolModelSpec(
+    symbol="ETH",
+    features=ETH_FEATURES,
+    train_days=365,
+    half_life_days=120.0,
+    l2=2500.0,
+    cont_alpha=0.25,
+    cont_l2=1200.0,
+    enable_lgbm=False,
+    notes="ETH 专属 60 维高正则线性残差模型（剔除 CLOB 共线 headstart 交互与冗余短周期回报）",
+)
+
+BTC_MODEL_SPEC = SymbolModelSpec(
+    symbol="BTC",
+    features=BTC_FEATURES,
+    train_days=365,
+    half_life_days=120.0,
+    l2=2500.0,
+    cont_alpha=0.25,
+    cont_l2=1200.0,
+    enable_lgbm=False,
+    notes=(
+        "BTC 专属 62 维高正则线性残差模型"
+        "（剔除冗余均线/布林与 CLOB 共线项，强化永续基差与盘口流）"
+    ),
+)
+
+DEFAULT_MODEL_SPEC = SymbolModelSpec(
+    symbol="DEFAULT",
+    features=DEFAULT_PRUNED_FEATURES,
+    train_days=365,
+    half_life_days=120.0,
+    l2=2500.0,
+    cont_alpha=0.25,
+    cont_l2=1200.0,
+    enable_lgbm=False,
+    notes="通用 83 维高正则线性残差模型（剔除 CLOB 共线 headstart 交互）",
+)
+
+SYMBOL_MODEL_SPECS: dict[str, SymbolModelSpec] = {
+    "ETH": ETH_MODEL_SPEC,
+    "BTC": BTC_MODEL_SPEC,
+}
+
+
+def model_spec_for(symbol: str) -> SymbolModelSpec:
+    """Return the tailored training specification for ``symbol`` (with safe fallback)."""
+    sym = symbol.strip().upper()
+    return SYMBOL_MODEL_SPECS.get(sym, DEFAULT_MODEL_SPEC)
+
 
 # Warmup covers MA(220) on 5m (1100m) + full 24h rolling median (1440m)
 MIN_WARMUP_1M_BARS = 1450

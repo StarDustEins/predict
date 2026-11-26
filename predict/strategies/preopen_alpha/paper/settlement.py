@@ -233,11 +233,50 @@ class SettlementMixin:
                             )
                         )
 
+                # Settle any 0%-fee passive maker shadow bids
+                pending_mk = self.store.unsettled_inplay_makers(now_epoch)
+                for mk in pending_mk:
+                    slug = mk["slug"]
+                    up_won = resolved_cache.get(slug)
+                    if up_won is None:
+                        up_won = await self._fetch_slug_resolution(http, slug)
+                    if up_won is None:
+                        continue
+                    won_bool = (mk["side"] == "YES" and up_won) or (
+                        mk["side"] == "NO" and not up_won
+                    )
+                    shares = float(mk["shares"] or 0.0)
+                    stake = float(mk["stake_usdc"] or 0.0)
+                    filled_pnl = (shares - stake) if won_bool else -stake
+                    pnl_strict = filled_pnl if int(mk["strict_filled"] or 0) == 1 else 0.0
+                    pnl_touch = filled_pnl if int(mk["touched"] or 0) == 1 else 0.0
+                    self.store.settle_inplay_maker(
+                        slug,
+                        up_won=up_won,
+                        won=int(won_bool),
+                        pnl_strict_usdc=pnl_strict,
+                        pnl_touch_usdc=pnl_touch,
+                    )
+                    self._inplay_maker_active.pop(slug, None)
+                    LOG.info(
+                        "[SETTLE INPLAY-MAKER] %s | up=%s side=%s lim=%.2f | "
+                        "strict=%s(%+.3fu) touch=%s(%+.3fu)",
+                        slug,
+                        up_won,
+                        mk["side"],
+                        float(mk["limit_price"]),
+                        bool(mk["strict_filled"]),
+                        pnl_strict,
+                        bool(mk["touched"]),
+                        pnl_touch,
+                    )
+
                 # If past deadline and all pending settled (or waited > 7m past deadline), exit!
                 if time.time() >= self.deadline_at:
                     remaining = self.store.unsettled_windows(now_epoch + 3600)
                     remaining_ip = self.store.unsettled_inplay_trades(now_epoch + 3600)
-                    if (not remaining and not remaining_ip) or time.time() >= (
+                    remaining_mk = self.store.unsettled_inplay_makers(now_epoch + 3600)
+                    if (not remaining and not remaining_ip and not remaining_mk) or time.time() >= (
                         self.deadline_at + 420.0
                     ):
                         LOG.info("所有在途窗口已结算（或超过 7 分钟等待上限），运行结束。")

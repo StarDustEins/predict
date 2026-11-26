@@ -74,9 +74,28 @@ def paper_cmd(
     inplay_shadow: Annotated[
         bool, typer.Option("--inplay-shadow", help="开启盘中最后60秒 LightGBM Shadow 模拟")
     ] = False,
+    inplay_only: Annotated[
+        bool,
+        typer.Option("--inplay-only", help="仅运行盘中 Shadow（关闭 PreOpen 决策循环）"),
+    ] = False,
+    inplay_profile: Annotated[
+        str,
+        typer.Option("--inplay-profile", help="盘中配置档: default / eth-opt"),
+    ] = "default",
+    inplay_symbols: Annotated[
+        str | None,
+        typer.Option("--inplay-symbols", help="仅对指定标的运行盘中 Shadow（如 ETH）"),
+    ] = None,
+    inplay_maker_shadow: Annotated[
+        bool,
+        typer.Option("--inplay-maker-shadow", help="同时运行 0% 费率被动 Maker 挂单 Shadow"),
+    ] = False,
     no_inplay_module_a: Annotated[bool, typer.Option("--no-inplay-module-a")] = False,
     no_inplay_module_b: Annotated[bool, typer.Option("--no-inplay-module-b")] = False,
     inplay_stake: Annotated[float, typer.Option("--inplay-stake")] = 10.0,
+    env_file: Annotated[
+        Path | None, typer.Option("--env-file", help="可选 Telegram 凭证 .env 路径")
+    ] = None,
     telegram: Annotated[bool, typer.Option("--telegram", help="开启 Telegram 异步推送")] = False,
     telegram_include_skips: Annotated[
         bool, typer.Option("--telegram-include-skips", help="同时推送 SKIP 跳过决策")
@@ -110,6 +129,9 @@ def paper_cmd(
         ("--scan-interval", scan_interval),
         ("--confirm-scans", confirm_scans),
         ("--instant-ev", instant_ev),
+        ("--inplay-profile", inplay_profile),
+        ("--inplay-symbols", inplay_symbols),
+        ("--env-file", env_file),
         ("--log-file", log_file),
     ]
     argv = _build_argv(
@@ -127,6 +149,8 @@ def paper_cmd(
             ("--use-kelly", use_kelly),
             ("--allow-contrarian", allow_contrarian),
             ("--inplay-shadow", inplay_shadow),
+            ("--inplay-only", inplay_only),
+            ("--inplay-maker-shadow", inplay_maker_shadow),
             ("--no-inplay-module-a", no_inplay_module_a),
             ("--no-inplay-module-b", no_inplay_module_b),
             ("--telegram", telegram),

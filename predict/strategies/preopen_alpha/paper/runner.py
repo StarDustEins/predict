@@ -26,9 +26,11 @@ from ....core.util import append_jsonl as _append_jsonl
 from ....core.util import atomic_write_json as _atomic_write_json
 from ..inplay import (
     BarWindowArrays,
+    InPlayMakerShadowConfig,
     InPlayTailConfig,
     InPlayTailEngine,
     PerpWindowArrays,
+    eth_optimized_inplay_config,
     load_inplay_model,
 )
 from ..model import MIN_WARMUP_1M_BARS, load_model
@@ -119,6 +121,10 @@ class PreOpenPaperRunner(
         enable_inplay_module_a: bool = True,
         enable_inplay_module_b: bool = True,
         inplay_snipe_usdc: float = 10.0,
+        inplay_only: bool = False,
+        inplay_profile: str = "default",
+        inplay_symbols: list[str] | None = None,
+        enable_inplay_maker_shadow: bool = False,
         enable_telegram: bool = False,
         telegram_include_skips: bool = False,
         telegram_env_file: Path | None = None,
@@ -164,6 +170,9 @@ class PreOpenPaperRunner(
             raise ValueError("trigger_secs 不能超过 60.0s")
         if not (0.0 < min_ask < max_ask < 1.0):
             raise ValueError("min_ask / max_ask 必须满足 0 < min_ask < max_ask < 1")
+        profile_norm = str(inplay_profile).strip().lower()
+        if profile_norm not in {"default", "eth-opt"}:
+            raise ValueError(f"不支持的 inplay_profile: {inplay_profile}，可选 default / eth-opt")
 
         self.data_dir = data_dir
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -188,10 +197,25 @@ class PreOpenPaperRunner(
         self.btc_opp_mult = float(btc_opp_mult)
         self.allow_contrarian = bool(allow_contrarian)
         self.virtual_cash = float(virtual_cash)
-        self.enable_inplay_shadow = bool(enable_inplay_shadow)
+        self.enable_inplay_shadow = bool(enable_inplay_shadow or inplay_only)
         self.enable_inplay_module_a = bool(enable_inplay_module_a)
         self.enable_inplay_module_b = bool(enable_inplay_module_b)
         self.inplay_snipe_usdc = float(inplay_snipe_usdc)
+        self.inplay_only = bool(inplay_only)
+        self.inplay_profile = profile_norm
+        if inplay_symbols:
+            self.inplay_symbols = [s.strip().upper() for s in inplay_symbols if s.strip()]
+            for sym in self.inplay_symbols:
+                if sym not in self.symbols:
+                    raise ValueError(
+                        f"inplay_symbols 中的 {sym} 必须包含在 symbols={self.symbols} 中"
+                    )
+        else:
+            self.inplay_symbols = list(self.symbols)
+        self.enable_inplay_maker_shadow = bool(
+            enable_inplay_maker_shadow and self.enable_inplay_shadow
+        )
+        self.inplay_maker_config = InPlayMakerShadowConfig(stake_usdc=self.inplay_snipe_usdc)
         self.telegram_include_skips = bool(telegram_include_skips)
         self.notifier = AsyncTelegramNotifier(
             enabled=bool(enable_telegram),
@@ -209,6 +233,7 @@ class PreOpenPaperRunner(
         self.decisions_path = self.data_dir / "decisions.jsonl"
         self.candidates_path = self.data_dir / "candidate_scans.jsonl"
         self.markouts_path = self.data_dir / "markouts.jsonl"
+        self.inplay_markouts_path = self.data_dir / "inplay_markouts.jsonl"
         self._markout_tasks: set[asyncio.Task[Any]] = set()
         self.status_path = self.data_dir / "status.json"
 
@@ -247,15 +272,22 @@ class PreOpenPaperRunner(
                 allow_contrarian=self.allow_contrarian,
                 model=model,
             )
-            if self.enable_inplay_shadow:
+            if self.enable_inplay_shadow and sym in self.inplay_symbols:
                 imodel = load_inplay_model(sym)
                 self.inplay_models[sym] = imodel
-                icfg = InPlayTailConfig(
-                    enable_module_a=self.enable_inplay_module_a,
-                    enable_module_b=self.enable_inplay_module_b,
-                    snipe_stake_usdc=self.inplay_snipe_usdc,
-                    max_snipe_usdc=max(self.inplay_snipe_usdc, 15.0),
-                )
+                if self.inplay_profile == "eth-opt" and sym == "ETH":
+                    icfg = eth_optimized_inplay_config(
+                        enable_module_a=self.enable_inplay_module_a,
+                        enable_module_b=self.enable_inplay_module_b,
+                        snipe_stake_usdc=self.inplay_snipe_usdc,
+                    )
+                else:
+                    icfg = InPlayTailConfig(
+                        enable_module_a=self.enable_inplay_module_a,
+                        enable_module_b=self.enable_inplay_module_b,
+                        snipe_stake_usdc=self.inplay_snipe_usdc,
+                        max_snipe_usdc=max(self.inplay_snipe_usdc, 15.0),
+                    )
                 self.inplay_engines[sym] = InPlayTailEngine(
                     sym,
                     model=imodel,
@@ -289,6 +321,7 @@ class PreOpenPaperRunner(
         ] = {}
         self._inplay_compute_samples_us: deque[float] = deque(maxlen=500)
         self.inplay_last_status: dict[str, dict[str, Any]] = {}
+        self._inplay_maker_active: dict[str, dict[str, Any]] = {}
         self.markets: dict[tuple[str, int], MarketMeta] = {}
         self.books: dict[str, LiveBook] = {}
         self.clob_alive_ms: int = 0
@@ -1037,9 +1070,10 @@ class PreOpenPaperRunner(
         cur_epoch = (int(time.time()) // 300) * 300
         next_epoch = cur_epoch + 300
         epochs = (cur_epoch, next_epoch) if self.enable_inplay_shadow else (next_epoch,)
+        target_syms = self.inplay_symbols if self.inplay_only else self.symbols
         tokens: set[str] = set()
         for ep in epochs:
-            for sym in self.symbols:
+            for sym in target_syms:
                 meta = self.markets.get((sym, ep))
                 if meta is not None:
                     tokens.add(meta.up_token)
@@ -1187,8 +1221,9 @@ class PreOpenPaperRunner(
                 if self.enable_inplay_shadow
                 else (cur_epoch + 300, cur_epoch + 600)
             )
+            disc_syms = self.inplay_symbols if self.inplay_only else self.symbols
             for epoch in epochs:
-                for sym in self.symbols:
+                for sym in disc_syms:
                     if (sym, epoch) not in self.markets:
                         await self.fetch_market_meta(http, sym, epoch)
             active = self._active_tokens()
@@ -1462,6 +1497,17 @@ class PreOpenPaperRunner(
 
     def _startup_telegram_text(self) -> str:
         dur = f"{self.duration_secs / 3600.0:.1f}h" if self.duration_secs > 0 else "24/7"
+        if self.inplay_only:
+            return (
+                f"👻 [INPLAY-SHADOW 启动 ({self.inplay_profile})]\n"
+                f"时间：{fmt_bjt()} (+08:00)\n"
+                f"标的：{','.join(self.inplay_symbols)} (行情馈送 {','.join(self.symbols)}) | "
+                f"时长 {dur}\n"
+                f"配置：Taker(B={self.enable_inplay_module_b},A={self.enable_inplay_module_a},"
+                f"stake={self.inplay_snipe_usdc:g}u) + "
+                f"0费率Maker({self.enable_inplay_maker_shadow})\n"
+                f"模式：纯只读影子（无私钥，零实盘下单）"
+            )
         return (
             f"🚀 [PreOpen {self._log_tag()} 启动]\n"
             f"时间：{fmt_bjt()} (+08:00)\n"
@@ -1507,10 +1553,11 @@ class PreOpenPaperRunner(
                 asyncio.create_task(self.rtds_ws_loop(), name="rtds_ws"),
                 asyncio.create_task(self.market_discovery_loop(http), name="market_discovery"),
                 asyncio.create_task(self.clob_ws_loop(), name="clob_ws"),
-                asyncio.create_task(self.decision_loop(http), name="decision"),
                 asyncio.create_task(self.settlement_loop(http), name="settlement"),
                 asyncio.create_task(self.status_loop(), name="status"),
             ]
+            if not self.inplay_only:
+                tasks.append(asyncio.create_task(self.decision_loop(http), name="decision"))
             if self.enable_inplay_shadow:
                 tasks.append(
                     asyncio.create_task(self.inplay_shadow_loop(http), name="inplay_shadow")
@@ -1541,27 +1588,40 @@ class PreOpenPaperRunner(
                 ip = summary.get("inplay_shadow") or {}
                 ma = ip.get("module_a") or {}
                 mb = ip.get("module_b") or {}
-                po_pnl = sum(
-                    float(st.get("total_pnl_usdc") or 0.0)
-                    for st in (summary.get("by_symbol") or {}).values()
-                )
-                po_tr = sum(
-                    int(st.get("trades_settled") or 0)
-                    for st in (summary.get("by_symbol") or {}).values()
-                )
+                mk = summary.get("inplay_maker_shadow") or {}
                 ma_pnl = float(ma.get("total_pnl") or 0.0)
                 mb_pnl = float(mb.get("total_pnl") or 0.0)
-                await self.notifier.send_once(
-                    http,
-                    f"🏁 [PreOpen {self._log_tag()} 模拟结束]\n"
-                    f"时间：{fmt_bjt()} (+08:00)\n"
-                    f"标的：{','.join(self.symbols)}\n"
-                    f"决策：累计评估 {summary.get('total_windows', 0)} 窗 | "
-                    f"PreOpen={po_tr}笔 | 模块A={ma.get('triggered', 0)}笔 | "
-                    f"模块B={mb.get('triggered', 0)}笔\n"
-                    f"结果：PreOpen {po_pnl:+.2f}u | 模块A {ma_pnl:+.2f}u | "
-                    f"模块B {mb_pnl:+.2f}u",
-                )
+                if self.inplay_only:
+                    mk_pnl = float(mk.get("strict_pnl_usdc") or 0.0)
+                    await self.notifier.send_once(
+                        http,
+                        f"👻🏁 [INPLAY-SHADOW 结束 ({self.inplay_profile})]\n"
+                        f"时间：{fmt_bjt()} (+08:00)\n"
+                        f"标的：{','.join(self.inplay_symbols)}\n"
+                        f"Taker捡漏：{mb.get('triggered', 0)}笔 ({mb_pnl:+.2f}u)\n"
+                        f"0费率Maker：挂单 {mk.get('placed', 0)} | "
+                        f"严格成交 {mk.get('strict_fills', 0)}笔 ({mk_pnl:+.2f}u)",
+                    )
+                else:
+                    po_pnl = sum(
+                        float(st.get("total_pnl_usdc") or 0.0)
+                        for st in (summary.get("by_symbol") or {}).values()
+                    )
+                    po_tr = sum(
+                        int(st.get("trades_settled") or 0)
+                        for st in (summary.get("by_symbol") or {}).values()
+                    )
+                    await self.notifier.send_once(
+                        http,
+                        f"🏁 [PreOpen {self._log_tag()} 模拟结束]\n"
+                        f"时间：{fmt_bjt()} (+08:00)\n"
+                        f"标的：{','.join(self.symbols)}\n"
+                        f"决策：累计评估 {summary.get('total_windows', 0)} 窗 | "
+                        f"PreOpen={po_tr}笔 | 模块A={ma.get('triggered', 0)}笔 | "
+                        f"模块B={mb.get('triggered', 0)}笔\n"
+                        f"结果：PreOpen {po_pnl:+.2f}u | 模块A {ma_pnl:+.2f}u | "
+                        f"模块B {mb_pnl:+.2f}u",
+                    )
 
         report = {
             "finished_at": _utc_iso(),

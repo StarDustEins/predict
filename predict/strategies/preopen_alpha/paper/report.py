@@ -82,13 +82,37 @@ def print_report(data_dir: Path) -> None:
         for label, key in (("模块A(跳车+反手)", "module_a"), ("模块B(空窗捡漏)", "module_b")):
             m = ip.get(key) or {}
             if m.get("triggered", 0) > 0:
+                s_roi = float(m.get("snipe_roi") or 0.0) * 100.0
                 print(
                     f"  {label}: 触发={m['triggered']} (已结算={m['settled']}) | "
                     f"捡漏胜率={m['snipe_win_rate'] * 100:.1f}% "
                     f"({m['snipe_wins']}W/{m['snipe_losses']}L) | "
                     f"跳车增量={m['salvage_delta_pnl']:+.3f}u | "
-                    f"捡漏PnL={m['snipe_pnl']:+.3f}u | 合计={m['total_pnl']:+.3f}u"
+                    f"捡漏PnL={m['snipe_pnl']:+.3f}u (ROI={s_roi:+.2f}%) | "
+                    f"合计={m['total_pnl']:+.3f}u"
                 )
+
+    mk = summary.get("inplay_maker_shadow") or {}
+    if mk.get("placed", 0) > 0:
+        print(
+            f"\n[盘中0费率 Maker 挂单 Shadow] 挂单={mk['placed']} (已结算={mk['settled']})"
+        )
+        print(
+            f"  严格穿透成交(ask<lim): {mk['strict_fills']}笔 "
+            f"(成交率={mk.get('strict_fill_rate', 0.0) * 100:.1f}%) | "
+            f"胜率={mk.get('strict_win_rate', 0.0) * 100:.1f}% "
+            f"({mk.get('strict_wins', 0)}W/{mk.get('strict_losses', 0)}L) | "
+            f"PnL={mk.get('strict_pnl_usdc', 0.0):+.3f}u "
+            f"(ROI={mk.get('strict_roi', 0.0) * 100:+.2f}%)"
+        )
+        print(
+            f"  触价成交(ask<=lim): {mk['touch_fills']}笔 "
+            f"(成交率={mk.get('touch_fill_rate', 0.0) * 100:.1f}%) | "
+            f"胜率={mk.get('touch_win_rate', 0.0) * 100:.1f}% "
+            f"({mk.get('touch_wins', 0)}W/{mk.get('touch_losses', 0)}L) | "
+            f"PnL={mk.get('touch_pnl_usdc', 0.0):+.3f}u "
+            f"(ROI={mk.get('touch_roi', 0.0) * 100:+.2f}%)"
+        )
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -179,6 +203,27 @@ def main(argv: list[str] | None = None) -> None:
         help="开启盘中最后60秒 LightGBM Shadow 模拟（仅模拟，不碰实盘）",
     )
     parser.add_argument(
+        "--inplay-only",
+        action="store_true",
+        help="仅运行盘中 Shadow（关闭 PreOpen 决策循环）",
+    )
+    parser.add_argument(
+        "--inplay-profile",
+        choices=("default", "eth-opt"),
+        default="default",
+        help="盘中配置档: default / eth-opt",
+    )
+    parser.add_argument(
+        "--inplay-symbols",
+        default=None,
+        help="逗号分隔仅运行盘中 Shadow 的标的（如 ETH，同时保留 BTC 作为跨资产特征）",
+    )
+    parser.add_argument(
+        "--inplay-maker-shadow",
+        action="store_true",
+        help="并行运行 0% 费率被动 Maker 挂单 Shadow（仅模拟）",
+    )
+    parser.add_argument(
         "--no-inplay-module-a",
         action="store_true",
         help="关闭盘中模块A（PreOpen 逆风跳车+反手）",
@@ -193,6 +238,12 @@ def main(argv: list[str] | None = None) -> None:
         type=float,
         default=10.0,
         help="盘中尾盘捡漏单笔模拟金额(USDC，默认 10)",
+    )
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        default=None,
+        help="可选 Telegram 凭证 .env 路径（仅读取 TELEGRAM_BOT_TOKEN/CHAT_ID）",
     )
     parser.add_argument(
         "--telegram",
@@ -344,6 +395,11 @@ def main(argv: list[str] | None = None) -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
 
+    inplay_syms = (
+        [s.strip().upper() for s in args.inplay_symbols.split(",") if s.strip()]
+        if args.inplay_symbols
+        else None
+    )
     runner = PreOpenPaperRunner(
         symbols=symbols,
         data_dir=data_dir,
@@ -368,12 +424,17 @@ def main(argv: list[str] | None = None) -> None:
         use_bayesian=args.use_bayesian,
         use_kelly=args.use_kelly,
         allow_contrarian=args.allow_contrarian,
-        enable_inplay_shadow=args.inplay_shadow,
+        enable_inplay_shadow=args.inplay_shadow or args.inplay_only,
         enable_inplay_module_a=not args.no_inplay_module_a,
         enable_inplay_module_b=not args.no_inplay_module_b,
         inplay_snipe_usdc=args.inplay_stake,
+        inplay_only=args.inplay_only,
+        inplay_profile=args.inplay_profile,
+        inplay_symbols=inplay_syms,
+        enable_inplay_maker_shadow=args.inplay_maker_shadow,
         enable_telegram=args.telegram,
         telegram_include_skips=args.telegram_include_skips,
+        telegram_env_file=args.env_file,
         enable_telegram_card=args.telegram_card,
         strategy_profiles=profiles or None,
     )
@@ -381,8 +442,8 @@ def main(argv: list[str] | None = None) -> None:
         "启动 preopen-alpha-5m (%s) 只读模拟盘 | strategies=%s | symbols=%s | duration=%.2fh | "
         "sizing=%s(base=%.1fu, [%.2fx,%.2fx], eq<=%.0f%%) | min_ev=%.3f | ask=[%.2f, %.2f] | "
         "tick_buf=%.2f | window=T-%.1fs~T-%.1fs (early=%.0fs, scan=%.1fs, confirm=%d, "
-        "instant_ev=%.3f) | allow_contrarian=%s | inplay_shadow=%s(A=%s,B=%s,stake=%.1fu) | "
-        "telegram=%s(skips=%s)",
+        "instant_ev=%.3f) | allow_contrarian=%s | inplay_shadow=%s(only=%s,profile=%s,"
+        "syms=%s,A=%s,B=%s,maker=%s,stake=%.1fu) | telegram=%s(skips=%s)",
         SERVICE_VARIANT,
         ",".join(runner.strategy_ids),
         ",".join(symbols),
@@ -403,9 +464,13 @@ def main(argv: list[str] | None = None) -> None:
         confirm_scans,
         instant_ev,
         args.allow_contrarian,
-        args.inplay_shadow,
+        runner.enable_inplay_shadow,
+        runner.inplay_only,
+        runner.inplay_profile,
+        ",".join(runner.inplay_symbols),
         not args.no_inplay_module_a,
         not args.no_inplay_module_b,
+        runner.enable_inplay_maker_shadow,
         args.inplay_stake,
         runner.notifier.enabled,
         args.telegram_include_skips,

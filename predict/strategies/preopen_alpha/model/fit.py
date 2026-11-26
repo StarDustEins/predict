@@ -21,13 +21,8 @@ from ..events import (
 from .constants import (
     _BOOSTER_CACHE,
     DATA_DIR,
-    DEFAULT_CONT_ALPHA,
     DEFAULT_CONT_L2,
     DEFAULT_FEE_RATES,
-    DEFAULT_FUSION_IND_WEIGHT,
-    DEFAULT_FUSION_LIN_WEIGHT,
-    DEFAULT_FUSION_RES_WEIGHT,
-    DEFAULT_HALF_LIFE_DAYS,
     DEFAULT_L2,
     DEFAULT_LGBM_IND_PARAMS,
     DEFAULT_LGBM_IND_ROUNDS,
@@ -39,11 +34,12 @@ from .constants import (
     DEFAULT_RES_CLIP_ABS,
     DEFAULT_RES_VOL_GATE_SCALE,
     DEFAULT_RES_VOL_GATE_TAU,
-    DEFAULT_TRAIN_DAYS,
     FEATURES,
     MODEL_VERSION,
     PROBIT_TO_LOGIT_SCALE,
+    TREE_CONTEXT_FEATURES,
     TREE_FEATURES,
+    model_spec_for,
 )
 from .features import training_frame
 from .mathops import sigmoid
@@ -270,24 +266,43 @@ def fit_model(
     symbol: str = "ETH",
     raw_perp: pd.DataFrame | None = None,
     train_end: str | None = None,
-    train_days: int | None = DEFAULT_TRAIN_DAYS,
-    half_life_days: float | None = DEFAULT_HALF_LIFE_DAYS,
-    l2: float = DEFAULT_L2,
-    cont_alpha: float = DEFAULT_CONT_ALPHA,
-    cont_l2: float = DEFAULT_CONT_L2,
-    enable_lgbm: bool = True,
+    train_days: int | None = None,
+    half_life_days: float | None = None,
+    l2: float | None = None,
+    cont_alpha: float | None = None,
+    cont_l2: float | None = None,
+    enable_lgbm: bool | None = None,
+    features: tuple[str, ...] | list[str] | None = None,
+    lin_weight: float | None = None,
+    ind_weight: float | None = None,
+    res_weight: float | None = None,
 ) -> dict:
-    """Train a strictly causal v7 Dual-Fusion (F5) fixed-offset residual-alpha model.
+    """Train a strictly causal per-symbol preopen residual-alpha model.
 
-    Combines the 91-feature Ridge-Logit + Continuous-Drift linear backbone with
-    3-seed bagged independent shallow LightGBM (``IndBag``) and 3-seed bagged
-    two-stage residual LightGBM (``ResHeavy``) over 97 features, protected by
-    symmetric residual clipping and smooth high-vol cascade gating.
+    Defaults for feature subset, lookback, exponential half-life, L2 regularization,
+    and optional LightGBM fusion are resolved independently per symbol via
+    ``model_spec_for(symbol)``.
     """
-    perp_df = load_perp_1m(symbol) if raw_perp is None else raw_perp
+    sym = symbol.upper()
+    spec = model_spec_for(sym)
+    eff_features = tuple(spec.features if features is None else features)
+    if not eff_features or any(f not in FEATURES for f in eff_features):
+        unknown = [f for f in eff_features if f not in FEATURES]
+        raise ValueError(f"preopen-alpha-5m ({sym}) 存在未知特征: {unknown}")
+    eff_train_days = spec.train_days if train_days is None else int(train_days)
+    eff_half_life = spec.half_life_days if half_life_days is None else float(half_life_days)
+    eff_l2 = spec.l2 if l2 is None else float(l2)
+    eff_cont_alpha = spec.cont_alpha if cont_alpha is None else float(cont_alpha)
+    eff_cont_l2 = spec.cont_l2 if cont_l2 is None else float(cont_l2)
+    eff_enable_lgbm = spec.enable_lgbm if enable_lgbm is None else bool(enable_lgbm)
+    eff_lin_w = spec.lin_weight if lin_weight is None else float(lin_weight)
+    eff_ind_w = spec.ind_weight if ind_weight is None else float(ind_weight)
+    eff_res_w = spec.res_weight if res_weight is None else float(res_weight)
+
+    perp_df = load_perp_1m(sym) if raw_perp is None else raw_perp
     frame = training_frame(raw, raw_perp=perp_df)
     if frame.empty:
-        raise ValueError(f"preopen-alpha-5m ({symbol}) 无可用训练样本")
+        raise ValueError(f"preopen-alpha-5m ({sym}) 无可用训练样本")
 
     end_ts = frame.index.max() if train_end is None else pd.Timestamp(train_end)
     if train_end is not None:
@@ -295,23 +310,24 @@ def fit_model(
     else:
         train = frame
 
-    if train_days is not None and train_days > 0:
-        start_ts = end_ts - pd.Timedelta(days=int(train_days))
+    if eff_train_days > 0:
+        start_ts = end_ts - pd.Timedelta(days=int(eff_train_days))
         train = train[train.index >= start_ts]
 
     if len(train) < 2000:
-        raise ValueError(f"preopen-alpha-5m ({symbol}) 训练样本不足: {len(train)}")
+        raise ValueError(f"preopen-alpha-5m ({sym}) 训练样本不足: {len(train)}")
 
-    if half_life_days is not None and half_life_days > 0.0:
+    if eff_half_life > 0.0:
         age_days = np.maximum(
             (end_ts - train.index).total_seconds().to_numpy(dtype=float) / 86400.0,
             0.0,
         )
-        sw = np.power(0.5, age_days / float(half_life_days))
+        sw = np.power(0.5, age_days / float(eff_half_life))
     else:
         sw = np.ones(len(train), dtype=float)
 
-    x_tr = train.loc[:, list(FEATURES)].to_numpy(dtype=float)
+    feat_list = list(eff_features)
+    x_tr = train.loc[:, feat_list].to_numpy(dtype=float)
     y_tr = train["up_twap"].to_numpy(dtype=float)
     z_tr = train["fut_z"].to_numpy(dtype=float)
     off_tr = train["logit_mm"].to_numpy(dtype=float)
@@ -319,17 +335,17 @@ def fit_model(
         x_tr,
         y_tr,
         off_tr,
-        l2=l2,
+        l2=eff_l2,
         sample_weight=sw,
         z_fut=z_tr,
-        cont_alpha=cont_alpha,
-        cont_l2=cont_l2,
+        cont_alpha=eff_cont_alpha,
+        cont_l2=eff_cont_l2,
     )
 
     lgbm_fusion: dict[str, Any] | None = None
-    if enable_lgbm:
+    if eff_enable_lgbm:
         sw_n = _normalize_weights(sw)
-        tree_cols = list(TREE_FEATURES)
+        tree_cols = feat_list + list(TREE_CONTEXT_FEATURES)
         x_tree = train.loc[:, tree_cols].to_numpy(dtype=np.float32)
         ind_models = _fit_lgbm_bagged_strings(
             x_tree,
@@ -341,90 +357,104 @@ def fit_model(
             num_boost_round=DEFAULT_LGBM_IND_ROUNDS,
             seeds=DEFAULT_LGBM_SEEDS,
         )
-        oof_lin = _compute_purged_oof_linear(
-            x_tr,
-            y_tr,
-            off_tr,
-            z_tr,
-            sw,
-            l2=l2,
-            cont_alpha=cont_alpha,
-            cont_l2=cont_l2,
-        )
-        res_models = _fit_lgbm_bagged_strings(
-            x_tree,
-            y_tr,
-            sw_n,
-            off_tr + oof_lin,
-            tree_cols,
-            params=DEFAULT_LGBM_RES_PARAMS,
-            num_boost_round=DEFAULT_LGBM_RES_ROUNDS,
-            seeds=DEFAULT_LGBM_SEEDS,
-        )
         ind_bst = [lgb.Booster(model_str=s) for s in ind_models]
-        res_bst = [lgb.Booster(model_str=s) for s in res_models]
         ind_tr_raw = sum(
             np.asarray(b.predict(x_tree, raw_score=True), dtype=float) for b in ind_bst
         ) / max(len(ind_bst), 1)
-        res_tr_raw = sum(
-            np.asarray(b.predict(x_tree, raw_score=True), dtype=float) for b in res_bst
-        ) / max(len(res_bst), 1)
         ind_mean = float(np.average(ind_tr_raw, weights=sw_n))
-        res_mean = float(np.average(res_tr_raw, weights=sw_n))
+
+        res_models: list[str] = []
+        res_mean = 0.0
+        if eff_res_w > 0.0:
+            oof_lin = _compute_purged_oof_linear(
+                x_tr,
+                y_tr,
+                off_tr,
+                z_tr,
+                sw,
+                l2=eff_l2,
+                cont_alpha=eff_cont_alpha,
+                cont_l2=eff_cont_l2,
+            )
+            res_models = _fit_lgbm_bagged_strings(
+                x_tree,
+                y_tr,
+                sw_n,
+                off_tr + oof_lin,
+                tree_cols,
+                params=DEFAULT_LGBM_RES_PARAMS,
+                num_boost_round=DEFAULT_LGBM_RES_ROUNDS,
+                seeds=DEFAULT_LGBM_SEEDS,
+            )
+            res_bst = [lgb.Booster(model_str=s) for s in res_models]
+            res_tr_raw = sum(
+                np.asarray(b.predict(x_tree, raw_score=True), dtype=float) for b in res_bst
+            ) / max(len(res_bst), 1)
+            res_mean = float(np.average(res_tr_raw, weights=sw_n))
+
         lgbm_fusion = {
-            "arch": "F5_dual_fusion_v7",
+            "arch": "F5_dual_fusion_v7" if res_models else "F5_ind_fusion_v7",
             "tree_centered": True,
             "ind_mean": round(ind_mean, 8),
             "res_mean": round(res_mean, 8),
             "tree_features": tree_cols,
-            "lin_weight": DEFAULT_FUSION_LIN_WEIGHT,
-            "ind_weight": DEFAULT_FUSION_IND_WEIGHT,
-            "res_weight": DEFAULT_FUSION_RES_WEIGHT,
+            "lin_weight": eff_lin_w,
+            "ind_weight": eff_ind_w,
+            "res_weight": eff_res_w,
             "res_clip_abs": DEFAULT_RES_CLIP_ABS,
             "res_vol_gate_tau": DEFAULT_RES_VOL_GATE_TAU,
             "res_vol_gate_scale": DEFAULT_RES_VOL_GATE_SCALE,
             "seeds": list(DEFAULT_LGBM_SEEDS),
             "ind_rounds": DEFAULT_LGBM_IND_ROUNDS,
-            "res_rounds": DEFAULT_LGBM_RES_ROUNDS,
+            "res_rounds": DEFAULT_LGBM_RES_ROUNDS if res_models else 0,
             "ind_models": ind_models,
             "res_models": res_models,
         }
 
-    sym = symbol.upper()
     return {
         "version": MODEL_VERSION,
         "symbol": sym,
-        "target": "up_twap_ohlc4_plus_fut_z_lgbm_f5",
+        "target": (
+            "up_twap_ohlc4_plus_fut_z_lgbm_f5"
+            if eff_enable_lgbm
+            else "up_twap_ohlc4_plus_fut_z_linear_symbol_spec"
+        ),
+        "model_spec": {
+            "spec_symbol": spec.symbol,
+            "n_features": len(feat_list),
+            "enable_lgbm": eff_enable_lgbm,
+            "notes": spec.notes,
+        },
         "decision_timing": "T-2s_to_T-1s",
         "beta0": 1.0,
         "zero_intercept": True,
         "feature_centered": True,
-        "tree_centered": bool(enable_lgbm),
+        "tree_centered": bool(eff_enable_lgbm),
         "perp_enabled": perp_df is not None and len(perp_df) > 0,
         "train_start": train.index.min().isoformat(),
         "train_end": (
             train.index.max().isoformat() if train_end is None else str(train_end)
         ),
-        "train_days": int(train_days) if train_days is not None else None,
-        "half_life_days": float(half_life_days) if half_life_days is not None else None,
+        "train_days": int(eff_train_days) if eff_train_days > 0 else None,
+        "half_life_days": float(eff_half_life) if eff_half_life > 0.0 else None,
         "train_rows": int(len(train)),
         "train_cutoff": end_ts.isoformat(),
         "train_last_observed_at": train.index.max().isoformat(),
         "n_eff": round(n_eff, 1),
         "train_up_rate": round(float(train["up_twap"].mean()), 5),
-        "l2": float(l2),
-        "cont_alpha": float(cont_alpha),
-        "cont_l2": float(cont_l2),
+        "l2": float(eff_l2),
+        "cont_alpha": float(eff_cont_alpha),
+        "cont_l2": float(eff_cont_l2),
         "vol_shock_tau": DEFAULT_VOL_SHOCK_TAU,
         "vol_shock_gamma": DEFAULT_VOL_SHOCK_GAMMA,
         "jump_15m_tau": DEFAULT_JUMP_15M_TAU,
         "jump_15m_gamma": DEFAULT_JUMP_15M_GAMMA,
         "macro_shock_mult": DEFAULT_MACRO_SHOCK_MULT,
         "default_fee_rate": DEFAULT_FEE_RATES.get(sym, 0.01),
-        "features": list(FEATURES),
-        "mean": {name: float(val) for name, val in zip(FEATURES, mean, strict=True)},
-        "scale": {name: float(val) for name, val in zip(FEATURES, scale, strict=True)},
-        "coef": {name: float(val) for name, val in zip(FEATURES, coef, strict=True)},
+        "features": feat_list,
+        "mean": {name: float(val) for name, val in zip(feat_list, mean, strict=True)},
+        "scale": {name: float(val) for name, val in zip(feat_list, scale, strict=True)},
+        "coef": {name: float(val) for name, val in zip(feat_list, coef, strict=True)},
         "lgbm_fusion": lgbm_fusion,
     }
 
@@ -436,6 +466,28 @@ def save_model(model: dict, path: Path | None = None) -> Path:
     return target
 
 
+def _cached_model_matches_spec(model: dict, *, sym: str, explicit_path: bool) -> bool:
+    spec = model_spec_for(sym)
+    model_feats = tuple(model.get("features", ()))
+    if not model_feats or any(f not in FEATURES for f in model_feats):
+        return False
+    fusion = model.get("lgbm_fusion")
+    if explicit_path:
+        if fusion is None:
+            return True
+        return isinstance(fusion, dict) and bool(fusion.get("ind_models"))
+    if model_feats != spec.features:
+        return False
+    if not spec.enable_lgbm:
+        return fusion is None
+    expected_tree = spec.features + TREE_CONTEXT_FEATURES
+    return (
+        isinstance(fusion, dict)
+        and tuple(fusion.get("tree_features", ())) in (expected_tree, TREE_FEATURES)
+        and bool(fusion.get("ind_models"))
+    )
+
+
 def load_model(
     symbol: str = "ETH",
     raw: pd.DataFrame | None = None,
@@ -443,29 +495,21 @@ def load_model(
     *,
     raw_perp: pd.DataFrame | None = None,
     train_end: str | None = None,
-    train_days: int | None = DEFAULT_TRAIN_DAYS,
-    half_life_days: float | None = DEFAULT_HALF_LIFE_DAYS,
-    cont_alpha: float = DEFAULT_CONT_ALPHA,
+    train_days: int | None = None,
+    half_life_days: float | None = None,
+    cont_alpha: float | None = None,
 ) -> dict:
-    """Load cached v7 preopen-alpha model or fit and persist it from local 1m parquet."""
+    """Load cached per-symbol preopen-alpha model or fit and persist from local 1m parquet."""
     sym = symbol.upper()
     target = model_path_for(sym) if path is None else path
     if target.exists():
         model = json.loads(target.read_text(encoding="utf-8"))
         end_ok = train_end is None or model.get("train_end") == train_end
-        fusion = model.get("lgbm_fusion")
-        fusion_ok = (
-            isinstance(fusion, dict)
-            and tuple(fusion.get("tree_features", ())) == TREE_FEATURES
-            and bool(fusion.get("ind_models"))
-            and bool(fusion.get("res_models"))
-        )
         if (
             model.get("version") == MODEL_VERSION
             and model.get("symbol") == sym
             and end_ok
-            and tuple(model.get("features", ())) == FEATURES
-            and fusion_ok
+            and _cached_model_matches_spec(model, sym=sym, explicit_path=(path is not None))
         ):
             cal_path = target.with_name(f"{target.stem}_calibration.json")
             if cal_path.exists():
@@ -478,7 +522,6 @@ def load_model(
                         model["probability_calibrator"] = cal
                 except (OSError, ValueError, TypeError):
                     pass
-            # Pre-warm booster cache on load so live inference is sub-millisecond
             _get_fusion_boosters(model)
             return model
     if raw is None:

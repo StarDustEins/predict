@@ -10,10 +10,10 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from predict.ops import deploy_live
+from predict.ops import deploy_inplay_shadow, deploy_live
 
 app = typer.Typer(
-    help="Mac mini ETH/BTC 合并实盘服务运维、部署与归档。",
+    help="Mac mini ETH/BTC 合并实盘与隔离盘中影子服务运维、部署与归档。",
     no_args_is_help=True,
 )
 console = Console()
@@ -318,3 +318,152 @@ def export_cmd(
         f"导出完成: windows={res['windows_rows']} 行 | orders={res['orders_rows']} 行 | "
         f"shadow={res['shadow_rows']} 行 -> {res['datasets_dir']}"
     )
+
+
+@app.command("inplay-start")
+def inplay_start_cmd(
+    host: Annotated[str, typer.Option("--host")] = deploy_inplay_shadow.HOST,
+    profile: Annotated[
+        str, typer.Option("--profile", help="盘中配置档: eth-opt / default")
+    ] = "eth-opt",
+    stake: Annotated[float, typer.Option("--stake", help="模拟单笔金额(USDC)")] = 10.0,
+    maker_shadow: Annotated[
+        bool, typer.Option("--maker-shadow/--no-maker-shadow", help="并行记录 0% 费率 Maker 影子")
+    ] = True,
+    telegram: Annotated[
+        bool, typer.Option("--telegram/--no-telegram", help="开启 Telegram 影子推送（零私钥）")
+    ] = True,
+    env_file: Annotated[
+        Path | None, typer.Option("--env-file", help="可选本地 Telegram .env 路径")
+    ] = None,
+) -> None:
+    """部署并启动隔离的 ETH 盘中捡漏影子服务（零私钥，不触碰线上 preopen-live）。"""
+    deploy_inplay_shadow.sync_bundle(host=host)
+    tg_ok = False
+    if telegram:
+        tg_ok = deploy_inplay_shadow.sync_telegram_only_env(host=host, local_env_file=env_file)
+    deploy_inplay_shadow.install_env(host=host)
+    deploy_inplay_shadow.start_shadow_service(
+        host=host,
+        profile=profile,
+        stake=stake,
+        maker_shadow=maker_shadow,
+        telegram=tg_ok,
+    )
+    deploy_inplay_shadow.verify_shadow_running(
+        host=host,
+        expected_profile=profile,
+        expect_maker=maker_shadow,
+        expect_telegram=tg_ok,
+    )
+    console.print(
+        f"[bold green]Mac mini ETH 盘中影子服务已上线 ({deploy_inplay_shadow.LABEL}, "
+        f"profile={profile}, maker={maker_shadow})[/bold green]"
+    )
+
+
+@app.command("inplay-status")
+def inplay_status_cmd(
+    host: Annotated[str, typer.Option("--host")] = deploy_inplay_shadow.HOST,
+    logs: Annotated[bool, typer.Option("--logs", help="附加显示最近 15 行影子日志")] = False,
+    raw: Annotated[bool, typer.Option("--raw", help="输出原始 JSON")] = False,
+) -> None:
+    """查看 Mac mini 隔离 ETH 盘中影子服务的实时状态、行情延迟与账本汇总。"""
+    data = deploy_inplay_shadow.fetch_shadow_status(host=host)
+    if raw:
+        console.print_json(json.dumps(data, ensure_ascii=False))
+        return
+
+    st = data.get("status")
+    if not isinstance(st, dict):
+        console.print(
+            f"[yellow]未找到影子 status.json（{data.get('label')} 未部署或未启动）[/yellow]"
+        )
+        raise typer.Exit(1)
+
+    ip = st.get("inplay_shadow") or {}
+    feeds = st.get("feeds") or {}
+    eth_f = feeds.get("ETH") or {}
+    btc_f = feeds.get("BTC") or {}
+    summ = st.get("summary") or {}
+    ip_sum = summ.get("inplay_shadow") or {}
+    mb = ip_sum.get("module_b") or {}
+    mk = summ.get("inplay_maker_shadow") or {}
+    tg = st.get("telegram") or {}
+
+    alive_badge = "[green]ALIVE[/green]" if data.get("alive") else "[red]STOPPED[/red]"
+    live_badge = (
+        "[green]ALIVE (untouched)[/green]"
+        if data.get("preopen_live_alive")
+        else "[yellow]NOT DETECTED[/yellow]"
+    )
+    tbl = Table(
+        title=f"Mac mini ETH 盘中影子服务 · {data.get('label')} ({ip.get('profile', '-')})"
+    )
+    tbl.add_column("项目", style="cyan")
+    tbl.add_column("状态", style="bold")
+    tbl.add_row(
+        "进程 / 模式",
+        f"{alive_badge} | {st.get('mode')} | PID {st.get('pid')} | {st.get('elapsed_hours')}h",
+    )
+    tbl.add_row(
+        "策略配置",
+        f"profile={ip.get('profile')} | syms={','.join(ip.get('symbols') or [])} | "
+        f"Taker(B={ip.get('module_b_enabled')},A={ip.get('module_a_enabled')},"
+        f"stake={ip.get('snipe_stake_usdc')}u) | Maker0%={ip.get('maker_shadow_enabled')}",
+    )
+    tbl.add_row(
+        "ETH 行情",
+        f"CLOB {feeds.get('clob_age_ms')}ms (books={feeds.get('books_cached')}) | "
+        f"Spot {eth_f.get('binance_age_ms')}ms | Perp {eth_f.get('perp_age_ms')}ms | "
+        f"CL {eth_f.get('chainlink_age_ms')}ms | TWAP60 {eth_f.get('twap60_age_ms')}ms | "
+        f"open_ref={eth_f.get('open_ref')}({eth_f.get('open_ref_reliable')})",
+    )
+    tbl.add_row(
+        "BTC 跨资产",
+        f"Spot {btc_f.get('binance_age_ms')}ms | Perp {btc_f.get('perp_age_ms')}ms | "
+        f"CL {btc_f.get('chainlink_age_ms')}ms",
+    )
+    tbl.add_row(
+        "Taker 捡漏 (B)",
+        f"触发 {mb.get('triggered', 0)} (已结 {mb.get('settled', 0)}) | "
+        f"{mb.get('snipe_wins', 0)}W/{mb.get('snipe_losses', 0)}L | "
+        f"PnL {float(mb.get('snipe_pnl') or 0.0):+.2f}u "
+        f"(ROI {float(mb.get('snipe_roi') or 0.0) * 100:+.1f}%) | "
+        f"markouts={data.get('markout_rows', 0)}条",
+    )
+    tbl.add_row(
+        "0% Maker 影子",
+        f"挂单 {mk.get('placed', 0)} (已结 {mk.get('settled', 0)}) | "
+        f"严格成交 {mk.get('strict_fills', 0)} "
+        f"({mk.get('strict_wins', 0)}W/{mk.get('strict_losses', 0)}L, "
+        f"PnL {float(mk.get('strict_pnl_usdc') or 0.0):+.2f}u, "
+        f"ROI {float(mk.get('strict_roi') or 0.0) * 100:+.1f}%) | "
+        f"触价 {mk.get('touch_fills', 0)}",
+    )
+    tbl.add_row(
+        "Telegram / 线上实盘",
+        f"TG enabled={tg.get('enabled')} sent={tg.get('sent')} fail={tg.get('failed')} | "
+        f"preopen-live: {live_badge}",
+    )
+    console.print(tbl)
+    if logs:
+        for line in (data.get("log_tail") or [])[-15:]:
+            console.print(str(line), highlight=False)
+
+
+@app.command("inplay-report")
+def inplay_report_cmd(
+    host: Annotated[str, typer.Option("--host")] = deploy_inplay_shadow.HOST,
+) -> None:
+    """查看 Mac mini ETH 盘中影子 SQLite 账本与到达滑点统计报告。"""
+    deploy_inplay_shadow.show_shadow_report(host=host)
+
+
+@app.command("inplay-stop")
+def inplay_stop_cmd(
+    host: Annotated[str, typer.Option("--host")] = deploy_inplay_shadow.HOST,
+) -> None:
+    """停止 Mac mini 隔离的 ETH 盘中影子服务（绝不影响线上 preopen-live）。"""
+    deploy_inplay_shadow.stop_shadow_service(host=host)
+

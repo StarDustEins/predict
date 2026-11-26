@@ -9,10 +9,12 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from predict.core.notify import format_inplay_settlement_msg, format_inplay_trigger_msg
 from predict.strategies.preopen_alpha.inplay import (
     DATA_DIR,
     INPLAY_CORE_FEATURES,
     BarWindowArrays,
+    InPlayMakerShadowConfig,
     InPlayPreOpenPosition,
     InPlayTailConfig,
     InPlayTailEngine,
@@ -20,10 +22,14 @@ from predict.strategies.preopen_alpha.inplay import (
     brownian_twap_variance_factor,
     build_inplay_training_frame,
     compute_causal_twap_state,
+    eth_optimized_inplay_config,
+    evaluate_inplay_maker_bid,
     extract_inplay_features_fast,
     load_inplay_model,
     predict_inplay_prob,
+    student_t_cdf,
 )
+from predict.strategies.preopen_alpha.inplay.mathops import norm_cdf as normal_cdf
 from predict.strategies.preopen_alpha.paper import MarketMeta, PaperStore, PreOpenPaperRunner
 
 
@@ -464,6 +470,282 @@ class TestInPlayTailEngine(unittest.TestCase):
             runner_on.markets = dict(runner.markets)
             self.assertEqual(runner_on._active_tokens(), {"up_cur", "dn_cur", "up_next", "dn_next"})
             runner_on.store.close()
+
+    def test_student_t_cdf_and_eth_optimized_gates(self) -> None:
+        # Symmetry & fat-tail conservatism vs Gaussian
+        for df in (4, 6, 8):
+            self.assertAlmostEqual(student_t_cdf(0.0, df), 0.5, places=12)
+            self.assertAlmostEqual(student_t_cdf(2.0, df) + student_t_cdf(-2.0, df), 1.0, places=12)
+            self.assertLess(student_t_cdf(2.0, df), normal_cdf(2.0))
+        # Check exact closed-form monotonicity: df=4 < df=6 < df=8 < Gaussian for x=2.5
+        self.assertLess(student_t_cdf(2.5, 4), student_t_cdf(2.5, 6))
+        self.assertLess(student_t_cdf(2.5, 6), student_t_cdf(2.5, 8))
+        self.assertLess(student_t_cdf(2.5, 8), normal_cdf(2.5))
+
+        # Causal TWAP variance floor with basis_noise_bps & vol_5m_mult
+        _, sig_plain, _, _ = compute_causal_twap_state(
+            open_ref=3000.0,
+            live_eff_px=3006.0,
+            known_twap_points=[3006.0] * 30,
+            secs_left=30.0,
+            sig_30m_1m=0.0005,
+        )
+        _, sig_opt, _, _ = compute_causal_twap_state(
+            open_ref=3000.0,
+            live_eff_px=3006.0,
+            known_twap_points=[3006.0] * 30,
+            secs_left=30.0,
+            sig_30m_1m=0.0005,
+            sig_5m_1m=0.0015,
+            vol_5m_mult=0.85,
+            basis_noise_bps=0.85,
+        )
+        self.assertGreater(sig_opt, sig_plain)
+
+        # ETH-optimized engine safety gates
+        model = load_inplay_model("ETH")
+        cfg = eth_optimized_inplay_config(enable_module_a=False, enable_module_b=True)
+        eng = InPlayTailEngine("ETH", model=model, config=cfg)
+        spot, perp = _make_synthetic_bars(base_px=3000.0, drift_4m=0.0045, noise=0.0004)
+        cspot, cperp = _make_synthetic_bars(base_px=90000.0, drift_4m=0.0035, noise=0.0003, seed=9)
+        open_ref = float(0.25 * (spot.open[-5] + spot.high[-5] + spot.low[-5] + spot.close[-5]))
+        live_up = float(spot.close[-1])
+
+        base_kw = dict(
+            slug="eth-updown-5m-1770010000",
+            window_start_ts=1770010000,
+            secs_left=25.0,
+            open_ref=open_ref,
+            open_ref_reliable=True,
+            live_eff_px=live_up,
+            known_twap_points=[live_up] * 35,
+            cl_lag_secs=0.35,
+            spot=spot,
+            perp=perp,
+            cross_spot=cspot,
+            cross_perp=cperp,
+            up_asks=[(0.89, 200.0), (0.90, 200.0)],
+            up_bids=[(0.86, 200.0)],
+            down_asks=[(0.14, 200.0)],
+            down_bids=[(0.10, 200.0)],
+            fee_rate=0.01,
+            min_shares=5.0,
+            tick_size=0.01,
+            available_cash=500.0,
+        )
+
+        # 1) Rejects secs_left > 50s (avoids t=240s adverse selection)
+        dec_early = eng.evaluate(**{**base_kw, "secs_left": 58.0})
+        self.assertEqual(dec_early.action, "SKIP")
+
+        # 2) Rejects fee_rate > 2%
+        dec_fee = eng.evaluate(**{**base_kw, "fee_rate": 0.05})
+        self.assertEqual(dec_fee.action, "SKIP")
+        self.assertIn("费率", dec_fee.skip_reason or "")
+
+        # 3) Rejects wide spread > 8c
+        dec_spread = eng.evaluate(
+            **{**base_kw, "up_bids": [(0.75, 200.0)], "up_asks": [(0.89, 200.0)]}
+        )
+        self.assertEqual(dec_spread.action, "SKIP")
+        self.assertIn("点差", dec_spread.skip_reason or "")
+
+        # 4) Triggers cleanly in-window with LGBM veto-only (p_final <= p_cl_gauss)
+        dec_ok = eng.evaluate(**base_kw)
+        self.assertEqual(dec_ok.action, "MODULE_B")
+        self.assertLessEqual(dec_ok.p_final, dec_ok.p_cl_gauss + 1e-12)
+
+    def test_inplay_maker_shadow_quote_store_and_notify_regression(self) -> None:
+        cfg = InPlayMakerShadowConfig(stake_usdc=10.0)
+        q = evaluate_inplay_maker_bid(
+            slug="eth-updown-5m-1770020000",
+            symbol="ETH",
+            secs_left=75.0,
+            open_ref=3000.0,
+            open_ref_reliable=True,
+            live_eff_px=3012.0,
+            known_twap_points=[],
+            cl_lag_secs=0.3,
+            sig_30m_1m=0.0007,
+            sig_5m_1m=0.0007,
+            up_best_bid=0.90,
+            up_best_ask=0.93,
+            down_best_bid=0.06,
+            down_best_ask=0.09,
+            fee_rate=0.01,
+            tick_size=0.01,
+            config=cfg,
+        )
+        self.assertIsNotNone(q)
+        assert q is not None
+        self.assertEqual(q.side, "YES")
+        self.assertLessEqual(q.limit_price, 0.90)
+        self.assertLessEqual(q.limit_price, 0.92)
+        self.assertGreaterEqual(q.limit_price, cfg.min_limit_px)
+
+        # Rejects high-fee regime (> 2%)
+        q_high_fee = evaluate_inplay_maker_bid(
+            slug="eth-updown-5m-1770020300",
+            symbol="ETH",
+            secs_left=75.0,
+            open_ref=3000.0,
+            open_ref_reliable=True,
+            live_eff_px=3012.0,
+            known_twap_points=[],
+            cl_lag_secs=0.3,
+            sig_30m_1m=0.0007,
+            sig_5m_1m=0.0007,
+            up_best_bid=0.90,
+            up_best_ask=0.93,
+            down_best_bid=0.06,
+            down_best_ask=0.09,
+            fee_rate=0.05,
+            tick_size=0.01,
+            config=cfg,
+        )
+        self.assertIsNone(q_high_fee)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PaperStore(Path(tmp) / "paper.sqlite3")
+            self.assertTrue(
+                store.record_inplay_maker(
+                    {
+                        "slug": q.slug,
+                        "symbol": "ETH",
+                        "start_epoch": 1770020000,
+                        "end_epoch": 1770020300,
+                        "placed_at": "2026-11-26T00:00:00Z",
+                        "secs_left": q.secs_left,
+                        "side": q.side,
+                        "z_v3": q.z_v3,
+                        "p_fair": q.p_fair,
+                        "best_bid": q.best_bid,
+                        "best_ask": q.best_ask,
+                        "limit_price": q.limit_price,
+                        "shares": q.shares,
+                        "stake_usdc": q.stake_usdc,
+                        "fee_rate": 0.01,
+                        "min_seen_ask": q.best_ask,
+                        "payload_json": "{}",
+                    }
+                )
+            )
+            store.update_inplay_maker_fill(
+                q.slug,
+                touched=True,
+                strict_filled=True,
+                min_seen_ask=q.limit_price - 0.01,
+                fill_secs_left=42.0,
+            )
+            unsettled = store.unsettled_inplay_makers(1770020400)
+            self.assertEqual(len(unsettled), 1)
+            self.assertEqual(unsettled[0]["strict_filled"], 1)
+            pnl_win = q.shares - q.stake_usdc
+            store.settle_inplay_maker(
+                q.slug,
+                up_won=True,
+                won=1,
+                pnl_strict_usdc=pnl_win,
+                pnl_touch_usdc=pnl_win,
+            )
+            mk_sum = store.inplay_maker_summary()
+            self.assertEqual(mk_sum["strict_fills"], 1)
+            self.assertEqual(mk_sum["strict_wins"], 1)
+            self.assertGreater(mk_sum["strict_roi"], 0.0)
+            store.close()
+
+        # Regression test: format_inplay_trigger_msg must accept snipe_stake_usdc (no KeyError!)
+        trig_msg = format_inplay_trigger_msg(
+            row={
+                "symbol": "ETH",
+                "slug": "eth-updown-5m-1770020000",
+                "module": "MODULE_B",
+                "lead_side": "YES",
+                "secs_left": 25.0,
+                "z_v3": 2.4,
+                "p_cl_gauss": 0.98,
+                "p_lgbm": 0.96,
+                "p_final": 0.96,
+                "expected_ev": 0.04,
+                "snipe_side": "YES",
+                "snipe_shares": 11.1,
+                "snipe_stake_usdc": 10.0,
+                "snipe_avg_price": 0.90,
+            }
+        )
+        self.assertIn("[SHADOW]", trig_msg)
+        self.assertIn("10.00u", trig_msg)
+
+        settle_msg = format_inplay_settlement_msg(
+            ip={
+                "symbol": "ETH",
+                "slug": "eth-updown-5m-1770020000",
+                "start_epoch": 1770020000,
+                "end_epoch": 1770020300,
+                "module": "MODULE_B",
+                "snipe_side": "YES",
+                "snipe_shares": 11.1,
+                "snipe_avg_price": 0.90,
+            },
+            up_won=True,
+            snipe_won=1,
+            salvage_delta=0.0,
+            snipe_pnl=1.05,
+        )
+        self.assertIn("[SHADOW]", settle_msg)
+
+    def test_runner_inplay_only_eth_opt_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = PreOpenPaperRunner(
+                symbols=["ETH", "BTC"],
+                data_dir=Path(tmp) / "eth_shadow",
+                enable_inplay_shadow=True,
+                enable_inplay_module_a=False,
+                enable_inplay_module_b=True,
+                inplay_only=True,
+                inplay_profile="eth-opt",
+                inplay_symbols=["ETH"],
+                enable_inplay_maker_shadow=True,
+            )
+            self.assertEqual(runner.symbols, ["ETH", "BTC"])
+            self.assertEqual(runner.inplay_symbols, ["ETH"])
+            self.assertEqual(list(runner.inplay_engines.keys()), ["ETH"])
+            self.assertEqual(runner.inplay_engines["ETH"].config.tail_df, 6)
+            self.assertEqual(runner.inplay_engines["ETH"].config.max_secs_left, 50.0)
+            self.assertEqual(runner.inplay_engines["ETH"].config.max_lgbm_upgrade, 0.0)
+            self.assertTrue(runner.enable_inplay_maker_shadow)
+
+            cur_ep = (int(pd.Timestamp.now("UTC").timestamp()) // 300) * 300
+            for sym in ("ETH", "BTC"):
+                for ep in (cur_ep, cur_ep + 300):
+                    runner.markets[(sym, ep)] = MarketMeta(
+                        sym,
+                        f"{sym.lower()}-{ep}",
+                        ep,
+                        ep + 300,
+                        f"c-{sym}-{ep}",
+                        f"up-{sym}-{ep}",
+                        f"dn-{sym}-{ep}",
+                        0.01,
+                        5.0,
+                        0.01,
+                    )
+            # Only ETH tokens subscribed on CLOB WS when inplay_only + inplay_symbols=["ETH"]
+            self.assertEqual(
+                runner._active_tokens(),
+                {
+                    f"up-ETH-{cur_ep}",
+                    f"dn-ETH-{cur_ep}",
+                    f"up-ETH-{cur_ep + 300}",
+                    f"dn-ETH-{cur_ep + 300}",
+                },
+            )
+            snap = runner.build_status_snapshot()
+            self.assertEqual(snap["inplay_shadow"]["profile"], "eth-opt")
+            self.assertTrue(snap["inplay_shadow"]["inplay_only"])
+            self.assertTrue(snap["inplay_shadow"]["maker_shadow_enabled"])
+            self.assertEqual(snap["inplay_shadow"]["symbols"], ["ETH"])
+            runner.store.close()
 
 
 if __name__ == "__main__":

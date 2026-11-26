@@ -17,12 +17,9 @@ from ..strategies.preopen_alpha.inplay import (
     save_inplay_model,
 )
 from ..strategies.preopen_alpha.model import (
-    DEFAULT_CONT_ALPHA,
-    DEFAULT_HALF_LIFE_DAYS,
-    DEFAULT_L2,
-    DEFAULT_TRAIN_DAYS,
     fit_model,
     model_path_for,
+    model_spec_for,
     predict_up_prob,
     save_model,
     training_frame,
@@ -59,11 +56,11 @@ def evaluate_preopen_holdout(
     *,
     symbol: str,
     val_days: int = 30,
-    train_days: int = DEFAULT_TRAIN_DAYS,
-    half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
-    l2: float = DEFAULT_L2,
-    cont_alpha: float = DEFAULT_CONT_ALPHA,
-    enable_lgbm: bool = True,
+    train_days: int | None = None,
+    half_life_days: float | None = None,
+    l2: float | None = None,
+    cont_alpha: float | None = None,
+    enable_lgbm: bool | None = None,
 ) -> dict[str, Any]:
     """Chronological out-of-sample evaluation on the last ``val_days`` of 5m windows."""
     frame = training_frame(spot, raw_perp=perp)
@@ -111,6 +108,8 @@ def evaluate_preopen_holdout(
         "val_end": val_frame.index.max().isoformat(),
         "val_rows": int(len(val_frame)),
         "train_rows_holdout": int(val_model["train_rows"]),
+        "n_features": len(val_model.get("features") or ()),
+        "enable_lgbm": bool(val_model.get("lgbm_fusion") is not None),
         "logloss_mm": round(ll_mm, 6),
         "logloss_model": round(ll_mod, 6),
         "logloss_gain": round(ll_mm - ll_mod, 6),
@@ -126,11 +125,11 @@ def train_preopen_models(
     *,
     data_dir: Path = DATA_DIR,
     val_days: int = 30,
-    train_days: int = DEFAULT_TRAIN_DAYS,
-    half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
-    l2: float = DEFAULT_L2,
-    cont_alpha: float = DEFAULT_CONT_ALPHA,
-    enable_lgbm: bool = True,
+    train_days: int | None = None,
+    half_life_days: float | None = None,
+    l2: float | None = None,
+    cont_alpha: float | None = None,
+    enable_lgbm: bool | None = None,
     archive_old: bool = True,
     dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -143,11 +142,13 @@ def train_preopen_models(
         "dry_run": bool(dry_run),
         "params": {
             "val_days": int(val_days),
-            "train_days": int(train_days),
-            "half_life_days": float(half_life_days),
-            "l2": float(l2),
-            "cont_alpha": float(cont_alpha),
-            "enable_lgbm": bool(enable_lgbm),
+            "train_days": int(train_days) if train_days is not None else "per_symbol_spec",
+            "half_life_days": (
+                float(half_life_days) if half_life_days is not None else "per_symbol_spec"
+            ),
+            "l2": float(l2) if l2 is not None else "per_symbol_spec",
+            "cont_alpha": float(cont_alpha) if cont_alpha is not None else "per_symbol_spec",
+            "enable_lgbm": bool(enable_lgbm) if enable_lgbm is not None else "per_symbol_spec",
         },
         "symbols": {},
     }
@@ -159,6 +160,7 @@ def train_preopen_models(
             raise FileNotFoundError(f"缺少现货 1m Parquet: {spot_path}")
         spot = pd.read_parquet(spot_path)
         perp = pd.read_parquet(perp_path) if perp_path.exists() else None
+        spec = model_spec_for(sym)
 
         oos = (
             evaluate_preopen_holdout(
@@ -176,7 +178,16 @@ def train_preopen_models(
             else None
         )
 
-        entry: dict[str, Any] = {"oos_holdout": oos}
+        entry: dict[str, Any] = {
+            "oos_holdout": oos,
+            "n_features": len(spec.features),
+            "enable_lgbm": spec.enable_lgbm if enable_lgbm is None else bool(enable_lgbm),
+            "train_days": spec.train_days if train_days is None else int(train_days),
+            "half_life_days": (
+                spec.half_life_days if half_life_days is None else float(half_life_days)
+            ),
+            "l2": spec.l2 if l2 is None else float(l2),
+        }
         if not dry_run:
             target = (
                 data_dir / f"preopen_alpha_{sym.lower()}_model.json"
@@ -206,11 +217,13 @@ def train_preopen_models(
                     "model_path": str(target),
                     "archived_previous": str(archived_prev) if archived_prev else None,
                     "version": prod_model.get("version"),
+                    "model_spec": prod_model.get("model_spec"),
                     "train_start": prod_model.get("train_start"),
                     "train_end": prod_model.get("train_end"),
                     "train_rows": prod_model.get("train_rows"),
                     "n_eff": prod_model.get("n_eff"),
                     "n_features": len(prod_model.get("features") or ()),
+                    "enable_lgbm": bool(prod_model.get("lgbm_fusion") is not None),
                 }
             )
         manifest["symbols"][sym] = entry

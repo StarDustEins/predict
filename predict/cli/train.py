@@ -9,12 +9,6 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from predict.strategies.preopen_alpha.model import (
-    DEFAULT_CONT_ALPHA,
-    DEFAULT_HALF_LIFE_DAYS,
-    DEFAULT_L2,
-    DEFAULT_TRAIN_DAYS,
-)
 from predict.training.market_data import DATA_DIR, sync_all_market_data
 from predict.training.pipeline import (
     inspect_assets,
@@ -57,18 +51,28 @@ def sync_data_cmd(
 def train_preopen_cmd(
     symbols: Annotated[str, typer.Option("--symbols", help="逗号分隔标的")] = DEFAULT_SYMBOLS,
     val_days: Annotated[int, typer.Option("--val-days", help="时间切分样本外验证天数")] = 30,
-    train_days: Annotated[int, typer.Option("--train-days")] = DEFAULT_TRAIN_DAYS,
-    half_life_days: Annotated[float, typer.Option("--half-life-days")] = DEFAULT_HALF_LIFE_DAYS,
-    l2: Annotated[float, typer.Option("--l2")] = DEFAULT_L2,
-    cont_alpha: Annotated[float, typer.Option("--cont-alpha")] = DEFAULT_CONT_ALPHA,
-    lgbm: Annotated[bool, typer.Option("--lgbm/--no-lgbm")] = True,
+    train_days: Annotated[
+        int | None, typer.Option("--train-days", help="训练回看天数(留空按标的独立配置)")
+    ] = None,
+    half_life_days: Annotated[
+        float | None, typer.Option("--half-life-days", help="指数衰减半衰期(留空按标的独立配置)")
+    ] = None,
+    l2: Annotated[
+        float | None, typer.Option("--l2", help="L2 正则强度(留空按标的独立配置)")
+    ] = None,
+    cont_alpha: Annotated[
+        float | None, typer.Option("--cont-alpha", help="连续漂移融合系数(留空按标的独立配置)")
+    ] = None,
+    lgbm: Annotated[
+        bool | None, typer.Option("--lgbm/--no-lgbm", help="是否启用 LGBM 融合(留空按标的独立配置)")
+    ] = None,
     archive_old: Annotated[bool, typer.Option("--archive-old/--no-archive-old")] = True,
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="仅跑样本外验证，不覆盖线上模型文件")
     ] = False,
     data_dir: Annotated[Path, typer.Option("--data-dir")] = DATA_DIR,
 ) -> None:
-    """训练并归档 PreOpen Alpha 5m (v7 F5) 模型（含时间切分 OOS 验证）。"""
+    """按标的独立规格训练并归档 PreOpen Alpha 5m 模型（含时间切分 OOS 验证）。"""
     manifest = train_preopen_models(
         _parse_symbols(symbols),
         data_dir=data_dir,
@@ -81,8 +85,9 @@ def train_preopen_cmd(
         archive_old=archive_old,
         dry_run=dry_run,
     )
-    tbl = Table(title="PreOpen Alpha 5m 模型训练与 OOS 验证")
+    tbl = Table(title="PreOpen Alpha 5m 分币种独立模型训练与 OOS 验证")
     tbl.add_column("标的", style="cyan")
+    tbl.add_column("规格 (特征/架构)")
     tbl.add_column("OOS LogLoss (MM -> Model)")
     tbl.add_column("Edge>=3% 胜率")
     tbl.add_column("训练样本 / n_eff")
@@ -95,12 +100,17 @@ def train_preopen_cmd(
             ll_txt = "-"
         wr = oos.get("edge3pct_win_rate")
         wr_txt = f"{wr * 100:.1f}% ({oos.get('edge3pct_count')})" if wr is not None else "-"
+        arch_txt = "LGBM" if info.get("enable_lgbm") else "Linear"
+        spec_txt = (
+            f"{info.get('n_features')}f {arch_txt} "
+            f"({info.get('train_days')}d/l2={int(info.get('l2') or 0)})"
+        )
         tr_txt = (
             "dry-run"
             if dry_run
             else f"{info.get('train_rows')} / {info.get('n_eff')}"
         )
-        tbl.add_row(sym, ll_txt, wr_txt, tr_txt)
+        tbl.add_row(sym, spec_txt, ll_txt, wr_txt, tr_txt)
     console.print(tbl)
     console.print(f"[dim]训练清单已保存: {manifest.get('manifest_path')}[/dim]")
 
@@ -187,7 +197,11 @@ def calibrate_cmd(
     symbols: Annotated[str, typer.Option("--symbols", help="逗号分隔标的")] = DEFAULT_SYMBOLS,
     days: Annotated[int, typer.Option("--days", help="滚动 OOF 校准回看天数")] = 60,
     folds: Annotated[int, typer.Option("--folds", help="滚动 OOF fold 数")] = 3,
-    lgbm: Annotated[bool, typer.Option("--lgbm/--no-lgbm")] = True,
+    train_days: Annotated[int | None, typer.Option("--train-days")] = None,
+    half_life_days: Annotated[float | None, typer.Option("--half-life-days")] = None,
+    l2: Annotated[float | None, typer.Option("--l2")] = None,
+    cont_alpha: Annotated[float | None, typer.Option("--cont-alpha")] = None,
+    lgbm: Annotated[bool | None, typer.Option("--lgbm/--no-lgbm")] = None,
     data_dir: Annotated[Path, typer.Option("--data-dir")] = DATA_DIR,
 ) -> None:
     """仅用滚动 OOF 预测训练概率校准工件，不覆盖生产模型。"""
@@ -197,6 +211,10 @@ def calibrate_cmd(
         _parse_symbols(symbols),
         days=days,
         folds=folds,
+        train_days=train_days,
+        half_life_days=half_life_days,
+        l2=l2,
+        cont_alpha=cont_alpha,
         enable_lgbm=lgbm,
         data_dir=data_dir,
     )
@@ -225,11 +243,11 @@ def evaluate_cmd(
     symbols: Annotated[str, typer.Option("--symbols", help="逗号分隔标的")] = DEFAULT_SYMBOLS,
     days: Annotated[int, typer.Option("--days", help="离线评估回看天数")] = 30,
     folds: Annotated[int, typer.Option("--folds", help="滚动样本外 fold 数")] = 3,
-    train_days: Annotated[int, typer.Option("--train-days")] = DEFAULT_TRAIN_DAYS,
-    half_life_days: Annotated[float, typer.Option("--half-life-days")] = DEFAULT_HALF_LIFE_DAYS,
-    l2: Annotated[float, typer.Option("--l2")] = DEFAULT_L2,
-    cont_alpha: Annotated[float, typer.Option("--cont-alpha")] = DEFAULT_CONT_ALPHA,
-    lgbm: Annotated[bool, typer.Option("--lgbm/--no-lgbm")] = True,
+    train_days: Annotated[int | None, typer.Option("--train-days")] = None,
+    half_life_days: Annotated[float | None, typer.Option("--half-life-days")] = None,
+    l2: Annotated[float | None, typer.Option("--l2")] = None,
+    cont_alpha: Annotated[float | None, typer.Option("--cont-alpha")] = None,
+    lgbm: Annotated[bool | None, typer.Option("--lgbm/--no-lgbm")] = None,
     min_ev: Annotated[float, typer.Option("--min-ev", help="离线模拟入场最低 EV")] = 0.02,
     live_dir: Annotated[
         Path, typer.Option("--live-dir", help="实盘导出 Parquet 目录")

@@ -22,11 +22,15 @@ from .dataset import (
 )
 from .engine import (
     InPlayDecision,
+    InPlayMakerQuote,
+    InPlayMakerShadowConfig,
     InPlayPreOpenPosition,
     InPlayTailConfig,
     InPlayTailEngine,
     SalvageSellPlan,
     compute_causal_twap_state,
+    eth_optimized_inplay_config,
+    evaluate_inplay_maker_bid,
     walk_orderbook_sell,
 )
 from .features import (
@@ -44,6 +48,7 @@ from .mathops import (
     norm_cdf_arr,
     sigmoid,
     sigmoid_arr,
+    student_t_cdf,
 )
 from .model import (
     _binary_logloss,
@@ -62,6 +67,8 @@ __all__ = [
     "INPLAY_LGBM_SEEDS",
     "INPLAY_MODEL_VERSION",
     "InPlayDecision",
+    "InPlayMakerQuote",
+    "InPlayMakerShadowConfig",
     "InPlayPreOpenPosition",
     "InPlayTailConfig",
     "InPlayTailEngine",
@@ -80,6 +87,8 @@ __all__ = [
     "build_inplay_training_frame",
     "compute_causal_twap_state",
     "default_inplay_model_path",
+    "eth_optimized_inplay_config",
+    "evaluate_inplay_maker_bid",
     "extract_inplay_features_fast",
     "fit_inplay_model",
     "load_inplay_model",
@@ -92,6 +101,7 @@ __all__ = [
     "save_inplay_model",
     "sigmoid",
     "sigmoid_arr",
+    "student_t_cdf",
     "train_and_save_cli",
     "walk_orderbook_sell",
 ]
