@@ -119,18 +119,19 @@ class PreOpenAlpha5mStrategy(Strategy):
         min_secs_before_open: float = 1.0,
         max_secs_before_open: float = 60.0,
         max_cl_lag_secs: float = 6.0,
-        sizing_mode: SizingMode = "dynamic",
+        sizing_mode: SizingMode = "fixed",
         use_kelly: bool = False,
         kelly_fraction: float = 0.25,
         fixed_stake_usdc: float = 10.0,
-        dynamic_min_mult: float = 0.40,
-        dynamic_max_mult: float = 2.20,
+        dynamic_min_mult: float = 1.0,
+        dynamic_max_mult: float = 1.0,
         dynamic_ref_roi: float = 0.060,
         dynamic_payoff_exponent: float = 1.00,
-        max_order_usdc: float = 25.0,
+        max_order_usdc: float = 10.0,
         max_depth_fraction: float = 0.50,
         tick_buffer: float = 0.01,
         execution_buffer: float = 0.002,
+        tilt_weight: float = 1.0,
         use_bayesian: bool = False,
         prior_strength: float = 100.0,
         allow_contrarian: bool = False,
@@ -143,6 +144,8 @@ class PreOpenAlpha5mStrategy(Strategy):
             raise ValueError("max_secs_before_open 不能小于 min_secs_before_open")
         if not (0.0 < min_ask < max_ask < 1.0):
             raise ValueError("min_ask / max_ask 必须满足 0 < min_ask < max_ask < 1")
+        if not (0.0 <= tilt_weight <= 2.0):
+            raise ValueError("tilt_weight 必须满足 0.0 <= tilt_weight <= 2.0")
         if sizing_mode not in ("dynamic", "fixed", "kelly"):
             raise ValueError(f"不支持的 sizing_mode: {sizing_mode}")
 
@@ -171,6 +174,7 @@ class PreOpenAlpha5mStrategy(Strategy):
         self.max_depth_fraction = float(max_depth_fraction)
         self.tick_buffer = float(tick_buffer)
         self.execution_buffer = float(execution_buffer)
+        self.tilt_weight = float(tilt_weight)
         self.use_bayesian = bool(use_bayesian)
         self.allow_contrarian = bool(allow_contrarian)
         self.tracker = BayesianCalibrationTracker(prior_strength=prior_strength)
@@ -241,7 +245,8 @@ class PreOpenAlpha5mStrategy(Strategy):
             prior_up = float(snap.prior_up_override)
         else:
             prior_up = 0.5 * (snap.up_bid + snap.up_ask)
-        p_up = float(sigmoid(float(logit(prior_up)) + alpha_tilt))
+        eff_tilt = float(alpha_tilt) * self.tilt_weight
+        p_up = float(sigmoid(float(logit(prior_up)) + eff_tilt))
         p_up = min(max(p_up, 0.001), 0.999)
 
         fee_rate = snap.fee_rate if snap.fee_rate >= 0.0 else self.fee_rate
@@ -325,11 +330,7 @@ class PreOpenAlpha5mStrategy(Strategy):
             )
             stake_mult = target_usdc / max(self.fixed_stake_usdc, 1e-6)
         else:
-            target_usdc = min(
-                max(self.fixed_stake_usdc, min_notional),
-                self.max_order_usdc,
-                snap.available_cash,
-            )
+            target_usdc = self.fixed_stake_usdc
             stake_mult = target_usdc / max(self.fixed_stake_usdc, 1e-6)
 
         fill = walk_ask_depth(
@@ -345,13 +346,16 @@ class PreOpenAlpha5mStrategy(Strategy):
             tick_buffer=self.tick_buffer,
             execution_buffer=self.execution_buffer,
         )
-        if fill is None:
+        if (
+            fill is None
+            or (self.sizing_mode == "fixed" and fill.amount_usdc + 0.01 < target_usdc)
+        ):
             self._skip("盘口深度不足或滑点后净利不合格")
             return None
 
         reason = (
             f"t=-{snap.secs_before_open:.1f}s {regime} prior={prior_up:.3f} "
-            f"tilt={alpha_tilt:+.3f} p={p_lead:.3f} ask={ask:.3f} "
+            f"tilt={eff_tilt:+.3f} p={p_lead:.3f} ask={ask:.3f} "
             f"lim={fill.limit_price:.2f} ev={fill.expected_ev:+.3f} "
             f"stake={fill.amount_usdc:.2f}u({stake_mult:.2f}x)"
         )
@@ -367,7 +371,7 @@ class PreOpenAlpha5mStrategy(Strategy):
             signal=sig,
             side=side,
             p_prior=round(prior_up, 4),
-            alpha_tilt=round(alpha_tilt, 4),
+            alpha_tilt=round(eff_tilt, 4),
             p_model=round(p_model, 4),
             p_lead=round(p_lead, 4),
             ask=round(ask, 4),

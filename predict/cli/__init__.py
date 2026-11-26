@@ -4,22 +4,38 @@ from __future__ import annotations
 
 import typer
 
+from .config import app as config_app
 from .deploy import app as deploy_app
 from .market import app as market_app
 from .notify import app as notify_app
 from .preopen import app as preopen_app
+from .price_action import app as price_action_app
+from .tail_sweep import app as tail_sweep_app
+from .train import app as train_app
 
 app = typer.Typer(
     name="predict",
-    help="Polymarket PreOpen Alpha 5m 量化交易与运维 CLI。",
+    help="Polymarket 量化交易、尾盘扫盘与运维 CLI。",
     no_args_is_help=True,
     rich_markup_mode="rich",
 )
 
 app.add_typer(preopen_app, name="preopen", help="模拟盘 / 实盘 / 探针 / 账本报告 / 回测")
-app.add_typer(deploy_app, name="deploy", help="Mac mini 远端部署、探针、安全切换与状态面板")
+app.add_typer(
+    tail_sweep_app,
+    name="tail-sweep",
+    help="尾盘确定性扫盘（60% 资金池、低手续费、Gamma v1+v2 双扫、人工确认一键买入）",
+)
+app.add_typer(train_app, name="train", help="行情同步 / 模型训练 / 离线+实盘评估 / 资产盘点")
+app.add_typer(config_app, name="config", help="零停机动态参数热更新与审计日志")
+app.add_typer(deploy_app, name="deploy", help="Mac mini 远端部署、探针、备份与状态面板")
 app.add_typer(notify_app, name="notify", help="Telegram 推送凭证检查与测试")
 app.add_typer(market_app, name="market", help="市场发现、行情快照、账户持仓与实时价格流")
+app.add_typer(
+    price_action_app,
+    name="price-action",
+    help="纯K线插针 + 5m/15m/30m/1h 均线顶撞回踩的下一根5m策略",
+)
 
 
 def main() -> None:

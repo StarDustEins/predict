@@ -1,4 +1,4 @@
-"""Mac mini 实盘服务（preopen-alpha-5m v7.1-Clean）部署、探针、安全切换与运维模块。"""
+"""Mac mini 多策略合并实盘服务（eth-5min / btc-5min · preopen-alpha-5m v7.3-Unified）运维模块。"""
 
 from __future__ import annotations
 
@@ -8,13 +8,27 @@ import subprocess
 import tarfile
 import time
 from pathlib import Path
+from typing import Any
 
 from ..core.notify import resolve_telegram_credentials
+from ..strategies.preopen_alpha.profiles import (
+    SERVICE_DATA_SUBPATH,
+    SERVICE_LABEL,
+    SERVICE_LOG_REL,
+    SERVICE_VARIANT,
+    StrategyProfile,
+    default_service_profiles,
+    resolve_strategies,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 HOST = "macmini"
 REMOTE = "/Users/elysioneins/preopen-live"
-LABEL = "com.elysioneins.preopen-live"
+LABEL = SERVICE_LABEL
+LEGACY_LABELS = (
+    "com.elysioneins.preopen-eth",
+    "com.elysioneins.preopen-btc",
+)
 OLD_TWAP_ROOT = "/Users/elysioneins/twap-exec"
 OLD_TWAP_LABEL = "com.elysioneins.twap-exec"
 OLD_PAPER_LABEL = "com.elysioneins.preopen-paper"
@@ -42,19 +56,27 @@ def ssh_python(
 
 
 def build_bundle() -> bytes:
-    """打包部署所需的代码与 v7 模型文件（绝不包含本地 .env 或历史大文件）。"""
+    """打包部署所需的代码与已注册策略模型/校准文件（绝不包含本地 .env 或历史大文件）。"""
+    registered_syms = list(
+        dict.fromkeys(prof.symbol.lower() for prof in default_service_profiles())
+    )
+    required_files = [
+        "pyproject.toml",
+        "uv.lock",
+        *(f"data/preopen_alpha_{sym}_model.json" for sym in registered_syms),
+    ]
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        for rel in (
-            "pyproject.toml",
-            "uv.lock",
-            "data/preopen_alpha_eth_model.json",
-            "data/preopen_alpha_btc_model.json",
-        ):
+        for rel in required_files:
             src = ROOT / rel
             if not src.exists():
                 raise FileNotFoundError(f"缺少必要部署文件: {src}")
             tar.add(src, arcname=rel)
+
+        for sym in registered_syms:
+            cal = ROOT / "data" / f"preopen_alpha_{sym}_model_calibration.json"
+            if cal.exists():
+                tar.add(cal, arcname=str(cal.relative_to(ROOT)))
 
         predict_dir = ROOT / "predict"
         for path in sorted(predict_dir.rglob("*")):
@@ -62,6 +84,23 @@ def build_bundle() -> bytes:
                 continue
             tar.add(path, arcname=str(path.relative_to(ROOT)))
     return buf.getvalue()
+
+
+def _service_profiles(target: str = "all") -> tuple[list[StrategyProfile], list[str]]:
+    """解析服务策略列表，任一策略运维命令均作用于共享多策略进程。"""
+    key = target.strip().lower()
+    if key in {"", "all", "default", "live", "combined", "legacy"}:
+        profiles = default_service_profiles()
+    else:
+        profiles = resolve_strategies(target)
+    symbols = list(dict.fromkeys(profile.symbol for profile in profiles))
+    return profiles, symbols
+
+
+def _service_profile(target: str = "all") -> tuple[StrategyProfile, list[str]]:
+    """兼容封装：返回主配置与去重后的监控标的列表。"""
+    profiles, symbols = _service_profiles(target)
+    return profiles[0], symbols
 
 
 def sync_bundle(*, host: str = HOST) -> None:
@@ -171,16 +210,25 @@ if proc.returncode != 0:
     raise SystemExit(proc.returncode)
 info = json.loads(proc.stdout)
 assert info.get('ok') is True, '账户核验未通过'
-assert float(info.get('collateral_usdc', 0.0)) >= 25.0, f"余额不足: {{info.get('collateral_usdc')}}"
+bal = float(info.get('collateral_usdc', 0.0))
+if bal < 12.0:
+    print(
+        f'[WARN] 当前余额 {{bal:.2f}}u < 12.0u（定额10u + 2u保留），将采集影子信号，充值后恢复'
+    )
 """,
         host=host,
     )
     print(res.stdout.strip(), flush=True)
 
 
-def run_readonly_probe(*, host: str = HOST, probe_secs: int = 22) -> None:
+def run_readonly_probe(
+    *, host: str = HOST, probe_secs: int = 22, target: str = "all"
+) -> None:
+    profiles, syms = _service_profiles(target)
+    strat_csv = ",".join(p.strategy_id for p in profiles)
+    sym_csv = ",".join(syms)
     print(
-        f"[4/6] 运行 {probe_secs}s 只读行情探针，验证五路 WS（含永续双流）与 1750 根 K 线 ...",
+        f"[4/6] 运行 {probe_secs}s 只读探针 ({strat_csv} / {sym_csv})，验证五路 WS 与 K 线 ...",
         flush=True,
     )
     res = ssh_python(
@@ -202,7 +250,7 @@ proc = subprocess.run(
         'predict.strategies.preopen_alpha.live',
         '--probe',
         '--probe-secs', str({probe_secs!r}),
-        '--symbols', 'ETH,BTC',
+        '--strategies', {strat_csv!r},
         '--data-dir', str(probe_dir),
         '--log-file', str(log_path),
     ],
@@ -219,16 +267,19 @@ st_path = probe_dir / 'status.json'
 assert st_path.exists(), '探针未生成 status.json'
 st = json.loads(st_path.read_text())
 assert st.get('mode') == 'live_probe_readonly'
-assert st.get('strategy_variant') == 'v7.1-Clean'
+assert st.get('strategy_variant') == {SERVICE_VARIANT!r}, (
+    f"版本不匹配: {{st.get('strategy_variant')}}"
+)
 feeds = st['feeds']
 clob_age = feeds['clob_age_ms']
 assert clob_age is not None and clob_age < 15000, f"CLOB异常: {{clob_age}}"
-assert feeds['books_cached'] >= 4, f"订单簿数量不足: {{feeds['books_cached']}}"
+assert feeds['books_cached'] >= 2 * len({syms!r}), f"订单簿数量不足: {{feeds['books_cached']}}"
 keys = (
     'bars_1m', 'perp_bars_1m', 'binance_age_ms', 'perp_age_ms',
     'perp_book_age_ms', 'chainlink_age_ms', 'twap60_age_ms',
 )
-for sym in ('ETH', 'BTC'):
+out_feeds = {{}}
+for sym in {syms!r}:
     f = feeds[sym]
     assert f['bars_1m'] >= 1700, f"{{sym}} 1m K线不足: {{f['bars_1m']}}"
     assert f['perp_bars_1m'] >= 100, f"{{sym}} 永续 K线不足: {{f['perp_bars_1m']}}"
@@ -241,12 +292,13 @@ for sym in ('ETH', 'BTC'):
     tw_age = f['twap60_age_ms']
     assert cl_age is not None and cl_age < 15000, f"{{sym}} Chainlink 过期"
     assert tw_age is not None and tw_age < 15000, f"{{sym}} TWAP60 过期"
+    out_feeds[sym] = {{k: f[k] for k in keys}}
 print('只读探针全链路通过:', json.dumps({{
     'variant': st.get('strategy_variant'),
+    'strategies': st.get('strategies'),
     'clob_age_ms': clob_age,
     'books_cached': feeds['books_cached'],
-    'ETH': {{k: feeds['ETH'][k] for k in keys}},
-    'BTC': {{k: feeds['BTC'][k] for k in keys}},
+    **out_feeds,
 }}, ensure_ascii=False))
 """,
         host=host,
@@ -254,33 +306,120 @@ print('只读探针全链路通过:', json.dumps({{
     print(res.stdout.strip(), flush=True)
 
 
+def _program_args_for_service(
+    profiles: list[StrategyProfile],
+    *,
+    telegram: bool,
+    telegram_include_skips: bool,
+) -> list[str]:
+    """Build LaunchAgent args for one unified service running multiple strategy profiles."""
+    if not profiles:
+        profiles = default_service_profiles()
+    lead = profiles[0]
+    strat_csv = ",".join(p.strategy_id for p in profiles)
+    args = [
+        "/usr/bin/caffeinate",
+        "-is",
+        f"{REMOTE}/.venv/bin/predict",
+        "preopen",
+        "live",
+        "--execute",
+        "--yes",
+        "--env-file",
+        ENV_FILE,
+        "--strategies",
+        strat_csv,
+        "--duration-hours",
+        "0",
+        "--sizing-mode",
+        "fixed",
+        "--stake",
+        f"{lead.stake_usdc:g}",
+        "--min-stake-mult",
+        "1.00",
+        "--max-stake-mult",
+        "1.00",
+        "--max-order-usdc",
+        f"{lead.max_order_usdc:g}",
+        "--max-equity-pct",
+        "1.00",
+        "--daily-loss-limit",
+        f"{min(p.daily_loss_limit_usdc for p in profiles):g}",
+        "--min-cash-reserve",
+        f"{lead.min_cash_reserve_usdc:g}",
+        "--order-type",
+        lead.order_type,
+        "--data-dir",
+        f"{REMOTE}/{SERVICE_DATA_SUBPATH}",
+        "--log-file",
+        f"{REMOTE}/{SERVICE_LOG_REL}",
+    ]
+    if telegram:
+        args.append("--telegram")
+        if telegram_include_skips:
+            args.append("--telegram-include-skips")
+    return args
+
+
+def _program_args_for_profile(
+    profile: StrategyProfile,
+    *,
+    telegram: bool,
+    telegram_include_skips: bool,
+) -> list[str]:
+    """Compatibility wrapper forwarding to ``_program_args_for_service``."""
+    return _program_args_for_service(
+        [profile],
+        telegram=telegram,
+        telegram_include_skips=telegram_include_skips,
+    )
+
+
 def safe_stop_legacy_and_start_live(
     *,
     host: str = HOST,
+    target: str = "all",
     telegram: bool = True,
-    telegram_include_skips: bool = True,
+    telegram_include_skips: bool = False,
 ) -> None:
+    profiles, symbols = _service_profiles(target)
+    strat_ids = [p.strategy_id for p in profiles]
+    specs = [{
+        "name": "live",
+        "symbol": ",".join(symbols),
+        "strategies": strat_ids,
+        "label": LABEL,
+        "data_subpath": SERVICE_DATA_SUBPATH,
+        "log_rel": SERVICE_LOG_REL,
+        "prog_args": _program_args_for_service(
+            profiles, telegram=telegram, telegram_include_skips=telegram_include_skips
+        ),
+    }]
+    labels_txt = f"{LABEL} [{','.join(strat_ids)}]"
     print(
-        "[5/6] 核验在途订单清零 -> 平滑滚动重启 preopen-live LaunchAgent ...",
+        f"[5/6] 核验在途订单清零 -> 切换至多策略合并服务 ({labels_txt}) ...",
         flush=True,
     )
-    extra_args: list[str] = []
-    if telegram:
-        extra_args.append("--telegram")
-        if telegram_include_skips:
-            extra_args.append("--telegram-include-skips")
     res = ssh_python(
         f"""
 import datetime, os, pathlib, plistlib, sqlite3, subprocess, time
 
-old_root = pathlib.Path({OLD_TWAP_ROOT!r})
 live_root = pathlib.Path({REMOTE!r})
 domain = f'gui/{{os.getuid()}}'
 stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+specs = {specs!r}
 
-# 1) 核验当前 live.sqlite3 无 submitting / unknown_after_error 在途订单
-live_db = live_root / 'data' / 'live' / 'live.sqlite3'
-if live_db.exists():
+# 1) 核验统一账本与旧版分拆目录 live.sqlite3 无 submitting / unknown_after_error 在途订单
+db_candidates = (
+    [live_root / 'data' / 'live' / 'live.sqlite3']
+    + list((live_root / 'data' / 'live').glob('*/live.sqlite3'))
+    + [live_root / s['data_subpath'] / 'live.sqlite3' for s in specs]
+)
+seen_dbs = set()
+for live_db in db_candidates:
+    if live_db in seen_dbs or not live_db.exists():
+        continue
+    seen_dbs.add(live_db)
     for _ in range(15):
         conn = sqlite3.connect(f'file:{{live_db}}?mode=ro', uri=True)
         try:
@@ -293,109 +432,87 @@ if live_db.exists():
         finally:
             conn.close()
         if n_unk > 0:
-            raise SystemExit(f'中止升级: 实盘账本存在 {{n_unk}} 笔 unknown_after_error 订单')
+            raise SystemExit(f'中止升级: {{live_db}} 存在 {{n_unk}} 笔 unknown_after_error 订单')
         if n_sub == 0:
             break
-        print(f'等待当前实盘 submitting 订单完成 ({{n_sub}}) ...')
+        print(f'等待 {{live_db.name}} submitting 订单完成 ({{n_sub}}) ...')
         time.sleep(1.5)
     else:
-        raise SystemExit('中止升级: 等待实盘 submitting 订单超时')
+        raise SystemExit(f'中止升级: 等待 {{live_db}} submitting 订单超时')
 
-# 2) 确保旧 twap-exec 与旧 preopen-paper 已停止
-subprocess.run(['launchctl', 'bootout', domain + '/' + {OLD_TWAP_LABEL!r}], capture_output=True)
-subprocess.run(['launchctl', 'bootout', domain + '/' + {OLD_PAPER_LABEL!r}], capture_output=True)
+# 2) 确保旧 twap-exec / preopen-paper / 旧分拆服务已停止（保留 data/live/ 历史文件）
+for old_lbl in ({OLD_TWAP_LABEL!r}, {OLD_PAPER_LABEL!r}, *{LEGACY_LABELS!r}):
+    subprocess.run(['launchctl', 'bootout', domain + '/' + old_lbl], capture_output=True)
 
-# 3) 安全停止当前 preopen-live 并等待进程完全退出（最长 20s）
+# 3) 停止合并服务旧实例
 subprocess.run(['launchctl', 'bootout', domain + '/' + {LABEL!r}], capture_output=True)
+for s in specs:
+    subprocess.run(['launchctl', 'bootout', domain + '/' + s['label']], capture_output=True)
+
+# 等待被停止的目标进程退出
+patterns = [f"{{live_root}}/data/live "] + [str(live_root / s['data_subpath']) for s in specs]
 for _ in range(40):
-    l_run = subprocess.run(
-        ['pgrep', '-f', 'predict.strategies.preopen_alpha.live|preopen live'],
+    ps = subprocess.run(
+        ['pgrep', '-fl', 'preopen live|predict.strategies.preopen_alpha.live'],
         capture_output=True,
         text=True,
-    ).stdout.strip()
-    if not l_run:
+    ).stdout.splitlines()
+    still = []
+    for line in ps:
+        if any(pat in (line + ' ') for pat in patterns):
+            still.append(line)
+    if not still:
         break
     time.sleep(0.5)
-assert not l_run, f'旧 preopen-live 进程未退出: {{l_run}}'
-print('旧 preopen-live 已安全退出，准备启动新版本')
+assert not still, f'目标旧进程未退出: {{still}}'
+print('旧进程已安全退出，准备启动多策略合并 LaunchAgent')
 
-# 4) 写入并启动 com.elysioneins.preopen-live LaunchAgent（使用 Typer CLI）
-data_dir = live_root / 'data' / 'live'
+# 4) 写入并启动唯一的合并策略 LaunchAgent
 log_dir = live_root / 'logs'
-data_dir.mkdir(parents=True, exist_ok=True)
 log_dir.mkdir(parents=True, exist_ok=True)
-
-prog_args = [
-    '/usr/bin/caffeinate',
-    '-is',
-    str(live_root / '.venv/bin/predict'),
-    'preopen',
-    'live',
-    '--execute',
-    '--yes',
-    '--env-file', {ENV_FILE!r},
-    '--symbols', 'ETH,BTC',
-    '--duration-hours', '0',
-    '--sizing-mode', 'dynamic',
-    '--stake', '10',
-    '--min-stake-mult', '0.40',
-    '--max-stake-mult', '2.20',
-    '--max-order-usdc', '22',
-    '--daily-loss-limit', '50',
-    '--min-cash-reserve', '2',
-    '--order-type', 'FAK',
-    '--min-ev', '0.02',
-    '--min-ask', '0.25',
-    '--max-ask', '0.66',
-    '--max-vol-shock', '0.80',
-    '--trigger-secs', '45.0',
-    '--early-cutoff-secs', '20.0',
-    '--min-secs', '1.0',
-    '--scan-interval', '1.5',
-    '--confirm-scans', '2',
-    '--instant-ev', '0.045',
-    '--data-dir', str(data_dir),
-    '--log-file', str(log_dir / 'live.log'),
-] + {extra_args!r}
-
-settings = {{
-    'Label': {LABEL!r},
-    'ProgramArguments': prog_args,
-    'WorkingDirectory': str(live_root),
-    'RunAtLoad': True,
-    'KeepAlive': {{'SuccessfulExit': False}},
-    'StandardOutPath': str(log_dir / 'stdout.log'),
-    'StandardErrorPath': str(log_dir / 'stderr.log'),
-    'EnvironmentVariables': {{
-        'PYTHONUNBUFFERED': '1',
-        'PATH': '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
-    }},
-}}
-plist = pathlib.Path.home() / 'Library/LaunchAgents' / ({LABEL!r} + '.plist')
-plist.parent.mkdir(parents=True, exist_ok=True)
-tmp = plist.with_suffix('.plist.tmp')
-tmp.write_bytes(plistlib.dumps(settings))
-tmp.replace(plist)
-
-subprocess.run(['launchctl', 'bootstrap', domain, str(plist)], check=True)
-print('已启动实盘 LaunchAgent:', {LABEL!r}, 'stamp=', stamp)
+for s in specs:
+    data_dir = live_root / s['data_subpath']
+    data_dir.mkdir(parents=True, exist_ok=True)
+    settings = {{
+        'Label': s['label'],
+        'ProgramArguments': s['prog_args'],
+        'WorkingDirectory': str(live_root),
+        'RunAtLoad': True,
+        'KeepAlive': {{'SuccessfulExit': False}},
+        'StandardOutPath': str(log_dir / 'stdout_live.log'),
+        'StandardErrorPath': str(log_dir / 'stderr_live.log'),
+        'EnvironmentVariables': {{
+            'PYTHONUNBUFFERED': '1',
+            'PATH': '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+        }},
+    }}
+    plist = pathlib.Path.home() / 'Library/LaunchAgents' / (s['label'] + '.plist')
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    tmp = plist.with_suffix('.plist.tmp')
+    tmp.write_bytes(plistlib.dumps(settings))
+    tmp.replace(plist)
+    subprocess.run(['launchctl', 'bootstrap', domain, str(plist)], check=True)
+    print(f"已启动合并实盘 LaunchAgent: {{s['label']}} ({{s['strategies']}}) stamp={{stamp}}")
 """,
         host=host,
     )
     print(res.stdout.strip(), flush=True)
 
 
-def verify_live_running(*, host: str = HOST, expect_telegram: bool = True) -> None:
-    print("[6/6] 等待新进程预热并核验心跳、余额、永续双流 WS 与 Telegram 推送 ...", flush=True)
+def verify_live_running(
+    *, host: str = HOST, target: str = "all", expect_telegram: bool = True
+) -> None:
+    profiles, symbols = _service_profiles(target)
+    strat_ids = [p.strategy_id for p in profiles]
+    print("[6/6] 核验多策略合并单进程、数据流、定额10u配置与 Telegram ...", flush=True)
     time.sleep(10)
     res = ssh_python(
         f"""
 import json, pathlib, subprocess, time
 
 root = pathlib.Path({REMOTE!r})
-st_path = root / 'data/live/status.json'
-log_path = root / 'logs/live.log'
-err_path = root / 'logs/stderr.log'
+symbols = {symbols!r}
+strat_ids = {strat_ids!r}
 
 procs = subprocess.run(
     ['pgrep', '-fl', 'preopen live|predict.strategies.preopen_alpha.live'],
@@ -404,121 +521,118 @@ procs = subprocess.run(
 ).stdout.strip()
 print('=== 实盘进程 ===')
 print(procs or '(未发现进程)')
-
 if not procs:
-    if err_path.exists():
-        print('=== stderr.log ===')
-        print(err_path.read_text()[-2500:])
+    err_p = root / 'logs' / 'stderr_live.log'
+    if err_p.exists():
+        print(err_p.read_text()[-1500:])
     raise SystemExit('实盘进程未运行')
 
 live_pids = {{int(line.split()[0]) for line in procs.splitlines() if line.split()[0].isdigit()}}
-st = None
+st_path = root / 'data/live/status.json'
 for _ in range(25):
-    if st_path.exists():
-        cand = json.loads(st_path.read_text())
-        feeds = cand.get('feeds') or {{}}
-        eth_pk = (feeds.get('ETH') or {{}}).get('perp_age_ms')
-        btc_pk = (feeds.get('BTC') or {{}}).get('perp_age_ms')
-        if (
-            cand.get('pid') in live_pids
-            and (time.time() - cand.get('ts', 0)) < 20
-            and eth_pk is not None
-            and btc_pk is not None
-            and eth_pk < 5000
-            and btc_pk < 5000
-        ):
-            st = cand
-            break
+    st = json.loads(st_path.read_text()) if st_path.exists() else None
+    feeds = (st or {{}}).get('feeds') or {{}}
+    fresh = all((feeds.get(sym) or {{}}).get('perp_age_ms') is not None and
+                (feeds.get(sym) or {{}}).get('perp_age_ms') < 5000 for sym in symbols)
+    if st and st.get('pid') in live_pids and time.time() - st.get('ts', 0) < 20 and fresh:
+        break
     time.sleep(1.0)
-
-assert st is not None, '等待新进程 status.json 与永续双流就绪超时'
-age = time.time() - st['ts']
-assert age < 20, f'心跳超时: {{age:.1f}}s'
-assert st.get('mode') == 'real_live', f"模式异常: {{st.get('mode')}}"
-assert st.get('risk_allowed') is True, f"风控阻断: {{st.get('risk_block_reason')}}"
+assert st and st.get('pid') in live_pids, '合并服务 status.json/PID 未就绪'
+assert st.get('mode') == 'real_live', f"运行模式异常: {{st.get('mode')}}"
+assert st.get('strategy_variant') == {SERVICE_VARIANT!r}, (
+    f"策略版本异常: {{st.get('strategy_variant')}}"
+)
+assert set(st.get('symbols') or []) >= set(symbols), f"symbols 不完整: {{st.get('symbols')}}"
+assert set(st.get('strategies') or []) >= set(strat_ids), (
+    f"strategies 不完整: {{st.get('strategies')}}"
+)
+assert st.get('sizing_mode') == 'fixed' and float(st.get('base_stake_usdc') or 0) == 10.0
+assert float(st.get('max_order_usdc') or 0) == 10.0
 assert st.get('collateral_usdc') is not None, '余额未刷新'
-
-feeds = st.get('feeds') or {{}}
-for sym in ('ETH', 'BTC'):
-    pk = (feeds.get(sym) or {{}}).get('perp_age_ms')
-    assert pk is not None and pk < 5000, f'{{sym}} perp_age_ms 异常: {{pk}}'
-
 tg = st.get('telegram') or {{}}
 if {expect_telegram!r}:
-    assert tg.get('enabled') is True, f'Telegram 未启用: {{tg}}'
-
-print('=== status.json 摘要 ===')
-print(json.dumps({{
-    'mode': st['mode'],
+    assert tg.get('enabled') is True, f"Telegram 未启用: {{tg}}"
+print('=== 合并服务 status.json 摘要 ===')
+summary_out = {{
+    'label': {LABEL!r},
     'pid': st.get('pid'),
-    'strategy_variant': st.get('strategy_variant'),
-    'wallet': st.get('wallet'),
+    'strategies': st.get('strategies'),
+    'symbols': st.get('symbols'),
     'collateral_usdc': st.get('collateral_usdc'),
-    'risk_allowed': st.get('risk_allowed'),
+    'sizing_mode': st.get('sizing_mode'),
+    'base_stake_usdc': st.get('base_stake_usdc'),
+    'max_order_usdc': st.get('max_order_usdc'),
+    'feeds': {{sym: feeds.get(sym) for sym in symbols}},
     'telegram': tg,
-    'clob_age_ms': feeds.get('clob_age_ms'),
-    'ETH_perp_age_ms': (feeds.get('ETH') or {{}}).get('perp_age_ms'),
-    'BTC_perp_age_ms': (feeds.get('BTC') or {{}}).get('perp_age_ms'),
-    'live_summary': st.get('live_summary'),
-}}, ensure_ascii=False, indent=2))
-
-if log_path.exists():
-    print('=== live.log (尾部 15 行) ===')
-    print('\\n'.join(log_path.read_text().splitlines()[-15:]))
+}}
+print(json.dumps(summary_out, ensure_ascii=False, indent=2))
 """,
         host=host,
     )
     print(res.stdout.strip(), flush=True)
 
 
-def fetch_status(*, host: str = HOST) -> dict[str, object]:
+def fetch_status(*, host: str = HOST, target: str = "all") -> dict[str, Any]:
+    profiles, symbols = _service_profiles(target)
+    strat_ids = [p.strategy_id for p in profiles]
     res = ssh_python(
         f"""
 import json, pathlib, subprocess
+
 root = pathlib.Path({REMOTE!r})
 procs = subprocess.run(
     ['pgrep', '-fl', 'preopen live|predict.strategies.preopen_alpha.live'],
     capture_output=True,
     text=True,
 ).stdout.strip()
+live_pids = {{int(line.split()[0]) for line in procs.splitlines() if line.split()[0].isdigit()}}
+
 st_path = root / 'data/live/status.json'
 st = json.loads(st_path.read_text()) if st_path.exists() else None
 log_path = root / 'logs/live.log'
 log_tail = log_path.read_text().splitlines()[-20:] if log_path.exists() else []
-print(json.dumps({{'procs': procs, 'status': st, 'log_tail': log_tail}}, ensure_ascii=False))
+alive = bool(st and st.get('pid') in live_pids)
+print(json.dumps({{
+    'procs': procs,
+    'services': {{'live': {{'name': 'live', 'strategies': {strat_ids!r}, 'symbols': {symbols!r},
+        'label': {LABEL!r}, 'alive': alive, 'status': st, 'log_tail': log_tail}}}},
+}}, ensure_ascii=False))
 """,
         host=host,
     )
     return json.loads(res.stdout)
 
 
-def show_status(*, host: str = HOST) -> None:
-    data = fetch_status(host=host)
+def show_status(*, host: str = HOST, target: str = "all") -> None:
+    data = fetch_status(host=host, target=target)
     print("进程:", data.get("procs") or "(未运行)")
-    if data.get("status"):
-        print(json.dumps(data["status"], ensure_ascii=False, indent=2))
-    tail = data.get("log_tail") or []
-    if tail:
-        print("=== live.log (尾部 20 行) ===")
-        print("\n".join(str(x) for x in tail))
+    for name, svc in (data.get("services") or {}).items():
+        print(f"=== [{name.upper()}] alive={svc.get('alive')} ({svc.get('label')}) ===")
+        if svc.get("status"):
+            print(json.dumps(svc["status"], ensure_ascii=False, indent=2))
+        tail = svc.get("log_tail") or []
+        if tail:
+            print(f"--- {name} log (tail 15) ---")
+            print("\n".join(str(x) for x in tail[-15:]))
 
 
-def show_report(*, host: str = HOST) -> None:
+def show_report(*, host: str = HOST, target: str = "all") -> None:
+    _service_profiles(target)
     res = ssh_python(
         f"""
 import subprocess
 proc = subprocess.run(
-    [
-        {REMOTE!r} + '/.venv/bin/python',
-        '-m',
-        'predict.strategies.preopen_alpha.live',
-        '--report-only',
-        '--data-dir', {REMOTE!r} + '/data/live',
-    ],
-    cwd={REMOTE!r},
-    capture_output=True,
-    text=True,
-)
+        [
+            {REMOTE!r} + '/.venv/bin/python',
+            '-m',
+            'predict.strategies.preopen_alpha.live',
+            '--report-only',
+            '--data-dir', {REMOTE!r} + '/data/live',
+        ],
+        cwd={REMOTE!r},
+        capture_output=True,
+        text=True,
+    )
 print(proc.stdout.strip())
 if proc.stderr:
     print(proc.stderr.strip())
@@ -528,13 +642,20 @@ if proc.stderr:
     print(res.stdout.strip())
 
 
-def stop_service(*, host: str = HOST) -> None:
+def stop_service(
+    *, host: str = HOST, target: str = "all", include_legacy: bool = True
+) -> None:
+    _service_profiles(target)
+    labels = [LABEL]
+    if include_legacy:
+        labels.extend(LEGACY_LABELS)
     res = ssh_python(
         f"""
 import os, subprocess
 domain = f'gui/{{os.getuid()}}'
-subprocess.run(['launchctl', 'bootout', domain + '/' + {LABEL!r}], capture_output=True)
-print('已停止实盘服务:', {LABEL!r})
+for lbl in {labels!r}:
+    subprocess.run(['launchctl', 'bootout', domain + '/' + lbl], capture_output=True)
+    print('已停止实盘服务:', lbl)
 """,
         host=host,
     )

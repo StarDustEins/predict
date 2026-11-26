@@ -1,0 +1,486 @@
+"""SQLite WAL store for paper windows, shadow trades, and in-play trades."""
+
+from __future__ import annotations
+
+import math
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from ..execution import all_in_unit_cost
+from ..inplay import InPlayPreOpenPosition
+from .constants import _utc_iso
+
+
+class PaperStore:
+    """SQLite persistence for every evaluated window, simulated fill, and official settlement."""
+
+    def __init__(self, db_path: Path) -> None:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = db_path
+        self.conn = sqlite3.connect(str(db_path), timeout=15.0)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL;")
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        self.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS paper_windows (
+                slug TEXT PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                start_epoch INTEGER NOT NULL,
+                end_epoch INTEGER NOT NULL,
+                evaluated_at TEXT NOT NULL,
+                secs_before_open REAL NOT NULL,
+                fee_rate REAL NOT NULL,
+                up_bid REAL,
+                up_ask REAL,
+                down_bid REAL,
+                down_ask REAL,
+                p_prior REAL,
+                alpha_tilt REAL,
+                p_model REAL,
+                p_lead REAL,
+                cl_live REAL,
+                cl_twap60 REAL,
+                cl_lag_secs REAL,
+                headstart_source TEXT,
+                action TEXT NOT NULL,
+                side TEXT,
+                regime TEXT,
+                ask_price REAL,
+                avg_fill_price REAL,
+                limit_price REAL,
+                shares REAL,
+                stake_usdc REAL,
+                expected_ev REAL,
+                skip_reason TEXT,
+                up_won INTEGER,
+                won INTEGER,
+                pnl_usdc REAL,
+                settled_at TEXT,
+                payload_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_paper_unsettled
+                ON paper_windows(settled_at, end_epoch);
+            CREATE INDEX IF NOT EXISTS idx_paper_symbol
+                ON paper_windows(symbol, start_epoch);
+            CREATE TABLE IF NOT EXISTS inplay_shadow_trades (
+                slug TEXT PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                start_epoch INTEGER NOT NULL,
+                end_epoch INTEGER NOT NULL,
+                triggered_at TEXT NOT NULL,
+                secs_left REAL NOT NULL,
+                module TEXT NOT NULL,
+                lead_side TEXT NOT NULL,
+                z_v3 REAL NOT NULL,
+                z_30m REAL NOT NULL,
+                p_cl_gauss REAL NOT NULL,
+                p_lgbm REAL NOT NULL,
+                p_final REAL NOT NULL,
+                rev_ask REAL,
+                hold_bid REAL,
+                expected_ev REAL,
+                salvage_side TEXT,
+                salvage_shares REAL,
+                salvage_avg_bid REAL,
+                salvage_net_proceeds REAL,
+                snipe_side TEXT,
+                snipe_shares REAL,
+                snipe_stake_usdc REAL,
+                snipe_avg_price REAL,
+                snipe_unit_cost REAL,
+                fee_rate REAL NOT NULL,
+                feature_us REAL NOT NULL,
+                lgbm_us REAL NOT NULL,
+                total_compute_us REAL NOT NULL,
+                clob_age_ms INTEGER,
+                perp_age_ms INTEGER,
+                chainlink_age_ms INTEGER,
+                up_won INTEGER,
+                snipe_won INTEGER,
+                salvage_delta_pnl REAL,
+                snipe_pnl REAL,
+                total_inplay_pnl REAL,
+                settled_at TEXT,
+                payload_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_inplay_unsettled
+                ON inplay_shadow_trades(settled_at, end_epoch);
+            """
+        )
+        self.conn.commit()
+
+    def has_evaluated(self, slug: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM paper_windows WHERE slug = ?",
+            (slug,),
+        ).fetchone()
+        return row is not None
+
+    def record_window(self, row: dict[str, Any]) -> bool:
+        cols = [
+            "slug",
+            "symbol",
+            "start_epoch",
+            "end_epoch",
+            "evaluated_at",
+            "secs_before_open",
+            "fee_rate",
+            "up_bid",
+            "up_ask",
+            "down_bid",
+            "down_ask",
+            "p_prior",
+            "alpha_tilt",
+            "p_model",
+            "p_lead",
+            "cl_live",
+            "cl_twap60",
+            "cl_lag_secs",
+            "headstart_source",
+            "action",
+            "side",
+            "regime",
+            "ask_price",
+            "avg_fill_price",
+            "limit_price",
+            "shares",
+            "stake_usdc",
+            "expected_ev",
+            "skip_reason",
+            "payload_json",
+        ]
+        placeholders = ",".join("?" for _ in cols)
+        with self.conn:
+            cur = self.conn.execute(
+                f"INSERT OR IGNORE INTO paper_windows ({','.join(cols)}) VALUES ({placeholders})",
+                [row.get(c) for c in cols],
+            )
+        return cur.rowcount == 1
+
+    def unsettled_windows(self, now_epoch: int) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT slug, symbol, start_epoch, end_epoch, action, side,
+                   ask_price, avg_fill_price, shares, stake_usdc, fee_rate,
+                   p_model, skip_reason, payload_json
+            FROM paper_windows
+            WHERE settled_at IS NULL AND end_epoch + 10 <= ?
+            ORDER BY end_epoch ASC
+            """,
+            (now_epoch,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def settle_window(
+        self,
+        slug: str,
+        *,
+        up_won: bool,
+        won: int | None,
+        pnl_usdc: float | None,
+    ) -> None:
+        with self.conn:
+            self.conn.execute(
+                """
+                UPDATE paper_windows
+                SET up_won = ?, won = ?, pnl_usdc = ?, settled_at = ?
+                WHERE slug = ? AND settled_at IS NULL
+                """,
+                (int(up_won), won, pnl_usdc, _utc_iso(), slug),
+            )
+
+    def summary(self) -> dict[str, Any]:
+        rows = [
+            dict(r)
+            for r in self.conn.execute(
+                "SELECT * FROM paper_windows ORDER BY start_epoch ASC, symbol ASC"
+            ).fetchall()
+        ]
+        by_symbol: dict[str, Any] = {}
+        symbols = sorted({r["symbol"] for r in rows})
+        for sym in symbols:
+            sub = [r for r in rows if r["symbol"] == sym]
+            trades = [r for r in sub if r["action"] == "TRADE"]
+            settled_trades = [r for r in trades if r["settled_at"] is not None]
+            settled_all = [r for r in sub if r["settled_at"] is not None]
+
+            total_stake = sum(float(r["stake_usdc"] or 0.0) for r in settled_trades)
+            total_pnl = sum(float(r["pnl_usdc"] or 0.0) for r in settled_trades)
+            wins = sum(int(r["won"] or 0) for r in settled_trades)
+            n_st = len(settled_trades)
+
+            # Equity drawdown
+            cum = 0.0
+            peak = 0.0
+            max_dd = 0.0
+            for r in settled_trades:
+                cum += float(r["pnl_usdc"] or 0.0)
+                peak = max(peak, cum)
+                max_dd = min(max_dd, cum - peak)
+
+            # Spread & cost diagnostics
+            spreads = [
+                0.5
+                * (
+                    (float(r["up_ask"]) - float(r["up_bid"]))
+                    + (float(r["down_ask"]) - float(r["down_bid"]))
+                )
+                for r in sub
+                if r["up_ask"] is not None
+                and r["up_bid"] is not None
+                and r["down_ask"] is not None
+                and r["down_bid"] is not None
+            ]
+            unit_costs = [
+                all_in_unit_cost(float(r["avg_fill_price"]), float(r["fee_rate"]))
+                for r in settled_trades
+                if r["avg_fill_price"] is not None
+            ]
+            avg_cost = float(np.mean(unit_costs)) if unit_costs else 0.0
+            wr = wins / n_st if n_st > 0 else 0.0
+            z_vs_cost = (
+                (wr - avg_cost) / math.sqrt(max(avg_cost * (1.0 - avg_cost), 1e-6) / n_st)
+                if n_st > 0 and 0.0 < avg_cost < 1.0
+                else 0.0
+            )
+
+            skips: dict[str, int] = {}
+            for r in sub:
+                if r["action"] == "SKIP":
+                    key = r["skip_reason"] or "unknown"
+                    skips[key] = skips.get(key, 0) + 1
+
+            shadows = [r for r in sub if r["action"] == "SHADOW"]
+            settled_shadows = [r for r in shadows if r["settled_at"] is not None]
+            shadow_wins = sum(int(r["won"] or 0) for r in settled_shadows)
+            shadow_stake = sum(float(r["stake_usdc"] or 0.0) for r in settled_shadows)
+            shadow_pnl = sum(float(r["pnl_usdc"] or 0.0) for r in settled_shadows)
+            shadow_reasons: dict[str, int] = {}
+            for r in shadows:
+                key = r["skip_reason"] or "shadow"
+                shadow_reasons[key] = shadow_reasons.get(key, 0) + 1
+
+            regimes: dict[str, Any] = {}
+            for reg in ("contrarian", "neutral", "aligned"):
+                rs = [r for r in settled_trades if r["regime"] == reg]
+                if rs:
+                    r_stake = sum(float(x["stake_usdc"] or 0.0) for x in rs)
+                    r_pnl = sum(float(x["pnl_usdc"] or 0.0) for x in rs)
+                    r_wins = sum(int(x["won"] or 0) for x in rs)
+                    regimes[reg] = {
+                        "trades": len(rs),
+                        "win_rate": round(r_wins / len(rs), 4),
+                        "roi": round(r_pnl / r_stake, 4) if r_stake > 0 else 0.0,
+                        "pnl_usdc": round(r_pnl, 4),
+                        "avg_ask": round(float(np.mean([float(x["ask_price"]) for x in rs])), 4),
+                    }
+
+            trade_stakes = [
+                float(r["stake_usdc"]) for r in trades if r["stake_usdc"] is not None
+            ]
+            entry_secs = [
+                float(r["secs_before_open"])
+                for r in trades
+                if r["secs_before_open"] is not None
+            ]
+            n_sh = len(settled_shadows)
+            by_symbol[sym] = {
+                "windows_evaluated": len(sub),
+                "windows_settled": len(settled_all),
+                "trades_total": len(trades),
+                "trades_settled": n_st,
+                "trades_pending": len(trades) - n_st,
+                "coverage": round(len(trades) / len(sub), 4) if sub else 0.0,
+                "wins": wins,
+                "win_rate": round(wr, 4),
+                "avg_unit_cost": round(avg_cost, 4),
+                "avg_spread": round(float(np.mean(spreads)), 4) if spreads else None,
+                "avg_stake_usdc": (
+                    round(float(np.mean(trade_stakes)), 2) if trade_stakes else None
+                ),
+                "min_stake_usdc": round(min(trade_stakes), 2) if trade_stakes else None,
+                "max_stake_usdc": round(max(trade_stakes), 2) if trade_stakes else None,
+                "avg_entry_secs": (
+                    round(float(np.mean(entry_secs)), 1) if entry_secs else None
+                ),
+                "total_stake_usdc": round(total_stake, 4),
+                "total_pnl_usdc": round(total_pnl, 4),
+                "roi": round(total_pnl / total_stake, 4) if total_stake > 0 else 0.0,
+                "max_drawdown_usdc": round(max_dd, 4),
+                "z_vs_cost": round(z_vs_cost, 3),
+                "shadow_total": len(shadows),
+                "shadow_settled": n_sh,
+                "shadow_wins": shadow_wins,
+                "shadow_losses": max(n_sh - shadow_wins, 0),
+                "shadow_win_rate": round(shadow_wins / n_sh, 4) if n_sh > 0 else 0.0,
+                "shadow_stake_usdc": round(shadow_stake, 4),
+                "shadow_pnl_usdc": round(shadow_pnl, 4),
+                "shadow_roi": round(shadow_pnl / shadow_stake, 4) if shadow_stake > 0 else 0.0,
+                "shadow_reasons": shadow_reasons,
+                "regimes": regimes,
+                "skip_counts": skips,
+            }
+
+        return {
+            "total_windows": len(rows),
+            "by_symbol": by_symbol,
+            "inplay_shadow": self.inplay_summary(),
+        }
+
+    def get_preopen_trade(self, slug: str) -> InPlayPreOpenPosition | None:
+        row = self.conn.execute(
+            """
+            SELECT side, shares, stake_usdc, avg_fill_price, ask_price
+            FROM paper_windows
+            WHERE slug = ? AND action = 'TRADE'
+            """,
+            (slug,),
+        ).fetchone()
+        if row is None or not row["side"] or not row["shares"]:
+            return None
+        return InPlayPreOpenPosition(
+            side=str(row["side"]),  # type: ignore[arg-type]
+            shares=float(row["shares"]),
+            stake_usdc=float(row["stake_usdc"] or 0.0),
+            avg_price=float(row["avg_fill_price"] or row["ask_price"] or 0.5),
+        )
+
+    def has_inplay_trade(self, slug: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM inplay_shadow_trades WHERE slug = ?",
+            (slug,),
+        ).fetchone()
+        return row is not None
+
+    def record_inplay_trade(self, row: dict[str, Any]) -> bool:
+        cols = [
+            "slug",
+            "symbol",
+            "start_epoch",
+            "end_epoch",
+            "triggered_at",
+            "secs_left",
+            "module",
+            "lead_side",
+            "z_v3",
+            "z_30m",
+            "p_cl_gauss",
+            "p_lgbm",
+            "p_final",
+            "rev_ask",
+            "hold_bid",
+            "expected_ev",
+            "salvage_side",
+            "salvage_shares",
+            "salvage_avg_bid",
+            "salvage_net_proceeds",
+            "snipe_side",
+            "snipe_shares",
+            "snipe_stake_usdc",
+            "snipe_avg_price",
+            "snipe_unit_cost",
+            "fee_rate",
+            "feature_us",
+            "lgbm_us",
+            "total_compute_us",
+            "clob_age_ms",
+            "perp_age_ms",
+            "chainlink_age_ms",
+            "payload_json",
+        ]
+        placeholders = ",".join("?" for _ in cols)
+        with self.conn:
+            cur = self.conn.execute(
+                f"INSERT OR IGNORE INTO inplay_shadow_trades ({','.join(cols)}) "
+                f"VALUES ({placeholders})",
+                [row.get(c) for c in cols],
+            )
+        return cur.rowcount == 1
+
+    def unsettled_inplay_trades(self, now_epoch: int) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT * FROM inplay_shadow_trades
+            WHERE settled_at IS NULL AND end_epoch + 10 <= ?
+            ORDER BY end_epoch ASC
+            """,
+            (now_epoch,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def settle_inplay_trade(
+        self,
+        slug: str,
+        *,
+        up_won: bool,
+        snipe_won: int | None,
+        salvage_delta_pnl: float,
+        snipe_pnl: float,
+    ) -> None:
+        total = round(salvage_delta_pnl + snipe_pnl, 4)
+        with self.conn:
+            self.conn.execute(
+                """
+                UPDATE inplay_shadow_trades
+                SET up_won = ?, snipe_won = ?, salvage_delta_pnl = ?, snipe_pnl = ?,
+                    total_inplay_pnl = ?, settled_at = ?
+                WHERE slug = ? AND settled_at IS NULL
+                """,
+                (
+                    int(up_won),
+                    snipe_won,
+                    round(salvage_delta_pnl, 4),
+                    round(snipe_pnl, 4),
+                    total,
+                    _utc_iso(),
+                    slug,
+                ),
+            )
+
+    def inplay_summary(self) -> dict[str, Any]:
+        rows = [
+            dict(r)
+            for r in self.conn.execute(
+                "SELECT * FROM inplay_shadow_trades ORDER BY start_epoch ASC"
+            ).fetchall()
+        ]
+        if not rows:
+            return {"total": 0, "module_a": {}, "module_b": {}, "latency_us": {}}
+
+        def _agg(sub: list[dict[str, Any]]) -> dict[str, Any]:
+            settled = [r for r in sub if r["settled_at"] is not None]
+            snipes = [r for r in settled if r["snipe_won"] is not None]
+            wins = sum(int(r["snipe_won"] or 0) for r in snipes)
+            return {
+                "triggered": len(sub),
+                "settled": len(settled),
+                "snipe_wins": wins,
+                "snipe_losses": len(snipes) - wins,
+                "snipe_win_rate": round(wins / len(snipes), 4) if snipes else 0.0,
+                "salvage_delta_pnl": round(
+                    sum(float(r["salvage_delta_pnl"] or 0.0) for r in settled), 4
+                ),
+                "snipe_pnl": round(sum(float(r["snipe_pnl"] or 0.0) for r in settled), 4),
+                "total_pnl": round(sum(float(r["total_inplay_pnl"] or 0.0) for r in settled), 4),
+            }
+
+        comp = [float(r["total_compute_us"]) for r in rows if r["total_compute_us"] is not None]
+        return {
+            "total": len(rows),
+            "module_a": _agg([r for r in rows if r["module"] == "MODULE_A"]),
+            "module_b": _agg([r for r in rows if r["module"] == "MODULE_B"]),
+            "latency_us": {
+                "p50_compute_us": round(float(np.percentile(comp, 50)), 1) if comp else None,
+                "p95_compute_us": round(float(np.percentile(comp, 95)), 1) if comp else None,
+            },
+        }
+
+    def close(self) -> None:
+        self.conn.close()
+

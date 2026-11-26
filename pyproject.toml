@@ -17,6 +17,7 @@ dependencies = [
 
 [project.scripts]
 predict = "predict.cli:main"
+predict-microstructure = "predict.training.microstructure:main"
 
 [project.optional-dependencies]
 pandas = ["polymarket-client[pandas]"]

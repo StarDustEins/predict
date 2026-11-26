@@ -172,13 +172,15 @@ def walk_ask_depth(
     tick_buffer: float = TICK,
     execution_buffer: float = 0.002,
 ) -> OrderFill | None:
-    """Walk ask levels from best to worst, requiring positive EV on the worst consumed level.
+    """Walk ask levels from best to worst, requiring ``ev >= min_ev`` on the worst consumed level.
 
-    Mirrors ``twap-exec/engine/src/v3.rs::walk_depth``:
-    - Only consumes levels where ``p_lead - (level.price + tick_buffer + fee + exec_buf) >= min_ev``
-      and ``level.price <= max_ask``.
+    - Evaluates each book level at its actual execution price ``all_in_unit_cost(lv.price, ...)``
+      so ``tick_buffer`` (the marketable-limit slippage cap) does not impose a phantom EV tax
+      when Level 1 already has ample liquidity.
+    - Caps ``limit_price = min(ceil_tick(worst_px + tick_buffer), max_ask, 0.99)`` and steps back
+      if needed so ``all_in_unit_cost(limit_price, ...) <= p_lead`` (never chases negative EV).
     - Caps total consumed notional at ``max_depth_fraction`` (default 50%) of eligible book depth
-      to avoid FOK race failures against competing takers.
+      to avoid FAK/FOK race failures against competing takers.
     """
     if (
         not levels
@@ -196,16 +198,15 @@ def walk_ask_depth(
     if not sorted_levels:
         return None
 
-    eligible: list[tuple[float, float, float]] = []
+    eligible: list[tuple[float, float]] = []
     total_eligible_usdc = 0.0
     for lv in sorted_levels:
         if lv.price <= 0.0 or lv.price > max_ask:
             break
-        limit_px = min(ceil_tick(lv.price + tick_buffer), 0.99)
-        worst_cost = all_in_unit_cost(limit_px, fee_rate, execution_buffer)
-        if p_lead - worst_cost < min_ev:
+        level_cost = all_in_unit_cost(lv.price, fee_rate, execution_buffer)
+        if p_lead - level_cost < min_ev - 1e-12:
             break
-        eligible.append((lv.price, lv.size, limit_px))
+        eligible.append((lv.price, lv.size))
         total_eligible_usdc += lv.price * lv.size
 
     if not eligible or total_eligible_usdc <= 0.0:
@@ -219,9 +220,8 @@ def walk_ask_depth(
     spent = 0.0
     shares = 0.0
     worst_px = eligible[0][0]
-    worst_limit = eligible[0][2]
 
-    for px, sz, lim_px in eligible:
+    for px, sz in eligible:
         rem_usdc = budget - spent
         if rem_usdc <= 1e-9:
             break
@@ -231,20 +231,26 @@ def walk_ask_depth(
         spent += take_shares * px
         shares += take_shares
         worst_px = px
-        worst_limit = lim_px
 
     if shares < min_shares - 1e-9 or spent <= 0.0:
         return None
 
     avg_px = spent / shares
-    worst_cost = all_in_unit_cost(worst_limit, fee_rate, execution_buffer)
-    # Effective expected EV using avg fill price + fee + buffer, while worst level met min_ev
     eff_cost = all_in_unit_cost(avg_px, fee_rate, execution_buffer)
     ev = p_lead - eff_cost
-    if ev < min_ev or spent > available_cash + 1e-9:
+    if ev < min_ev - 1e-12 or spent > available_cash + 1e-9:
         return None
 
-    _ = worst_px  # kept for clarity; worst_limit already includes tick_buffer
+    min_limit = ceil_tick(worst_px)
+    max_limit = min(ceil_tick(worst_px + max(tick_buffer, 0.0)), ceil_tick(max_ask), 0.99)
+    worst_limit = max(min_limit, max_limit)
+    while (
+        worst_limit > min_limit + 1e-9
+        and all_in_unit_cost(worst_limit, fee_rate, execution_buffer) > p_lead + 1e-12
+    ):
+        worst_limit = round(worst_limit - TICK, 4)
+    worst_cost = all_in_unit_cost(worst_limit, fee_rate, execution_buffer)
+
     return OrderFill(
         limit_price=round(worst_limit, 4),
         shares=round(shares, 4),

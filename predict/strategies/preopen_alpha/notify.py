@@ -11,6 +11,8 @@ from ...core.notify import (
     format_live_redeem_msg,
     format_preopen_decision_msg,
     format_preopen_settlement_msg,
+    format_runtime_config_msg,
+    format_status_card,
     resolve_telegram_credentials,
 )
 
@@ -25,5 +27,7 @@ __all__ = [
     "format_live_redeem_msg",
     "format_preopen_decision_msg",
     "format_preopen_settlement_msg",
+    "format_runtime_config_msg",
+    "format_status_card",
     "resolve_telegram_credentials",
 ]
