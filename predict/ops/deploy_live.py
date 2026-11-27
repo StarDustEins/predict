@@ -41,7 +41,7 @@ ENV_FILE = "/Users/elysioneins/twap-exec/.env"
 def ssh_python(
     code: str, *, host: str = HOST, check: bool = True
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    result = subprocess.run(
         [
             "ssh",
             "-o",
@@ -54,8 +54,12 @@ def ssh_python(
         input=code,
         text=True,
         capture_output=True,
-        check=check,
+        check=False,
     )
+    if check and result.returncode:
+        details = "\n".join(part for part in (result.stdout.strip(), result.stderr.strip()) if part)
+        raise RuntimeError(f"远端命令失败 (exit={result.returncode}):\n{details or '(无输出)'}")
+    return result
 
 
 def build_bundle() -> bytes:
@@ -514,12 +518,17 @@ for _ in range(40):
 assert not still, f'目标旧进程未退出: {{still}}'
 
 # 5) 两个进程均停止后备份并迁移旧影子账本，保留全部历史统计
-sys.path.insert(0, str(live_root))
-from predict.ops.consolidate import merge_inplay_ledgers
+# 迁移模块只依赖标准库；直接加载文件，避免系统 Python 导入完整 predict 包的交易依赖。
+import importlib.util
+migration_spec = importlib.util.spec_from_file_location(
+    'predict_consolidate', live_root / 'predict/ops/consolidate.py'
+)
+migration = importlib.util.module_from_spec(migration_spec)
+migration_spec.loader.exec_module(migration)
 source_db = pathlib.Path({OLD_SHADOW_ROOT!r}) / 'data/shadow/paper.sqlite3'
 target_db = live_root / 'data/live/paper.sqlite3'
 if source_db.exists() and target_db.exists():
-    merged = merge_inplay_ledgers(
+    merged = migration.merge_inplay_ledgers(
         target_db,
         source_db,
         backup_dir=live_root / 'data/consolidation_backups',
