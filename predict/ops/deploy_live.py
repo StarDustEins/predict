@@ -12,6 +12,7 @@ from typing import Any
 
 from ..core.notify import resolve_telegram_credentials
 from ..strategies.preopen_alpha.profiles import (
+    ALL_INPLAY_SYMBOLS,
     SERVICE_DATA_SUBPATH,
     SERVICE_LABEL,
     SERVICE_LOG_REL,
@@ -32,6 +33,8 @@ LEGACY_LABELS = (
 OLD_TWAP_ROOT = "/Users/elysioneins/twap-exec"
 OLD_TWAP_LABEL = "com.elysioneins.twap-exec"
 OLD_PAPER_LABEL = "com.elysioneins.preopen-paper"
+OLD_SHADOW_LABEL = "com.elysioneins.eth-inplay-shadow"
+OLD_SHADOW_ROOT = "/Users/elysioneins/eth-inplay-shadow"
 ENV_FILE = "/Users/elysioneins/twap-exec/.env"
 
 
@@ -63,6 +66,7 @@ def build_bundle() -> bytes:
     required_files = [
         "pyproject.toml",
         "uv.lock",
+        "data/inplay_tail_eth_model.json",
         *(f"data/preopen_alpha_{sym}_model.json" for sym in registered_syms),
     ]
     buf = io.BytesIO()
@@ -77,6 +81,9 @@ def build_bundle() -> bytes:
             cal = ROOT / "data" / f"preopen_alpha_{sym}_model_calibration.json"
             if cal.exists():
                 tar.add(cal, arcname=str(cal.relative_to(ROOT)))
+        btc_inplay = ROOT / "data" / "inplay_tail_btc_model.json"
+        if btc_inplay.exists():
+            tar.add(btc_inplay, arcname=str(btc_inplay.relative_to(ROOT)))
 
         predict_dir = ROOT / "predict"
         for path in sorted(predict_dir.rglob("*")):
@@ -354,6 +361,15 @@ def _program_args_for_service(
         f"{lead.min_cash_reserve_usdc:g}",
         "--order-type",
         lead.order_type,
+        "--inplay-shadow",
+        "--inplay-symbols",
+        ",".join(ALL_INPLAY_SYMBOLS),
+        "--inplay-profile",
+        "universal",
+        "--no-inplay-module-a",
+        "--inplay-stake",
+        "10",
+        "--inplay-maker-shadow",
         "--data-dir",
         f"{REMOTE}/{SERVICE_DATA_SUBPATH}",
         "--log-file",
@@ -415,10 +431,12 @@ def safe_stop_legacy_and_start_live(
     )
     res = ssh_python(
         f"""
-import datetime, os, pathlib, plistlib, sqlite3, subprocess, time
+import datetime, json, os, pathlib, plistlib, sqlite3, subprocess, sys, time
 
 live_root = pathlib.Path({REMOTE!r})
-domain = f'gui/{{os.getuid()}}'
+uid = os.getuid()
+domain = f'gui/{{uid}}'
+all_domains = (f'gui/{{uid}}', f'user/{{uid}}')
 stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
 specs = {specs!r}
 
@@ -453,11 +471,27 @@ for live_db in db_candidates:
     else:
         raise SystemExit(f'中止升级: 等待 {{live_db}} submitting 订单超时')
 
-# 2) 确保旧 twap-exec / preopen-paper / 旧分拆服务已停止（保留 data/live/ 历史文件）
+# 2) 永久停用独立影子 LaunchAgent，避免下次登录重新出现第二服务
+for dom in all_domains:
+    subprocess.run(['launchctl', 'disable', dom + '/' + {OLD_SHADOW_LABEL!r}], capture_output=True)
+    subprocess.run(['launchctl', 'bootout', dom + '/' + {OLD_SHADOW_LABEL!r}], capture_output=True)
+for _ in range(40):
+    ps = subprocess.run(
+        ['pgrep', '-fl', {OLD_SHADOW_ROOT!r}],
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    shadow_still = [line for line in ps if 'predict' in line]
+    if not shadow_still:
+        break
+    time.sleep(0.5)
+assert not shadow_still, f'旧影子进程未退出: {{shadow_still}}'
+
+# 3) 确保旧 twap-exec / preopen-paper / 旧分拆服务已停止（保留历史文件）
 for old_lbl in ({OLD_TWAP_LABEL!r}, {OLD_PAPER_LABEL!r}, *{LEGACY_LABELS!r}):
     subprocess.run(['launchctl', 'bootout', domain + '/' + old_lbl], capture_output=True)
 
-# 3) 停止合并服务旧实例
+# 4) 停止合并服务旧实例
 subprocess.run(['launchctl', 'bootout', domain + '/' + {LABEL!r}], capture_output=True)
 for s in specs:
     subprocess.run(['launchctl', 'bootout', domain + '/' + s['label']], capture_output=True)
@@ -478,9 +512,22 @@ for _ in range(40):
         break
     time.sleep(0.5)
 assert not still, f'目标旧进程未退出: {{still}}'
-print('旧进程已安全退出，准备启动多策略合并 LaunchAgent')
 
-# 4) 写入并启动唯一的合并策略 LaunchAgent
+# 5) 两个进程均停止后备份并迁移旧影子账本，保留全部历史统计
+sys.path.insert(0, str(live_root))
+from predict.ops.consolidate import merge_inplay_ledgers
+source_db = pathlib.Path({OLD_SHADOW_ROOT!r}) / 'data/shadow/paper.sqlite3'
+target_db = live_root / 'data/live/paper.sqlite3'
+if source_db.exists() and target_db.exists():
+    merged = merge_inplay_ledgers(
+        target_db,
+        source_db,
+        backup_dir=live_root / 'data/consolidation_backups',
+    )
+    print('旧影子账本应备份并合并:', json.dumps(merged, ensure_ascii=False))
+print('旧进程已安全退出，准备启动唯一多策略 LaunchAgent')
+
+# 6) 写入并启动唯一的合并策略 LaunchAgent
 log_dir = live_root / 'logs'
 log_dir.mkdir(parents=True, exist_ok=True)
 for s in specs:
@@ -521,10 +568,11 @@ def verify_live_running(
     time.sleep(10)
     res = ssh_python(
         f"""
-import json, pathlib, subprocess, time
+import json, os, pathlib, subprocess, time
 
 root = pathlib.Path({REMOTE!r})
-symbols = {symbols!r}
+symbols = {list(ALL_INPLAY_SYMBOLS)!r}
+preopen_symbols = {[p.symbol for p in profiles]!r}
 strat_ids = {strat_ids!r}
 
 procs = subprocess.run(
@@ -540,13 +588,27 @@ if not procs:
         print(err_p.read_text()[-1500:])
     raise SystemExit('实盘进程未运行')
 
-live_pids = {{int(line.split()[0]) for line in procs.splitlines() if line.split()[0].isdigit()}}
+proc_lines = procs.splitlines() if procs else []
+runner_lines = [
+    line for line in proc_lines
+    if str(root) in line and 'caffeinate' not in line
+    and ('preopen live' in line or 'predict.strategies.preopen_alpha.live' in line)
+]
+assert len(runner_lines) == 1, f'统一 runner 进程数异常: {{runner_lines}}'
+live_pids = {{int(runner_lines[0].split()[0])}}
 st_path = root / 'data/live/status.json'
 for _ in range(25):
     st = json.loads(st_path.read_text()) if st_path.exists() else None
     feeds = (st or {{}}).get('feeds') or {{}}
-    fresh = all((feeds.get(sym) or {{}}).get('perp_age_ms') is not None and
-                (feeds.get(sym) or {{}}).get('perp_age_ms') < 5000 for sym in symbols)
+    fresh = all(
+        (feeds.get(sym) or {{}}).get('perp_age_ms') is not None
+        and (feeds.get(sym) or {{}}).get('perp_age_ms') < 5000
+        and (feeds.get(sym) or {{}}).get('chainlink_age_ms') is not None
+        and (feeds.get(sym) or {{}}).get('chainlink_age_ms') < 20000
+        and (feeds.get(sym) or {{}}).get('twap60_age_ms') is not None
+        and (feeds.get(sym) or {{}}).get('twap60_age_ms') < 20000
+        for sym in symbols
+    ) and feeds.get('books_cached', 0) >= 2 * len(symbols)
     if st and st.get('pid') in live_pids and time.time() - st.get('ts', 0) < 20 and fresh:
         break
     time.sleep(1.0)
@@ -559,6 +621,27 @@ assert set(st.get('symbols') or []) >= set(symbols), f"symbols 不完整: {{st.g
 assert set(st.get('strategies') or []) >= set(strat_ids), (
     f"strategies 不完整: {{st.get('strategies')}}"
 )
+assert st.get('preopen_symbols') == preopen_symbols, (
+    f"实盘标的隔离异常: {{st.get('preopen_symbols')}}"
+)
+ip = st.get('inplay_shadow') or {{}}
+assert ip.get('enabled') is True and ip.get('symbols') == symbols, f"InPlay 配置异常: {{ip}}"
+assert ip.get('maker_shadow_enabled') is True, 'Maker 影子未启用'
+assert len(st.get('inplay_stake_usdc_by_symbol') or {{}}) == len(symbols)
+shadow_procs = subprocess.run(
+    ['pgrep', '-fl', {OLD_SHADOW_ROOT!r}], capture_output=True, text=True
+).stdout.strip()
+assert not any('predict' in line for line in shadow_procs.splitlines()), (
+    f'独立影子进程仍在运行: {{shadow_procs}}'
+)
+for dom in (f'gui/{{os.getuid()}}', f'user/{{os.getuid()}}'):
+    disabled = subprocess.run(
+        ['launchctl', 'print-disabled', dom], capture_output=True, text=True
+    ).stdout.splitlines()
+    assert any(
+        {OLD_SHADOW_LABEL!r} in line and '=> disabled' in line.lower()
+        for line in disabled
+    ), f'旧影子 LaunchAgent 未在 {{dom}} 永久禁用'
 assert st.get('sizing_mode') == 'fixed' and float(st.get('base_stake_usdc') or 0) == 10.0
 assert float(st.get('max_order_usdc') or 0) == 10.0
 assert st.get('collateral_usdc') is not None, '余额未刷新'
@@ -571,6 +654,9 @@ summary_out = {{
     'pid': st.get('pid'),
     'strategies': st.get('strategies'),
     'symbols': st.get('symbols'),
+    'preopen_symbols': st.get('preopen_symbols'),
+    'inplay_shadow': ip,
+    'inplay_stake_usdc_by_symbol': st.get('inplay_stake_usdc_by_symbol'),
     'collateral_usdc': st.get('collateral_usdc'),
     'sizing_mode': st.get('sizing_mode'),
     'base_stake_usdc': st.get('base_stake_usdc'),

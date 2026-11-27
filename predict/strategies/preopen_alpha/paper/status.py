@@ -227,6 +227,8 @@ class StatusMixin:
             ),
             "accepting_new": self.accepting_new,
             "symbols": self.symbols,
+            "preopen_symbols": list(self.preopen_symbols),
+            "inplay_stake_usdc_by_symbol": dict(self.inplay_stake_usdc_by_sym),
             "enabled_symbols": [s for s in self.symbols if s in self.enabled_symbols],
             "runtime_config": {
                 "overrides": dict(self._runtime_overrides),

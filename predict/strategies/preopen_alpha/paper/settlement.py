@@ -56,7 +56,7 @@ class SettlementMixin:
                     won: int | None = None
                     pnl_usdc: float | None = None
                     sym = item["symbol"]
-                    strat = self.strategies[sym]
+                    strat = self.strategies.get(sym)
 
                     if item["action"] == "TRADE":
                         side = item["side"]
@@ -76,14 +76,15 @@ class SettlementMixin:
                         )
                         if override_pnl is not None:
                             pnl_usdc = round(float(override_pnl), 4)
-                        strat.tracker.record(
-                            float(item["ask_price"]),
-                            is_win,
-                            p_model=(
-                                float(item["p_model"]) if item["p_model"] is not None else None
-                            ),
-                            round_id=slug,
-                        )
+                        if strat is not None:
+                            strat.tracker.record(
+                                float(item["ask_price"]),
+                                is_win,
+                                p_model=(
+                                    float(item["p_model"]) if item["p_model"] is not None else None
+                                ),
+                                round_id=slug,
+                            )
                         LOG.info(
                             "[SETTLE TRADE] %s | up_won=%s side=%s -> %s | pnl=%+.3fu",
                             slug,

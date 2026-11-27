@@ -9,11 +9,15 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..ops.deploy_live import HOST, REMOTE
-from ..strategies.preopen_alpha.profiles import SERVICE_DATA_SUBPATH, STRATEGY_REGISTRY
+from ..strategies.preopen_alpha.profiles import (
+    ALL_INPLAY_SYMBOLS,
+    SERVICE_DATA_SUBPATH,
+    STRATEGY_REGISTRY,
+)
 from .util import atomic_write_json, utc_iso
 
 ParamKind = Literal["float", "int", "bool", "symbols"]
-ALLOWED_SYMBOLS = tuple(dict.fromkeys(p.symbol for p in STRATEGY_REGISTRY.values()))
+ALLOWED_SYMBOLS = ALL_INPLAY_SYMBOLS
 
 
 @dataclass(frozen=True)
@@ -28,8 +32,8 @@ class ParamSpec:
 PARAM_SPECS: dict[str, ParamSpec] = {
     # Signal & orderbook thresholds
     "min_ev": ParamSpec("min_ev", "float", 0.005, 0.20, "最低净期望 EV 门槛"),
-    "min_ask": ParamSpec("min_ask", "float", 0.10, 0.49, "最低允许买入 Ask 价格"),
-    "max_ask": ParamSpec("max_ask", "float", 0.50, 0.85, "最高允许买入 Ask 价格"),
+    "min_ask": ParamSpec("min_ask", "float", 0.01, 0.95, "最低允许买入 Ask 价格"),
+    "max_ask": ParamSpec("max_ask", "float", 0.02, 0.99, "最高允许买入 Ask 价格"),
     "max_spread": ParamSpec("max_spread", "float", 0.01, 0.15, "盘口最大允许价差"),
     "tick_buffer": ParamSpec("tick_buffer", "float", 0.0, 0.05, "FAK 限价保护向上滑点缓冲"),
     "max_vol_shock": ParamSpec("max_vol_shock", "float", 0.25, 2.00, "1h/7d 波动冲击硬熔断上限"),
@@ -138,7 +142,10 @@ def normalize_strategy_symbol(key: str) -> str:
     for prof in STRATEGY_REGISTRY.values():
         if k in (prof.name, prof.symbol.lower(), prof.strategy_id):
             return prof.symbol
-    opts = ", ".join(sorted(STRATEGY_REGISTRY))
+    for sym in ALLOWED_SYMBOLS:
+        if k in (sym.lower(), f"{sym.lower()}-5min"):
+            return sym
+    opts = ", ".join(ALLOWED_SYMBOLS)
     raise ValueError(f"未知策略: {key!r}（可选: {opts} 或对应标的符号）")
 
 

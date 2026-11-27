@@ -130,6 +130,7 @@ class PreOpenPaperRunner(
         inplay_only: bool = False,
         inplay_profile: str = "default",
         inplay_symbols: list[str] | None = None,
+        preopen_symbols: list[str] | None = None,
         enable_inplay_maker_shadow: bool = False,
         enable_telegram: bool = False,
         telegram_include_skips: bool = False,
@@ -168,6 +169,14 @@ class PreOpenPaperRunner(
         for sym in self.symbols:
             if sym not in SYMBOL_META:
                 raise ValueError(f"不支持的标的: {sym}，可选 {sorted(SYMBOL_META)}")
+        self.preopen_symbols = (
+            [s.strip().upper() for s in preopen_symbols if s.strip()]
+            if preopen_symbols is not None
+            else list(self.symbols)
+        )
+        for sym in self.preopen_symbols:
+            if sym not in self.symbols:
+                raise ValueError(f"preopen_symbols 中的 {sym} 必须包含在 symbols={self.symbols} 中")
         if min_secs_before_open < 1.0:
             raise ValueError("min_secs_before_open 必须 >= 1.0s")
         if trigger_secs < min_secs_before_open + 0.2:
@@ -224,6 +233,11 @@ class PreOpenPaperRunner(
         self.enable_inplay_maker_shadow = bool(
             enable_inplay_maker_shadow and self.enable_inplay_shadow
         )
+        self.inplay_stake_usdc_by_sym: dict[str, float] = {
+            sym: self.inplay_snipe_usdc for sym in self.inplay_symbols
+        }
+        self._inplay_base_stake_usdc_by_sym = dict(self.inplay_stake_usdc_by_sym)
+        self._inplay_config_defaults: dict[str, dict[str, float | None]] = {}
         self.inplay_maker_configs_by_sym: dict[str, tuple[InPlayMakerShadowConfig, ...]] = {
             sym: maker_tiers_for_symbol(sym, stake_usdc=self.inplay_snipe_usdc)
             for sym in self.inplay_symbols
@@ -275,7 +289,7 @@ class PreOpenPaperRunner(
         self.inplay_models: dict[str, dict[str, Any]] = {}
         self.inplay_engines: dict[str, InPlayTailEngine] = {}
         for sym in self.symbols:
-            if not self.inplay_only:
+            if not self.inplay_only and sym in self.preopen_symbols:
                 model = load_model(sym)
                 self.models[sym] = model
                 profile = self.strategy_profiles.get(sym)
@@ -339,6 +353,18 @@ class PreOpenPaperRunner(
                         snipe_stake_usdc=self.inplay_snipe_usdc,
                         max_snipe_usdc=max(self.inplay_snipe_usdc, 15.0),
                     )
+                self._inplay_config_defaults[sym] = {
+                    key: getattr(icfg, key)
+                    for key in (
+                        "min_ev",
+                        "min_ask",
+                        "max_ask",
+                        "max_spread",
+                        "execution_buffer",
+                        "snipe_stake_usdc",
+                        "max_snipe_usdc",
+                    )
+                }
                 self.inplay_engines[sym] = InPlayTailEngine(
                     sym,
                     model=imodel,
@@ -490,6 +516,28 @@ class PreOpenPaperRunner(
             self._runtime_defaults = self._capture_current_runtime_values()
         return self._runtime_defaults
 
+    def _validate_runtime_combination(
+        self,
+        overrides: dict[str, Any],
+        strategy_overrides: dict[str, dict[str, Any]],
+    ) -> None:
+        """Validate ask bounds against the actual PreOpen or InPlay config for each symbol."""
+        for sym in self.symbols:
+            strat = self.strategies.get(sym)
+            engine = self.inplay_engines.get(sym)
+            source = strat if strat is not None else getattr(engine, "config", None)
+            sov = strategy_overrides.get(sym, {})
+            min_ask = sov.get(
+                "min_ask", overrides.get("min_ask", getattr(source, "min_ask", self.min_ask))
+            )
+            max_ask = sov.get(
+                "max_ask", overrides.get("max_ask", getattr(source, "max_ask", self.max_ask))
+            )
+            if min_ask is not None and max_ask is not None and float(min_ask) >= float(max_ask):
+                raise ValueError(
+                    f"策略 {sym} 无效组合: min_ask ({min_ask}) 必须小于 max_ask ({max_ask})"
+                )
+
     def _apply_effective_runtime_values(self, eff: dict[str, Any]) -> None:
         self.min_ask = float(eff["min_ask"])
         self.max_ask = float(eff["max_ask"])
@@ -592,6 +640,56 @@ class PreOpenPaperRunner(
             if "max_order_usdc" in sov:
                 strat.max_order_usdc = float(sov["max_order_usdc"])
 
+        for sym, engine in self.inplay_engines.items():
+            cfg = engine.config
+            defaults = self._inplay_config_defaults[sym]
+            sov = self._strategy_overrides.get(sym, {})
+
+            def _setting(
+                name: str,
+                *,
+                symbol_overrides: dict[str, Any] = sov,
+                config_defaults: dict[str, float | None] = defaults,
+            ) -> Any:
+                if name in symbol_overrides:
+                    return symbol_overrides[name]
+                if name in overrides:
+                    return overrides[name]
+                return config_defaults.get(name)
+
+            cfg.min_ev = float(_setting("min_ev"))
+            cfg.min_ask = float(_setting("min_ask"))
+            cfg.max_ask = float(_setting("max_ask"))
+            max_spread = _setting("max_spread")
+            cfg.max_spread = None if max_spread is None else float(max_spread)
+            cfg.execution_buffer = float(
+                sov.get(
+                    "tick_buffer",
+                    overrides.get("tick_buffer", defaults["execution_buffer"]),
+                )
+            )
+            stake = float(
+                sov.get(
+                    "stake_usdc",
+                    overrides.get("stake_usdc", self._inplay_base_stake_usdc_by_sym[sym]),
+                )
+            )
+            cfg.snipe_stake_usdc = stake
+            cfg.max_snipe_usdc = float(
+                sov.get(
+                    "max_order_usdc",
+                    overrides.get("max_order_usdc", defaults["max_snipe_usdc"]),
+                )
+            )
+            self.inplay_stake_usdc_by_sym[sym] = stake
+            self.inplay_maker_configs_by_sym[sym] = maker_tiers_for_symbol(
+                sym, stake_usdc=stake
+            )
+        if self.inplay_symbols:
+            self.inplay_maker_configs = self.inplay_maker_configs_by_sym[
+                self.inplay_symbols[0]
+            ]
+
         self._apply_extra_runtime_overrides(eff)
 
     def maybe_reload_runtime_config(self, *, notify: bool = True) -> bool:
@@ -626,6 +724,7 @@ class PreOpenPaperRunner(
         try:
             clean_ov = validate_overrides(raw_ov, base_values=defaults)
             clean_sov = validate_strategy_overrides(cfg.get("strategy_overrides"))
+            self._validate_runtime_combination(clean_ov, clean_sov)
         except Exception as exc:
             self._runtime_config_mtime_ns = mtime_ns
             LOG.warning("动态配置校验未通过，保持当前参数不变: %s", exc)
@@ -717,9 +816,10 @@ class PreOpenPaperRunner(
         """Fetch warmup Spot 1m (+ 7d 5m for PreOpen) + Perp 1m bars for one symbol."""
         now_ms = int(time.time() * 1000)
         binance_sym = SYMBOL_META[sym]["binance"]
-        min_1m_rows = 100 if self.inplay_only else MIN_WARMUP_1M_BARS
+        needs_preopen = not self.inplay_only and sym in self.preopen_symbols
+        min_1m_rows = MIN_WARMUP_1M_BARS if needs_preopen else 100
         rows: list[list[Any]] = []
-        if self.inplay_only:
+        if not needs_preopen:
             # In-play TWAP60 bridge only needs ~66 1m bars; fetch a single 180-bar page.
             resp = await http.get(
                 BINANCE_REST,
@@ -759,7 +859,7 @@ class PreOpenPaperRunner(
                 f"{sym} 初始 1m K 线不足: {len(self.bars[sym])} < {min_1m_rows}"
             )
 
-        if self.inplay_only:
+        if not needs_preopen:
             self.bars_5m_close[sym] = {}
         else:
             # Three tiny 5m pages (~2,100 bars = 7.3d) for exact 7d vol baseline (vol_shock_1h_7d)
@@ -792,7 +892,7 @@ class PreOpenPaperRunner(
             }
 
         # Single lightweight REST call for Binance USD-M Perpetual 1m basis warmup
-        perp_limit = 120 if self.inplay_only else PERP_BAR_BUFFER_SIZE
+        perp_limit = PERP_BAR_BUFFER_SIZE if needs_preopen else 120
         try:
             resp_p = await http.get(
                 BINANCE_FAPI_REST,
@@ -1744,7 +1844,7 @@ class PreOpenPaperRunner(
                         name="telegram_commands",
                     )
                 )
-            if not self.telegram_quiet_shadow:
+            if not self.telegram_quiet_shadow or not self.inplay_only:
                 self.notifier.enqueue(self._startup_telegram_text())
         tasks.extend(self._extra_background_tasks(http))
         for task in tasks:
@@ -1760,7 +1860,7 @@ class PreOpenPaperRunner(
             await asyncio.gather(*markout_tasks, return_exceptions=True)
 
         summary = self.store.summary()
-        if self.notifier.enabled and not self.telegram_quiet_shadow:
+        if self.notifier.enabled and (not self.telegram_quiet_shadow or not self.inplay_only):
             ip = summary.get("inplay_shadow") or {}
             mb = ip.get("module_b") or {}
             mb_pnl = float(mb.get("total_pnl") or 0.0)

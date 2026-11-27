@@ -510,6 +510,7 @@ class InPlayLoopMixin:
         spot_ofi_10s: float | None = None,
         perp_ofi_10s: float | None = None,
         allow_new_placement: bool = True,
+        new_block_reason: str = "window_cap",
     ) -> None:
         """Place, cancel, fill-track, and salvage 0%-fee passive maker shadow bids."""
         by_sym: dict[str, tuple[InPlayMakerShadowConfig, ...]] = getattr(
@@ -748,7 +749,7 @@ class InPlayLoopMixin:
                 self._note_inplay_guard_block(sym, cur_epoch, extreme_reason)
                 continue
             if not allow_new_placement:
-                self._note_inplay_guard_block(sym, cur_epoch, "window_cap")
+                self._note_inplay_guard_block(sym, cur_epoch, new_block_reason)
                 continue
             quote = evaluate_inplay_maker_bid(
                 slug=slug,
@@ -896,6 +897,8 @@ class InPlayLoopMixin:
                 if engine is None:
                     continue
                 is_active_sym = sym.upper() in active_window_syms
+                if sym not in self.enabled_symbols and not is_active_sym:
+                    continue
                 eval_interval = 0.025 if is_active_sym else 0.15
                 if (now_mono - self._inplay_last_eval_mono.get(sym, 0.0)) < eval_interval:
                     continue
@@ -977,9 +980,11 @@ class InPlayLoopMixin:
                 )
 
                 active_window_syms = self._active_inplay_window_symbols(cur_epoch)
-                allow_new_sym = (sym.upper() in active_window_syms) or (
-                    len(active_window_syms) < max_conc
+                symbol_enabled = sym in self.enabled_symbols
+                allow_new_sym = symbol_enabled and (
+                    (sym.upper() in active_window_syms) or len(active_window_syms) < max_conc
                 )
+                new_block_reason = "symbol_disabled" if not symbol_enabled else "window_cap"
 
                 if self.enable_inplay_maker_shadow:
                     self._update_maker_shadow_tick(
@@ -1003,6 +1008,7 @@ class InPlayLoopMixin:
                         spot_ofi_10s=spot_ofi_10s,
                         perp_ofi_10s=perp_ofi_10s,
                         allow_new_placement=allow_new_sym,
+                        new_block_reason=new_block_reason,
                     )
 
                 if taker_done or not (
@@ -1011,7 +1017,7 @@ class InPlayLoopMixin:
                     continue
 
                 if not allow_new_sym:
-                    self._note_inplay_guard_block(sym, cur_epoch, "window_cap")
+                    self._note_inplay_guard_block(sym, cur_epoch, new_block_reason)
                     continue
 
                 if extreme_reason is not None:

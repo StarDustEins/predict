@@ -44,7 +44,6 @@ DEFAULT_DISCOVERY_SUBDIRS: tuple[str, ...] = (
     "preopen-live/data/live",
     "preopen-live/data/live/eth",
     "preopen-live/data/live/btc",
-    "eth-inplay-shadow/data/shadow",
 )
 
 
@@ -236,6 +235,20 @@ class TelegramCommandBot:
                 day = float(ls.get("utc_daily_pnl_usdc") or 0.0)
                 det = f"({detail})" if detail else ""
                 lines.append(f"{state} {lbl}{det} · 💳 {bal} · 📅 {day:+.2f}u")
+                ip = st.get("inplay_shadow") or {}
+                if ip.get("enabled"):
+                    summ = st.get("summary") or {}
+                    mb = (summ.get("inplay_shadow") or {}).get("module_b") or {}
+                    by_tier = (summ.get("inplay_maker_shadow") or {}).get("by_tier") or {}
+                    mk_parts = [
+                        f"{_fmt_maker_tier(t)}:{v.get('strict_fills', 0)}/{v.get('placed', 0)}"
+                        for t, v in by_tier.items()
+                    ]
+                    mk_txt = f" · 🎯 {' '.join(mk_parts)}" if mk_parts else ""
+                    syms = ip.get("symbols") or []
+                    lines.append(
+                        f"👻 影子({len(syms)}币) · ⚡{mb.get('triggered', 0)}笔{mk_txt}"
+                    )
             else:
                 ip = st.get("inplay_shadow") or {}
                 ic = "👻" if alive else "⚫"
@@ -274,6 +287,26 @@ class TelegramCommandBot:
                         pnl = float(v.get("realized_pnl_usdc") or 0.0)
                         parts.append(f"{str(sym).upper()} {w}W/{lo}L {pnl:+.2f}u")
                     lines.append("  " + " · ".join(parts))
+                if (st.get("inplay_shadow") or {}).get("enabled"):
+                    summ = st.get("summary") or {}
+                    mb = (summ.get("inplay_shadow") or {}).get("module_b") or {}
+                    by_tier = (summ.get("inplay_maker_shadow") or {}).get("by_tier") or {}
+                    lines.append("👻 影子")
+                    lines.append(
+                        f"  ⚡ {mb.get('triggered', 0)}笔 "
+                        f"{mb.get('snipe_wins', 0)}W/{mb.get('snipe_losses', 0)}L "
+                        f"{_inplay_total_pnl(mb):+.2f}u"
+                    )
+                    for tier, tm in by_tier.items():
+                        t_lbl = _fmt_maker_tier(tier)
+                        pnl = float(
+                            tm.get("rescued_pnl_usdc", tm.get("strict_pnl_usdc")) or 0.0
+                        )
+                        lines.append(
+                            f"  🎯 {t_lbl} {tm.get('strict_fills', 0)}/{tm.get('placed', 0)} "
+                            f"{tm.get('strict_wins', 0)}W/{tm.get('strict_losses', 0)}L "
+                            f"{pnl:+.2f}u"
+                        )
             else:
                 summ = st.get("summary") or {}
                 mb = (summ.get("inplay_shadow") or {}).get("module_b") or {}

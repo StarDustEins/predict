@@ -9,6 +9,7 @@ SERVICE_LABEL = "com.elysioneins.preopen-live"
 SERVICE_DATA_SUBPATH = "data/live"
 SERVICE_LOG_REL = "logs/live.log"
 SERVICE_VARIANT = "v8.0-PureFuture"
+ALL_INPLAY_SYMBOLS: tuple[str, ...] = ("ETH", "BTC", "SOL", "XRP", "BNB", "HYPE", "DOGE")
 
 
 @dataclass(frozen=True, slots=True)

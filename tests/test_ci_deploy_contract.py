@@ -55,6 +55,7 @@ class DeployBundleTests(unittest.TestCase):
             self.assertIn("pyproject.toml", names)
             self.assertIn("uv.lock", names)
             self.assertIn("predict/core/util.py", names)
+            self.assertIn("data/inplay_tail_eth_model.json", names)
             for prof in deploy_live.default_service_profiles():
                 sym = prof.symbol.lower()
                 self.assertIn(f"data/preopen_alpha_{sym}_model.json", names)
@@ -85,6 +86,33 @@ class DeployBundleTests(unittest.TestCase):
             self._make_root(root, with_models=False)
             with self.assertRaises(FileNotFoundError):
                 self._bundle_names(root)
+
+
+class UnifiedServiceDeployTests(unittest.TestCase):
+    def test_one_launchagent_runs_preopen_and_all_inplay_symbols(self) -> None:
+        args = deploy_live._program_args_for_service(
+            deploy_live.default_service_profiles(),
+            telegram=True,
+            telegram_include_skips=False,
+        )
+        self.assertEqual(args.count("--execute"), 1)
+        self.assertIn("--inplay-shadow", args)
+        self.assertIn("--inplay-maker-shadow", args)
+        self.assertIn("--no-inplay-module-a", args)
+        self.assertEqual(
+            args[args.index("--inplay-symbols") + 1],
+            "ETH,BTC,SOL,XRP,BNB,HYPE,DOGE",
+        )
+        self.assertEqual(args[args.index("--strategies") + 1], "eth-5min,btc-5min")
+
+    def test_cutover_disables_old_shadow_and_merges_ledger(self) -> None:
+        import inspect
+
+        source = inspect.getsource(deploy_live.safe_stop_legacy_and_start_live)
+        self.assertIn("'disable'", source)
+        self.assertIn("OLD_SHADOW_LABEL", source)
+        self.assertIn("merge_inplay_ledgers", source)
+        self.assertIn("backup_dir=live_root", source)
 
 
 class CliEntrypointTests(unittest.TestCase):

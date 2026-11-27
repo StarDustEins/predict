@@ -18,6 +18,7 @@ from ....core.config import load_settings
 from ....core.logging import setup_service_logging
 from ....core.trading import Trader
 from ..paper import LOG
+from ..paper.constants import ALL_INPLAY_SYMBOLS
 from ..profiles import (
     SERVICE_VARIANT,
     apply_profile_overrides,
@@ -180,6 +181,24 @@ def run_live_service(
     parser.add_argument("--instant-ev", type=float, default=None, help="晚段免等待强信号EV阈值")
     parser.add_argument("--no-auto-redeem", action="store_true", help="禁用盈利头寸自动赎回")
     parser.add_argument(
+        "--inplay-shadow", action="store_true", help="在同一进程运行最后60秒只读影子策略"
+    )
+    parser.add_argument(
+        "--inplay-symbols",
+        default=None,
+        help="InPlay 标的列表；启用影子时默认全七币种",
+    )
+    parser.add_argument(
+        "--inplay-profile",
+        choices=("default", "eth-opt", "universal"),
+        default="universal",
+    )
+    parser.add_argument("--inplay-stake", type=float, default=10.0, help="InPlay 默认模拟注额")
+    parser.add_argument("--no-inplay-module-a", action="store_true", help="关闭 InPlay Module A")
+    parser.add_argument(
+        "--inplay-maker-shadow", action="store_true", help="启用 0% 费率 Maker 影子"
+    )
+    parser.add_argument(
         "--telegram",
         action="store_true",
         help="开启 Telegram 异步推送（从 --env-file / 环境变量 / .env 读取凭证）",
@@ -259,11 +278,23 @@ def run_live_service(
         print("请明确指定 --check、--probe 或 --execute --yes", file=sys.stderr)
         sys.exit(2)
 
-    symbols = (
-        [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
-        if args.symbols
-        else [p.symbol for p in profiles_list]
+    inplay_syms = (
+        [s.strip().upper() for s in args.inplay_symbols.split(",") if s.strip()]
+        if args.inplay_symbols
+        else list(ALL_INPLAY_SYMBOLS)
+        if args.inplay_shadow
+        else []
     )
+    preopen_symbols = [p.symbol for p in profiles_list]
+    symbols = list(dict.fromkeys([*preopen_symbols, *inplay_syms]))
+    if args.symbols:
+        requested = [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
+        unknown = [s for s in requested if s not in symbols]
+        if unknown:
+            raise ValueError(f"--symbols 包含未启用的策略标的: {unknown}")
+        symbols = requested
+        preopen_symbols = [s for s in preopen_symbols if s in symbols]
+        inplay_syms = [s for s in inplay_syms if s in symbols]
     sizing_mode = (
         args.sizing_mode
         if args.sizing_mode is not None
@@ -409,6 +440,7 @@ def run_live_service(
             live_mode=bool(args.execute),
             auto_redeem=not args.no_auto_redeem,
             symbols=symbols,
+            preopen_symbols=preopen_symbols,
             data_dir=data_dir,
             duration_hours=duration_hours,
             stake_usdc=stake,
@@ -432,14 +464,22 @@ def run_live_service(
             allow_contrarian=(
                 bool(profiles_list[0].allow_contrarian) if profiles_list else False
             ),
+            enable_inplay_shadow=args.inplay_shadow,
+            enable_inplay_module_a=not args.no_inplay_module_a,
+            inplay_snipe_usdc=args.inplay_stake,
+            inplay_profile=args.inplay_profile,
+            inplay_symbols=inplay_syms,
+            enable_inplay_maker_shadow=args.inplay_maker_shadow,
             enable_telegram=bool(args.telegram and not args.probe),
             telegram_include_skips=bool(args.telegram_include_skips),
             telegram_env_file=args.env_file,
             enable_telegram_card=bool(args.telegram and args.execute and not args.no_telegram_card),
             strategy_profiles=profiles_list or None,
         )
+        runner.telegram_quiet_shadow = bool(runner.enable_inplay_shadow)
         LOG.info(
             "启动 preopen-alpha-5m (%s) %s | strategies=%s | symbols=%s | "
+            "preopen=%s | inplay=%s(profile=%s,maker=%s) | "
             "sizing=%s(base=%.1fu,[%.2fx,%.2fx],cap=%.1fu,eq<=%.0f%%) | "
             "min_ev=%.3f | tick_buf=%.2f | window=T-%.1fs~T-%.1fs (early=%.0fs) | "
             "vol_shock<=%.2f | order=%s | daily_stop=%.1fu | telegram=%s(skips=%s,card=%s)",
@@ -447,6 +487,10 @@ def run_live_service(
             "实盘交易" if args.execute else "只读探针",
             ",".join(runner.strategy_ids),
             ",".join(symbols),
+            ",".join(preopen_symbols),
+            ",".join(inplay_syms),
+            args.inplay_profile,
+            args.inplay_maker_shadow,
             runner.sizing_mode,
             stake,
             min_stake_mult,

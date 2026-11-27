@@ -38,8 +38,9 @@ class StrategyOverrideTests(unittest.TestCase):
         self.assertEqual(normalize_strategy_symbol("eth-5min"), "ETH")
         self.assertEqual(normalize_strategy_symbol("BTC"), "BTC")
         self.assertEqual(normalize_strategy_symbol("btc"), "BTC")
+        self.assertEqual(normalize_strategy_symbol("sol-5min"), "SOL")
         with self.assertRaises(ValueError):
-            normalize_strategy_symbol("sol-5min")
+            normalize_strategy_symbol("ada-5min")
 
         clean = validate_strategy_overrides(
             {"eth-5min": {"enabled": "false", "stake_usdc": "5", "min_ev": 0.04}}

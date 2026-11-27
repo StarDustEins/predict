@@ -59,6 +59,13 @@ def serve_live_cmd(
     yes: Annotated[bool, typer.Option("--yes", help="显式确认实盘下单")] = False,
     env_file: Annotated[Path | None, typer.Option("--env-file", help="凭证 .env 路径")] = None,
     data_dir: Annotated[Path | None, typer.Option("--data-dir", help="数据与账本目录")] = None,
+    inplay_shadow: Annotated[
+        bool, typer.Option("--inplay-shadow", help="同进程启用七币种 InPlay 影子")
+    ] = False,
+    inplay_symbols: Annotated[str | None, typer.Option("--inplay-symbols")] = None,
+    inplay_profile: Annotated[str, typer.Option("--inplay-profile")] = "universal",
+    inplay_stake: Annotated[float, typer.Option("--inplay-stake")] = 10.0,
+    inplay_maker_shadow: Annotated[bool, typer.Option("--inplay-maker-shadow")] = False,
     telegram: Annotated[bool, typer.Option("--telegram", help="开启 Telegram 推送")] = False,
     no_telegram_card: Annotated[
         bool, typer.Option("--no-telegram-card", help="关闭 TG 底部状态卡片")
@@ -79,6 +86,9 @@ def serve_live_cmd(
         ("--strategies", strategies),
         ("--env-file", env_file),
         ("--data-dir", data_dir),
+        ("--inplay-symbols", inplay_symbols),
+        ("--inplay-profile", inplay_profile),
+        ("--inplay-stake", inplay_stake),
         ("--log-file", log_file),
     ):
         if val is not None:
@@ -89,6 +99,10 @@ def serve_live_cmd(
         argv.append("--yes")
     if telegram:
         argv.append("--telegram")
+    if inplay_shadow:
+        argv.extend(["--inplay-shadow", "--no-inplay-module-a"])
+    if inplay_maker_shadow:
+        argv.append("--inplay-maker-shadow")
     if no_telegram_card:
         argv.append("--no-telegram-card")
     token = _resolve_api_token(api_token)

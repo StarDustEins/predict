@@ -716,7 +716,7 @@ class DecisionMixin:
             prefetch_hi = self.trigger_secs + 12.0
             if self.trigger_secs < secs_left <= prefetch_hi and next_epoch not in prefetched_epochs:
                 prefetched_epochs.add(next_epoch)
-                for sym in self.symbols:
+                for sym in self.preopen_symbols:
                     try:
                         await self.refresh_recent_klines(http, sym)
                         await self.fetch_market_meta(http, sym, next_epoch)
@@ -736,7 +736,7 @@ class DecisionMixin:
                 )
                 now_mono = time.monotonic()
                 tasks = []
-                for sym in self.symbols:
+                for sym in self.preopen_symbols:
                     slug = f"{SYMBOL_META[sym]['slug_prefix']}-{next_epoch}"
                     if self.store.has_evaluated(slug):
                         continue

@@ -57,32 +57,56 @@ class StrategyPatch(BaseModel):
     tick_buffer: float | None = None
     tilt_weight: float | None = None
     max_vol_shock: float | None = None
+    allow_contrarian: bool | None = None
     stake_usdc: float | None = None
     max_order_usdc: float | None = None
     reason: str | None = None
 
 
 def _strategy_view(runner: Any, sym: str) -> dict[str, Any]:
-    strat = runner.strategies[sym]
+    strat = runner.strategies.get(sym)
+    engine = runner.inplay_engines.get(sym)
+    cfg = engine.config if engine is not None else None
     profile = runner.strategy_profiles.get(sym)
     sid = runner._strategy_id_for_symbol(sym)
+    source = strat if strat is not None else cfg
+    params = {
+        "min_ev": getattr(source, "min_ev", None),
+        "min_ask": getattr(source, "min_ask", None),
+        "max_ask": getattr(source, "max_ask", None),
+        "max_spread": getattr(source, "max_spread", None),
+        "tick_buffer": (
+            strat.tick_buffer
+            if strat is not None
+            else getattr(cfg, "execution_buffer", None)
+        ),
+        "tilt_weight": getattr(strat, "tilt_weight", None),
+        "max_vol_shock": getattr(strat, "max_vol_shock", None),
+        "stake_usdc": (
+            strat.fixed_stake_usdc
+            if strat is not None
+            else getattr(cfg, "snipe_stake_usdc", None)
+        ),
+        "max_order_usdc": (
+            strat.max_order_usdc
+            if strat is not None
+            else getattr(cfg, "max_snipe_usdc", None)
+        ),
+        "sizing_mode": getattr(strat, "sizing_mode", "fixed"),
+        "fee_rate": getattr(strat, "fee_rate", None),
+    }
     return {
         "strategy_id": sid,
         "symbol": sym,
         "enabled": sym in runner.enabled_symbols,
-        "params": {
-            "min_ev": strat.min_ev,
-            "min_ask": strat.min_ask,
-            "max_ask": strat.max_ask,
-            "max_spread": strat.max_spread,
-            "tick_buffer": strat.tick_buffer,
-            "tilt_weight": strat.tilt_weight,
-            "max_vol_shock": strat.max_vol_shock,
-            "stake_usdc": strat.fixed_stake_usdc,
-            "max_order_usdc": strat.max_order_usdc,
-            "sizing_mode": strat.sizing_mode,
-            "fee_rate": strat.fee_rate,
+        "capabilities": {
+            "preopen": sym in runner.preopen_symbols,
+            "inplay_shadow": sym in runner.inplay_symbols and runner.enable_inplay_shadow,
+            "maker_shadow": (
+                sym in runner.inplay_symbols and runner.enable_inplay_maker_shadow
+            ),
         },
+        "params": params,
         "overrides": dict(runner._strategy_overrides.get(sym, {})),
         "profile": profile.to_dict() if profile else None,
     }
@@ -90,8 +114,16 @@ def _strategy_view(runner: Any, sym: str) -> dict[str, Any]:
 
 def _strategy_stats(status: dict[str, Any], sym: str) -> dict[str, Any]:
     live = (status.get("live_summary") or {}).get("by_symbol") or {}
-    paper = (status.get("summary") or {}).get("by_symbol") or {}
-    return {"live": live.get(sym) or {}, "paper": paper.get(sym) or {}}
+    summary = status.get("summary") or {}
+    paper = summary.get("by_symbol") or {}
+    inplay = (summary.get("inplay_shadow") or {}).get("by_symbol") or {}
+    maker = (summary.get("inplay_maker_shadow") or {}).get("by_symbol") or {}
+    return {
+        "live": live.get(sym) or {},
+        "paper": paper.get(sym) or {},
+        "inplay": inplay.get(sym) or {},
+        "maker": maker.get(sym) or {},
+    }
 
 
 def create_app(runner: Any, *, token: str | None = None, updated_by: str = "api") -> FastAPI:
@@ -113,6 +145,7 @@ def create_app(runner: Any, *, token: str | None = None, updated_by: str = "api"
         reason: str | None,
     ) -> None:
         """Write runtime_config.json then hot-apply via the runner's mtime reload."""
+        runner._validate_runtime_combination(overrides, strategy_overrides)
         save_runtime_config_file(
             runner.runtime_config_path,
             overrides,
@@ -127,7 +160,7 @@ def create_app(runner: Any, *, token: str | None = None, updated_by: str = "api"
             sym = normalize_strategy_symbol(sid)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        if sym not in runner.strategies:
+        if sym not in runner.symbols:
             raise HTTPException(status_code=404, detail=f"策略 {sid} 未在本服务运行 ({sym})")
         return sym
 

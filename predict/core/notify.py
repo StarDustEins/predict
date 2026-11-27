@@ -657,6 +657,15 @@ def format_status_card(status: dict[str, Any]) -> str:
             extra.append(f"👻 {sh_wins}/{max(sh_settled - sh_wins, 0)} {sh_pnl:+.2f}u")
         if extra:
             lines.append(" · ".join(extra))
+        if (status.get("inplay_shadow") or {}).get("enabled"):
+            summ = status.get("summary") or {}
+            mb = (summ.get("inplay_shadow") or {}).get("module_b") or {}
+            mk = summ.get("inplay_maker_shadow") or {}
+            mk_pnl = float(mk.get("rescued_pnl_usdc", mk.get("strict_pnl_usdc")) or 0.0)
+            lines.append(
+                f"👻⚡ {int(mb.get('triggered') or 0)}笔 {_inplay_total_pnl(mb):+.2f}u"
+                f" · 🎯 {int(mk.get('strict_fills') or 0)}笔 {mk_pnl:+.2f}u"
+            )
         return "\n".join(lines)
 
     uptime = _fmt_uptime(status.get("elapsed_hours"))

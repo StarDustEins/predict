@@ -61,8 +61,9 @@ class PreOpenLiveRunner(PreOpenPaperRunner):
             if self.executor.collateral_usdc is not None
             else "-"
         )
-        sym_lbl = "/".join(self.symbols)
-        return f"🚀 LIVE 启动 · {sym_lbl} · 💳 {bal}"
+        sym_lbl = "/".join(self.preopen_symbols)
+        shadow_lbl = f" · 👻{len(self.inplay_symbols)}币" if self.enable_inplay_shadow else ""
+        return f"🚀 LIVE 启动 · {sym_lbl}{shadow_lbl} · 💳 {bal}"
 
     def _available_cash(self) -> float:
         if self.live_mode and self.executor is not None:
@@ -295,7 +296,8 @@ class PreOpenLiveRunner(PreOpenPaperRunner):
             if cash_allowed
             else f"可用余额不足(扣除持仓预留与{self.executor.min_cash_reserve_usdc:.2f}u保留金)"
         )
-        symbols_enabled = any(sym in self.enabled_symbols for sym in self.symbols)
+        preopen_symbols = getattr(self, "preopen_symbols", getattr(self, "symbols", []))
+        symbols_enabled = any(sym in self.enabled_symbols for sym in preopen_symbols)
         trade_reasons = [
             reason
             for reason in (

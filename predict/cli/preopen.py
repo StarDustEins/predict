@@ -207,6 +207,18 @@ def live_cmd(
     confirm_scans: Annotated[int | None, typer.Option("--confirm-scans")] = None,
     instant_ev: Annotated[float | None, typer.Option("--instant-ev")] = None,
     no_auto_redeem: Annotated[bool, typer.Option("--no-auto-redeem")] = False,
+    inplay_shadow: Annotated[
+        bool, typer.Option("--inplay-shadow", help="同进程启用最后60秒只读影子")
+    ] = False,
+    inplay_symbols: Annotated[
+        str | None, typer.Option("--inplay-symbols", help="影子币种，默认全七币种")
+    ] = None,
+    inplay_profile: Annotated[str, typer.Option("--inplay-profile")] = "universal",
+    inplay_stake: Annotated[float, typer.Option("--inplay-stake")] = 10.0,
+    inplay_module_a: Annotated[
+        bool, typer.Option("--inplay-module-a/--no-inplay-module-a")
+    ] = False,
+    inplay_maker_shadow: Annotated[bool, typer.Option("--inplay-maker-shadow")] = False,
     telegram: Annotated[bool, typer.Option("--telegram", help="开启 Telegram 实盘推送")] = False,
     telegram_include_skips: Annotated[
         bool, typer.Option("--telegram-include-skips", help="同时推送 SKIP 跳过决策")
@@ -250,6 +262,9 @@ def live_cmd(
         ("--scan-interval", scan_interval),
         ("--confirm-scans", confirm_scans),
         ("--instant-ev", instant_ev),
+        ("--inplay-symbols", inplay_symbols),
+        ("--inplay-profile", inplay_profile),
+        ("--inplay-stake", inplay_stake),
         ("--log-file", log_file),
     ]
     argv = _build_argv(
@@ -259,6 +274,9 @@ def live_cmd(
             ("--execute", execute),
             ("--yes", yes),
             ("--no-auto-redeem", no_auto_redeem),
+            ("--inplay-shadow", inplay_shadow),
+            ("--no-inplay-module-a", not inplay_module_a),
+            ("--inplay-maker-shadow", inplay_maker_shadow),
             ("--telegram", telegram),
             ("--telegram-include-skips", telegram_include_skips),
             ("--no-telegram-card", not telegram_card),

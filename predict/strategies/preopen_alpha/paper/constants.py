@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ....core.util import utc_iso
+from ..profiles import ALL_INPLAY_SYMBOLS as ALL_INPLAY_SYMBOLS
 
 LOG = logging.getLogger("preopen_paper")
 
@@ -29,8 +30,6 @@ RTDS_WS = "wss://ws-live-data.polymarket.com"
 
 CHAINLINK_TOPIC = "crypto_prices_chainlink"
 TWAP60_TOPIC = "crypto_prices_twap_sixty"
-
-ALL_INPLAY_SYMBOLS: tuple[str, ...] = ("ETH", "BTC", "SOL", "XRP", "BNB", "HYPE", "DOGE")
 
 SYMBOL_META: dict[str, dict[str, Any]] = {
     "ETH": {
