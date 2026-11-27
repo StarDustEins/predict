@@ -51,6 +51,9 @@ from predict.strategies.preopen_alpha.paper.market import (
     PricePoint,
     books_are_consistent,
 )
+from tests.model_stubs import patch_preopen_model_load
+
+INPLAY_MODEL_AVAILABLE = (DATA_DIR / "inplay_tail_eth_model.json").exists()
 
 
 def _make_synthetic_bars(
@@ -212,6 +215,7 @@ class TestInPlayTailEngine(unittest.TestCase):
         self.assertGreater(sig0, sig30)
         self.assertGreater(sig30, sig55)
 
+    @unittest.skipUnless(INPLAY_MODEL_AVAILABLE, "requires local in-play ETH model")
     def test_dual_switches_and_safety_gates(self) -> None:
         model = load_inplay_model("ETH")
         spot, perp = _make_synthetic_bars(base_px=3000.0, drift_4m=0.0045, noise=0.0004)
@@ -460,7 +464,8 @@ class TestInPlayTailEngine(unittest.TestCase):
             store.close()
 
             # Verify default PreOpenPaperRunner keeps inplay shadow disabled (live safety!)
-            runner = PreOpenPaperRunner(symbols=["ETH"], data_dir=tmp_dir / "r1")
+            with patch_preopen_model_load():
+                runner = PreOpenPaperRunner(symbols=["ETH"], data_dir=tmp_dir / "r1")
             self.assertFalse(runner.enable_inplay_shadow)
             self.assertEqual(runner.inplay_engines, {})
             cur_ep = (int(pd.Timestamp.now("UTC").timestamp()) // 300) * 300
@@ -491,15 +496,17 @@ class TestInPlayTailEngine(unittest.TestCase):
             self.assertEqual(runner._active_tokens(), {"up_next", "dn_next"})
             runner.store.close()
 
-            runner_on = PreOpenPaperRunner(
-                symbols=["ETH"], data_dir=tmp_dir / "r2", enable_inplay_shadow=True
-            )
+            with patch_preopen_model_load():
+                runner_on = PreOpenPaperRunner(
+                    symbols=["ETH"], data_dir=tmp_dir / "r2", enable_inplay_shadow=True
+                )
             self.assertTrue(runner_on.enable_inplay_shadow)
             self.assertIn("ETH", runner_on.inplay_engines)
             runner_on.markets = dict(runner.markets)
             self.assertEqual(runner_on._active_tokens(), {"up_cur", "dn_cur", "up_next", "dn_next"})
             runner_on.store.close()
 
+    @unittest.skipUnless(INPLAY_MODEL_AVAILABLE, "requires local in-play ETH model")
     def test_student_t_cdf_and_eth_optimized_gates(self) -> None:
         # Symmetry & fat-tail conservatism vs Gaussian
         for df in (4, 6, 8):

@@ -23,6 +23,7 @@ from predict.strategies.preopen_alpha.live import (
     PreOpenLiveRunner,
 )
 from predict.strategies.preopen_alpha.paper import PreOpenPaperRunner
+from tests.model_stubs import patch_preopen_model_load
 
 
 class RuntimeConfigTests(unittest.TestCase):
@@ -58,14 +59,15 @@ class RuntimeConfigTests(unittest.TestCase):
     def test_runner_hot_reload_apply_malformed_fallback_and_reset(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp)
-            runner = PreOpenPaperRunner(
-                symbols=["ETH", "BTC"],
-                data_dir=data_dir,
-                duration_hours=1.0,
-                stake_usdc=10.0,
-                min_ev=0.02,
-                confirm_scans=2,
-            )
+            with patch_preopen_model_load():
+                runner = PreOpenPaperRunner(
+                    symbols=["ETH", "BTC"],
+                    data_dir=data_dir,
+                    duration_hours=1.0,
+                    stake_usdc=10.0,
+                    min_ev=0.02,
+                    confirm_scans=2,
+                )
             self.assertEqual(runner.strategies["ETH"].min_ev, 0.02)
             self.assertEqual(runner.strategies["BTC"].tick_buffer, 0.01)
             self.assertEqual(runner.strategies["ETH"].tilt_weight, 1.0)

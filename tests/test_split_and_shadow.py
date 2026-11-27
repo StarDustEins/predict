@@ -56,6 +56,7 @@ from predict.strategies.preopen_alpha.strategy import (
     PreOpenAlpha5mStrategy,
     PreOpenOrderbookSnapshot,
 )
+from tests.model_stubs import patch_preopen_model_load
 
 
 class SplitAndShadowTests(unittest.TestCase):
@@ -386,11 +387,12 @@ class SplitAndShadowTests(unittest.TestCase):
             finally:
                 store.close()
 
-            runner = PreOpenPaperRunner(
-                symbols=["ETH"],
-                data_dir=data_dir / "runner",
-                enable_telegram=False,
-            )
+            with patch_preopen_model_load():
+                runner = PreOpenPaperRunner(
+                    symbols=["ETH"],
+                    data_dir=data_dir / "runner",
+                    enable_telegram=False,
+                )
             try:
                 dummy = object()
                 self.assertIsNone(
@@ -860,7 +862,10 @@ class SplitAndShadowTests(unittest.TestCase):
         self.assertNotIn("boll_b_1m_20", btc_spec.features)
 
         for sym, expected in (("ETH", eth_spec), ("BTC", btc_spec)):
-            model = load_model(sym)
+            try:
+                model = load_model(sym)
+            except FileNotFoundError as exc:
+                self.skipTest(f"requires local training assets: {exc}")
             self.assertEqual(tuple(model["features"]), expected.features)
             self.assertTrue(model.get("pure_future_target"))
             self.assertIsNone(model.get("lgbm_fusion"))
@@ -1031,12 +1036,13 @@ class SplitAndShadowTests(unittest.TestCase):
 
         # 2) Unified paper runner loads eth-5min & btc-5min with separate thresholds
         with tempfile.TemporaryDirectory() as tmp:
-            runner = PreOpenPaperRunner(
-                symbols=["ETH", "BTC"],
-                data_dir=Path(tmp) / "paper",
-                strategy_profiles=[ETH_PROFILE, BTC_PROFILE],
-                enable_telegram=False,
-            )
+            with patch_preopen_model_load():
+                runner = PreOpenPaperRunner(
+                    symbols=["ETH", "BTC"],
+                    data_dir=Path(tmp) / "paper",
+                    strategy_profiles=[ETH_PROFILE, BTC_PROFILE],
+                    enable_telegram=False,
+                )
             try:
                 self.assertEqual(runner.strategy_ids, ["eth-5min", "btc-5min"])
                 self.assertEqual(runner.strategies["ETH"].min_ev, 0.025)

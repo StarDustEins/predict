@@ -15,20 +15,22 @@ from predict.core.runtime_config import (
     validate_strategy_overrides,
 )
 from predict.strategies.preopen_alpha.paper import PreOpenPaperRunner
+from tests.model_stubs import patch_preopen_model_load
 
 TOKEN = "test-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
 
 def _make_runner(data_dir: Path) -> PreOpenPaperRunner:
-    return PreOpenPaperRunner(
-        symbols=["ETH", "BTC"],
-        data_dir=data_dir,
-        duration_hours=1.0,
-        stake_usdc=10.0,
-        min_ev=0.02,
-        confirm_scans=2,
-    )
+    with patch_preopen_model_load():
+        return PreOpenPaperRunner(
+            symbols=["ETH", "BTC"],
+            data_dir=data_dir,
+            duration_hours=1.0,
+            stake_usdc=10.0,
+            min_ev=0.02,
+            confirm_scans=2,
+        )
 
 
 class StrategyOverrideTests(unittest.TestCase):
