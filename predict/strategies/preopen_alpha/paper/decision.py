@@ -14,15 +14,16 @@ from ....core.util import append_jsonl as _append_jsonl
 from ..events import macro_event_status
 from ..execution import all_in_unit_cost
 from ..model import (
+    CROSS_SYMBOL_MAP,
     MIN_WARMUP_1M_BARS,
     calibrated_alpha_tilt,
     latest_preopen_features,
     predict_tilt_dict,
 )
-from ..notify import format_preopen_decision_msg
+from ..notify import format_low_balance_notice_msg, format_preopen_decision_msg
 from ..profiles import SERVICE_VARIANT
 from ..strategy import PreOpenDecision, PreOpenOrderbookSnapshot
-from .constants import LOG, SYMBOL_META, _utc_iso
+from .constants import LOG, SYMBOL_META, _utc_iso, is_low_balance_reason
 from .market import (
     _clob_microstructure_snapshot,
     _dual_l1_opposed,
@@ -163,6 +164,36 @@ class DecisionMixin:
         elif self.perp_bars.get(sym) is None or self.perp_bars[sym].empty:
             perp_basis_source = "unavailable_zero"
 
+        # Synchronized <2s cross-asset Spot & Perp frames/basis (ETH<->BTC parity)
+        cross_sym = CROSS_SYMBOL_MAP.get(sym)
+        raw_cross_1m = self.bars.get(cross_sym) if cross_sym else None
+        raw_cross_perp_1m = self.perp_bars.get(cross_sym) if cross_sym else None
+        cross_partial = self.partial_bars.get(cross_sym) if cross_sym else None
+        if (
+            cross_partial is not None
+            and pd.Timestamp(cross_partial["open_time"]) != expected_partial_ts
+        ):
+            cross_partial = None
+        cross_perp_partial = self.partial_perp_bars.get(cross_sym) if cross_sym else None
+        if (
+            cross_perp_partial is not None
+            and pd.Timestamp(cross_perp_partial["open_time"]) != expected_partial_ts
+        ):
+            cross_perp_partial = None
+        live_cross_perp_basis_bps: float | None = None
+        if cross_sym:
+            x_sp_mid = self.spot_book_mid.get(cross_sym)
+            x_pp_mid = self.perp_book_mid.get(cross_sym)
+            if (
+                x_sp_mid is not None
+                and x_pp_mid is not None
+                and (now_ms - x_sp_mid.recv_ms) <= 2000
+                and (now_ms - x_pp_mid.recv_ms) <= 2000
+                and x_sp_mid.value > 0.0
+                and x_pp_mid.value > 0.0
+            ):
+                live_cross_perp_basis_bps = 10000.0 * math.log(x_pp_mid.value / x_sp_mid.value)
+
         feat_dict: dict[str, float] | None = None
         raw_tilt: float | None = None
         alpha_tilt: float | None = None
@@ -186,6 +217,11 @@ class DecisionMixin:
                 raw_perp_1m=self.perp_bars.get(sym),
                 partial_perp_bar=perp_partial,
                 live_perp_basis_bps=live_perp_basis_bps,
+                raw_cross_1m=raw_cross_1m,
+                partial_cross_bar=cross_partial,
+                raw_cross_perp_1m=raw_cross_perp_1m,
+                partial_cross_perp_bar=cross_perp_partial,
+                live_cross_perp_basis_bps=live_cross_perp_basis_bps,
             )
             raw_tilt = predict_tilt_dict(feat_dict, self.models[sym], apply_damping=False)
             alpha_tilt = predict_tilt_dict(
@@ -581,6 +617,7 @@ class DecisionMixin:
                 "headstart_source": hs_source,
             }
             if row["action"] == "TRADE" and decision is not None:
+                self._low_balance_notified = False
                 LOG.info(
                     "[%s TRADE] %s | scan=#%d | %s",
                     self._log_tag(),
@@ -607,9 +644,21 @@ class DecisionMixin:
                     row["skip_reason"],
                 )
                 if self.notifier.enabled:
-                    self.notifier.enqueue(
-                        format_preopen_decision_msg(row=row, mode_tag=self._log_tag())
-                    )
+                    if is_low_balance_reason(row.get("skip_reason")):
+                        if not getattr(self, "_low_balance_notified", False):
+                            self._low_balance_notified = True
+                            self.notifier.enqueue(
+                                format_low_balance_notice_msg(
+                                    symbol=sym,
+                                    reason=str(row.get("skip_reason") or "可用额度不足"),
+                                    collateral_usdc=self._notify_collateral_usdc(),
+                                    mode_tag=self._log_tag(),
+                                )
+                            )
+                    else:
+                        self.notifier.enqueue(
+                            format_preopen_decision_msg(row=row, mode_tag=self._log_tag())
+                        )
             else:
                 LOG.info(
                     "[%s SKIP ] %s | scans=%d t=-%.2fs prior=%s tilt=%s reason=%s (%s)",
@@ -624,9 +673,21 @@ class DecisionMixin:
                 )
                 is_live_reject = str(row.get("skip_reason") or "").startswith("实盘未成交")
                 if self.notifier.enabled and (self.telegram_include_skips or is_live_reject):
-                    self.notifier.enqueue(
-                        format_preopen_decision_msg(row=row, mode_tag=self._log_tag())
-                    )
+                    if is_low_balance_reason(row.get("skip_reason")):
+                        if not getattr(self, "_low_balance_notified", False):
+                            self._low_balance_notified = True
+                            self.notifier.enqueue(
+                                format_low_balance_notice_msg(
+                                    symbol=sym,
+                                    reason=str(row.get("skip_reason") or "可用额度不足"),
+                                    collateral_usdc=self._notify_collateral_usdc(),
+                                    mode_tag=self._log_tag(),
+                                )
+                            )
+                    else:
+                        self.notifier.enqueue(
+                            format_preopen_decision_msg(row=row, mode_tag=self._log_tag())
+                        )
             self._scan_state.pop(key, None)
 
     async def decision_loop(self, http: httpx.AsyncClient) -> None:

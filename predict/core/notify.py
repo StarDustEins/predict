@@ -14,7 +14,16 @@ from typing import Any
 import httpx
 
 from .util import REPO_ROOT as _REPO_ROOT
-from .util import fmt_bjt, fmt_side_cn, fmt_window_bjt, read_dotenv_values
+from .util import (
+    fmt_bjt as fmt_bjt,
+)
+from .util import (
+    fmt_side_cn as fmt_side_cn,
+)
+from .util import (
+    fmt_window_bjt as fmt_window_bjt,
+)
+from .util import read_dotenv_values
 
 LOG = logging.getLogger("predict.core.notify")
 
@@ -304,35 +313,55 @@ class AsyncTelegramNotifier:
             await asyncio.sleep(0.15)
 
 
+def _side_badge(side: str | None) -> str:
+    if side == "YES":
+        return "📈"
+    if side == "NO":
+        return "📉"
+    return "❔"
+
+
+def _mode_badge(mode_tag: str) -> str:
+    tag = str(mode_tag or "").upper()
+    if tag == "LIVE":
+        return "🟢"
+    if tag == "SHADOW":
+        return "👻"
+    return "🧪"
+
+
+def _fmt_amt(val: float) -> str:
+    if abs(val - round(val)) < 1e-6:
+        return f"{int(round(val))}u"
+    return f"{val:.2f}u"
+
+
+def _clip_reason(text: str, limit: int = 24) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
 def format_preopen_decision_msg(
     *,
     row: dict[str, Any],
     mode_tag: str = "PAPER",
 ) -> str:
     sym = str(row["symbol"])
-    win_str = fmt_window_bjt(int(row["start_epoch"]), int(row["end_epoch"]))
     action = str(row["action"])
     if action in ("TRADE", "SHADOW"):
-        side = fmt_side_cn(row.get("side"))
+        side_ic = _side_badge(row.get("side"))
         stake = float(row.get("stake_usdc") or 0.0)
         px = float(row.get("avg_fill_price") or row.get("ask_price") or 0.0)
-        p_mod = float(row.get("p_model") or 0.0)
-        ev = float(row.get("expected_ev") or 0.0)
-        stats = f"p={p_mod * 100:.1f}% · EV{ev * 100:+.1f}%"
+        ev = float(row.get("expected_ev") or 0.0) * 100.0
         if action == "TRADE":
-            return (
-                f"🟢 {mode_tag} 开仓 {sym} · 买 {side} {stake:.2f}u@{px:.3f}\n"
-                f"{stats} · {win_str}"
-            )
-        reason = str(row.get("skip_reason") or "影子信号")
-        return (
-            f"👻 {mode_tag} 影子信号 {sym} · 拟买 {side} {stake:.2f}u@{px:.3f}\n"
-            f"{stats} · 未实盘({reason}) · {win_str}"
-        )
-    reason = str(row.get("skip_reason") or "SKIP")
-    if reason.startswith("实盘未成交"):
-        return f"⚠️ {mode_tag} 拒单 {sym} · {reason} · {win_str}"
-    return f"⚪ {mode_tag} 跳过 {sym} · {reason} · {win_str}"
+            badge = _mode_badge(mode_tag)
+            return f"{badge} {sym} {side_ic} {_fmt_amt(stake)} @{px:.3f} ({ev:+.1f}%)"
+        reason = _clip_reason(str(row.get("skip_reason") or "影子"), 18)
+        return f"👻 {sym} {side_ic} {_fmt_amt(stake)} @{px:.3f} · {reason}"
+    reason = _clip_reason(str(row.get("skip_reason") or "SKIP"), 28)
+    if str(row.get("skip_reason") or "").startswith("实盘未成交"):
+        return f"⚠️ {sym} 拒单 · {reason}"
+    return f"⚪ {sym} · {reason}"
 
 
 def format_preopen_settlement_msg(
@@ -349,26 +378,15 @@ def format_preopen_settlement_msg(
     is_shadow: bool = False,
     shadow_reason: str | None = None,
 ) -> str:
+    _ = (up_won, cum_pnl_usdc, cum_wins, cum_losses, shadow_reason)
     sym = str(item["symbol"])
-    win_str = fmt_window_bjt(int(item["start_epoch"]), int(item["end_epoch"]))
-    side = fmt_side_cn(item.get("side"))
-    px = float(item.get("avg_fill_price") or item.get("ask_price") or 0.0)
-    stake = float(item.get("stake_usdc") or 0.0)
-    outcome = "UP" if up_won else "DOWN"
+    side_ic = _side_badge(item.get("side"))
     icon = "✅" if is_win else "❌"
-    st = "WIN" if is_win else "LOSS"
     if is_shadow:
-        reason_txt = str(shadow_reason or item.get("skip_reason") or "").strip()
-        tail = f" · 原因:{reason_txt}" if reason_txt else ""
-        return (
-            f"👻{icon} {mode_tag} 影子结算 {sym} · {outcome} 模拟{st} {pnl_usdc:+.2f}u\n"
-            f"拟买 {side} {stake:.2f}u@{px:.3f}{tail} · {win_str}"
-        )
-
-    return (
-        f"{icon} {mode_tag} 结算 {sym} · {outcome} {st} {pnl_usdc:+.2f}u\n"
-        f"买 {side} {stake:.2f}u@{px:.3f} · {win_str}"
-    )
+        return f"👻{icon} {sym} {side_ic} {pnl_usdc:+.2f}u"
+    prefix = icon if str(mode_tag).upper() == "LIVE" else f"🧪{icon}"
+    bal = f" · 💳 {collateral_usdc:.2f}u" if collateral_usdc is not None else ""
+    return f"{prefix} {sym} {side_ic} {pnl_usdc:+.2f}u{bal}"
 
 
 def format_live_redeem_msg(
@@ -378,42 +396,42 @@ def format_live_redeem_msg(
     tx_hash: str | None,
     collateral_usdc: float | None,
 ) -> str:
-    _ = slug
-    short_tx = (
-        f"{tx_hash[:8]}..{tx_hash[-4:]}"
-        if tx_hash and len(tx_hash) > 14
-        else (tx_hash or "ok")
-    )
-    bal = f"{collateral_usdc:.2f}u" if collateral_usdc is not None else "-"
-    return f"💰 LIVE 赎回 {symbol} · 成功 ({short_tx}) · 余额 {bal}"
+    _ = (slug, tx_hash)
+    bal = f" · 💳 {collateral_usdc:.2f}u" if collateral_usdc is not None else ""
+    return f"💰 {symbol} 赎回{bal}"
 
 
 def format_live_halt_msg(*, reason: str, collateral_usdc: float | None = None) -> str:
-    bal = f" · 余额 {collateral_usdc:.2f}u" if collateral_usdc is not None else ""
-    return f"🚨 LIVE 熔断 · 停止新开仓\n{reason}{bal} · {fmt_bjt()}"
+    bal = f" · 💳 {collateral_usdc:.2f}u" if collateral_usdc is not None else ""
+    return f"🚨 熔断 · {_clip_reason(reason, 28)}{bal}"
+
+
+def format_low_balance_notice_msg(
+    *,
+    symbol: str,
+    reason: str,
+    collateral_usdc: float | None = None,
+    mode_tag: str = "LIVE",
+) -> str:
+    _ = (symbol, reason, mode_tag)
+    bal = f" {collateral_usdc:.2f}u" if collateral_usdc is not None else ""
+    return f"💸 余额不足{bal} · 已切影子"
 
 
 def format_inplay_trigger_msg(*, row: dict[str, Any]) -> str:
-    title = "模块A 跳车+反手" if str(row["module"]) == "MODULE_A" else "模块B 尾盘捡漏"
+    is_a = str(row["module"]) == "MODULE_A"
     sym = str(row["symbol"])
-    secs_left = float(row.get("secs_left") or 0.0)
     parts: list[str] = []
     if row.get("salvage_side") and row.get("salvage_shares"):
         proc = float(row["salvage_net_proceeds"] or 0.0)
-        parts.append(f"平 {fmt_side_cn(row['salvage_side'])} +{proc:.2f}u")
+        parts.append(f"🔄 +{proc:.2f}u")
     if row.get("snipe_side") and row.get("snipe_shares"):
         snipe_usdc = float(row.get("snipe_stake_usdc") or row.get("snipe_usdc") or 0.0)
-        parts.append(
-            f"买 {fmt_side_cn(row['snipe_side'])} "
-            f"{snipe_usdc:.2f}u@{float(row.get('snipe_avg_price') or 0.0):.3f}"
-        )
-    decision_txt = " / ".join(parts) if parts else "无动作"
-    ev = float(row.get("expected_ev") or 0.0) * 100
-    comp = float(row.get("total_compute_us") or 0.0)
-    return (
-        f"👻 [SHADOW] ⚡ {title} {sym} · 剩{secs_left:.0f}s\n"
-        f"{decision_txt} · EV{ev:+.1f}% · {comp:.0f}us"
-    )
+        avg_px = float(row.get("snipe_avg_price") or 0.0)
+        parts.append(f"{_side_badge(row['snipe_side'])} {_fmt_amt(snipe_usdc)} @{avg_px:.3f}")
+    act = " ".join(parts) if parts else "-"
+    tag = "反手" if is_a else "捡漏"
+    return f"👻⚡ {sym} {tag} {act}"
 
 
 def format_inplay_settlement_msg(
@@ -424,30 +442,121 @@ def format_inplay_settlement_msg(
     salvage_delta: float,
     snipe_pnl: float,
 ) -> str:
-    title = "模块A" if str(ip["module"]) == "MODULE_A" else "模块B"
+    _ = (up_won, snipe_won)
+    is_a = str(ip["module"]) == "MODULE_A"
     sym = str(ip["symbol"])
-    win_str = fmt_window_bjt(int(ip["start_epoch"]), int(ip["end_epoch"]))
     total_pnl = salvage_delta + snipe_pnl
     icon = "✅" if total_pnl >= 0 else "❌"
-    outcome = "UP" if up_won else "DOWN"
-    st = "WIN" if snipe_won == 1 else ("LOSS" if snipe_won == 0 else "NA")
-    parts: list[str] = []
-    if ip.get("salvage_side") and ip.get("salvage_shares"):
-        parts.append(f"平 {fmt_side_cn(ip['salvage_side'])}")
-    if ip.get("snipe_side") and ip.get("snipe_shares"):
-        avg = float(ip.get("snipe_avg_price") or 0.0)
-        parts.append(f"买 {fmt_side_cn(ip['snipe_side'])}@{avg:.3f}")
-    decision_txt = " / ".join(parts) if parts else "无动作"
-    return (
-        f"👻 [SHADOW] {icon} {title} 结算 {sym} · {outcome} {st} 合{total_pnl:+.2f}u\n"
-        f"{decision_txt} · 跳车{salvage_delta:+.2f}u / 捡漏{snipe_pnl:+.2f}u · {win_str}"
-    )
+    tag = "反手" if is_a else "捡漏"
+    return f"👻{icon} {sym} {tag} {total_pnl:+.2f}u"
 
 
-def _fmt_ms(val: Any) -> str:
-    if isinstance(val, (int, float)):
-        return f"{int(round(val))}ms"
-    return "-"
+def _fmt_maker_tier(tier: Any) -> str:
+    raw = str(tier or "d5c").strip().lower()
+    if raw == "d5c":
+        return "-5c"
+    if raw == "d3c":
+        return "-3c"
+    return raw
+
+
+def format_inplay_maker_fill_msg(
+    *,
+    row: dict[str, Any],
+    cur_ask: float,
+    fill_secs_left: float,
+) -> str:
+    _ = (cur_ask, fill_secs_left)
+    sym = str(row["symbol"])
+    tier_lbl = _fmt_maker_tier(row.get("tier"))
+    side_ic = _side_badge(row.get("side"))
+    stake = float(row.get("stake_usdc") or 0.0)
+    lim = float(row.get("limit_price") or 0.0)
+    return f"👻🎯 {sym} [{tier_lbl}] {side_ic} {_fmt_amt(stake)} @{lim:.2f}"
+
+
+def format_inplay_maker_settlement_msg(
+    *,
+    mk: dict[str, Any],
+    up_won: bool,
+    won: bool,
+    pnl_strict: float,
+    pnl_rescued: float | None = None,
+) -> str:
+    _ = up_won
+    sym = str(mk["symbol"])
+    tier_lbl = _fmt_maker_tier(mk.get("tier"))
+    salvaged = int(mk.get("salvaged") or 0) == 1
+    eff_pnl = pnl_rescued if (salvaged and pnl_rescued is not None) else pnl_strict
+    if salvaged:
+        saved = eff_pnl - pnl_strict
+        return f"👻🛟 {sym} [{tier_lbl}] {eff_pnl:+.2f}u (省{saved:+.1f}u)"
+    icon = "✅" if won else "❌"
+    return f"👻{icon} {sym} [{tier_lbl}] {eff_pnl:+.2f}u"
+
+
+def format_inplay_maker_salvage_msg(
+    *,
+    row: dict[str, Any],
+    p_hold: float,
+    salvage_px: float,
+    salvage_net_usdc: float,
+    secs_left: float,
+) -> str:
+    _ = (p_hold, salvage_px, secs_left)
+    sym = str(row["symbol"])
+    tier_lbl = _fmt_maker_tier(row.get("tier"))
+    stake = float(row.get("stake_usdc") or 0.0)
+    loss_u = salvage_net_usdc - stake
+    return f"👻🛟 {sym} [{tier_lbl}] 止损 {loss_u:+.2f}u"
+
+
+def format_inplay_circuit_breaker_msg(
+    *,
+    symbols: list[str],
+    pause_mins: int,
+    reason: str,
+) -> str:
+    _ = reason
+    return f"👻🚨 熔断 {pause_mins}m · {','.join(symbols)}"
+
+
+def _inplay_total_pnl(module: dict[str, Any]) -> float:
+    return float(module.get("total_pnl", module.get("snipe_pnl")) or 0.0)
+
+
+def format_inplay_shadow_digest_msg(status: dict[str, Any]) -> str:
+    """Ultra-compact periodic shadow digest."""
+    ip = status.get("inplay_shadow") or {}
+    summ = status.get("summary") or {}
+    ip_sum = summ.get("inplay_shadow") or {}
+    mb = ip_sum.get("module_b") or {}
+    mk = summ.get("inplay_maker_shadow") or {}
+    by_tier = mk.get("by_tier") or {}
+    rg = ip.get("risk_guard") or {}
+    blocks = rg.get("guard_blocks") or {}
+    blk_tot = sum(int(v or 0) for v in blocks.values())
+
+    lines = [
+        "👻📊 影子简报",
+        (
+            f"⚡ {mb.get('triggered', 0)}笔 "
+            f"{mb.get('snipe_wins', 0)}W/{mb.get('snipe_losses', 0)}L "
+            f"{_inplay_total_pnl(mb):+.2f}u"
+        ),
+    ]
+    for tier, tm in by_tier.items():
+        lbl = _fmt_maker_tier(tier)
+        resc_pnl = float(tm.get("rescued_pnl_usdc", tm.get("strict_pnl_usdc")) or 0.0)
+        salv = int(tm.get("salvaged") or 0)
+        salv_txt = f" 🛟{salv}" if salv else ""
+        lines.append(
+            f"🎯 {lbl} {tm.get('strict_fills', 0)}/{tm.get('placed', 0)} "
+            f"{tm.get('strict_wins', 0)}W/{tm.get('strict_losses', 0)}L {resc_pnl:+.2f}u{salv_txt}"
+        )
+    if blk_tot > 0:
+        lines.append(f"🛡️ 拦截 {blk_tot}")
+    return "\n".join(lines)
 
 
 def _fmt_uptime(hours: Any) -> str:
@@ -466,169 +575,109 @@ def _fmt_u(val: float | None, digits: int = 2) -> str:
     return f"{val:.{digits}f}u" if isinstance(val, (int, float)) else "-"
 
 
-def _stat_table(rows: list[tuple[str, str, str, str, str]]) -> str:
-    """Fixed-width ASCII table rendered inside Telegram ``<pre>`` for alignment."""
-    lines = [f"{'SYM':<7}{'N':>4} {'W/L':>7} {'WR%':>6} {'PnL':>9}"]
-    for name, n, wl, wr, pnl in rows:
-        lines.append(f"{name:<7}{n:>4} {wl:>7} {wr:>6} {pnl:>9}")
-    return "<pre>" + "\n".join(lines) + "</pre>"
-
-
-def _wl_wr(wins: int, losses: int) -> tuple[str, str]:
-    settled = wins + losses
-    wl = f"{wins}/{losses}"
-    wr = f"{wins / settled * 100.0:.1f}" if settled > 0 else "-"
-    return wl, wr
-
-
 def _live_state(status: dict[str, Any]) -> tuple[str, str | None]:
-    """Collapse the live gate flags into one state label + optional short reason."""
+    """Collapse the live gate flags into one compact emoji state + optional short detail."""
     if bool(status.get("hard_halted")):
-        return "🔴 已熔断", str(status.get("hard_halt_reason") or "熔断")
+        return "🔴 熔断", _clip_reason(status.get("hard_halt_reason") or "熔断", 24)
     if not bool(status.get("accepting_new", True)):
-        return "👻 影子采集", None
+        return "⏸ 暂停", None
     if not bool(status.get("risk_allowed", True)):
-        return "🟡 暂停开仓", str(status.get("risk_block_reason") or "风控限制")
+        return "⏸ 风控", _clip_reason(status.get("risk_block_reason") or "风控限制", 24)
     if not bool(status.get("cash_allowed", True)):
-        return "👻 影子待命", str(status.get("cash_block_reason") or "余额不足")
+        return "👻 待命", "余额不足"
     if not bool(status.get("trade_allowed", True)):
         reasons = ";".join(status.get("trade_block_reasons") or ["不可交易"])
-        return "👻 影子待命", reasons
+        return "👻 待命", _clip_reason(reasons, 24)
     bal = status.get("collateral_usdc")
     reserve = float(status.get("min_cash_reserve_usdc") or 2.0)
     eq_pct = status.get("max_equity_pct")
     if isinstance(bal, (int, float)):
         usable = max(0.0, float(bal) - reserve)
         if usable < 2.0:
-            return "👻 影子待命", f"余额不足({float(bal):.2f}u)"
+            return "👻 待命", "余额不足"
         if isinstance(eq_pct, (int, float)) and usable * float(eq_pct) < 2.0:
-            return "👻 影子待命", f"净值上限不足({usable * float(eq_pct):.2f}u)"
-    return "🟢 运行中", None
+            return "👻 待命", "净值上限不足"
+    return "🟢 运行", None
 
 
-def _feed_line(status: dict[str, Any], syms: list[str]) -> str:
-    feeds = status.get("feeds") or {}
-    parts = [f"CLOB {_fmt_ms(feeds.get('clob_age_ms'))}"]
-    for sym in syms:
-        sf = feeds.get(sym) or {}
-        p_ms = _fmt_ms(sf.get("perp_age_ms"))
-        c_ms = _fmt_ms(sf.get("chainlink_age_ms"))
-        parts.append(f"{sym} p{p_ms}/c{c_ms}")
-    return "📡 " + " · ".join(parts)
+def _shadow_totals(status: dict[str, Any]) -> tuple[int, int, float]:
+    by_sym = (status.get("summary") or {}).get("by_symbol") or {}
+    settled = sum(int(v.get("shadow_settled") or 0) for v in by_sym.values())
+    wins = sum(int(v.get("shadow_wins") or 0) for v in by_sym.values())
+    pnl = sum(float(v.get("shadow_pnl_usdc") or 0.0) for v in by_sym.values())
+    total = sum(int(v.get("shadow_total") or 0) for v in by_sym.values())
+    if total <= 0:
+        return 0, 0, 0.0
+    return settled, wins, pnl
 
 
 def format_status_card(status: dict[str, Any]) -> str:
-    """Compact sticky status card: one table row per strategy, minimal chrome.
-
-    Rendered with Telegram HTML parse mode; the per-strategy stats table sits in
-    a ``<pre>`` block so columns stay aligned.
-    """
-    from ..strategies.preopen_alpha.profiles import SERVICE_VARIANT
-
+    """Ultra-minimal sticky status card (2-4 lines, zero clutter; details via / commands)."""
     mode = str(status.get("mode") or "")
-    variant = _esc(status.get("strategy_variant") or SERVICE_VARIANT)
-    pid = status.get("pid")
-    uptime = _fmt_uptime(status.get("elapsed_hours"))
     syms = [str(s).upper() for s in (status.get("symbols") or [])]
     if not syms:
         feeds = status.get("feeds") or {}
         syms = [s for s in ("ETH", "BTC") if s in feeds] or ["ETH", "BTC"]
-    ts_val = status.get("ts")
-    ts_str = fmt_bjt(ts_val if isinstance(ts_val, (int, float)) else None)
-    tg = status.get("telegram") or {}
-    footer = f"🕐 {ts_str} · TG {int(tg.get('sent') or 0)}/{int(tg.get('failed') or 0)}"
-
-    summary = status.get("summary") or {}
-    by_sym = summary.get("by_symbol") or {}
-    sh_tot = sum(int(v.get("shadow_total") or 0) for v in by_sym.values())
-    sh_set = sum(int(v.get("shadow_settled") or 0) for v in by_sym.values())
-    sh_w = sum(int(v.get("shadow_wins") or 0) for v in by_sym.values())
-    sh_pnl = sum(float(v.get("shadow_pnl_usdc") or 0.0) for v in by_sym.values())
+    sh_settled, sh_wins, sh_pnl = _shadow_totals(status)
 
     if mode == "real_live":
         state, detail = _live_state(status)
         ls = status.get("live_summary") or {}
-        ls_by_sym = ls.get("by_symbol") or {}
-        rows: list[tuple[str, str, str, str, str]] = []
-        if ls_by_sym:
-            for sym, v in ls_by_sym.items():
-                w, l_ = int(v.get("wins") or 0), int(v.get("losses") or 0)
-                wl, wr = _wl_wr(w, l_)
-                rows.append(
-                    (
-                        _esc(str(sym).upper())[:7],
-                        str(w + l_),
-                        wl,
-                        wr,
-                        f"{float(v.get('realized_pnl_usdc') or 0.0):+.2f}",
-                    )
-                )
-        else:
-            w, l_ = int(ls.get("wins") or 0), int(ls.get("losses") or 0)
-            wl, wr = _wl_wr(w, l_)
-            rows.append(
-                (
-                    ",".join(syms)[:7],
-                    str(w + l_),
-                    wl,
-                    wr,
-                    f"{float(ls.get('realized_pnl_usdc') or 0.0):+.2f}",
-                )
-            )
-        if sh_tot > 0:
-            wl, wr = _wl_wr(sh_w, max(sh_set - sh_w, 0))
-            rows.append(("SHADOW", str(sh_tot), wl, wr, f"{sh_pnl:+.2f}"))
-
         bal_txt = _fmt_u(status.get("collateral_usdc"))
+        day_pnl = float(ls.get("utc_daily_pnl_usdc") or 0.0)
         open_n = int(ls.get("filled_open") or 0)
         open_exp = float(ls.get("open_exposure_usdc") or 0.0)
-        day_pnl = float(ls.get("utc_daily_pnl_usdc") or 0.0)
-        day_lim = float(status.get("daily_loss_limit_usdc") or 20.0)
-        redeemed = int(ls.get("redeemed_count") or 0)
         pending_rd = int(ls.get("redeem_pending_count") or 0)
-        day_line = f"📅 今日 {day_pnl:+.2f}u (限-{day_lim:.0f}u) · 持仓 {open_n}笔/{open_exp:.2f}u"
-        if redeemed or pending_rd:
-            day_line += f" · 赎回 {redeemed}" + (f"(待{pending_rd})" if pending_rd else "")
 
-        lines = [f"📊 LIVE · {variant}", f"{state} · PID {pid} · {uptime} · 余额 {bal_txt}"]
+        head = f"{state} · 💳 {bal_txt} · 📅 {day_pnl:+.2f}u"
         if detail:
-            lines.append(f"🛡 {_esc(detail)}")
-        lines.append(_stat_table(rows))
-        lines.append(day_line)
-        lines.append(_feed_line(status, syms))
-        lines.append(footer)
+            head = f"{state}({_esc(detail)}) · 💳 {bal_txt} · 📅 {day_pnl:+.2f}u"
+
+        ls_by_sym = ls.get("by_symbol") or {}
+        sym_parts: list[str] = []
+        if ls_by_sym:
+            for sym, v in ls_by_sym.items():
+                w = int(v.get("wins") or 0)
+                lo = int(v.get("losses") or 0)
+                pnl = float(v.get("realized_pnl_usdc") or 0.0)
+                sym_parts.append(f"{str(sym).upper()} {w}/{lo} {pnl:+.2f}u")
+        else:
+            w = int(ls.get("wins") or 0)
+            lo = int(ls.get("losses") or 0)
+            pnl = float(ls.get("realized_pnl_usdc") or 0.0)
+            sym_parts.append(f"{'/'.join(syms)} {w}/{lo} {pnl:+.2f}u")
+
+        lines = [head, " · ".join(sym_parts)]
+        extra: list[str] = []
+        if open_n:
+            extra.append(f"📦 {open_n}笔/{open_exp:.1f}u")
+        if pending_rd:
+            extra.append(f"⏳ 赎回{pending_rd}")
+        if sh_settled > 0 or sh_wins > 0:
+            extra.append(f"👻 {sh_wins}/{max(sh_settled - sh_wins, 0)} {sh_pnl:+.2f}u")
+        if extra:
+            lines.append(" · ".join(extra))
         return "\n".join(lines)
 
-    rows = []
+    uptime = _fmt_uptime(status.get("elapsed_hours"))
+    by_sym = (status.get("summary") or {}).get("by_symbol") or {}
+    sym_parts = []
     for sym, v in by_sym.items():
         w = int(v.get("wins") or 0)
         settled = int(v.get("trades_settled") or 0)
-        wl, wr = _wl_wr(w, max(settled - w, 0))
-        rows.append(
-            (
-                _esc(str(sym).upper())[:7],
-                str(settled),
-                wl,
-                wr,
-                f"{float(v.get('total_pnl_usdc') or 0.0):+.2f}",
-            )
-        )
-    if sh_tot > 0:
-        wl, wr = _wl_wr(sh_w, max(sh_set - sh_w, 0))
-        rows.append(("SHADOW", str(sh_tot), wl, wr, f"{sh_pnl:+.2f}"))
+        pnl = float(v.get("total_pnl_usdc") or 0.0)
+        sym_parts.append(f"{str(sym).upper()} {w}/{max(settled - w, 0)} {pnl:+.2f}u")
     if (status.get("inplay_shadow") or {}).get("enabled"):
-        ip = summary.get("inplay_shadow") or {}
-        for label, key in (("MOD-A", "module_a"), ("MOD-B", "module_b")):
-            mod = ip.get(key) or {}
-            n = int(mod.get("triggered") or 0)
-            pnl = float(mod.get("total_pnl") or 0.0)
-            rows.append((label, str(n), "-", "-", f"{pnl:+.2f}"))
-
-    lines = [f"📊 PAPER · {variant}", f"🟢 运行中 · PID {pid} · {uptime}"]
-    if rows:
-        lines.append(_stat_table(rows))
-    lines.append(_feed_line(status, syms))
-    lines.append(footer)
+        ip = (status.get("summary") or {}).get("inplay_shadow") or {}
+        mb = ip.get("module_b") or {}
+        sym_parts.append(
+            f"⚡ {int(mb.get('triggered') or 0)}笔 {float(mb.get('total_pnl') or 0.0):+.2f}u"
+        )
+    lines = [f"🧪 PAPER · ⏱ {uptime}"]
+    if sym_parts:
+        lines.append(" · ".join(sym_parts))
+    if sh_settled > 0 or sh_wins > 0:
+        lines.append(f"👻 {sh_wins}/{max(sh_settled - sh_wins, 0)} {sh_pnl:+.2f}u")
     return "\n".join(lines)
 
 
@@ -638,10 +687,7 @@ def format_runtime_config_msg(
     reason: str | None = None,
     mode_tag: str = "LIVE",
 ) -> str:
-    parts = [f"{k}: {v.get('old')} -> {v.get('new')}" for k, v in changes.items()]
-    summary = " | ".join(parts) if parts else "无变更"
-    note = f" ({reason})" if reason else ""
-    return (
-        f"⚙️ {mode_tag} 动态调参 · {summary}\n"
-        f"热加载生效{note} · {fmt_bjt()}"
-    )
+    _ = reason
+    parts = [f"{k}={v.get('new')}" for k, v in changes.items()]
+    summary = " · ".join(parts) if parts else "无变更"
+    return f"⚙️ {mode_tag} · {summary}"

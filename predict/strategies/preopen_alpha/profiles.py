@@ -8,7 +8,7 @@ from typing import Any
 SERVICE_LABEL = "com.elysioneins.preopen-live"
 SERVICE_DATA_SUBPATH = "data/live"
 SERVICE_LOG_REL = "logs/live.log"
-SERVICE_VARIANT = "v7.3-Unified"
+SERVICE_VARIANT = "v8.0-PureFuture"
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,7 +22,7 @@ class StrategyProfile:
     remote_data_subpath: str
     remote_log_rel: str
     fee_rate: float
-    # Signal & execution window (aligned with T-2s~T-1s model training timing)
+    # Signal & execution window (aligned with T-5s~T-1.5s pre-open TWAP lock-in)
     min_ev: float
     min_ask: float
     max_ask: float
@@ -46,6 +46,7 @@ class StrategyProfile:
     max_equity_pct: float
     daily_loss_limit_usdc: float
     min_cash_reserve_usdc: float
+    allow_contrarian: bool = False
     order_type: str = "FAK"
     strategy_id: str = ""
     kind: str = "preopen-alpha"
@@ -70,16 +71,16 @@ ETH_PROFILE = StrategyProfile(
     remote_data_subpath=SERVICE_DATA_SUBPATH,
     remote_log_rel=SERVICE_LOG_REL,
     fee_rate=0.01,
-    min_ev=0.02,
-    min_ask=0.25,
+    min_ev=0.025,
+    min_ask=0.35,
     max_ask=0.66,
     max_spread=0.05,
     tick_buffer=0.01,
     max_vol_shock=0.80,
-    tilt_weight=0.65,  # Damp residual tilt against real CLOB prior (mitigates double-counting)
+    tilt_weight=1.0,  # Pure-future tilt (zero fake-prior leakage) applied cleanly at 1.0x
     btc_opp_mult=1.0,
-    trigger_secs=15.0,
-    early_confirm_cutoff_secs=8.0,
+    trigger_secs=6.0,
+    early_confirm_cutoff_secs=4.0,
     min_secs_before_open=1.0,
     scan_interval_secs=1.0,
     confirm_scans=2,
@@ -92,6 +93,7 @@ ETH_PROFILE = StrategyProfile(
     max_equity_pct=1.0,
     daily_loss_limit_usdc=20.0,
     min_cash_reserve_usdc=2.0,
+    allow_contrarian=False,
     order_type="FAK",
     kind="preopen-alpha",
     interval_mins=5,
@@ -107,20 +109,20 @@ BTC_PROFILE = StrategyProfile(
     remote_data_subpath=SERVICE_DATA_SUBPATH,
     remote_log_rel=SERVICE_LOG_REL,
     fee_rate=0.05,
-    min_ev=0.03,
-    min_ask=0.25,
+    min_ev=0.025,
+    min_ask=0.35,
     max_ask=0.66,
     max_spread=0.05,
     tick_buffer=0.01,
     max_vol_shock=0.80,
-    tilt_weight=0.65,  # Damp residual tilt against real CLOB prior (mitigates double-counting)
+    tilt_weight=1.0,  # Pure-future tilt (zero fake-prior leakage) applied cleanly at 1.0x
     btc_opp_mult=1.0,
-    trigger_secs=15.0,
-    early_confirm_cutoff_secs=8.0,
+    trigger_secs=6.0,
+    early_confirm_cutoff_secs=4.0,
     min_secs_before_open=1.0,
     scan_interval_secs=1.0,
     confirm_scans=2,
-    instant_ev=0.055,
+    instant_ev=0.050,
     sizing_mode="fixed",
     stake_usdc=10.0,
     min_stake_mult=1.0,
@@ -129,6 +131,7 @@ BTC_PROFILE = StrategyProfile(
     max_equity_pct=1.0,
     daily_loss_limit_usdc=20.0,
     min_cash_reserve_usdc=2.0,
+    allow_contrarian=False,
     order_type="FAK",
     kind="preopen-alpha",
     interval_mins=5,

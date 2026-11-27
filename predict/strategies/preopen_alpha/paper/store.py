@@ -20,7 +20,7 @@ class PaperStore:
     def __init__(self, db_path: Path) -> None:
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self.path = db_path
-        self.conn = sqlite3.connect(str(db_path), timeout=15.0)
+        self.conn = sqlite3.connect(str(db_path), timeout=15.0, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL;")
         self._init_schema()
@@ -112,7 +112,8 @@ class PaperStore:
             CREATE INDEX IF NOT EXISTS idx_inplay_unsettled
                 ON inplay_shadow_trades(settled_at, end_epoch);
             CREATE TABLE IF NOT EXISTS inplay_maker_shadow (
-                slug TEXT PRIMARY KEY,
+                slug TEXT NOT NULL,
+                tier TEXT NOT NULL DEFAULT 'd5c',
                 symbol TEXT NOT NULL,
                 start_epoch INTEGER NOT NULL,
                 end_epoch INTEGER NOT NULL,
@@ -137,13 +138,104 @@ class PaperStore:
                 pnl_strict_usdc REAL,
                 pnl_touch_usdc REAL,
                 settled_at TEXT,
-                payload_json TEXT NOT NULL
+                payload_json TEXT NOT NULL,
+                PRIMARY KEY (slug, tier)
             );
             CREATE INDEX IF NOT EXISTS idx_inplay_maker_unsettled
                 ON inplay_maker_shadow(settled_at, end_epoch);
             """
         )
+        self._migrate_inplay_maker_schema()
         self.conn.commit()
+
+    def _migrate_inplay_maker_schema(self) -> None:
+        """Atomically migrate legacy single-tier inplay_maker_shadow (PK=slug) to (slug, tier)."""
+        cols = {
+            str(r["name"])
+            for r in self.conn.execute("PRAGMA table_info(inplay_maker_shadow)").fetchall()
+        }
+        if "tier" not in cols:
+            with self.conn:
+                self.conn.execute(
+                    "ALTER TABLE inplay_maker_shadow RENAME TO inplay_maker_shadow_v1"
+                )
+                self.conn.execute(
+                    """
+                    CREATE TABLE inplay_maker_shadow (
+                        slug TEXT NOT NULL,
+                        tier TEXT NOT NULL DEFAULT 'd5c',
+                        symbol TEXT NOT NULL,
+                        start_epoch INTEGER NOT NULL,
+                        end_epoch INTEGER NOT NULL,
+                        placed_at TEXT NOT NULL,
+                        secs_left REAL NOT NULL,
+                        side TEXT NOT NULL,
+                        z_v3 REAL NOT NULL,
+                        p_fair REAL NOT NULL,
+                        best_bid REAL NOT NULL,
+                        best_ask REAL NOT NULL,
+                        limit_price REAL NOT NULL,
+                        shares REAL NOT NULL,
+                        stake_usdc REAL NOT NULL,
+                        fee_rate REAL NOT NULL,
+                        touched INTEGER NOT NULL DEFAULT 0,
+                        strict_filled INTEGER NOT NULL DEFAULT 0,
+                        filled_at TEXT,
+                        fill_secs_left REAL,
+                        min_seen_ask REAL,
+                        up_won INTEGER,
+                        won INTEGER,
+                        pnl_strict_usdc REAL,
+                        pnl_touch_usdc REAL,
+                        settled_at TEXT,
+                        payload_json TEXT NOT NULL,
+                        PRIMARY KEY (slug, tier)
+                    )
+                    """
+                )
+                self.conn.execute(
+                    """
+                    INSERT INTO inplay_maker_shadow (
+                        slug, tier, symbol, start_epoch, end_epoch, placed_at, secs_left, side,
+                        z_v3, p_fair, best_bid, best_ask, limit_price, shares, stake_usdc,
+                        fee_rate, touched, strict_filled, filled_at, fill_secs_left,
+                        min_seen_ask, up_won, won, pnl_strict_usdc, pnl_touch_usdc,
+                        settled_at, payload_json
+                    )
+                    SELECT
+                        slug, 'd5c', symbol, start_epoch, end_epoch, placed_at, secs_left, side,
+                        z_v3, p_fair, best_bid, best_ask, limit_price, shares, stake_usdc,
+                        fee_rate, touched, strict_filled, filled_at, fill_secs_left,
+                        min_seen_ask, up_won, won, pnl_strict_usdc, pnl_touch_usdc,
+                        settled_at, payload_json
+                    FROM inplay_maker_shadow_v1
+                    """
+                )
+                self.conn.execute("DROP TABLE inplay_maker_shadow_v1")
+                self.conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_inplay_maker_unsettled
+                        ON inplay_maker_shadow(settled_at, end_epoch)
+                    """
+                )
+            cols.add("tier")
+
+        # Idempotent v3 remediation columns (dynamic cancel & post-fill salvage exit)
+        v3_cols = (
+            ("cancelled", "INTEGER NOT NULL DEFAULT 0"),
+            ("cancel_reason", "TEXT"),
+            ("cancel_secs_left", "REAL"),
+            ("salvaged", "INTEGER NOT NULL DEFAULT 0"),
+            ("salvage_px", "REAL"),
+            ("salvage_secs_left", "REAL"),
+            ("salvage_net_usdc", "REAL"),
+            ("pnl_rescued_usdc", "REAL"),
+        )
+        missing = [(c, ddl) for c, ddl in v3_cols if c not in cols]
+        if missing:
+            with self.conn:
+                for col, ddl in missing:
+                    self.conn.execute(f"ALTER TABLE inplay_maker_shadow ADD COLUMN {col} {ddl}")
 
     def has_evaluated(self, slug: str) -> bool:
         row = self.conn.execute(
@@ -506,33 +598,39 @@ class PaperStore:
             }
 
         comp = [float(r["total_compute_us"]) for r in rows if r["total_compute_us"] is not None]
+        by_symbol: dict[str, Any] = {}
+        for sym in sorted({str(r["symbol"]).upper() for r in rows}):
+            sub_s = [r for r in rows if str(r["symbol"]).upper() == sym]
+            by_symbol[sym] = _agg(sub_s)
         return {
             "total": len(rows),
             "module_a": _agg([r for r in rows if r["module"] == "MODULE_A"]),
             "module_b": _agg([r for r in rows if r["module"] == "MODULE_B"]),
+            "by_symbol": by_symbol,
             "latency_us": {
                 "p50_compute_us": round(float(np.percentile(comp, 50)), 1) if comp else None,
                 "p95_compute_us": round(float(np.percentile(comp, 95)), 1) if comp else None,
             },
         }
 
-    def has_inplay_maker(self, slug: str) -> bool:
+    def has_inplay_maker(self, slug: str, *, tier: str = "d5c") -> bool:
         row = self.conn.execute(
-            "SELECT 1 FROM inplay_maker_shadow WHERE slug = ?",
-            (slug,),
+            "SELECT 1 FROM inplay_maker_shadow WHERE slug = ? AND tier = ?",
+            (slug, tier),
         ).fetchone()
         return row is not None
 
-    def get_inplay_maker(self, slug: str) -> dict[str, Any] | None:
+    def get_inplay_maker(self, slug: str, *, tier: str = "d5c") -> dict[str, Any] | None:
         row = self.conn.execute(
-            "SELECT * FROM inplay_maker_shadow WHERE slug = ?",
-            (slug,),
+            "SELECT * FROM inplay_maker_shadow WHERE slug = ? AND tier = ?",
+            (slug, tier),
         ).fetchone()
         return dict(row) if row is not None else None
 
     def record_inplay_maker(self, row: dict[str, Any]) -> bool:
         cols = [
             "slug",
+            "tier",
             "symbol",
             "start_epoch",
             "end_epoch",
@@ -550,12 +648,13 @@ class PaperStore:
             "min_seen_ask",
             "payload_json",
         ]
+        vals = [row.get("tier") or "d5c" if c == "tier" else row.get(c) for c in cols]
         placeholders = ",".join("?" for _ in cols)
         with self.conn:
             cur = self.conn.execute(
                 f"INSERT OR IGNORE INTO inplay_maker_shadow ({','.join(cols)}) "
                 f"VALUES ({placeholders})",
-                [row.get(c) for c in cols],
+                vals,
             )
         return cur.rowcount == 1
 
@@ -563,6 +662,7 @@ class PaperStore:
         self,
         slug: str,
         *,
+        tier: str = "d5c",
         touched: bool,
         strict_filled: bool,
         min_seen_ask: float,
@@ -586,7 +686,7 @@ class PaperStore:
                         WHEN min_seen_ask IS NULL OR ? < min_seen_ask THEN ?
                         ELSE min_seen_ask
                     END
-                WHERE slug = ? AND settled_at IS NULL
+                WHERE slug = ? AND tier = ? AND settled_at IS NULL
                 """,
                 (
                     int(touched),
@@ -600,6 +700,78 @@ class PaperStore:
                     min_seen_ask,
                     min_seen_ask,
                     slug,
+                    tier,
+                ),
+            )
+
+    def mark_inplay_maker_cancelled(
+        self,
+        slug: str,
+        *,
+        tier: str = "d5c",
+        reason: str,
+        cancel_secs_left: float,
+    ) -> None:
+        with self.conn:
+            self.conn.execute(
+                """
+                UPDATE inplay_maker_shadow
+                SET cancelled = 1,
+                    cancel_reason = ?,
+                    cancel_secs_left = ?
+                WHERE slug = ? AND tier = ? AND settled_at IS NULL
+                  AND strict_filled = 0 AND cancelled = 0
+                """,
+                (reason, round(cancel_secs_left, 3), slug, tier),
+            )
+
+    def update_inplay_maker_min_ask(
+        self,
+        slug: str,
+        *,
+        tier: str = "d5c",
+        min_seen_ask: float,
+    ) -> None:
+        """Silently track post-cancel min_seen_ask to measure dodged toxic fills."""
+        with self.conn:
+            self.conn.execute(
+                """
+                UPDATE inplay_maker_shadow
+                SET min_seen_ask = CASE
+                    WHEN min_seen_ask IS NULL OR ? < min_seen_ask THEN ?
+                    ELSE min_seen_ask
+                END
+                WHERE slug = ? AND tier = ? AND settled_at IS NULL
+                """,
+                (min_seen_ask, min_seen_ask, slug, tier),
+            )
+
+    def mark_inplay_maker_salvaged(
+        self,
+        slug: str,
+        *,
+        tier: str = "d5c",
+        salvage_px: float,
+        salvage_secs_left: float,
+        salvage_net_usdc: float,
+    ) -> None:
+        with self.conn:
+            self.conn.execute(
+                """
+                UPDATE inplay_maker_shadow
+                SET salvaged = 1,
+                    salvage_px = ?,
+                    salvage_secs_left = ?,
+                    salvage_net_usdc = ?
+                WHERE slug = ? AND tier = ? AND settled_at IS NULL
+                  AND strict_filled = 1 AND salvaged = 0
+                """,
+                (
+                    round(salvage_px, 4),
+                    round(salvage_secs_left, 3),
+                    round(salvage_net_usdc, 4),
+                    slug,
+                    tier,
                 ),
             )
 
@@ -608,7 +780,7 @@ class PaperStore:
             """
             SELECT * FROM inplay_maker_shadow
             WHERE settled_at IS NULL AND end_epoch + 10 <= ?
-            ORDER BY end_epoch ASC
+            ORDER BY end_epoch ASC, tier ASC
             """,
             (now_epoch,),
         ).fetchall()
@@ -618,25 +790,31 @@ class PaperStore:
         self,
         slug: str,
         *,
+        tier: str = "d5c",
         up_won: bool,
         won: int,
         pnl_strict_usdc: float,
         pnl_touch_usdc: float,
+        pnl_rescued_usdc: float | None = None,
     ) -> None:
+        rescued = pnl_strict_usdc if pnl_rescued_usdc is None else pnl_rescued_usdc
         with self.conn:
             self.conn.execute(
                 """
                 UPDATE inplay_maker_shadow
-                SET up_won = ?, won = ?, pnl_strict_usdc = ?, pnl_touch_usdc = ?, settled_at = ?
-                WHERE slug = ? AND settled_at IS NULL
+                SET up_won = ?, won = ?, pnl_strict_usdc = ?, pnl_touch_usdc = ?,
+                    pnl_rescued_usdc = ?, settled_at = ?
+                WHERE slug = ? AND tier = ? AND settled_at IS NULL
                 """,
                 (
                     int(up_won),
                     won,
                     round(pnl_strict_usdc, 4),
                     round(pnl_touch_usdc, 4),
+                    round(rescued, 4),
                     _utc_iso(),
                     slug,
+                    tier,
                 ),
             )
 
@@ -644,37 +822,109 @@ class PaperStore:
         rows = [
             dict(r)
             for r in self.conn.execute(
-                "SELECT * FROM inplay_maker_shadow ORDER BY start_epoch ASC"
+                "SELECT * FROM inplay_maker_shadow ORDER BY start_epoch ASC, tier ASC"
             ).fetchall()
         ]
         if not rows:
-            return {"placed": 0, "settled": 0, "strict_fills": 0, "touch_fills": 0}
-        settled = [r for r in rows if r["settled_at"] is not None]
-        strict_s = [r for r in settled if int(r["strict_filled"] or 0) == 1]
-        touch_s = [r for r in settled if int(r["touched"] or 0) == 1]
-        s_wins = sum(int(r["won"] or 0) for r in strict_s)
-        t_wins = sum(int(r["won"] or 0) for r in touch_s)
-        s_stake = sum(float(r["stake_usdc"] or 0.0) for r in strict_s)
-        t_stake = sum(float(r["stake_usdc"] or 0.0) for r in touch_s)
-        s_pnl = sum(float(r["pnl_strict_usdc"] or 0.0) for r in strict_s)
-        t_pnl = sum(float(r["pnl_touch_usdc"] or 0.0) for r in touch_s)
+            return {
+                "placed": 0,
+                "settled": 0,
+                "strict_fills": 0,
+                "touch_fills": 0,
+                "cancelled": 0,
+                "salvaged": 0,
+                "by_tier": {},
+                "by_symbol": {},
+            }
+
+        def _agg(sub: list[dict[str, Any]]) -> dict[str, Any]:
+            settled = [r for r in sub if r["settled_at"] is not None]
+            strict_s = [
+                r
+                for r in settled
+                if int(r["strict_filled"] or 0) == 1 and int(r.get("cancelled") or 0) == 0
+            ]
+            touch_s = [
+                r
+                for r in settled
+                if int(r["touched"] or 0) == 1 and int(r.get("cancelled") or 0) == 0
+            ]
+            canc_all = [r for r in sub if int(r.get("cancelled") or 0) == 1]
+            canc_s = [r for r in settled if int(r.get("cancelled") or 0) == 1]
+            dodged_losses = sum(
+                1
+                for r in canc_s
+                if r.get("min_seen_ask") is not None
+                and float(r["min_seen_ask"]) < float(r["limit_price"]) - 1e-9
+                and int(r.get("won") or 0) == 0
+            )
+            missed_wins = sum(
+                1
+                for r in canc_s
+                if r.get("min_seen_ask") is not None
+                and float(r["min_seen_ask"]) < float(r["limit_price"]) - 1e-9
+                and int(r.get("won") or 0) == 1
+            )
+            salv_all = [r for r in sub if int(r.get("salvaged") or 0) == 1]
+            s_wins = sum(int(r["won"] or 0) for r in strict_s)
+            t_wins = sum(int(r["won"] or 0) for r in touch_s)
+            s_stake = sum(float(r["stake_usdc"] or 0.0) for r in strict_s)
+            t_stake = sum(float(r["stake_usdc"] or 0.0) for r in touch_s)
+            s_pnl = sum(float(r["pnl_strict_usdc"] or 0.0) for r in strict_s)
+            r_pnl = sum(
+                float(
+                    r["pnl_rescued_usdc"]
+                    if r.get("pnl_rescued_usdc") is not None
+                    else (r["pnl_strict_usdc"] or 0.0)
+                )
+                for r in strict_s
+            )
+            t_pnl = sum(float(r["pnl_touch_usdc"] or 0.0) for r in touch_s)
+            return {
+                "placed": len(sub),
+                "settled": len(settled),
+                "strict_fills": len(strict_s),
+                "strict_fill_rate": round(len(strict_s) / len(settled), 4) if settled else 0.0,
+                "strict_wins": s_wins,
+                "strict_losses": len(strict_s) - s_wins,
+                "strict_win_rate": round(s_wins / len(strict_s), 4) if strict_s else 0.0,
+                "strict_pnl_usdc": round(s_pnl, 4),
+                "strict_roi": round(s_pnl / s_stake, 4) if s_stake > 0 else 0.0,
+                "rescued_pnl_usdc": round(r_pnl, 4),
+                "rescued_roi": round(r_pnl / s_stake, 4) if s_stake > 0 else 0.0,
+                "salvage_saved_usdc": round(r_pnl - s_pnl, 4),
+                "cancelled": len(canc_all),
+                "cancel_dodged_losses": dodged_losses,
+                "cancel_missed_wins": missed_wins,
+                "salvaged": len(salv_all),
+                "touch_fills": len(touch_s),
+                "touch_fill_rate": round(len(touch_s) / len(settled), 4) if settled else 0.0,
+                "touch_wins": t_wins,
+                "touch_losses": len(touch_s) - t_wins,
+                "touch_win_rate": round(t_wins / len(touch_s), 4) if touch_s else 0.0,
+                "touch_pnl_usdc": round(t_pnl, 4),
+                "touch_roi": round(t_pnl / t_stake, 4) if t_stake > 0 else 0.0,
+            }
+
+        groups: dict[str, list[dict[str, Any]]] = {}
+        sym_groups: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        for r in rows:
+            tier = str(r.get("tier") or "d5c")
+            sym = str(r.get("symbol") or "").upper()
+            groups.setdefault(tier, []).append(r)
+            sym_groups.setdefault(sym, {}).setdefault(tier, []).append(r)
+        tier_order = sorted(groups.keys(), key=lambda t: (0 if t == "d5c" else 1, t))
+        by_tier = {t: _agg(groups[t]) for t in tier_order}
+        by_symbol: dict[str, dict[str, Any]] = {}
+        for sym in sorted(sym_groups):
+            t_ord = sorted(sym_groups[sym].keys(), key=lambda t: (0 if t == "d5c" else 1, t))
+            by_symbol[sym] = {t: _agg(sym_groups[sym][t]) for t in t_ord}
+        primary = "d5c" if "d5c" in by_tier else tier_order[0]
         return {
-            "placed": len(rows),
-            "settled": len(settled),
-            "strict_fills": len(strict_s),
-            "strict_fill_rate": round(len(strict_s) / len(settled), 4) if settled else 0.0,
-            "strict_wins": s_wins,
-            "strict_losses": len(strict_s) - s_wins,
-            "strict_win_rate": round(s_wins / len(strict_s), 4) if strict_s else 0.0,
-            "strict_pnl_usdc": round(s_pnl, 4),
-            "strict_roi": round(s_pnl / s_stake, 4) if s_stake > 0 else 0.0,
-            "touch_fills": len(touch_s),
-            "touch_fill_rate": round(len(touch_s) / len(settled), 4) if settled else 0.0,
-            "touch_wins": t_wins,
-            "touch_losses": len(touch_s) - t_wins,
-            "touch_win_rate": round(t_wins / len(touch_s), 4) if touch_s else 0.0,
-            "touch_pnl_usdc": round(t_pnl, 4),
-            "touch_roi": round(t_pnl / t_stake, 4) if t_stake > 0 else 0.0,
+            **by_tier[primary],
+            "primary_tier": primary,
+            "by_tier": by_tier,
+            "by_symbol": by_symbol,
         }
 
     def close(self) -> None:

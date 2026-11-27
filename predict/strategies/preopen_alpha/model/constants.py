@@ -9,13 +9,17 @@ from typing import Any
 import lightgbm as lgb
 
 DATA_DIR = Path(__file__).resolve().parents[4] / "data"
-MODEL_VERSION = 7
-DEFAULT_TRAIN_DAYS = 365
-DEFAULT_HALF_LIFE_DAYS = 120.0
-DEFAULT_L2 = 2500.0
+MODEL_VERSION = 8
+DEFAULT_TRAIN_DAYS = 730
+DEFAULT_HALF_LIFE_DAYS = 180.0
+DEFAULT_L2 = 4500.0
 DEFAULT_CONT_ALPHA = 0.25
 DEFAULT_CONT_L2 = 1200.0
 PROBIT_TO_LOGIT_SCALE = 1.702
+CROSS_SYMBOL_MAP: dict[str, str] = {
+    "ETH": "BTC",
+    "BTC": "ETH",
+}
 
 # v7 Dual-Fusion (F5) defaults (optional when enable_lgbm=True)
 DEFAULT_FUSION_LIN_WEIGHT = 0.85
@@ -166,9 +170,65 @@ FEATURES: tuple[str, ...] = (
     "ntm_x_ret1",
     "ntm_x_tbi1",
     "tbi_ret_div_5m",
+    # 10. v7 Perp Orderflow & Basis-Level Mean-Reversion (8)
+    "perp_basis_chg_3m_v",
+    "perp_basis_z_60m",
+    "perp_basis_z_360m",
+    "perp_tbi_1m",
+    "perp_tbi_5m",
+    "perp_tbi_15m",
+    "perp_spot_tbi_diff_1m",
+    "perp_spot_tbi_diff_5m",
+    # 11. v7 Cross-Asset (ETH<->BTC) Perp Basis Impulse & Level (6)
+    "x_perp_basis_z_60m",
+    "x_basis_chg_1m_v",
+    "x_basis_chg_5m_v",
+    "x_basis_chg_15m_v",
+    "rel_basis_chg_1m_v",
+    "rel_basis_chg_5m_v",
+    # 12. v8 Wave/Swing Return & Consecutive 5m Streak Probability Distribution (18)
+    "streak_emp_logit",
+    "streak_5m_lin",
+    "streak_5m_ge2",
+    "streak_5m_ge3",
+    "streak_5m_sq",
+    "streak_wave_z",
+    "wave_ret_15m_z",
+    "wave_ret_30m_z",
+    "wave_ret_1h_z",
+    "wave_ret_2h_z",
+    "wave_ret_4h_z",
+    "wave_pos_x_amp_1h",
+    "wave_pos_x_amp_4h",
+    "wave_excursion_1h",
+    "wave_excursion_4h",
+    "up_density_30m",
+    "up_density_1h",
+    "streak_x_wave30m",
 )
 
-# 6 raw regime/clock context columns passed only to tree splitters (91 + 6 = 97)
+WAVE_STREAK_FEATURES: tuple[str, ...] = (
+    "streak_emp_logit",
+    "streak_5m_lin",
+    "streak_5m_ge2",
+    "streak_5m_ge3",
+    "streak_5m_sq",
+    "streak_wave_z",
+    "wave_ret_15m_z",
+    "wave_ret_30m_z",
+    "wave_ret_1h_z",
+    "wave_ret_2h_z",
+    "wave_ret_4h_z",
+    "wave_pos_x_amp_1h",
+    "wave_pos_x_amp_4h",
+    "wave_excursion_1h",
+    "wave_excursion_4h",
+    "up_density_30m",
+    "up_density_1h",
+    "streak_x_wave30m",
+)
+
+# 6 raw regime/clock context columns passed only to tree splitters (123 + 6 = 129)
 TREE_CONTEXT_FEATURES: tuple[str, ...] = (
     "vol_shock_1h_7d",
     "shock_15m_7d",
@@ -182,6 +242,10 @@ TREE_FEATURES: tuple[str, ...] = FEATURES + TREE_CONTEXT_FEATURES
 
 
 def _feature_family(name: str) -> str:
+    if name.startswith(("streak_", "wave_", "up_density_")):
+        return "wave_streak"
+    if name.startswith(("x_", "rel_")):
+        return "cross_basis"
     if name.startswith("perp_"):
         return "perp_basis"
     if name.startswith(("toh_", "ntm_", "tbi_ret_div")):
@@ -202,28 +266,53 @@ def _feature_family(name: str) -> str:
     return "price_returns_bar"
 
 
-# Per-coin empirically pruned feature sets (120d 4-fold OOS + 253 real CLOB validation):
-# - Drop v3_headstart_inter (8f) on both coins to prevent headstart double-counting vs real CLOB.
-# - ETH keeps oscillators + ma_boll_vwap + orderflow/wick/pin + perp_basis + toh/ntm + vol_shock
-#   + 3 core intra-5m location/efficiency bars (60f total).
-# - BTC drops redundant ma_boll_vwap (21f) and keeps perp_basis + price_returns_bar
-#   + orderflow/wick/pin + oscillators + toh/ntm + vol_shock (62f total).
-ETH_FEATURES: tuple[str, ...] = tuple(
-    f
-    for f in FEATURES
-    if _feature_family(f) not in ("v3_headstart_inter", "price_returns_bar")
-    or f in ("m1_clv_1m", "m1_intra5_signed_er", "m1_clv_5m")
+_V8_OSCILLATORS: tuple[str, ...] = (
+    "crsi_14",
+    "crsi_60",
+    "ema_dev_240",
+    "clv_180",
+    "mfi_60",
+    "qh_x_crsi60",
+    "hvol_x_crsi60",
+    "crsi60_cube",
 )
 
-BTC_FEATURES: tuple[str, ...] = tuple(
-    f
-    for f in FEATURES
-    if _feature_family(f) not in ("v3_headstart_inter", "ma_boll_vwap")
+_V8_MA_BOLL: tuple[str, ...] = (
+    "ma_dev_5",
+    "ma_dev_10",
+    "ma_dev_20",
+    "ma_dev_30",
+    "ma_dev_60",
+    "boll_b_1m_20",
+    "boll_b_5m_20",
+    "kc_z_5m_20",
+    "vwap_dev_15m",
+    "vwap_dev_60m",
 )
 
-DEFAULT_PRUNED_FEATURES: tuple[str, ...] = tuple(
-    f for f in FEATURES if _feature_family(f) != "v3_headstart_inter"
+_V8_CLOCK_SHOCK: tuple[str, ...] = (
+    "toh_x_ret5",
+    "toh_x_crsi60",
+    "vs7d_x_ret5",
+    "vs7d_x_crsi60",
+    "tbi_ret_div_5m",
 )
+
+# v8.0 Pure-Future per-coin feature sets (180d sharp-CLOB OOS + 613 real CLOB zero-leakage audit):
+# - Eliminates ALL headstart-collinear last-1m features (m1_clv_1m, m1_ret_1m_z, ntm_x_ret1, tz_1m)
+#   and Perp-Spot latency-illusion features (perp_basis_chg_*) already priced by CLOB MMs.
+# - Anchors on Wave/Swing returns & empirical consecutive-5m streak probability distribution (18f).
+# - ETH (41f): Wave & Streak (18) + Oscillators (8) + MA/BOLL/KC/VWAP (10) + Clock/VolShock (5).
+# - BTC (31f): Wave & Streak (18) + Oscillators (8) + Clock/VolShock (5).
+ETH_FEATURES: tuple[str, ...] = (
+    WAVE_STREAK_FEATURES + _V8_OSCILLATORS + _V8_MA_BOLL + _V8_CLOCK_SHOCK
+)
+
+BTC_FEATURES: tuple[str, ...] = (
+    WAVE_STREAK_FEATURES + _V8_OSCILLATORS + _V8_CLOCK_SHOCK
+)
+
+DEFAULT_PRUNED_FEATURES: tuple[str, ...] = ETH_FEATURES
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,6 +327,7 @@ class SymbolModelSpec:
     cont_alpha: float = DEFAULT_CONT_ALPHA
     cont_l2: float = DEFAULT_CONT_L2
     enable_lgbm: bool = False
+    pure_future_target: bool = True
     lin_weight: float = DEFAULT_FUSION_LIN_WEIGHT
     ind_weight: float = DEFAULT_FUSION_IND_WEIGHT
     res_weight: float = DEFAULT_FUSION_RES_WEIGHT
@@ -247,40 +337,46 @@ class SymbolModelSpec:
 ETH_MODEL_SPEC = SymbolModelSpec(
     symbol="ETH",
     features=ETH_FEATURES,
-    train_days=365,
-    half_life_days=120.0,
-    l2=2500.0,
+    train_days=730,
+    half_life_days=180.0,
+    l2=5000.0,
     cont_alpha=0.25,
     cont_l2=1200.0,
     enable_lgbm=False,
-    notes="ETH 专属 60 维高正则线性残差模型（剔除 CLOB 共线 headstart 交互与冗余短周期回报）",
+    pure_future_target=True,
+    notes=(
+        "ETH v8 专属 41 维纯未来均值回归模型"
+        "（零 headstart 偏移泄漏 + 波段涨幅与 5m 连跌连涨概率分布 + 震荡/均线/时点）"
+    ),
 )
 
 BTC_MODEL_SPEC = SymbolModelSpec(
     symbol="BTC",
     features=BTC_FEATURES,
-    train_days=365,
-    half_life_days=120.0,
-    l2=2500.0,
+    train_days=730,
+    half_life_days=240.0,
+    l2=4000.0,
     cont_alpha=0.25,
     cont_l2=1200.0,
     enable_lgbm=False,
+    pure_future_target=True,
     notes=(
-        "BTC 专属 62 维高正则线性残差模型"
-        "（剔除冗余均线/布林与 CLOB 共线项，强化永续基差与盘口流）"
+        "BTC v8 专属 31 维纯未来均值回归模型"
+        "（零 headstart 偏移泄漏 + 波段涨幅与 5m 连跌连涨概率分布 + 震荡/时点）"
     ),
 )
 
 DEFAULT_MODEL_SPEC = SymbolModelSpec(
     symbol="DEFAULT",
     features=DEFAULT_PRUNED_FEATURES,
-    train_days=365,
-    half_life_days=120.0,
-    l2=2500.0,
+    train_days=730,
+    half_life_days=180.0,
+    l2=4500.0,
     cont_alpha=0.25,
     cont_l2=1200.0,
     enable_lgbm=False,
-    notes="通用 83 维高正则线性残差模型（剔除 CLOB 共线 headstart 交互）",
+    pure_future_target=True,
+    notes="通用 v8 41 维纯未来均值回归模型（波段涨幅 + 连跌连涨概率分布）",
 )
 
 SYMBOL_MODEL_SPECS: dict[str, SymbolModelSpec] = {

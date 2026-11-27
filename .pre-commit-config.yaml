@@ -1,0 +1,8 @@
+# Optional developer hooks: uvx pre-commit install
+# CI runs the same `ruff check predict/ tests/` gate.
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.6
+    hooks:
+      - id: ruff-check
+        args: [--fix]

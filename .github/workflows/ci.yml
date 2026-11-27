@@ -1,0 +1,40 @@
+name: ci
+
+on:
+  push:
+    branches: [main, "StarDustEins/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Ruff lint
+        run: uv run ruff check predict/ tests/
+
+      - name: Unit tests
+        run: uv run python -m unittest discover -s tests -v
+
+      - name: CLI smoke
+        run: |
+          uv run predict --help > /dev/null
+          uv run predict serve live --help > /dev/null
+          uv run predict preopen live --help > /dev/null

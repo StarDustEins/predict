@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ from ..events import (
 )
 from .constants import (
     _BOOSTER_CACHE,
+    CROSS_SYMBOL_MAP,
     DATA_DIR,
     DEFAULT_CONT_L2,
     DEFAULT_FEE_RATES,
@@ -252,12 +254,64 @@ def model_path_for(symbol: str) -> Path:
     return DATA_DIR / f"preopen_alpha_{symbol.lower()}_model.json"
 
 
-def load_perp_1m(symbol: str) -> pd.DataFrame | None:
+def load_perp_1m(symbol: str, *, data_dir: Path = DATA_DIR) -> pd.DataFrame | None:
     """Load local Binance USD-M Perpetual Futures 1m parquet if present."""
-    parquet = DATA_DIR / f"{symbol.lower()}_perp_1m.parquet"
+    parquet = data_dir / f"{symbol.lower()}_perp_1m.parquet"
     if not parquet.exists():
         return None
     return pd.read_parquet(parquet)
+
+
+def load_cross_1m(
+    symbol: str,
+    *,
+    data_dir: Path = DATA_DIR,
+) -> tuple[pd.DataFrame | None, pd.DataFrame | None]:
+    """Load paired cross-asset Spot & Perp 1m parquets (ETH<->BTC) if both exist."""
+    cross_sym = CROSS_SYMBOL_MAP.get(symbol.strip().upper())
+    if not cross_sym:
+        return None, None
+    spot_p = data_dir / f"{cross_sym.lower()}_1m.parquet"
+    perp_p = data_dir / f"{cross_sym.lower()}_perp_1m.parquet"
+    if not spot_p.exists() or not perp_p.exists():
+        return None, None
+    return pd.read_parquet(spot_p), pd.read_parquet(perp_p)
+
+
+def fit_streak_prob_table(
+    streak_raw: np.ndarray,
+    y: np.ndarray,
+    sw: np.ndarray,
+    *,
+    prior_n: float = 200.0,
+) -> dict[str, dict[str, float]]:
+    """Causally estimate empirical P(next 5m Up | 5m consecutive streak = k) with Beta prior.
+
+    Keys are integer streak strings ``"-7"`` .. ``"7"``. Exponential sample weights are
+    rescaled to effective-sample units (``n_eff``) so the Beta(prior_n/2, prior_n/2)
+    shrinkage toward 0.50 stays invariant across half-lives.
+    """
+    s_arr = np.clip(np.rint(np.asarray(streak_raw, dtype=float)), -7, 7).astype(int)
+    y_arr = np.asarray(y, dtype=float)
+    w_arr = np.asarray(sw, dtype=float)
+    sw_sum = float(np.sum(w_arr))
+    sw_sq_sum = float(np.sum(w_arr * w_arr))
+    n_eff = (sw_sum * sw_sum) / max(sw_sq_sum, 1e-12)
+    w_eff = w_arr * (n_eff / max(sw_sum, 1e-12))
+
+    table: dict[str, dict[str, float]] = {}
+    for k in range(-7, 8):
+        mask = s_arr == k
+        w_k = float(np.sum(w_eff[mask]))
+        y_k = float(np.sum(w_eff[mask] * y_arr[mask]))
+        p_up = float(np.clip((y_k + 0.5 * prior_n) / (w_k + prior_n), 0.05, 0.95))
+        lg = float(math.log(p_up / (1.0 - p_up)))
+        table[str(k)] = {
+            "p_up": round(p_up, 6),
+            "logit": round(lg, 6),
+            "w_eff": round(w_k, 1),
+        }
+    return table
 
 
 def fit_model(
@@ -265,6 +319,8 @@ def fit_model(
     *,
     symbol: str = "ETH",
     raw_perp: pd.DataFrame | None = None,
+    raw_cross: pd.DataFrame | None = None,
+    raw_cross_perp: pd.DataFrame | None = None,
     train_end: str | None = None,
     train_days: int | None = None,
     half_life_days: float | None = None,
@@ -272,16 +328,17 @@ def fit_model(
     cont_alpha: float | None = None,
     cont_l2: float | None = None,
     enable_lgbm: bool | None = None,
+    pure_future_target: bool | None = None,
     features: tuple[str, ...] | list[str] | None = None,
     lin_weight: float | None = None,
     ind_weight: float | None = None,
     res_weight: float | None = None,
 ) -> dict:
-    """Train a strictly causal per-symbol preopen residual-alpha model.
+    """Train a strictly causal per-symbol preopen pure-future alpha model.
 
     Defaults for feature subset, lookback, exponential half-life, L2 regularization,
-    and optional LightGBM fusion are resolved independently per symbol via
-    ``model_spec_for(symbol)``.
+    pure-future target mode, and optional LightGBM fusion are resolved independently
+    per symbol via ``model_spec_for(symbol)``.
     """
     sym = symbol.upper()
     spec = model_spec_for(sym)
@@ -295,12 +352,24 @@ def fit_model(
     eff_cont_alpha = spec.cont_alpha if cont_alpha is None else float(cont_alpha)
     eff_cont_l2 = spec.cont_l2 if cont_l2 is None else float(cont_l2)
     eff_enable_lgbm = spec.enable_lgbm if enable_lgbm is None else bool(enable_lgbm)
+    eff_pure_future = (
+        spec.pure_future_target if pure_future_target is None else bool(pure_future_target)
+    )
     eff_lin_w = spec.lin_weight if lin_weight is None else float(lin_weight)
     eff_ind_w = spec.ind_weight if ind_weight is None else float(ind_weight)
     eff_res_w = spec.res_weight if res_weight is None else float(res_weight)
 
     perp_df = load_perp_1m(sym) if raw_perp is None else raw_perp
-    frame = training_frame(raw, raw_perp=perp_df)
+    if raw_cross is None and raw_cross_perp is None:
+        cross_df, cross_perp_df = load_cross_1m(sym)
+    else:
+        cross_df, cross_perp_df = raw_cross, raw_cross_perp
+    frame = training_frame(
+        raw,
+        raw_perp=perp_df,
+        raw_cross=cross_df,
+        raw_cross_perp=cross_perp_df,
+    )
     if frame.empty:
         raise ValueError(f"preopen-alpha-5m ({sym}) 无可用训练样本")
 
@@ -327,10 +396,28 @@ def fit_model(
         sw = np.ones(len(train), dtype=float)
 
     feat_list = list(eff_features)
-    x_tr = train.loc[:, feat_list].to_numpy(dtype=float)
-    y_tr = train["up_twap"].to_numpy(dtype=float)
+    x_tr = train.loc[:, feat_list].to_numpy(dtype=float).copy()
+    if eff_pure_future:
+        y_tr = train["up_fut_twap"].to_numpy(dtype=float)
+        off_tr = np.zeros(len(train), dtype=float)
+    else:
+        y_tr = train["up_twap"].to_numpy(dtype=float)
+        off_tr = train["logit_mm"].to_numpy(dtype=float)
     z_tr = train["fut_z"].to_numpy(dtype=float)
-    off_tr = train["logit_mm"].to_numpy(dtype=float)
+
+    streak_raw_tr = (
+        train["streak_5m_raw"].to_numpy(dtype=float)
+        if "streak_5m_raw" in train.columns
+        else np.zeros(len(train), dtype=float)
+    )
+    streak_prob_table = fit_streak_prob_table(streak_raw_tr, y_tr, sw)
+    if "streak_emp_logit" in feat_list:
+        s_idx = feat_list.index("streak_emp_logit")
+        s_ints = np.clip(np.rint(streak_raw_tr), -7, 7).astype(int)
+        x_tr[:, s_idx] = np.array(
+            [streak_prob_table[str(int(k))]["logit"] for k in s_ints], dtype=float
+        )
+
     coef, scale, mean, n_eff = fit_fixed_offset_logistic(
         x_tr,
         y_tr,
@@ -346,7 +433,13 @@ def fit_model(
     if eff_enable_lgbm:
         sw_n = _normalize_weights(sw)
         tree_cols = feat_list + list(TREE_CONTEXT_FEATURES)
-        x_tree = train.loc[:, tree_cols].to_numpy(dtype=np.float32)
+        x_tree = train.loc[:, tree_cols].to_numpy(dtype=np.float32).copy()
+        if "streak_emp_logit" in tree_cols:
+            ts_idx = tree_cols.index("streak_emp_logit")
+            s_ints = np.clip(np.rint(streak_raw_tr), -7, 7).astype(int)
+            x_tree[:, ts_idx] = np.array(
+                [streak_prob_table[str(int(k))]["logit"] for k in s_ints], dtype=np.float32
+            )
         ind_models = _fit_lgbm_bagged_strings(
             x_tree,
             y_tr,
@@ -411,26 +504,44 @@ def fit_model(
             "res_models": res_models,
         }
 
-    return {
-        "version": MODEL_VERSION,
-        "symbol": sym,
-        "target": (
+    if eff_pure_future:
+        target_name = (
+            "pure_future_twap_plus_fut_z_lgbm_v8"
+            if eff_enable_lgbm
+            else "pure_future_twap_plus_fut_z_v8"
+        )
+    else:
+        target_name = (
             "up_twap_ohlc4_plus_fut_z_lgbm_f5"
             if eff_enable_lgbm
             else "up_twap_ohlc4_plus_fut_z_linear_symbol_spec"
-        ),
+        )
+
+    return {
+        "version": MODEL_VERSION,
+        "symbol": sym,
+        "target": target_name,
+        "pure_future_target": eff_pure_future,
+        "streak_prob_table": streak_prob_table,
         "model_spec": {
             "spec_symbol": spec.symbol,
             "n_features": len(feat_list),
             "enable_lgbm": eff_enable_lgbm,
+            "pure_future_target": eff_pure_future,
             "notes": spec.notes,
         },
-        "decision_timing": "T-2s_to_T-1s",
+        "decision_timing": "T-5s_to_T-1.5s",
         "beta0": 1.0,
         "zero_intercept": True,
         "feature_centered": True,
         "tree_centered": bool(eff_enable_lgbm),
         "perp_enabled": perp_df is not None and len(perp_df) > 0,
+        "cross_enabled": (
+            cross_df is not None
+            and len(cross_df) > 0
+            and cross_perp_df is not None
+            and len(cross_perp_df) > 0
+        ),
         "train_start": train.index.min().isoformat(),
         "train_end": (
             train.index.max().isoformat() if train_end is None else str(train_end)
@@ -442,6 +553,7 @@ def fit_model(
         "train_last_observed_at": train.index.max().isoformat(),
         "n_eff": round(n_eff, 1),
         "train_up_rate": round(float(train["up_twap"].mean()), 5),
+        "train_fut_up_rate": round(float(train["up_fut_twap"].mean()), 5),
         "l2": float(eff_l2),
         "cont_alpha": float(eff_cont_alpha),
         "cont_l2": float(eff_cont_l2),
@@ -478,6 +590,8 @@ def _cached_model_matches_spec(model: dict, *, sym: str, explicit_path: bool) ->
         return isinstance(fusion, dict) and bool(fusion.get("ind_models"))
     if model_feats != spec.features:
         return False
+    if bool(model.get("pure_future_target", False)) != spec.pure_future_target:
+        return False
     if not spec.enable_lgbm:
         return fusion is None
     expected_tree = spec.features + TREE_CONTEXT_FEATURES
@@ -494,6 +608,8 @@ def load_model(
     path: Path | None = None,
     *,
     raw_perp: pd.DataFrame | None = None,
+    raw_cross: pd.DataFrame | None = None,
+    raw_cross_perp: pd.DataFrame | None = None,
     train_end: str | None = None,
     train_days: int | None = None,
     half_life_days: float | None = None,
@@ -533,6 +649,8 @@ def load_model(
         raw,
         symbol=sym,
         raw_perp=raw_perp,
+        raw_cross=raw_cross,
+        raw_cross_perp=raw_cross_perp,
         train_end=train_end,
         train_days=train_days,
         half_life_days=half_life_days,

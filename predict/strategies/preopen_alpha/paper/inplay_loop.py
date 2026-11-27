@@ -13,25 +13,47 @@ import numpy as np
 import pandas as pd
 
 from ....core.util import append_jsonl as _append_jsonl
+from ..events import macro_event_status
 from ..execution import DepthLevel, all_in_unit_cost, walk_ask_depth
 from ..inplay import (
+    MAJOR_INPLAY_SYMBOLS,
     BarWindowArrays,
     InPlayMakerShadowConfig,
     PerpWindowArrays,
+    compute_inplay_side_win_prob,
     evaluate_inplay_maker_bid,
+    walk_orderbook_sell,
 )
-from ..notify import format_inplay_trigger_msg
+from ..notify import (
+    format_inplay_circuit_breaker_msg,
+    format_inplay_maker_fill_msg,
+    format_inplay_maker_salvage_msg,
+    format_inplay_trigger_msg,
+)
 from .constants import LOG, SYMBOL_META, _utc_iso
-from .market import MarketMeta
+from .market import LiveBook, MarketMeta, books_are_consistent
 
 
 class InPlayLoopMixin:
+    def _inplay_max_secs_left(self) -> float:
+        max_s = 60.0
+        if getattr(self, "enable_inplay_maker_shadow", False):
+            by_sym = getattr(self, "inplay_maker_configs_by_sym", {})
+            for cfgs in by_sym.values():
+                for c in cfgs:
+                    if float(c.max_secs_left) > max_s:
+                        max_s = float(c.max_secs_left)
+            for c in getattr(self, "inplay_maker_configs", ()):
+                if float(c.max_secs_left) > max_s:
+                    max_s = float(c.max_secs_left)
+        return max_s
+
     def _signal_inplay_wakeup(self) -> None:
         if not self.enable_inplay_shadow:
             return
         now = time.time()
         secs_left = ((int(now) // 300) + 1) * 300 - now
-        max_wake = 91.0 if self.enable_inplay_maker_shadow else 61.0
+        max_wake = self._inplay_max_secs_left() + 1.0
         min_wake = 0.2 if self.enable_inplay_maker_shadow else 4.5
         if min_wake <= secs_left <= max_wake:
             self._inplay_wakeup.set()
@@ -113,20 +135,250 @@ class InPlayLoopMixin:
         return spot_arr, perp_arr
 
     def _live_eff_price(self, sym: str, now_ms: int) -> tuple[float | None, float]:
-        """Return basis-corrected live Chainlink-equivalent price and Chainlink lag in seconds."""
+        """Return basis-corrected live Chainlink-equivalent price and Chainlink lag in seconds.
+
+        Requires fresh Chainlink RTDS (<=4.5s) even when using Binance Spot - basis EMA,
+        so silent Chainlink stalls never let the engine trade blind on a frozen oracle.
+        """
         cl = self.chainlink_spot.get(sym)
-        cl_lag_secs = (
-            max(0.05, min(5.0, (now_ms - cl.recv_ms) / 1000.0)) if cl is not None else 1.0
-        )
+        if cl is None or cl.value <= 0.0 or (now_ms - cl.recv_ms) > 4500:
+            cl_lag_secs = (
+                max(0.05, min(5.0, (now_ms - cl.recv_ms) / 1000.0)) if cl is not None else 5.0
+            )
+            return None, cl_lag_secs
+        cl_lag_secs = max(0.05, min(5.0, (now_ms - cl.recv_ms) / 1000.0))
         sp = self.spot_book_mid.get(sym)
         basis = self.spot_cl_basis_ema.get(sym)
         if sp is not None and (now_ms - sp.recv_ms) <= 2500 and basis is not None:
             eff = sp.value - basis
             if eff > 0.0 and math.isfinite(eff):
                 return eff, cl_lag_secs
-        if cl is not None and (now_ms - cl.recv_ms) <= 4000 and cl.value > 0.0:
-            return cl.value, cl_lag_secs
-        return None, cl_lag_secs
+        return cl.value, cl_lag_secs
+
+    @staticmethod
+    def _build_time_weighted_twap_points(
+        twap_map: dict[int, float],
+        cur_epoch: int,
+        now: float,
+    ) -> list[float]:
+        """Build 1s step-function (forward-filled) TWAP60 series from sparse Chainlink ticks.
+
+        Chainlink TWAP60 is time-weighted: a flat period with sparse packets still carries
+        its full elapsed-second weight. Requires >=3 real packets before forward-filling so
+        a single stale packet cannot fabricate coverage.
+        """
+        if not twap_map:
+            return []
+        sorted_items = sorted(twap_map.items())
+        if len(sorted_items) < 3:
+            return [v for _, v in sorted_items]
+        end_sec = min(cur_epoch + 299, max(sorted_items[-1][0], int(now)))
+        start_sec = max(cur_epoch + 240, sorted_items[0][0])
+        if end_sec < start_sec:
+            return [v for _, v in sorted_items]
+        out: list[float] = []
+        idx = 0
+        n_items = len(sorted_items)
+        cur_val = sorted_items[0][1]
+        for sec in range(start_sec, end_sec + 1):
+            while idx < n_items and sorted_items[idx][0] <= sec:
+                cur_val = sorted_items[idx][1]
+                idx += 1
+            out.append(cur_val)
+        return out[-59:]
+
+    def _active_inplay_window_symbols(self, cur_epoch: int) -> set[str]:
+        """Return distinct symbols with active (non-cancelled) Maker or Taker exposure in window."""
+        active_syms: set[str] = set()
+        ep_suffix = f"-{cur_epoch}"
+        for (slug, _tier), st in self._inplay_maker_active.items():
+            if slug.endswith(ep_suffix) and not st.get("cancelled"):
+                sym = str(st.get("symbol") or "").upper()
+                if sym:
+                    active_syms.add(sym)
+        for sym, eng in self.inplay_engines.items():
+            slug = f"{SYMBOL_META[sym]['slug_prefix']}-{cur_epoch}"
+            if eng.has_triggered(slug):
+                active_syms.add(sym.upper())
+        return active_syms
+
+    def _record_inplay_loss_event(
+        self, sym: str, *, reason: str, now: float | None = None
+    ) -> None:
+        """Apply 15m per-symbol cooldown and 30m global circuit breaker on correlated losses."""
+        now_ts = time.time() if now is None else float(now)
+        sym_u = sym.upper()
+        sym_cd_secs = 900.0
+        global_window_secs = 900.0
+        global_cd_secs = 1800.0
+
+        self._inplay_symbol_cooldown_until[sym_u] = max(
+            float(self._inplay_symbol_cooldown_until.get(sym_u, 0.0)),
+            now_ts + sym_cd_secs,
+        )
+        self._inplay_recent_losses.append((now_ts, sym_u))
+        while (
+            self._inplay_recent_losses
+            and (now_ts - self._inplay_recent_losses[0][0]) > global_window_secs
+        ):
+            self._inplay_recent_losses.popleft()
+
+        recent_syms = sorted({s for _, s in self._inplay_recent_losses})
+        LOG.warning(
+            "[INPLAY RISK] %s 触发单币冷静期 15m (%s) | 近15m受创币种=%s",
+            sym_u,
+            reason,
+            ",".join(recent_syms),
+        )
+        if len(recent_syms) >= 2:
+            prev_until = float(self._inplay_global_cooldown_until)
+            self._inplay_global_cooldown_until = max(prev_until, now_ts + global_cd_secs)
+            if now_ts >= prev_until:
+                LOG.warning(
+                    "[INPLAY CIRCUIT] 触发全币种极端波动熔断 30m | 触发币种=%s (%s)",
+                    ",".join(recent_syms),
+                    reason,
+                )
+                if self.notifier.enabled:
+                    self.notifier.enqueue(
+                        format_inplay_circuit_breaker_msg(
+                            symbols=recent_syms,
+                            pause_mins=int(global_cd_secs // 60),
+                            reason=reason,
+                        )
+                    )
+
+    def _note_inplay_guard_block(self, sym: str, cur_epoch: int, reason: str) -> None:
+        """Count distinct blocked (symbol, window, reason) events without tick-rate inflation."""
+        seen: set[tuple[str, int, str]] = getattr(self, "_inplay_guard_seen", None)
+        if seen is None:
+            seen = set()
+            self._inplay_guard_seen = seen
+        key = (sym, cur_epoch, reason)
+        if key in seen:
+            return
+        if len(seen) > 512:
+            seen.clear()
+        seen.add(key)
+        self._inplay_guard_counts[reason] = int(self._inplay_guard_counts.get(reason, 0)) + 1
+
+    def _live_intrabar_vol_state(
+        self,
+        sym: str,
+        spot_arr: BarWindowArrays,
+        known_twap_points: list[float],
+    ) -> tuple[float, float, float, float]:
+        """Compute (sig_30m, live_sig_1m, bar_range_pct, vol_spike_ratio) with real-time ticks.
+
+        Takes max(current forming 1m bar range, last closed 1m bar range) so the T-60s minute
+        rollover cannot blind the extreme-volatility guard after a violent preceding minute.
+        """
+        sc = spot_arr.close
+        lr = np.log(sc[1:] / np.maximum(sc[:-1], 1e-12))
+        sig_30m = max(float(np.std(lr[-30:], ddof=1)), 1e-4) if len(lr) >= 3 else 1e-4
+        sig_5m = max(float(np.std(lr[-5:], ddof=1)), 1e-4) if len(lr) >= 3 else sig_30m
+
+        bar_range_pct = 0.0
+        if len(spot_arr.open) >= 1:
+            c_open = float(spot_arr.open[-1])
+            c_high = float(spot_arr.high[-1])
+            c_low = float(spot_arr.low[-1])
+            if c_open > 0.0 and c_high >= c_low > 0.0:
+                bar_range_pct = max(bar_range_pct, (c_high - c_low) / c_open)
+        partial = self.partial_bars.get(sym)
+        if partial is not None:
+            p_open = float(partial.get("open") or 0.0)
+            p_high = float(partial.get("high") or 0.0)
+            p_low = float(partial.get("low") or 0.0)
+            if p_open > 0.0 and p_high >= p_low > 0.0:
+                bar_range_pct = max(bar_range_pct, (p_high - p_low) / p_open)
+        # Parkinson range-based 1m volatility estimator: (H - L) / (O * sqrt(4 * ln(2)))
+        parkinson_1m = bar_range_pct / 1.6651092223153954 if bar_range_pct > 0.0 else 0.0
+
+        twap_sig_1m = 0.0
+        if len(known_twap_points) >= 5:
+            pts = np.asarray(known_twap_points[-20:], dtype=np.float64)
+            if np.all(pts > 0.0):
+                dlr = np.diff(np.log(pts))
+                if len(dlr) >= 4:
+                    twap_sig_1m = float(np.std(dlr, ddof=1)) * math.sqrt(60.0)
+
+        live_sig_1m = max(sig_5m, parkinson_1m, twap_sig_1m, 1e-4)
+        vol_spike_ratio = live_sig_1m / max(sig_30m, 1e-4)
+        return sig_30m, live_sig_1m, bar_range_pct, vol_spike_ratio
+
+    def _check_extreme_market_guard(
+        self,
+        sym: str,
+        *,
+        now: float,
+        now_ms: int,
+        sig_30m: float,
+        live_sig_1m: float,
+        bar_range_pct: float,
+        vol_spike_ratio: float,
+    ) -> str | None:
+        """Return guard reason string if extreme market volatility/shock blocks new entries."""
+        sym_u = sym.upper()
+        if now < float(getattr(self, "_inplay_global_cooldown_until", 0.0)):
+            return "global_circuit"
+        if now < float(getattr(self, "_inplay_symbol_cooldown_until", {}).get(sym_u, 0.0)):
+            return "symbol_cooldown"
+        if macro_event_status(int(now)).in_shock_window:
+            return "macro_shock"
+
+        is_major = sym_u in MAJOR_INPLAY_SYMBOLS
+        max_range = 0.0065 if is_major else 0.0120
+        if bar_range_pct > max_range:
+            return "intrabar_range"
+        if vol_spike_ratio > 3.5:
+            return "vol_spike"
+
+        sp = self.spot_book_mid.get(sym_u)
+        cl = self.chainlink_spot.get(sym_u)
+        basis = self.spot_cl_basis_ema.get(sym_u)
+        if (
+            sp is not None
+            and cl is not None
+            and basis is not None
+            and cl.value > 0.0
+            and (now_ms - sp.recv_ms) <= 3000
+            and (now_ms - cl.recv_ms) <= 3000
+        ):
+            basis_dev = abs(sp.value - cl.value - basis) / cl.value
+            max_basis_dev = 0.0020 if is_major else 0.0035
+            if basis_dev > max_basis_dev:
+                return "basis_blowout"
+
+        if sym_u != "BTC":
+            btc_range = 0.0
+            btc_partial = self.partial_bars.get("BTC")
+            if btc_partial is not None:
+                b_open = float(btc_partial.get("open") or 0.0)
+                b_high = float(btc_partial.get("high") or 0.0)
+                b_low = float(btc_partial.get("low") or 0.0)
+                if b_open > 0.0 and b_high >= b_low > 0.0:
+                    btc_range = max(btc_range, (b_high - b_low) / b_open)
+            btc_df = self.bars.get("BTC")
+            if btc_df is not None and not btc_df.empty:
+                last_b = btc_df.iloc[-1]
+                bo = float(last_b.get("open") or 0.0)
+                bh = float(last_b.get("high") or 0.0)
+                bl = float(last_b.get("low") or 0.0)
+                if bo > 0.0 and bh >= bl > 0.0:
+                    btc_range = max(btc_range, (bh - bl) / bo)
+            if btc_range > 0.0060:
+                return "btc_shock"
+            if btc_range > 0.0 and btc_df is not None and len(btc_df) >= 31:
+                bc = btc_df["close"].tail(31).to_numpy(dtype=np.float64)
+                blr = np.log(bc[1:] / np.maximum(bc[:-1], 1e-12))
+                btc_sig30 = max(float(np.std(blr[-30:], ddof=1)), 1e-4)
+                btc_park = btc_range / 1.6651092223153954
+                if (btc_park / btc_sig30) > 3.5:
+                    return "btc_shock"
+
+        _ = (sig_30m, live_sig_1m)
+        return None
 
     def _schedule_inplay_markout(
         self,
@@ -243,149 +495,351 @@ class InPlayLoopMixin:
         cur_epoch: int,
         secs_left: float,
         meta: MarketMeta,
-        up_best_bid: float | None,
-        up_best_ask: float | None,
-        dn_best_bid: float | None,
-        dn_best_ask: float | None,
+        up_book: LiveBook,
+        dn_book: LiveBook,
         open_ref: float | None,
         open_ref_reliable: bool,
         live_eff_px: float,
         known_twap_points: list[float],
         cl_lag_secs: float,
-        spot_arr: BarWindowArrays,
+        sig_30m: float,
+        live_sig_1m: float,
+        extreme_reason: str | None,
+        now_mono: float,
+        btc_lead_bps: float | None = None,
+        spot_ofi_10s: float | None = None,
+        perp_ofi_10s: float | None = None,
+        allow_new_placement: bool = True,
     ) -> None:
-        """Place or track a 0%-fee passive maker shadow bid for the current window."""
-        active = self._inplay_maker_active.get(slug)
-        if active is None and self.store.has_inplay_maker(slug):
-            existing = self.store.get_inplay_maker(slug)
-            if existing is not None:
-                active = {
-                    "side": str(existing["side"]),
-                    "limit_price": float(existing["limit_price"]),
-                    "touched": bool(existing["touched"]),
-                    "strict_filled": bool(existing["strict_filled"]),
-                    "min_seen_ask": (
-                        float(existing["min_seen_ask"])
-                        if existing["min_seen_ask"] is not None
-                        else 1.0
-                    ),
-                }
-                self._inplay_maker_active[slug] = active
-
-        if active is not None:
-            cur_ask = up_best_ask if active["side"] == "YES" else dn_best_ask
-            if cur_ask is None or cur_ask <= 0.0:
-                return
-            lim = float(active["limit_price"])
-            touched = cur_ask <= lim + 1e-9
-            strict = cur_ask < lim - 1e-9
-            improved_min = cur_ask < float(active["min_seen_ask"]) - 1e-9
-            new_touch = touched and not active["touched"]
-            new_strict = strict and not active["strict_filled"]
-            if improved_min or new_touch or new_strict:
-                active["min_seen_ask"] = min(float(active["min_seen_ask"]), cur_ask)
-                active["touched"] = active["touched"] or touched
-                active["strict_filled"] = active["strict_filled"] or strict
-                self.store.update_inplay_maker_fill(
-                    slug,
-                    touched=touched,
-                    strict_filled=strict,
-                    min_seen_ask=cur_ask,
-                    fill_secs_left=round(secs_left, 3),
-                )
-                if new_strict or new_touch:
-                    tag = "STRICT" if strict else "TOUCH"
-                    LOG.info(
-                        "[INPLAY-MAKER %s FILL] %s | side=%s lim=%.2f cur_ask=%.3f t=%.1fs",
-                        tag,
-                        slug,
-                        active["side"],
-                        lim,
-                        cur_ask,
-                        secs_left,
-                    )
-            return
-
-        # No resting maker shadow order yet for this window: check placement in [10s, 90s]
-        cfg: InPlayMakerShadowConfig = self.inplay_maker_config
-        if not (cfg.min_secs_left <= secs_left <= cfg.max_secs_left):
-            return
-        sc = spot_arr.close
-        lr = np.log(sc[1:] / np.maximum(sc[:-1], 1e-12))
-        sig_30m = max(float(np.std(lr[-30:], ddof=1)), 1e-4)
-        sig_5m = max(float(np.std(lr[-5:], ddof=1)), 1e-4)
-        quote = evaluate_inplay_maker_bid(
-            slug=slug,
-            symbol=sym,
-            secs_left=secs_left,
-            open_ref=open_ref,
-            open_ref_reliable=open_ref_reliable,
-            live_eff_px=live_eff_px,
-            known_twap_points=known_twap_points,
-            cl_lag_secs=cl_lag_secs,
-            sig_30m_1m=sig_30m,
-            sig_5m_1m=sig_5m,
-            up_best_bid=up_best_bid,
-            up_best_ask=up_best_ask,
-            down_best_bid=dn_best_bid,
-            down_best_ask=dn_best_ask,
-            fee_rate=meta.fee_rate,
-            tick_size=meta.tick_size,
-            config=cfg,
+        """Place, cancel, fill-track, and salvage 0%-fee passive maker shadow bids."""
+        by_sym: dict[str, tuple[InPlayMakerShadowConfig, ...]] = getattr(
+            self, "inplay_maker_configs_by_sym", {}
         )
-        if quote is None:
-            return
-        payload = {
-            "open_ref": quote.open_ref,
-            "live_eff_px": quote.live_eff_px,
-            "known_twap_secs": quote.known_twap_secs,
-            "discount": cfg.discount,
-            "p_min": cfg.p_min,
-        }
-        row = {
-            "slug": slug,
-            "symbol": sym,
-            "start_epoch": cur_epoch,
-            "end_epoch": meta.end_epoch,
-            "placed_at": _utc_iso(),
-            "secs_left": quote.secs_left,
-            "side": quote.side,
-            "z_v3": quote.z_v3,
-            "p_fair": quote.p_fair,
-            "best_bid": quote.best_bid,
-            "best_ask": quote.best_ask,
-            "limit_price": quote.limit_price,
-            "shares": quote.shares,
-            "stake_usdc": quote.stake_usdc,
-            "fee_rate": meta.fee_rate,
-            "min_seen_ask": quote.best_ask,
-            "payload_json": json.dumps(payload, ensure_ascii=False),
-        }
-        if self.store.record_inplay_maker(row):
-            self._inplay_maker_active[slug] = {
-                "side": quote.side,
-                "limit_price": quote.limit_price,
-                "touched": False,
-                "strict_filled": False,
-                "min_seen_ask": quote.best_ask,
+        configs: tuple[InPlayMakerShadowConfig, ...] = by_sym.get(
+            sym, getattr(self, "inplay_maker_configs", (self.inplay_maker_config,))
+        )
+        quiet_tg = bool(getattr(self, "telegram_quiet_shadow", False))
+        up_best_bid = up_book.best_bid()
+        up_best_ask = up_book.best_ask()
+        dn_best_bid = dn_book.best_bid()
+        dn_best_ask = dn_book.best_ask()
+
+        for cfg in configs:
+            tier = cfg.tier
+            akey = (slug, tier)
+            active = self._inplay_maker_active.get(akey)
+            if active is None and self.store.has_inplay_maker(slug, tier=tier):
+                existing = self.store.get_inplay_maker(slug, tier=tier)
+                if existing is not None:
+                    active = {
+                        "symbol": str(existing["symbol"]),
+                        "tier": str(existing.get("tier") or tier),
+                        "side": str(existing["side"]),
+                        "limit_price": float(existing["limit_price"]),
+                        "shares": float(existing["shares"] or 0.0),
+                        "stake_usdc": float(existing["stake_usdc"]),
+                        "p_fair": float(existing["p_fair"]),
+                        "touched": bool(existing["touched"]),
+                        "strict_filled": bool(existing["strict_filled"]),
+                        "cancelled": bool(existing.get("cancelled")),
+                        "salvaged": bool(existing.get("salvaged")),
+                        "filled_mono": 0.0,
+                        "min_seen_ask": (
+                            float(existing["min_seen_ask"])
+                            if existing["min_seen_ask"] is not None
+                            else 1.0
+                        ),
+                    }
+                    self._inplay_maker_active[akey] = active
+
+            if active is not None:
+                cur_ask = up_best_ask if active["side"] == "YES" else dn_best_ask
+                if cur_ask is not None and cur_ask > 0.0:
+                    if active["cancelled"]:
+                        if cur_ask < float(active["min_seen_ask"]) - 1e-9:
+                            active["min_seen_ask"] = cur_ask
+                            self.store.update_inplay_maker_min_ask(
+                                slug, tier=tier, min_seen_ask=cur_ask
+                            )
+                        continue
+
+                    lim = float(active["limit_price"])
+                    # 1. Check realistic fill BEFORE dynamic cancel (zero look-ahead bias)
+                    touched = cur_ask <= lim + 1e-9
+                    strict = cur_ask < lim - 1e-9
+                    improved_min = cur_ask < float(active["min_seen_ask"]) - 1e-9
+                    new_touch = touched and not active["touched"]
+                    new_strict = strict and not active["strict_filled"]
+                    if improved_min or new_touch or new_strict:
+                        active["min_seen_ask"] = min(float(active["min_seen_ask"]), cur_ask)
+                        active["touched"] = active["touched"] or touched
+                        active["strict_filled"] = active["strict_filled"] or strict
+                        if new_strict:
+                            active["filled_mono"] = now_mono
+                        self.store.update_inplay_maker_fill(
+                            slug,
+                            tier=tier,
+                            touched=touched,
+                            strict_filled=strict,
+                            min_seen_ask=cur_ask,
+                            fill_secs_left=round(secs_left, 3),
+                        )
+                        if new_strict or new_touch:
+                            tag = "STRICT" if strict else "TOUCH"
+                            LOG.info(
+                                "[INPLAY-MAKER %s FILL] %s | tier=%s side=%s "
+                                "lim=%.2f cur_ask=%.3f t=%.1fs",
+                                tag,
+                                slug,
+                                tier,
+                                active["side"],
+                                lim,
+                                cur_ask,
+                                secs_left,
+                            )
+                        if new_strict and self.notifier.enabled and not quiet_tg:
+                            self.notifier.enqueue(
+                                format_inplay_maker_fill_msg(
+                                    row=active,
+                                    cur_ask=cur_ask,
+                                    fill_secs_left=secs_left,
+                                )
+                            )
+                elif active["cancelled"]:
+                    continue
+
+                # 2. Pre-fill remediation: dynamic cancel if thesis deteriorates before fill
+                if not active["strict_filled"]:
+                    cancel_reason: str | None = extreme_reason
+                    p_hold_now: float | None = None
+                    if (
+                        cancel_reason is None
+                        and sym.upper() != "BTC"
+                        and btc_lead_bps is not None
+                        and math.isfinite(btc_lead_bps)
+                        and cfg.btc_conflict_cancel_bps > 0.0
+                    ):
+                        if active["side"] == "NO" and btc_lead_bps >= cfg.btc_conflict_cancel_bps:
+                            cancel_reason = "btc_divergence"
+                        elif (
+                            active["side"] == "YES"
+                            and btc_lead_bps <= -cfg.btc_conflict_cancel_bps
+                        ):
+                            cancel_reason = "btc_divergence"
+                    if (
+                        cancel_reason is None
+                        and open_ref_reliable
+                        and open_ref is not None
+                        and open_ref > 0.0
+                    ):
+                        p_hold_now, _z_now, spot_agrees_now = compute_inplay_side_win_prob(
+                            side=active["side"],
+                            secs_left=secs_left,
+                            open_ref=open_ref,
+                            live_eff_px=live_eff_px,
+                            known_twap_points=known_twap_points,
+                            cl_lag_secs=cl_lag_secs,
+                            sig_30m_1m=sig_30m,
+                            sig_5m_1m=live_sig_1m,
+                            config=cfg,
+                        )
+                        lim = float(active["limit_price"])
+                        if not spot_agrees_now:
+                            cancel_reason = "spot_flip"
+                        elif p_hold_now < max(cfg.cancel_p_min, lim + cfg.cancel_edge_floor):
+                            cancel_reason = "edge_evaporated"
+                    if cancel_reason is not None:
+                        active["cancelled"] = True
+                        self.store.mark_inplay_maker_cancelled(
+                            slug,
+                            tier=tier,
+                            reason=cancel_reason,
+                            cancel_secs_left=secs_left,
+                        )
+                        LOG.info(
+                            "[INPLAY-MAKER CANCEL] %s | tier=%s side=%s lim=%.2f "
+                            "reason=%s p_now=%s t=%.1fs",
+                            slug,
+                            tier,
+                            active["side"],
+                            float(active["limit_price"]),
+                            cancel_reason,
+                            f"{p_hold_now:.3f}" if p_hold_now is not None else "NA",
+                            secs_left,
+                        )
+                    continue
+
+                # 3. Post-fill remediation: in-play salvage exit on extreme reversal
+                if (
+                    active["strict_filled"]
+                    and not active["salvaged"]
+                    and secs_left >= cfg.salvage_min_secs_left
+                    and (now_mono - float(active.get("filled_mono", 0.0)))
+                    >= cfg.salvage_min_hold_secs
+                    and open_ref_reliable
+                    and open_ref is not None
+                    and open_ref > 0.0
+                ):
+                    p_hold_now, _z_now, _ = compute_inplay_side_win_prob(
+                        side=active["side"],
+                        secs_left=secs_left,
+                        open_ref=open_ref,
+                        live_eff_px=live_eff_px,
+                        known_twap_points=known_twap_points,
+                        cl_lag_secs=cl_lag_secs,
+                        sig_30m_1m=sig_30m,
+                        sig_5m_1m=live_sig_1m,
+                        config=cfg,
+                    )
+                    if p_hold_now <= cfg.salvage_p_max:
+                        hold_book = up_book if active["side"] == "YES" else dn_book
+                        hold_bids = [(lv.price, lv.size) for lv in hold_book.bid_levels(12)]
+                        shares = float(active.get("shares") or 0.0)
+                        if shares <= 0.0:
+                            shares = float(active["stake_usdc"]) / max(
+                                float(active["limit_price"]), 0.01
+                            )
+                        plan = walk_orderbook_sell(
+                            hold_bids,
+                            shares_to_sell=shares,
+                            min_acceptable_net_px=p_hold_now + cfg.salvage_min_edge,
+                            fee_rate=meta.fee_rate,
+                            execution_buffer=0.01,
+                            tick_size=meta.tick_size,
+                        )
+                        if plan is not None and plan.net_proceeds_usdc >= cfg.salvage_min_proceeds:
+                            active["salvaged"] = True
+                            self.store.mark_inplay_maker_salvaged(
+                                slug,
+                                tier=tier,
+                                salvage_px=plan.avg_bid,
+                                salvage_secs_left=secs_left,
+                                salvage_net_usdc=plan.net_proceeds_usdc,
+                            )
+                            LOG.warning(
+                                "[INPLAY-MAKER SALVAGE] %s | tier=%s side=%s lim=%.2f "
+                                "p_hold=%.3f -> sell@%.3f net=%.2fu t=%.1fs",
+                                slug,
+                                tier,
+                                active["side"],
+                                float(active["limit_price"]),
+                                p_hold_now,
+                                plan.avg_bid,
+                                plan.net_proceeds_usdc,
+                                secs_left,
+                            )
+                            self._record_inplay_loss_event(sym, reason="maker_salvage")
+                            if self.notifier.enabled and not quiet_tg:
+                                self.notifier.enqueue(
+                                    format_inplay_maker_salvage_msg(
+                                        row=active,
+                                        p_hold=p_hold_now,
+                                        salvage_px=plan.avg_bid,
+                                        salvage_net_usdc=plan.net_proceeds_usdc,
+                                        secs_left=secs_left,
+                                    )
+                                )
+                continue
+
+            # No resting maker shadow order yet for this (window, tier): check placement
+            if not (cfg.min_secs_left <= secs_left <= cfg.max_secs_left):
+                continue
+            if extreme_reason is not None:
+                self._note_inplay_guard_block(sym, cur_epoch, extreme_reason)
+                continue
+            if not allow_new_placement:
+                self._note_inplay_guard_block(sym, cur_epoch, "window_cap")
+                continue
+            quote = evaluate_inplay_maker_bid(
+                slug=slug,
+                symbol=sym,
+                secs_left=secs_left,
+                open_ref=open_ref,
+                open_ref_reliable=open_ref_reliable,
+                live_eff_px=live_eff_px,
+                known_twap_points=known_twap_points,
+                cl_lag_secs=cl_lag_secs,
+                sig_30m_1m=sig_30m,
+                sig_5m_1m=live_sig_1m,
+                up_best_bid=up_best_bid,
+                up_best_ask=up_best_ask,
+                down_best_bid=dn_best_bid,
+                down_best_ask=dn_best_ask,
+                fee_rate=meta.fee_rate,
+                tick_size=meta.tick_size,
+                config=cfg,
+                btc_lead_bps=btc_lead_bps,
+                spot_ofi_10s=spot_ofi_10s,
+                perp_ofi_10s=perp_ofi_10s,
+            )
+            if quote is None:
+                continue
+            payload = {
+                "tier": tier,
+                "open_ref": quote.open_ref,
+                "live_eff_px": quote.live_eff_px,
+                "known_twap_secs": quote.known_twap_secs,
+                "discount": cfg.discount,
+                "p_min": cfg.p_min,
+                "live_sig_1m": round(live_sig_1m, 6),
+                "btc_lead_bps": round(btc_lead_bps, 2) if btc_lead_bps is not None else None,
+                "spot_ofi_10s": round(spot_ofi_10s, 3) if spot_ofi_10s is not None else None,
+                "perp_ofi_10s": round(perp_ofi_10s, 3) if perp_ofi_10s is not None else None,
             }
-            _append_jsonl(
-                self.decisions_path,
-                {"record_type": "inplay_maker_shadow", **row, "payload": payload},
-            )
-            LOG.info(
-                "[INPLAY-MAKER BID] %s | t=%.1fs side=%s z_v3=%.2f p_fair=%.3f "
-                "bid=%.3f ask=%.3f -> lim=%.2f (%.2fu, 0%% fee)",
-                slug,
-                quote.secs_left,
-                quote.side,
-                quote.z_v3,
-                quote.p_fair,
-                quote.best_bid,
-                quote.best_ask,
-                quote.limit_price,
-                quote.stake_usdc,
-            )
+            row = {
+                "slug": slug,
+                "tier": tier,
+                "symbol": sym,
+                "start_epoch": cur_epoch,
+                "end_epoch": meta.end_epoch,
+                "placed_at": _utc_iso(),
+                "secs_left": quote.secs_left,
+                "side": quote.side,
+                "z_v3": quote.z_v3,
+                "p_fair": quote.p_fair,
+                "best_bid": quote.best_bid,
+                "best_ask": quote.best_ask,
+                "limit_price": quote.limit_price,
+                "shares": quote.shares,
+                "stake_usdc": quote.stake_usdc,
+                "fee_rate": meta.fee_rate,
+                "min_seen_ask": quote.best_ask,
+                "payload_json": json.dumps(payload, ensure_ascii=False),
+            }
+            if self.store.record_inplay_maker(row):
+                self._inplay_maker_active[akey] = {
+                    "symbol": sym,
+                    "tier": tier,
+                    "side": quote.side,
+                    "limit_price": quote.limit_price,
+                    "shares": quote.shares,
+                    "stake_usdc": quote.stake_usdc,
+                    "p_fair": quote.p_fair,
+                    "touched": False,
+                    "strict_filled": False,
+                    "cancelled": False,
+                    "salvaged": False,
+                    "filled_mono": 0.0,
+                    "min_seen_ask": quote.best_ask,
+                }
+                _append_jsonl(
+                    self.decisions_path,
+                    {"record_type": "inplay_maker_shadow", **row, "payload": payload},
+                )
+                LOG.info(
+                    "[INPLAY-MAKER BID] %s | tier=%s t=%.1fs side=%s z_v3=%.2f p_fair=%.3f "
+                    "bid=%.3f ask=%.3f -> lim=%.2f (%.2fu, 0%% fee)",
+                    slug,
+                    tier,
+                    quote.secs_left,
+                    quote.side,
+                    quote.z_v3,
+                    quote.p_fair,
+                    quote.best_bid,
+                    quote.best_ask,
+                    quote.limit_price,
+                    quote.stake_usdc,
+                )
 
     async def inplay_shadow_loop(self, http: httpx.AsyncClient) -> None:
         """Event-driven read-only shadow loop for Taker tail-snipe and 0%-fee Maker bids."""
@@ -396,13 +850,12 @@ class InPlayLoopMixin:
                 pass
             self._inplay_wakeup.clear()
 
-            if not self.accepting_new:
-                continue
-
             now = time.time()
+            if now >= self.deadline_at:
+                continue
             cur_epoch = (int(now) // 300) * 300
             secs_left = float(cur_epoch + 300) - now
-            max_sec_loop = 90.0 if self.enable_inplay_maker_shadow else 60.0
+            max_sec_loop = self._inplay_max_secs_left()
             min_sec_loop = 0.5 if self.enable_inplay_maker_shadow else 5.0
             if not (min_sec_loop <= secs_left <= max_sec_loop):
                 continue
@@ -410,11 +863,41 @@ class InPlayLoopMixin:
             now_mono = time.monotonic()
             now_ms = int(now * 1000)
 
-            for sym in self.inplay_symbols:
+            btc_lead_bps: float | None = None
+            btc_ref_pair = self.cl_open_ref.get(("BTC", cur_epoch))
+            if btc_ref_pair is not None and btc_ref_pair[1] and btc_ref_pair[0] > 0.0:
+                btc_px, _ = self._live_eff_price("BTC", now_ms)
+                if btc_px is not None and btc_px > 0.0:
+                    btc_lead_bps = (btc_px - btc_ref_pair[0]) / btc_ref_pair[0] * 10000.0
+
+            active_window_syms = self._active_inplay_window_symbols(cur_epoch)
+            max_conc = max(
+                1, int(getattr(self, "inplay_max_concurrent_symbols_per_window", 2))
+            )
+
+            # Evaluate symbols with active resting orders first (fastest cancel/salvage),
+            # then rank candidates by absolute directional lead so strongest coins get window slots.
+            scored_syms: list[tuple[int, float, str]] = []
+            for s in self.inplay_symbols:
+                if s.upper() in active_window_syms:
+                    scored_syms.append((0, 0.0, s))
+                else:
+                    ref_p = self.cl_open_ref.get((s, cur_epoch))
+                    px_p, _ = self._live_eff_price(s, now_ms)
+                    if ref_p is not None and ref_p[1] and ref_p[0] > 0.0 and px_p is not None:
+                        scored_syms.append((1, -abs(px_p - ref_p[0]) / ref_p[0], s))
+                    else:
+                        scored_syms.append((2, 0.0, s))
+            scored_syms.sort()
+            ordered_syms = [s for _, _, s in scored_syms]
+
+            for sym in ordered_syms:
                 engine = self.inplay_engines.get(sym)
                 if engine is None:
                     continue
-                if (now_mono - self._inplay_last_eval_mono.get(sym, 0.0)) < 0.15:
+                is_active_sym = sym.upper() in active_window_syms
+                eval_interval = 0.025 if is_active_sym else 0.15
+                if (now_mono - self._inplay_last_eval_mono.get(sym, 0.0)) < eval_interval:
                     continue
                 self._inplay_last_eval_mono[sym] = now_mono
 
@@ -431,14 +914,21 @@ class InPlayLoopMixin:
 
                 up_book = self.books.get(meta.up_token)
                 dn_book = self.books.get(meta.down_token)
-                if (
+                books_stale = (
                     up_book is None
                     or dn_book is None
                     or (now_ms - up_book.updated_ms) > 2000
                     or (now_ms - dn_book.updated_ms) > 2000
-                ):
-                    up_book, dn_book = await self._get_fresh_books(http, meta, max_age_ms=2000)
+                )
+                books_bad = not books_stale and not books_are_consistent(up_book, dn_book)
+                if books_stale or books_bad:
+                    up_book, dn_book = await self._get_fresh_books(
+                        http, meta, max_age_ms=0 if books_bad else 2000
+                    )
                 if up_book is None or dn_book is None:
+                    continue
+                if not books_are_consistent(up_book, dn_book):
+                    self._note_inplay_guard_block(sym, cur_epoch, "book_desync")
                     continue
                 now_ms = int(time.time() * 1000)
                 clob_age_ms = max(now_ms - up_book.updated_ms, now_ms - dn_book.updated_ms)
@@ -456,7 +946,40 @@ class InPlayLoopMixin:
                 spot_arr, perp_arr = arrs
 
                 twap_map = self.cl_twap_1s.get((sym, cur_epoch), {})
-                known_twap_points = [v for _, v in sorted(twap_map.items())]
+                known_twap_points = self._build_time_weighted_twap_points(
+                    twap_map, cur_epoch, now
+                )
+
+                sig_30m, live_sig_1m, bar_range_pct, vol_spike_ratio = (
+                    self._live_intrabar_vol_state(sym, spot_arr, known_twap_points)
+                )
+                extreme_reason = self._check_extreme_market_guard(
+                    sym,
+                    now=now,
+                    now_ms=now_ms,
+                    sig_30m=sig_30m,
+                    live_sig_1m=live_sig_1m,
+                    bar_range_pct=bar_range_pct,
+                    vol_spike_ratio=vol_spike_ratio,
+                )
+
+                sp_ofi_snap = self.spot_ofi[sym].snapshot(now_ms)
+                pp_ofi_snap = self.perp_ofi[sym].snapshot(now_ms)
+                spot_ofi_10s = (
+                    float(sp_ofi_snap["ofi_10s_norm"])
+                    if sp_ofi_snap is not None and int(sp_ofi_snap.get("age_ms", 9999)) <= 3000
+                    else None
+                )
+                perp_ofi_10s = (
+                    float(pp_ofi_snap["ofi_10s_norm"])
+                    if pp_ofi_snap is not None and int(pp_ofi_snap.get("age_ms", 9999)) <= 3000
+                    else None
+                )
+
+                active_window_syms = self._active_inplay_window_symbols(cur_epoch)
+                allow_new_sym = (sym.upper() in active_window_syms) or (
+                    len(active_window_syms) < max_conc
+                )
 
                 if self.enable_inplay_maker_shadow:
                     self._update_maker_shadow_tick(
@@ -465,16 +988,21 @@ class InPlayLoopMixin:
                         cur_epoch=cur_epoch,
                         secs_left=secs_left,
                         meta=meta,
-                        up_best_bid=up_book.best_bid(),
-                        up_best_ask=up_book.best_ask(),
-                        dn_best_bid=dn_book.best_bid(),
-                        dn_best_ask=dn_book.best_ask(),
+                        up_book=up_book,
+                        dn_book=dn_book,
                         open_ref=open_ref,
                         open_ref_reliable=open_ref_reliable,
                         live_eff_px=live_eff_px,
                         known_twap_points=known_twap_points,
                         cl_lag_secs=cl_lag_secs,
-                        spot_arr=spot_arr,
+                        sig_30m=sig_30m,
+                        live_sig_1m=live_sig_1m,
+                        extreme_reason=extreme_reason,
+                        now_mono=now_mono,
+                        btc_lead_bps=btc_lead_bps,
+                        spot_ofi_10s=spot_ofi_10s,
+                        perp_ofi_10s=perp_ofi_10s,
+                        allow_new_placement=allow_new_sym,
                     )
 
                 if taker_done or not (
@@ -482,7 +1010,39 @@ class InPlayLoopMixin:
                 ):
                     continue
 
-                cross_sym = "BTC" if sym == "ETH" else "ETH"
+                if not allow_new_sym:
+                    self._note_inplay_guard_block(sym, cur_epoch, "window_cap")
+                    continue
+
+                if extreme_reason is not None:
+                    self._note_inplay_guard_block(sym, cur_epoch, extreme_reason)
+                    self.inplay_last_status[sym] = {
+                        "slug": slug,
+                        "secs_left": round(secs_left, 3),
+                        "action": "GUARD_SKIP",
+                        "open_ref_reliable": open_ref_reliable,
+                        "open_ref": open_ref,
+                        "live_eff_px": live_eff_px,
+                        "live_sig_1m": round(live_sig_1m, 6),
+                        "bar_range_pct": round(bar_range_pct, 5),
+                        "vol_spike_ratio": round(vol_spike_ratio, 2),
+                        "skip_reason": f"extreme_guard:{extreme_reason}",
+                        "updated_at": _utc_iso(now),
+                    }
+                    wkey = (sym, cur_epoch)
+                    if (now_mono - self._inplay_last_watch_mono.get(wkey, 0.0)) >= 30.0:
+                        self._inplay_last_watch_mono[wkey] = now_mono
+                        LOG.warning(
+                            "[INPLAY GUARD] %s | t=%.1fs reason=%s range=%.2f%% spike=%.2fx",
+                            slug,
+                            secs_left,
+                            extreme_reason,
+                            bar_range_pct * 100.0,
+                            vol_spike_ratio,
+                        )
+                    continue
+
+                cross_sym = "ETH" if sym == "BTC" else "BTC"
                 cross_arrs = (
                     self._build_inplay_arrays(cross_sym, cur_epoch)
                     if cross_sym in self.bars
@@ -532,6 +1092,7 @@ class InPlayLoopMixin:
                         preopen_pos=preopen_pos,
                         cross_open_ref=cross_open_ref,
                         cross_live_eff_px=cross_live_eff_px,
+                        live_sig_1m=live_sig_1m,
                     )
                 except Exception as exc:
                     LOG.warning("[INPLAY ERR] %s 评估异常: %s", slug, exc)
@@ -566,6 +1127,9 @@ class InPlayLoopMixin:
                     "rev_ask": decision.rev_ask,
                     "hold_bid": decision.hold_bid,
                     "expected_ev": decision.expected_ev,
+                    "live_sig_1m": round(live_sig_1m, 6),
+                    "bar_range_pct": round(bar_range_pct, 5),
+                    "vol_spike_ratio": round(vol_spike_ratio, 2),
                     "skip_reason": decision.skip_reason,
                     "feature_us": decision.feature_us,
                     "lgbm_us": decision.lgbm_us,
@@ -592,7 +1156,7 @@ class InPlayLoopMixin:
                         "live_eff_px": decision.live_eff_px,
                         "reference_px": decision.reference_px,
                         "known_twap_secs": decision.known_twap_secs,
-                        "spot_cl_basis_ema": round(self.spot_cl_basis_ema.get(sym, 0.0), 4),
+                        "spot_cl_basis_ema": round(self.spot_cl_basis_ema.get(sym, 0.0), 6),
                         "preopen_pos": (
                             {
                                 "side": preopen_pos.side,
@@ -691,13 +1255,24 @@ class InPlayLoopMixin:
                             clob_age_ms,
                             cl_age_ms,
                         )
-                        if self.notifier.enabled:
+                        if self.notifier.enabled and not getattr(
+                            self, "telegram_quiet_shadow", False
+                        ):
                             self.notifier.enqueue(format_inplay_trigger_msg(row=row))
                 else:
                     wkey = (sym, cur_epoch)
-                    if (now_mono - self._inplay_last_watch_mono.get(wkey, 0.0)) >= 12.0:
+                    if (now_mono - self._inplay_last_watch_mono.get(wkey, 0.0)) >= 30.0:
                         self._inplay_last_watch_mono[wkey] = now_mono
-                        LOG.info(
+                        skip_txt = decision.skip_reason or ""
+                        log_fn = (
+                            LOG.debug
+                            if (
+                                skip_txt.startswith("开盘基准价")
+                                or skip_txt.startswith("手续费率过高")
+                            )
+                            else LOG.info
+                        )
+                        log_fn(
                             "[INPLAY WATCH] %s | t=%.1fs ref_ok=%s twap_s=%d z_v3=%.2f "
                             "p_cl=%.3f p_lgb=%.3f p_fin=%.3f ask=%s | %s | comp=%.0fus perp=%sms",
                             slug,

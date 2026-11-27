@@ -32,6 +32,8 @@ class InPlayTailConfig:
     tail_df: int | None = None  # None=Gaussian; 6=Student-t(df=6) fat-tail CDF
     basis_noise_bps: float = 0.0  # Causal Binance-vs-Chainlink basis noise floor (bps)
     vol_5m_mult: float = 0.0  # When >0, use max(sig_30m, vol_5m_mult * sig_5m)
+    min_sig_1m: float = 0.0  # Volatility floor to prevent quiet-chop low-vol illusion
+    min_gap_bps: float = 0.0  # Minimum absolute lead vs open_ref (bps) to avoid tie/noise traps
     max_lgbm_upgrade: float = 0.035  # <=0 means LGBM veto-only (never inflates p_cl)
     max_divergence: float = 0.15  # Anti-adverse-selection guard: p_final - ask <= 0.15
     min_ask: float = 0.70
@@ -65,6 +67,8 @@ def eth_optimized_inplay_config(
         tail_df=6,
         basis_noise_bps=0.85,
         vol_5m_mult=0.85,
+        min_sig_1m=0.0007,
+        min_gap_bps=5.0,
         max_lgbm_upgrade=0.0,
         max_divergence=0.15,
         min_ask=0.75,
@@ -79,12 +83,64 @@ def eth_optimized_inplay_config(
     )
 
 
+MAJOR_INPLAY_SYMBOLS: frozenset[str] = frozenset({"BTC", "ETH"})
+
+
+def universal_inplay_config(
+    symbol: str,
+    *,
+    enable_module_a: bool = False,
+    enable_module_b: bool = True,
+    snipe_stake_usdc: float = 10.0,
+) -> InPlayTailConfig:
+    """Universal 2-tier liquidity preset for all 5m Chainlink-TWAP60 crypto markets.
+
+    - Majors (BTC, ETH): tail_df=6, basis_noise=0.85 bps, vol_5m_mult=0.85, min_sig_1m=7 bps/m.
+    - Altcoins (SOL, XRP, BNB, HYPE, DOGE, ...): fatter tail_df=4, basis_noise=1.80 bps,
+      vol_5m_mult=0.95, min_sig_1m=10 bps/m, z>=1.35/1.10, min_ev=2.5%.
+    """
+    sym = symbol.upper()
+    if sym in MAJOR_INPLAY_SYMBOLS:
+        return eth_optimized_inplay_config(
+            enable_module_a=enable_module_a,
+            enable_module_b=enable_module_b,
+            snipe_stake_usdc=snipe_stake_usdc,
+        )
+    stake = float(snipe_stake_usdc)
+    return InPlayTailConfig(
+        enable_module_a=enable_module_a,
+        enable_module_b=enable_module_b,
+        min_secs_left=5.0,
+        max_secs_left=50.0,
+        z_v3_60_30_min=1.35,
+        z_v3_30_5_min=1.10,
+        tail_df=4,
+        basis_noise_bps=1.80,
+        vol_5m_mult=0.95,
+        min_sig_1m=0.0010,
+        min_gap_bps=8.0,
+        max_lgbm_upgrade=0.0,
+        max_divergence=0.15,
+        min_ask=0.75,
+        max_ask=0.96,
+        max_spread=0.08,
+        max_fee_rate=0.02,
+        min_ev=0.025,
+        min_net=0.015,
+        execution_buffer=0.005,
+        snipe_stake_usdc=stake,
+        max_snipe_usdc=max(stake, 15.0),
+    )
+
+
 @dataclass(slots=True)
 class InPlayMakerShadowConfig:
-    """0%-fee passive maker limit-bid shadow config (last-90s ETH bargain-hunting)."""
+    """0%-fee passive maker limit-bid shadow config (final-55s TWAP60 lock-in window)."""
 
+    tier: str = "d5c"
     min_secs_left: float = 10.0
-    max_secs_left: float = 90.0
+    max_secs_left: float = 55.0
+    min_known_twap_secs: int = 5
     p_min: float = 0.90
     discount: float = 0.05
     min_limit_px: float = 0.78
@@ -94,6 +150,139 @@ class InPlayMakerShadowConfig:
     tail_df: int = 6
     basis_noise_bps: float = 0.85
     vol_5m_mult: float = 0.85
+    min_sig_1m: float = 0.0007
+    # Anti-falling-knife & microstructure filters (protect low-payout Maker win rate)
+    min_gap_bps: float = 6.0  # Minimum live & projected TWAP lead vs open_ref (bps)
+    max_divergence: float = 0.08  # CLOB Smart Money veto: p_fair - best_ask <= 0.08
+    max_spread: float = 0.05  # Max target-side CLOB bid-ask spread
+    min_ask_consensus: float = 0.80  # Require CLOB ask consensus >= 0.80
+    max_ask_for_maker: float = 0.96  # Refuse dead 0.99+ books (only catch crashes)
+    max_behind_best_bid: float = 0.02  # Never rest >2c behind best_bid (anti-adverse-selection)
+    max_twap_retrace: float = 0.45  # Block entry if live price retraced >45% from final-60s peak
+    max_adverse_ofi: float = 0.45  # Block entry if Binance 10s Spot/Perp OFI strongly opposes side
+    # Cross-asset lead-lag anti-adverse-selection guard (for non-BTC symbols)
+    btc_conflict_entry_bps: float = 4.0
+    btc_conflict_cancel_bps: float = 8.0
+    # Pre-fill adverse-selection remediation (dynamic cancel before fill)
+    cancel_edge_floor: float = 0.015
+    cancel_p_min: float = 0.84
+    # Post-fill extreme-reversal remediation (in-play salvage exit)
+    salvage_p_max: float = 0.55
+    salvage_min_edge: float = 0.03
+    salvage_min_proceeds: float = 1.50
+    salvage_min_hold_secs: float = 2.0
+    salvage_min_secs_left: float = 5.0
+
+
+def default_inplay_maker_tiers(
+    *, stake_usdc: float = 10.0
+) -> tuple[InPlayMakerShadowConfig, ...]:
+    """Return parallel 0%-fee Maker shadow A/B tiers: baseline -5c (d5c) & tighter -3c (d3c)."""
+    stake = float(stake_usdc)
+    return (
+        InPlayMakerShadowConfig(tier="d5c", discount=0.05, stake_usdc=stake),
+        InPlayMakerShadowConfig(tier="d3c", discount=0.03, stake_usdc=stake),
+    )
+
+
+def maker_tiers_for_symbol(
+    symbol: str,
+    *,
+    stake_usdc: float = 10.0,
+) -> tuple[InPlayMakerShadowConfig, ...]:
+    """Return liquidity-tiered 0%-fee Maker A/B configs (d5c, d3c, and balanced-odds mid)."""
+    sym = symbol.upper()
+    stake = float(stake_usdc)
+    if sym in MAJOR_INPLAY_SYMBOLS:
+        # BTC 5m fee schedule is takerOnly=True (0% maker fee + 20% maker rebate)
+        max_fee = 0.06 if sym == "BTC" else 0.02
+        return (
+            InPlayMakerShadowConfig(
+                tier="d5c",
+                discount=0.05,
+                max_fee_rate=max_fee,
+                stake_usdc=stake,
+                min_sig_1m=0.0007,
+                min_gap_bps=6.0,
+            ),
+            InPlayMakerShadowConfig(
+                tier="d3c",
+                discount=0.03,
+                max_fee_rate=max_fee,
+                stake_usdc=stake,
+                min_sig_1m=0.0007,
+                min_gap_bps=6.0,
+            ),
+            InPlayMakerShadowConfig(
+                tier="mid",
+                min_secs_left=20.0,
+                max_secs_left=110.0,
+                min_known_twap_secs=0,
+                p_min=0.80,
+                discount=0.025,
+                min_limit_px=0.65,
+                max_limit_px=0.88,
+                max_fee_rate=max_fee,
+                stake_usdc=stake,
+                min_sig_1m=0.0007,
+                min_gap_bps=6.0,
+                min_ask_consensus=0.70,
+                max_ask_for_maker=0.90,
+                max_behind_best_bid=0.02,
+                max_spread=0.04,
+                cancel_p_min=0.74,
+                salvage_p_max=0.45,
+            ),
+        )
+    return (
+        InPlayMakerShadowConfig(
+            tier="d5c",
+            p_min=0.91,
+            discount=0.05,
+            max_fee_rate=0.02,
+            stake_usdc=stake,
+            tail_df=4,
+            basis_noise_bps=1.80,
+            vol_5m_mult=0.95,
+            min_sig_1m=0.0010,
+            min_gap_bps=10.0,
+        ),
+        InPlayMakerShadowConfig(
+            tier="d3c",
+            p_min=0.91,
+            discount=0.03,
+            max_fee_rate=0.02,
+            stake_usdc=stake,
+            tail_df=4,
+            basis_noise_bps=1.80,
+            vol_5m_mult=0.95,
+            min_sig_1m=0.0010,
+            min_gap_bps=10.0,
+        ),
+        InPlayMakerShadowConfig(
+            tier="mid",
+            min_secs_left=20.0,
+            max_secs_left=110.0,
+            min_known_twap_secs=0,
+            p_min=0.82,
+            discount=0.025,
+            min_limit_px=0.65,
+            max_limit_px=0.88,
+            max_fee_rate=0.02,
+            stake_usdc=stake,
+            tail_df=4,
+            basis_noise_bps=1.80,
+            vol_5m_mult=0.95,
+            min_sig_1m=0.0010,
+            min_gap_bps=10.0,
+            min_ask_consensus=0.72,
+            max_ask_for_maker=0.90,
+            max_behind_best_bid=0.02,
+            max_spread=0.04,
+            cancel_p_min=0.76,
+            salvage_p_max=0.45,
+        ),
+    )
 
 
 @dataclass(slots=True)
@@ -222,6 +411,7 @@ def compute_causal_twap_state(
     sig_5m_1m: float | None = None,
     vol_5m_mult: float = 0.0,
     basis_noise_bps: float = 0.0,
+    min_sig_1m: float = 0.0,
 ) -> tuple[float, float, float, int]:
     """Compute causal final-60s TWAP mean, sigma, and signed z_v3 (matching ``forecast.rs``)."""
     n_known = min(59, max(0, len(known_twap_points)))
@@ -241,7 +431,7 @@ def compute_causal_twap_state(
         eff_unknown = min(60, int(math.ceil(unknown + lag)))
         var_factor = brownian_twap_variance_factor(eff_unknown)
 
-    sig_1m = float(sig_30m_1m)
+    sig_1m = max(float(sig_30m_1m), max(0.0, float(min_sig_1m)))
     if vol_5m_mult > 0.0 and sig_5m_1m is not None and math.isfinite(sig_5m_1m) and sig_5m_1m > 0.0:
         sig_1m = max(sig_1m, float(vol_5m_mult) * float(sig_5m_1m))
     sig_sec = max(sig_1m / math.sqrt(60.0), 1e-6)
@@ -262,15 +452,22 @@ class InPlayTailEngine:
         model: dict[str, Any] | None = None,
         config: InPlayTailConfig | None = None,
         fee_rate: float = 0.01,
+        physics_only: bool = False,
     ) -> None:
         self.symbol = symbol.upper()
-        self.model = model if model is not None else load_inplay_model(self.symbol)
+        self.model: dict[str, Any] | None = (
+            None
+            if physics_only
+            else (model if model is not None else load_inplay_model(self.symbol))
+        )
+        self.physics_only = bool(physics_only or self.model is None)
         self.config = config or InPlayTailConfig()
         self.fee_rate = float(fee_rate)
         self._feat_buf = np.empty((1, len(INPLAY_CORE_FEATURES)), dtype=np.float32)
         self._triggered_slugs: set[str] = set()
         # Warm up LightGBM booster cache once at init so first live tick is ~25us
-        _get_inplay_boosters(self.model)
+        if self.model is not None:
+            _get_inplay_boosters(self.model)
 
     def has_triggered(self, slug: str) -> bool:
         return slug in self._triggered_slugs
@@ -304,6 +501,7 @@ class InPlayTailEngine:
         preopen_pos: InPlayPreOpenPosition | None = None,
         cross_open_ref: float | None = None,
         cross_live_eff_px: float | None = None,
+        live_sig_1m: float | None = None,
     ) -> InPlayDecision:
         cfg = self.config
         fee = self.fee_rate if fee_rate is None else float(fee_rate)
@@ -346,9 +544,9 @@ class InPlayTailEngine:
                 lgbm_us=round(lgb_us, 1),
                 total_compute_us=round(feat_us + lgb_us, 1),
                 known_twap_secs=n_known,
-                reference_px=round(ref_px, 4),
-                open_ref=round(open_ref or 0.0, 4),
-                live_eff_px=round(live_eff_px, 4),
+                reference_px=round(ref_px, 6),
+                open_ref=round(open_ref or 0.0, 6),
+                live_eff_px=round(live_eff_px, 6),
             )
 
         if not (cfg.enable_module_a or cfg.enable_module_b):
@@ -382,6 +580,8 @@ class InPlayTailEngine:
         z_30m = float(feat_row[0, 0])
         vol_ratio_5_30 = float(feat_row[0, 22])
         sig_5m_1m = sig_30m_1m * vol_ratio_5_30 if math.isfinite(vol_ratio_5_30) else None
+        if live_sig_1m is not None and math.isfinite(live_sig_1m) and live_sig_1m > 0.0:
+            sig_5m_1m = max(sig_5m_1m or 0.0, float(live_sig_1m))
 
         # 2. Causal final-60s TWAP60 Brownian-bridge locking (with optional 5m vol & basis floor)
         mean_final, _sigma_final, z_signed_cl, n_known = compute_causal_twap_state(
@@ -394,6 +594,7 @@ class InPlayTailEngine:
             sig_5m_1m=sig_5m_1m,
             vol_5m_mult=cfg.vol_5m_mult,
             basis_noise_bps=cfg.basis_noise_bps,
+            min_sig_1m=cfg.min_sig_1m,
         )
         lead_up = z_signed_cl >= 0.0
         lead_side: Literal["YES", "NO"] = "YES" if lead_up else "NO"
@@ -401,19 +602,23 @@ class InPlayTailEngine:
         base_cdf = student_t_cdf(z_v3, cfg.tail_df) if cfg.tail_df else norm_cdf(z_v3)
         p_cl_gauss = max(0.001, min(0.999, base_cdf))
 
-        # 3. LightGBM inference (~90us) + time-consistent log-odds residual fusion:
-        # LGBM is trained at secs_left=60s (z_twap_t60); extract its pure residual over
-        # norm_cdf(z_twap_t60) and scale by remaining Brownian uncertainty sqrt(secs_left / 60).
-        p_lgbm_t60, lgb_us = predict_inplay_prob(self.model, feat_row)
-        z_twap_t60 = float(feat_row[0, 6])
-        p_base_t60 = max(0.001, min(0.999, norm_cdf(z_twap_t60)))
-        lgbm_delta_logit = logit(p_lgbm_t60) - logit(p_base_t60)
-        time_weight = math.sqrt(max(min(secs_left, 60.0), 1.0) / 60.0)
-        eff_delta = min(0.0, lgbm_delta_logit) if cfg.max_lgbm_upgrade <= 0.0 else lgbm_delta_logit
-        p_lgbm = max(
-            0.001,
-            min(0.999, sigmoid(logit(p_cl_gauss) + time_weight * eff_delta)),
-        )
+        # 3. Optional LightGBM veto inference (~90us); physics-only coins skip LGBM cleanly.
+        if self.model is None:
+            p_lgbm = p_cl_gauss
+            lgb_us = 0.0
+        else:
+            p_lgbm_t60, lgb_us = predict_inplay_prob(self.model, feat_row)
+            z_twap_t60 = float(feat_row[0, 6])
+            p_base_t60 = max(0.001, min(0.999, norm_cdf(z_twap_t60)))
+            lgbm_delta_logit = logit(p_lgbm_t60) - logit(p_base_t60)
+            time_weight = math.sqrt(max(min(secs_left, 60.0), 1.0) / 60.0)
+            eff_delta = (
+                min(0.0, lgbm_delta_logit) if cfg.max_lgbm_upgrade <= 0.0 else lgbm_delta_logit
+            )
+            p_lgbm = max(
+                0.001,
+                min(0.999, sigmoid(logit(p_cl_gauss) + time_weight * eff_delta)),
+            )
 
         # 4. Determine module eligibility (strictly mutually exclusive!)
         if preopen_pos is not None:
@@ -480,6 +685,26 @@ class InPlayTailEngine:
                 n_known=n_known,
                 ref_px=mean_final,
             )
+
+        # 5a-2. Minimum absolute gap vs open_ref (eliminates tie/rounding & late-second noise)
+        if cfg.min_gap_bps > 0.0:
+            live_gap_bps = abs(live_eff_px - open_ref) / open_ref * 10000.0
+            twap_gap_bps = abs(mean_final - open_ref) / open_ref * 10000.0
+            if min(live_gap_bps, twap_gap_bps) < cfg.min_gap_bps:
+                return _skip(
+                    f"偏离安全垫不足(spot={live_gap_bps:.1f}bps, twap={twap_gap_bps:.1f}bps "
+                    f"< {cfg.min_gap_bps:.1f}bps)",
+                    lead_side=lead_side,
+                    z_v3=z_v3,
+                    z_30m=z_30m,
+                    p_cl=p_cl_gauss,
+                    p_lgb=p_lgbm,
+                    p_fin=min(p_cl_gauss, p_lgbm),
+                    feat_us=feat_us,
+                    lgb_us=lgb_us,
+                    n_known=n_known,
+                    ref_px=mean_final,
+                )
 
         # 5b. Hard Chainlink z_v3 threshold (eliminates anchor-drift adverse selection)
         z_need = cfg.z_v3_60_30_min if secs_left > 30.0 else cfg.z_v3_30_5_min
@@ -639,9 +864,9 @@ class InPlayTailEngine:
             lgbm_us=round(lgb_us, 1),
             total_compute_us=round(feat_us + lgb_us, 1),
             known_twap_secs=n_known,
-            reference_px=round(mean_final, 4),
-            open_ref=round(open_ref, 4),
-            live_eff_px=round(live_eff_px, 4),
+            reference_px=round(mean_final, 6),
+            open_ref=round(open_ref, 6),
+            live_eff_px=round(live_eff_px, 6),
         )
 
 
@@ -664,6 +889,9 @@ def evaluate_inplay_maker_bid(
     fee_rate: float = 0.01,
     tick_size: float = 0.01,
     config: InPlayMakerShadowConfig | None = None,
+    btc_lead_bps: float | None = None,
+    spot_ofi_10s: float | None = None,
+    perp_ofi_10s: float | None = None,
 ) -> InPlayMakerQuote | None:
     """Evaluate a 0%-fee passive maker resting bid quote (never crosses the spread)."""
     cfg = config or InPlayMakerShadowConfig()
@@ -676,7 +904,7 @@ def evaluate_inplay_maker_bid(
     if live_eff_px <= 0.0 or not math.isfinite(live_eff_px):
         return None
 
-    _mean_fin, _sig_fin, z_signed, n_known = compute_causal_twap_state(
+    mean_fin, _sig_fin, z_signed, n_known = compute_causal_twap_state(
         open_ref=open_ref,
         live_eff_px=live_eff_px,
         known_twap_points=known_twap_points,
@@ -686,21 +914,77 @@ def evaluate_inplay_maker_bid(
         sig_5m_1m=sig_5m_1m,
         vol_5m_mult=cfg.vol_5m_mult,
         basis_noise_bps=cfg.basis_noise_bps,
+        min_sig_1m=cfg.min_sig_1m,
     )
+    if n_known < cfg.min_known_twap_secs:
+        return None
     lead_up = z_signed >= 0.0
     spot_agrees = (live_eff_px > open_ref) if lead_up else (live_eff_px < open_ref)
     if not spot_agrees:
         return None
+
+    # 1. Minimum absolute gap floor (bps) on both live spot and projected final TWAP
+    if cfg.min_gap_bps > 0.0:
+        live_gap_bps = abs(live_eff_px - open_ref) / open_ref * 10000.0
+        twap_gap_bps = abs(mean_fin - open_ref) / open_ref * 10000.0
+        if min(live_gap_bps, twap_gap_bps) < cfg.min_gap_bps:
+            return None
+
+    # 2. Spike exhaustion / mean-reversion pullback filter over known final-60s TWAP window
+    if cfg.max_twap_retrace > 0.0 and known_twap_points:
+        if lead_up:
+            peak_adv = max(max(known_twap_points), live_eff_px) - open_ref
+            cur_adv = live_eff_px - open_ref
+        else:
+            peak_adv = open_ref - min(min(known_twap_points), live_eff_px)
+            cur_adv = open_ref - live_eff_px
+        if peak_adv > 0.0:
+            retrace_frac = max(0.0, (peak_adv - cur_adv) / peak_adv)
+            if retrace_frac > cfg.max_twap_retrace:
+                return None
+
+    side: Literal["YES", "NO"] = "YES" if lead_up else "NO"
+
+    # 3. Binance 10s Spot/Perp orderflow imbalance (OFI) anti-adverse-selection filter
+    if cfg.max_adverse_ofi > 0.0:
+        for ofi_val in (spot_ofi_10s, perp_ofi_10s):
+            if ofi_val is None or not math.isfinite(ofi_val):
+                continue
+            if side == "YES" and ofi_val <= -cfg.max_adverse_ofi:
+                return None
+            if side == "NO" and ofi_val >= cfg.max_adverse_ofi:
+                return None
+
+    # 4. BTC cross-asset lead-lag conflict filter (for non-BTC symbols)
+    if (
+        symbol.upper() != "BTC"
+        and btc_lead_bps is not None
+        and math.isfinite(btc_lead_bps)
+        and cfg.btc_conflict_entry_bps > 0.0
+    ):
+        if side == "NO" and btc_lead_bps >= cfg.btc_conflict_entry_bps:
+            return None
+        if side == "YES" and btc_lead_bps <= -cfg.btc_conflict_entry_bps:
+            return None
 
     z_v3 = abs(z_signed)
     p_fair = max(0.001, min(0.999, student_t_cdf(z_v3, cfg.tail_df)))
     if p_fair < cfg.p_min:
         return None
 
-    side: Literal["YES", "NO"] = "YES" if lead_up else "NO"
     best_bid = up_best_bid if lead_up else down_best_bid
     best_ask = up_best_ask if lead_up else down_best_ask
     if best_bid is None or best_ask is None or best_bid <= 0.0 or best_ask <= best_bid:
+        return None
+
+    # 5. CLOB Smart Money veto: consensus, spread, dead-book cap, and fair-vs-ask divergence guards
+    if cfg.min_ask_consensus > 0.0 and best_ask < cfg.min_ask_consensus - 1e-9:
+        return None
+    if cfg.max_ask_for_maker > 0.0 and best_ask > cfg.max_ask_for_maker + 1e-9:
+        return None
+    if cfg.max_spread > 0.0 and (best_ask - best_bid) > cfg.max_spread + 1e-9:
+        return None
+    if cfg.max_divergence > 0.0 and (p_fair - best_ask) > cfg.max_divergence + 1e-9:
         return None
 
     tick = max(float(tick_size), 0.001)
@@ -708,6 +992,8 @@ def evaluate_inplay_maker_bid(
     raw_lim = min(best_bid, best_ask - tick, p_fair - cfg.discount)
     limit_px = round(math.floor((raw_lim + 1e-12) / tick) * tick, 4)
     if not (cfg.min_limit_px <= limit_px <= cfg.max_limit_px):
+        return None
+    if cfg.max_behind_best_bid >= 0.0 and (best_bid - limit_px) > cfg.max_behind_best_bid + 1e-9:
         return None
 
     shares = round(cfg.stake_usdc / limit_px, 4)
@@ -723,10 +1009,43 @@ def evaluate_inplay_maker_bid(
         limit_price=limit_px,
         shares=shares,
         stake_usdc=round(cfg.stake_usdc, 4),
-        open_ref=round(open_ref, 4),
-        live_eff_px=round(live_eff_px, 4),
+        open_ref=round(open_ref, 6),
+        live_eff_px=round(live_eff_px, 6),
         known_twap_secs=n_known,
     )
 
 
+def compute_inplay_side_win_prob(
+    *,
+    side: Literal["YES", "NO"],
+    secs_left: float,
+    open_ref: float,
+    live_eff_px: float,
+    known_twap_points: list[float],
+    cl_lag_secs: float,
+    sig_30m_1m: float,
+    sig_5m_1m: float | None,
+    config: InPlayMakerShadowConfig,
+) -> tuple[float, float, bool]:
+    """Return (p_side_win, z_signed_for_side, spot_agrees_side) via causal Student-t TWAP60."""
+    _mean_fin, _sig_fin, z_signed_up, _n_known = compute_causal_twap_state(
+        open_ref=open_ref,
+        live_eff_px=live_eff_px,
+        known_twap_points=known_twap_points,
+        secs_left=secs_left,
+        sig_30m_1m=sig_30m_1m,
+        cl_lag_secs=cl_lag_secs,
+        sig_5m_1m=sig_5m_1m,
+        vol_5m_mult=config.vol_5m_mult,
+        basis_noise_bps=config.basis_noise_bps,
+        min_sig_1m=config.min_sig_1m,
+    )
+    if side == "YES":
+        z_side = z_signed_up
+        spot_agrees = live_eff_px > open_ref
+    else:
+        z_side = -z_signed_up
+        spot_agrees = live_eff_px < open_ref
+    p_side = max(0.001, min(0.999, student_t_cdf(z_side, config.tail_df)))
+    return p_side, z_side, spot_agrees
 

@@ -10,6 +10,7 @@ from .market import app as market_app
 from .notify import app as notify_app
 from .preopen import app as preopen_app
 from .price_action import app as price_action_app
+from .serve import app as serve_app
 from .tail_sweep import app as tail_sweep_app
 from .train import app as train_app
 
@@ -31,6 +32,7 @@ app.add_typer(config_app, name="config", help="零停机动态参数热更新与
 app.add_typer(deploy_app, name="deploy", help="Mac mini 远端部署、探针、备份与状态面板")
 app.add_typer(notify_app, name="notify", help="Telegram 推送凭证检查与测试")
 app.add_typer(market_app, name="market", help="市场发现、行情快照、账户持仓与实时价格流")
+app.add_typer(serve_app, name="serve", help="FastAPI 控制面服务（动态参数/单策略开关/独立注额）")
 app.add_typer(
     price_action_app,
     name="price-action",

@@ -80,6 +80,10 @@ def build_bundle() -> bytes:
 
         predict_dir = ROOT / "predict"
         for path in sorted(predict_dir.rglob("*")):
+            # Files only: adding a directory would recursively re-include
+            # __pycache__ / .pyc entries filtered out below.
+            if not path.is_file():
+                continue
             if "__pycache__" in path.parts or path.suffix in (".pyc", ".pyo"):
                 continue
             tar.add(path, arcname=str(path.relative_to(ROOT)))
@@ -311,6 +315,7 @@ def _program_args_for_service(
     *,
     telegram: bool,
     telegram_include_skips: bool,
+    telegram_card: bool = False,
 ) -> list[str]:
     """Build LaunchAgent args for one unified service running multiple strategy profiles."""
     if not profiles:
@@ -356,6 +361,8 @@ def _program_args_for_service(
     ]
     if telegram:
         args.append("--telegram")
+        if not telegram_card:
+            args.append("--no-telegram-card")
         if telegram_include_skips:
             args.append("--telegram-include-skips")
     return args
@@ -366,12 +373,14 @@ def _program_args_for_profile(
     *,
     telegram: bool,
     telegram_include_skips: bool,
+    telegram_card: bool = False,
 ) -> list[str]:
     """Compatibility wrapper forwarding to ``_program_args_for_service``."""
     return _program_args_for_service(
         [profile],
         telegram=telegram,
         telegram_include_skips=telegram_include_skips,
+        telegram_card=telegram_card,
     )
 
 
@@ -381,6 +390,7 @@ def safe_stop_legacy_and_start_live(
     target: str = "all",
     telegram: bool = True,
     telegram_include_skips: bool = False,
+    telegram_card: bool = False,
 ) -> None:
     profiles, symbols = _service_profiles(target)
     strat_ids = [p.strategy_id for p in profiles]
@@ -392,7 +402,10 @@ def safe_stop_legacy_and_start_live(
         "data_subpath": SERVICE_DATA_SUBPATH,
         "log_rel": SERVICE_LOG_REL,
         "prog_args": _program_args_for_service(
-            profiles, telegram=telegram, telegram_include_skips=telegram_include_skips
+            profiles,
+            telegram=telegram,
+            telegram_include_skips=telegram_include_skips,
+            telegram_card=telegram_card,
         ),
     }]
     labels_txt = f"{LABEL} [{','.join(strat_ids)}]"

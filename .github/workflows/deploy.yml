@@ -1,0 +1,98 @@
+name: deploy
+
+# Mac mini 实盘 CD:手动触发(可 dry-run)或 main 分支推送自动部署。
+# 模型资产不入 git,先从 Mac mini 取回线上模型再打包,保证代码升级不夹带旧模型。
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "只验证(打包+SSH+探针),不重启实盘服务"
+        type: boolean
+        default: true
+      target:
+        description: "部署目标(all / eth-5min,btc-5min)"
+        type: string
+        default: "all"
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-macmini
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Lint and test
+        run: |
+          uv run ruff check predict/ tests/
+          uv run python -m unittest discover -s tests -q
+
+      - name: Configure SSH
+        env:
+          MACMINI_SSH_KEY: ${{ secrets.MACMINI_SSH_KEY }}
+          MACMINI_SSH_HOST: ${{ secrets.MACMINI_SSH_HOST }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$MACMINI_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -t ed25519 "$MACMINI_SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          ssh -o BatchMode=yes -o ConnectTimeout=10 "$MACMINI_SSH_HOST" 'echo ssh-ok'
+
+      - name: Fetch live model artifacts from Mac mini
+        env:
+          MACMINI_SSH_HOST: ${{ secrets.MACMINI_SSH_HOST }}
+        run: |
+          mkdir -p data
+          scp -o BatchMode=yes \
+            "$MACMINI_SSH_HOST:/Users/elysioneins/preopen-live/data/preopen_alpha_*_model*.json" \
+            data/
+          ls -la data/
+
+      - name: Bundle dry-run (no secrets, no caches)
+        run: |
+          uv run python - <<'PY'
+          import io
+          import tarfile
+
+          from predict.ops.deploy_live import build_bundle
+
+          payload = build_bundle()
+          with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as tar:
+              names = tar.getnames()
+          assert "predict/api/server.py" in names
+          assert "predict/cli/serve.py" in names
+          assert not any(n == ".env" or n.endswith("/.env") for n in names)
+          assert not any("__pycache__" in n or n.endswith(".pyc") for n in names)
+          print(f"bundle ok: {len(names)} files, {len(payload) // 1024} KB")
+          PY
+
+      - name: Deploy cutover (probe + safe restart + verify)
+        if: github.event_name == 'push' || inputs.dry_run == false
+        env:
+          MACMINI_SSH_HOST: ${{ secrets.MACMINI_SSH_HOST }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          TARGET="${{ inputs.target || 'all' }}"
+          uv run predict deploy cutover --host "$MACMINI_SSH_HOST" --target "$TARGET"
+
+      - name: Dry-run summary
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        run: echo "dry-run 完成:SSH 连通、模型取回、部署包校验通过;未重启实盘服务。"

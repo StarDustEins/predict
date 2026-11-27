@@ -532,7 +532,7 @@ class TailSweepStoreNotifyAndCliTests(unittest.TestCase):
 
             # Notification formatting & throttling
             msg = format_tail_candidate_msg(row)
-            for kw in (tid, "买 YES", "1.0%", "年化", "binance.com", "predict tail-sweep buy"):
+            for kw in (tid, "🎯 YES @0.968", "APR", "predict tail-sweep buy"):
                 self.assertIn(kw, msg)
             self.assertTrue(store.should_notify(row, config=cfg, now_ts=1000.0))
             store.mark_notified(tid, 0.968, now_ts=1000.0)

@@ -21,6 +21,7 @@ from .dataset import (
     build_inplay_training_frame,
 )
 from .engine import (
+    MAJOR_INPLAY_SYMBOLS,
     InPlayDecision,
     InPlayMakerQuote,
     InPlayMakerShadowConfig,
@@ -29,8 +30,12 @@ from .engine import (
     InPlayTailEngine,
     SalvageSellPlan,
     compute_causal_twap_state,
+    compute_inplay_side_win_prob,
+    default_inplay_maker_tiers,
     eth_optimized_inplay_config,
     evaluate_inplay_maker_bid,
+    maker_tiers_for_symbol,
+    universal_inplay_config,
     walk_orderbook_sell,
 )
 from .features import (
@@ -72,6 +77,7 @@ __all__ = [
     "InPlayPreOpenPosition",
     "InPlayTailConfig",
     "InPlayTailEngine",
+    "MAJOR_INPLAY_SYMBOLS",
     "PerpWindowArrays",
     "SalvageSellPlan",
     "_INPLAY_BOOSTER_CACHE",
@@ -86,6 +92,8 @@ __all__ = [
     "brownian_twap_variance_factor",
     "build_inplay_training_frame",
     "compute_causal_twap_state",
+    "compute_inplay_side_win_prob",
+    "default_inplay_maker_tiers",
     "default_inplay_model_path",
     "eth_optimized_inplay_config",
     "evaluate_inplay_maker_bid",
@@ -95,6 +103,7 @@ __all__ = [
     "logit",
     "logit_arr",
     "main",
+    "maker_tiers_for_symbol",
     "norm_cdf",
     "norm_cdf_arr",
     "predict_inplay_prob",
@@ -103,5 +112,6 @@ __all__ = [
     "sigmoid_arr",
     "student_t_cdf",
     "train_and_save_cli",
+    "universal_inplay_config",
     "walk_orderbook_sell",
 ]

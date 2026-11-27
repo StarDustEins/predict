@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import signal
@@ -21,7 +22,9 @@ from ....core.runtime_config import (
     append_config_history,
     load_runtime_config_file,
     validate_overrides,
+    validate_strategy_overrides,
 )
+from ....core.tg_bot import TelegramCommandBot
 from ....core.util import append_jsonl as _append_jsonl
 from ....core.util import atomic_write_json as _atomic_write_json
 from ..inplay import (
@@ -30,13 +33,16 @@ from ..inplay import (
     InPlayTailConfig,
     InPlayTailEngine,
     PerpWindowArrays,
+    default_inplay_maker_tiers,
+    default_inplay_model_path,
     eth_optimized_inplay_config,
     load_inplay_model,
+    maker_tiers_for_symbol,
+    universal_inplay_config,
 )
 from ..model import MIN_WARMUP_1M_BARS, load_model
 from ..notify import (
     AsyncTelegramNotifier,
-    fmt_bjt,
     format_runtime_config_msg,
 )
 from ..profiles import (
@@ -171,8 +177,10 @@ class PreOpenPaperRunner(
         if not (0.0 < min_ask < max_ask < 1.0):
             raise ValueError("min_ask / max_ask 必须满足 0 < min_ask < max_ask < 1")
         profile_norm = str(inplay_profile).strip().lower()
-        if profile_norm not in {"default", "eth-opt"}:
-            raise ValueError(f"不支持的 inplay_profile: {inplay_profile}，可选 default / eth-opt")
+        if profile_norm not in {"default", "eth-opt", "universal"}:
+            raise ValueError(
+                f"不支持的 inplay_profile: {inplay_profile}，可选 default / eth-opt / universal"
+            )
 
         self.data_dir = data_dir
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -182,6 +190,7 @@ class PreOpenPaperRunner(
         self.min_stake_mult = float(min_stake_mult)
         self.max_stake_mult = float(max_stake_mult)
         self.max_equity_pct = float(max_equity_pct)
+        self.min_ev = float(min_ev)
         self.tick_buffer = float(tick_buffer)
         self.tilt_weight = float(tilt_weight)
         self.trigger_secs = float(trigger_secs)
@@ -215,7 +224,16 @@ class PreOpenPaperRunner(
         self.enable_inplay_maker_shadow = bool(
             enable_inplay_maker_shadow and self.enable_inplay_shadow
         )
-        self.inplay_maker_config = InPlayMakerShadowConfig(stake_usdc=self.inplay_snipe_usdc)
+        self.inplay_maker_configs_by_sym: dict[str, tuple[InPlayMakerShadowConfig, ...]] = {
+            sym: maker_tiers_for_symbol(sym, stake_usdc=self.inplay_snipe_usdc)
+            for sym in self.inplay_symbols
+        }
+        self.inplay_maker_configs = (
+            self.inplay_maker_configs_by_sym[self.inplay_symbols[0]]
+            if self.inplay_symbols
+            else default_inplay_maker_tiers(stake_usdc=self.inplay_snipe_usdc)
+        )
+        self.inplay_maker_config = self.inplay_maker_configs[0]
         self.telegram_include_skips = bool(telegram_include_skips)
         self.notifier = AsyncTelegramNotifier(
             enabled=bool(enable_telegram),
@@ -223,6 +241,15 @@ class PreOpenPaperRunner(
             enable_status_card=bool(enable_telegram_card),
             card_state_path=self.data_dir / "telegram_card.json",
             card_refresh_secs=telegram_card_refresh_secs,
+        )
+        self.tg_bot = (
+            TelegramCommandBot(
+                token=self.notifier._token,
+                chat_id=self.notifier._chat_id,
+                data_dir=self.data_dir,
+            )
+            if self.notifier.enabled
+            else None
         )
         if enable_telegram and not self.notifier.enabled:
             LOG.warning(
@@ -248,39 +275,63 @@ class PreOpenPaperRunner(
         self.inplay_models: dict[str, dict[str, Any]] = {}
         self.inplay_engines: dict[str, InPlayTailEngine] = {}
         for sym in self.symbols:
-            model = load_model(sym)
-            self.models[sym] = model
-            profile = self.strategy_profiles.get(sym)
-            self.strategies[sym] = PreOpenAlpha5mStrategy(
-                symbol=sym,
-                fee_rate=profile.fee_rate if profile else SYMBOL_META[sym]["default_fee"],
-                min_secs_before_open=self.min_secs_before_open,
-                max_secs_before_open=max(self.trigger_secs + 1.0, 60.0),
-                min_ev=profile.min_ev if profile else min_ev,
-                min_ask=profile.min_ask if profile else self.min_ask,
-                max_ask=profile.max_ask if profile else self.max_ask,
-                tick_buffer=profile.tick_buffer if profile else self.tick_buffer,
-                tilt_weight=profile.tilt_weight if profile else self.tilt_weight,
-                max_vol_shock=profile.max_vol_shock if profile else self.max_vol_shock,
-                sizing_mode=profile.sizing_mode if profile else self.sizing_mode,  # type: ignore[arg-type]
-                fixed_stake_usdc=profile.stake_usdc if profile else self.stake_usdc,
-                dynamic_min_mult=self.min_stake_mult,
-                dynamic_max_mult=self.max_stake_mult,
-                max_order_usdc=profile.max_order_usdc if profile else max_ord,
-                use_kelly=use_kelly,
-                use_bayesian=use_bayesian,
-                allow_contrarian=self.allow_contrarian,
-                model=model,
-            )
+            if not self.inplay_only:
+                model = load_model(sym)
+                self.models[sym] = model
+                profile = self.strategy_profiles.get(sym)
+                self.strategies[sym] = PreOpenAlpha5mStrategy(
+                    symbol=sym,
+                    fee_rate=profile.fee_rate if profile else SYMBOL_META[sym]["default_fee"],
+                    min_secs_before_open=self.min_secs_before_open,
+                    max_secs_before_open=max(self.trigger_secs + 1.0, 60.0),
+                    min_ev=profile.min_ev if profile else min_ev,
+                    min_ask=profile.min_ask if profile else self.min_ask,
+                    max_ask=profile.max_ask if profile else self.max_ask,
+                    tick_buffer=profile.tick_buffer if profile else self.tick_buffer,
+                    tilt_weight=profile.tilt_weight if profile else self.tilt_weight,
+                    max_vol_shock=profile.max_vol_shock if profile else self.max_vol_shock,
+                    sizing_mode=profile.sizing_mode if profile else self.sizing_mode,  # type: ignore[arg-type]
+                    fixed_stake_usdc=profile.stake_usdc if profile else self.stake_usdc,
+                    dynamic_min_mult=self.min_stake_mult,
+                    dynamic_max_mult=self.max_stake_mult,
+                    max_order_usdc=profile.max_order_usdc if profile else max_ord,
+                    use_kelly=use_kelly,
+                    use_bayesian=use_bayesian,
+                    allow_contrarian=(
+                        profile.allow_contrarian if profile else self.allow_contrarian
+                    ),
+                    model=model,
+                )
             if self.enable_inplay_shadow and sym in self.inplay_symbols:
-                imodel = load_inplay_model(sym)
-                self.inplay_models[sym] = imodel
-                if self.inplay_profile == "eth-opt" and sym == "ETH":
-                    icfg = eth_optimized_inplay_config(
+                model_path = default_inplay_model_path(sym)
+                if model_path.exists():
+                    imodel: dict[str, Any] | None = load_inplay_model(sym)
+                    self.inplay_models[sym] = imodel
+                    physics_only = False
+                else:
+                    imodel = None
+                    physics_only = True
+                if self.inplay_profile == "universal":
+                    icfg = universal_inplay_config(
+                        sym,
                         enable_module_a=self.enable_inplay_module_a,
                         enable_module_b=self.enable_inplay_module_b,
                         snipe_stake_usdc=self.inplay_snipe_usdc,
                     )
+                elif self.inplay_profile == "eth-opt":
+                    if sym == "ETH":
+                        icfg = eth_optimized_inplay_config(
+                            enable_module_a=self.enable_inplay_module_a,
+                            enable_module_b=self.enable_inplay_module_b,
+                            snipe_stake_usdc=self.inplay_snipe_usdc,
+                        )
+                    else:
+                        icfg = universal_inplay_config(
+                            sym,
+                            enable_module_a=self.enable_inplay_module_a,
+                            enable_module_b=self.enable_inplay_module_b,
+                            snipe_stake_usdc=self.inplay_snipe_usdc,
+                        )
                 else:
                     icfg = InPlayTailConfig(
                         enable_module_a=self.enable_inplay_module_a,
@@ -293,6 +344,7 @@ class PreOpenPaperRunner(
                     model=imodel,
                     config=icfg,
                     fee_rate=SYMBOL_META[sym]["default_fee"],
+                    physics_only=physics_only,
                 )
 
         # Shared live state
@@ -321,7 +373,16 @@ class PreOpenPaperRunner(
         ] = {}
         self._inplay_compute_samples_us: deque[float] = deque(maxlen=500)
         self.inplay_last_status: dict[str, dict[str, Any]] = {}
-        self._inplay_maker_active: dict[str, dict[str, Any]] = {}
+        self._inplay_maker_active: dict[tuple[str, str], dict[str, Any]] = {}
+        self._inplay_symbol_cooldown_until: dict[str, float] = {}
+        self._inplay_global_cooldown_until: float = 0.0
+        self._inplay_recent_losses: deque[tuple[float, str]] = deque(maxlen=50)
+        self._inplay_guard_counts: dict[str, int] = {}
+        self.inplay_max_concurrent_symbols_per_window: int = 2
+        self.telegram_quiet_shadow: bool = bool(self.inplay_only)
+        self._shadow_digest_interval_secs: float = 7200.0
+        self._last_shadow_digest_mono: float = time.monotonic()
+        self._last_shadow_digest_sig: tuple[int, int, int, int] | None = None
         self.markets: dict[tuple[str, int], MarketMeta] = {}
         self.books: dict[str, LiveBook] = {}
         self.clob_alive_ms: int = 0
@@ -364,9 +425,11 @@ class PreOpenPaperRunner(
         self._runtime_defaults: dict[str, Any] | None = None
         self._runtime_config_mtime_ns: int = -1
         self._runtime_overrides: dict[str, Any] = {}
+        self._strategy_overrides: dict[str, dict[str, Any]] = {}
         self._runtime_updated_at: str | None = None
         self._runtime_reason: str | None = None
         self._runtime_updated_by: str | None = None
+        self._low_balance_notified: bool = False
 
     def _strategy_id_for_symbol(self, sym: str) -> str:
         profile = self.strategy_profiles.get(sym)
@@ -379,16 +442,29 @@ class PreOpenPaperRunner(
         _ = effective
 
     def _capture_current_runtime_values(self) -> dict[str, Any]:
-        first_strat = next(iter(self.strategies.values()))
+        first_strat = next(iter(self.strategies.values()), None)
         vals: dict[str, Any] = {
-            "min_ev": float(first_strat.min_ev),
+            "min_ev": float(first_strat.min_ev) if first_strat is not None else float(self.min_ev),
             "min_ask": float(self.min_ask),
             "max_ask": float(self.max_ask),
-            "max_spread": float(first_strat.max_spread),
-            "tick_buffer": float(first_strat.tick_buffer),
-            "tilt_weight": float(first_strat.tilt_weight),
+            "max_spread": float(first_strat.max_spread) if first_strat is not None else 0.06,
+            "tick_buffer": (
+                float(first_strat.tick_buffer)
+                if first_strat is not None
+                else float(self.tick_buffer)
+            ),
+            "tilt_weight": (
+                float(first_strat.tilt_weight)
+                if first_strat is not None
+                else float(self.tilt_weight)
+            ),
             "max_vol_shock": (
                 float(self.max_vol_shock) if self.max_vol_shock is not None else 0.80
+            ),
+            "allow_contrarian": (
+                bool(first_strat.allow_contrarian)
+                if first_strat is not None
+                else bool(self.allow_contrarian)
             ),
             "btc_opp_mult": float(self.btc_opp_mult),
             "trigger_secs": float(self.trigger_secs),
@@ -420,6 +496,7 @@ class PreOpenPaperRunner(
         self.tick_buffer = float(eff["tick_buffer"])
         self.tilt_weight = float(eff["tilt_weight"])
         self.max_vol_shock = float(eff["max_vol_shock"])
+        self.allow_contrarian = bool(eff["allow_contrarian"])
         self.btc_opp_mult = float(eff["btc_opp_mult"])
         self.trigger_secs = float(eff["trigger_secs"])
         self.early_confirm_cutoff_secs = float(eff["early_confirm_cutoff_secs"])
@@ -434,6 +511,13 @@ class PreOpenPaperRunner(
         if time.time() < self.deadline_at:
             self.accepting_new = bool(eff["accepting_new"])
         self.enabled_symbols = {s for s in eff["enabled_symbols"] if s in self.symbols}
+        for sym, sov in self._strategy_overrides.items():
+            if sym not in self.symbols:
+                continue
+            if sov.get("enabled") is False:
+                self.enabled_symbols.discard(sym)
+            elif sov.get("enabled") is True:
+                self.enabled_symbols.add(sym)
         self.enabled_strategies = [
             self._strategy_id_for_symbol(s) for s in self.symbols if s in self.enabled_symbols
         ]
@@ -468,6 +552,11 @@ class PreOpenPaperRunner(
                 if not profile or "max_vol_shock" in overrides
                 else profile.max_vol_shock
             )
+            strat.allow_contrarian = bool(
+                eff["allow_contrarian"]
+                if not profile or "allow_contrarian" in overrides
+                else profile.allow_contrarian
+            )
             strat.max_secs_before_open = max(self.trigger_secs + 1.0, 60.0)
             strat.fixed_stake_usdc = float(
                 eff["stake_usdc"]
@@ -481,6 +570,27 @@ class PreOpenPaperRunner(
                 if not profile or "max_order_usdc" in self._runtime_overrides
                 else profile.max_order_usdc
             )
+            sov = self._strategy_overrides.get(sym, {})
+            if "min_ev" in sov:
+                strat.min_ev = float(sov["min_ev"])
+            if "min_ask" in sov:
+                strat.min_ask = float(sov["min_ask"])
+            if "max_ask" in sov:
+                strat.max_ask = float(sov["max_ask"])
+            if "max_spread" in sov:
+                strat.max_spread = float(sov["max_spread"])
+            if "tick_buffer" in sov:
+                strat.tick_buffer = float(sov["tick_buffer"])
+            if "tilt_weight" in sov:
+                strat.tilt_weight = float(sov["tilt_weight"])
+            if "max_vol_shock" in sov:
+                strat.max_vol_shock = float(sov["max_vol_shock"])
+            if "allow_contrarian" in sov:
+                strat.allow_contrarian = bool(sov["allow_contrarian"])
+            if "stake_usdc" in sov:
+                strat.fixed_stake_usdc = float(sov["stake_usdc"])
+            if "max_order_usdc" in sov:
+                strat.max_order_usdc = float(sov["max_order_usdc"])
 
         self._apply_extra_runtime_overrides(eff)
 
@@ -515,15 +625,18 @@ class PreOpenPaperRunner(
         raw_ov = cfg.get("overrides") or {}
         try:
             clean_ov = validate_overrides(raw_ov, base_values=defaults)
+            clean_sov = validate_strategy_overrides(cfg.get("strategy_overrides"))
         except Exception as exc:
             self._runtime_config_mtime_ns = mtime_ns
             LOG.warning("动态配置校验未通过，保持当前参数不变: %s", exc)
             return False
 
+        sov_changed = clean_sov != self._strategy_overrides
         before = self._capture_current_runtime_values()
         eff = dict(defaults)
         eff.update(clean_ov)
         self._runtime_overrides = clean_ov
+        self._strategy_overrides = clean_sov
         self._apply_effective_runtime_values(eff)
         after = self._capture_current_runtime_values()
 
@@ -532,6 +645,8 @@ class PreOpenPaperRunner(
             for k in sorted(after)
             if before.get(k) != after.get(k)
         }
+        if sov_changed:
+            changes["strategy_overrides"] = {"old": "(previous)", "new": dict(clean_sov)}
         self._runtime_config_mtime_ns = mtime_ns
         self._runtime_updated_at = cfg.get("updated_at")
         self._runtime_reason = cfg.get("reason")
@@ -599,27 +714,37 @@ class PreOpenPaperRunner(
         *,
         reason: str = "预热",
     ) -> None:
-        """Fetch >= 1,750 closed 1m bars + 7-day 5m baseline + 120 Perp 1m bars for one symbol."""
+        """Fetch warmup Spot 1m (+ 7d 5m for PreOpen) + Perp 1m bars for one symbol."""
         now_ms = int(time.time() * 1000)
         binance_sym = SYMBOL_META[sym]["binance"]
-        # Two pages (950 + 1000 = 1950m) -> ~1949 closed bars, plenty for 1440m rolling medians
-        end_ms = now_ms
-        page2_start = end_ms - 1000 * 60_000
-        page1_start = page2_start - 950 * 60_000
+        min_1m_rows = 100 if self.inplay_only else MIN_WARMUP_1M_BARS
         rows: list[list[Any]] = []
-        for start_q, end_q in ((page1_start, page2_start - 1), (page2_start, end_ms)):
+        if self.inplay_only:
+            # In-play TWAP60 bridge only needs ~66 1m bars; fetch a single 180-bar page.
             resp = await http.get(
                 BINANCE_REST,
-                params={
-                    "symbol": binance_sym,
-                    "interval": "1m",
-                    "startTime": start_q,
-                    "endTime": end_q,
-                    "limit": 1000,
-                },
+                params={"symbol": binance_sym, "interval": "1m", "limit": 180},
             )
             resp.raise_for_status()
             rows.extend(resp.json())
+        else:
+            # Two pages (950 + 1000 = 1950m) -> ~1949 closed bars for 1440m rolling medians
+            end_ms = now_ms
+            page2_start = end_ms - 1000 * 60_000
+            page1_start = page2_start - 950 * 60_000
+            for start_q, end_q in ((page1_start, page2_start - 1), (page2_start, end_ms)):
+                resp = await http.get(
+                    BINANCE_REST,
+                    params={
+                        "symbol": binance_sym,
+                        "interval": "1m",
+                        "startTime": start_q,
+                        "endTime": end_q,
+                        "limit": 1000,
+                    },
+                )
+                resp.raise_for_status()
+                rows.extend(resp.json())
 
         closed_rows = [r for r in rows if int(r[6]) < now_ms]
         forming_rows = [r for r in rows if int(r[6]) >= now_ms]
@@ -629,47 +754,52 @@ class PreOpenPaperRunner(
         if forming_rows:
             self.partial_bars[sym] = _kline_row_to_dict(forming_rows[-1])
             self.binance_last_ms[sym] = now_ms
-        if len(self.bars[sym]) < MIN_WARMUP_1M_BARS:
+        if len(self.bars[sym]) < min_1m_rows:
             raise RuntimeError(
-                f"{sym} 初始 1m K 线不足: {len(self.bars[sym])} < {MIN_WARMUP_1M_BARS}"
+                f"{sym} 初始 1m K 线不足: {len(self.bars[sym])} < {min_1m_rows}"
             )
 
-        # Three tiny 5m pages (~2,100 bars = 7.3d) for exact 7d vol baseline (vol_shock_1h_7d)
-        step5 = 300_000
-        p3_start = end_ms - 1000 * step5
-        p2_start = p3_start - 1000 * step5
-        p1_start = p2_start - 150 * step5
-        rows_5m: list[list[Any]] = []
-        for s5, e5 in ((p1_start, p2_start - 1), (p2_start, p3_start - 1), (p3_start, end_ms)):
-            resp5 = await http.get(
-                BINANCE_REST,
-                params={
-                    "symbol": binance_sym,
-                    "interval": "5m",
-                    "startTime": s5,
-                    "endTime": e5,
-                    "limit": 1000,
-                },
-            )
-            resp5.raise_for_status()
-            rows_5m.extend(resp5.json())
-        buf5: dict[int, float] = {}
-        for r5 in rows_5m:
-            if int(r5[6]) < now_ms:
-                end_ep = int(r5[0]) // 1000 + 300
-                buf5[end_ep] = float(r5[4])
-        self.bars_5m_close[sym] = {
-            k: buf5[k] for k in sorted(buf5)[-BAR_5M_VOL_BUFFER:]
-        }
+        if self.inplay_only:
+            self.bars_5m_close[sym] = {}
+        else:
+            # Three tiny 5m pages (~2,100 bars = 7.3d) for exact 7d vol baseline (vol_shock_1h_7d)
+            end_ms = now_ms
+            step5 = 300_000
+            p3_start = end_ms - 1000 * step5
+            p2_start = p3_start - 1000 * step5
+            p1_start = p2_start - 150 * step5
+            rows_5m: list[list[Any]] = []
+            for s5, e5 in ((p1_start, p2_start - 1), (p2_start, p3_start - 1), (p3_start, end_ms)):
+                resp5 = await http.get(
+                    BINANCE_REST,
+                    params={
+                        "symbol": binance_sym,
+                        "interval": "5m",
+                        "startTime": s5,
+                        "endTime": e5,
+                        "limit": 1000,
+                    },
+                )
+                resp5.raise_for_status()
+                rows_5m.extend(resp5.json())
+            buf5: dict[int, float] = {}
+            for r5 in rows_5m:
+                if int(r5[6]) < now_ms:
+                    end_ep = int(r5[0]) // 1000 + 300
+                    buf5[end_ep] = float(r5[4])
+            self.bars_5m_close[sym] = {
+                k: buf5[k] for k in sorted(buf5)[-BAR_5M_VOL_BUFFER:]
+            }
 
-        # Single lightweight REST call (120 bars) for Binance USD-M Perpetual 1m basis warmup
+        # Single lightweight REST call for Binance USD-M Perpetual 1m basis warmup
+        perp_limit = 120 if self.inplay_only else PERP_BAR_BUFFER_SIZE
         try:
             resp_p = await http.get(
                 BINANCE_FAPI_REST,
                 params={
                     "symbol": binance_sym,
                     "interval": "1m",
-                    "limit": PERP_BAR_BUFFER_SIZE,
+                    "limit": perp_limit,
                 },
             )
             resp_p.raise_for_status()
@@ -703,7 +833,7 @@ class PreOpenPaperRunner(
         )
 
     async def bootstrap_klines(self, http: httpx.AsyncClient) -> None:
-        """Fetch >= 1,750 closed 1m bars + 7-day 5m baseline so all v7 features are warm."""
+        """Fetch warmup Spot & Perp klines for all symbols."""
         for sym in self.symbols:
             await self.bootstrap_symbol_klines(http, sym, reason="预热")
 
@@ -712,6 +842,8 @@ class PreOpenPaperRunner(
         binance_sym = SYMBOL_META[sym]["binance"]
         now_ms = int(time.time() * 1000)
         last_closed_ts = pd.to_datetime((now_ms // 60_000 - 1) * 60_000, unit="ms", utc=True)
+        min_1m_rows = 100 if self.inplay_only else MIN_WARMUP_1M_BARS
+        min_perp_rows = 80 if self.inplay_only else min(360, PERP_BAR_BUFFER_SIZE)
 
         # If network outage created >8m gap or interior discontinuity, trigger full REST backfill
         now_mono = time.monotonic()
@@ -720,7 +852,7 @@ class PreOpenPaperRunner(
         if cooldown_ok and _has_kline_gap(
             spot_df,
             expected_last_ts=last_closed_ts - pd.Timedelta(minutes=8),
-            min_rows=MIN_WARMUP_1M_BARS,
+            min_rows=min_1m_rows,
         ):
             LOG.warning("检测到 %s Spot 1m K线断层或缺失，执行全量 REST 回补...", sym)
             await self.bootstrap_symbol_klines(http, sym, reason="断层回补")
@@ -752,7 +884,7 @@ class PreOpenPaperRunner(
         if cooldown_ok and _has_kline_gap(
             self.bars.get(sym),
             expected_last_ts=last_closed_ts,
-            min_rows=MIN_WARMUP_1M_BARS,
+            min_rows=min_1m_rows,
         ):
             LOG.warning("检测到 %s 增量刷新后仍存在 K线断层，执行全量 REST 回补...", sym)
             await self.bootstrap_symbol_klines(http, sym, reason="断层回补")
@@ -762,7 +894,7 @@ class PreOpenPaperRunner(
         perp_gapped = _has_kline_gap(
             perp_df,
             expected_last_ts=last_closed_ts - pd.Timedelta(minutes=8),
-            min_rows=min(60, PERP_BAR_BUFFER_SIZE),
+            min_rows=min_perp_rows,
         )
         if (
             perp_gapped
@@ -770,7 +902,7 @@ class PreOpenPaperRunner(
             or sym not in self.partial_perp_bars
         ):
             try:
-                p_limit = PERP_BAR_BUFFER_SIZE if perp_gapped else 12
+                p_limit = (120 if self.inplay_only else PERP_BAR_BUFFER_SIZE) if perp_gapped else 12
                 resp_p = await http.get(
                     BINANCE_FAPI_REST,
                     params={"symbol": binance_sym, "interval": "1m", "limit": p_limit},
@@ -1046,13 +1178,13 @@ class PreOpenPaperRunner(
                             if val is not None and math.isfinite(val) and val > 0.0:
                                 self.chainlink_twap60[sym] = PricePoint(val, feed_ms, recv_ms)
                                 last_data = time.monotonic()
-                                # Lock exact 5m boundary open_ref from Chainlink TWAP60 (err <= 3s)
+                                # Lock exact 5m boundary open_ref from Chainlink TWAP60 (err <= 1s)
                                 nearest_ep = int(round(feed_sec / 300.0)) * 300
                                 err_s = abs(feed_sec - nearest_ep)
                                 if err_s <= 3:
                                     ref_key = (sym, nearest_ep)
                                     if err_s <= self._cl_open_ref_err.get(ref_key, 999):
-                                        self.cl_open_ref[ref_key] = (val, True)
+                                        self.cl_open_ref[ref_key] = (val, err_s <= 1)
                                         self._cl_open_ref_err[ref_key] = err_s
                                 else:
                                     cur_ep = (feed_sec // 300) * 300
@@ -1066,10 +1198,15 @@ class PreOpenPaperRunner(
                     await asyncio.sleep(2.0)
 
     def _active_tokens(self) -> set[str]:
-        """Subscribe CLOB WS to next_epoch (plus cur_epoch when inplay shadow is enabled)."""
+        """Subscribe CLOB WS to cur_epoch (inplay_only), both (hybrid), or next_epoch (preopen)."""
         cur_epoch = (int(time.time()) // 300) * 300
         next_epoch = cur_epoch + 300
-        epochs = (cur_epoch, next_epoch) if self.enable_inplay_shadow else (next_epoch,)
+        if self.inplay_only:
+            epochs: tuple[int, ...] = (cur_epoch,)
+        elif self.enable_inplay_shadow:
+            epochs = (cur_epoch, next_epoch)
+        else:
+            epochs = (next_epoch,)
         target_syms = self.inplay_symbols if self.inplay_only else self.symbols
         tokens: set[str] = set()
         for ep in epochs:
@@ -1086,64 +1223,86 @@ class PreOpenPaperRunner(
             if not tokens:
                 await asyncio.sleep(1.0)
                 continue
-            self._subscribed_tokens = set(tokens)
+            sub_set = set(tokens)
+            self._subscribed_tokens = sub_set
             self.clob_tokens_changed.clear()
             sub = json.dumps({"type": "market", "assets_ids": tokens, "initial_dump": True})
             try:
                 async with websockets.connect(
-                    CLOB_WS, open_timeout=10, ping_interval=None, max_queue=512
+                    CLOB_WS,
+                    open_timeout=10,
+                    ping_interval=15,
+                    ping_timeout=15,
+                    compression=None,
+                    max_queue=4096,
+                    max_size=4 * 1024 * 1024,
                 ) as ws:
                     await ws.send(sub)
                     LOG.info("Polymarket CLOB WS 已连接 (%d tokens)", len(tokens))
-                    last_ping = time.monotonic()
-                    while not self._stop_event.is_set():
-                        if self.clob_tokens_changed.is_set():
-                            break
-                        if time.monotonic() - last_ping >= 10.0:
-                            await ws.send("PING")
-                            last_ping = time.monotonic()
-                        try:
-                            raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
-                        except TimeoutError:
-                            continue
-                        now_ms = int(time.time() * 1000)
-                        self.clob_alive_ms = now_ms
-                        if not isinstance(raw, str) or raw == "PONG":
-                            continue
-                        try:
-                            payload = json.loads(raw)
-                        except json.JSONDecodeError:
-                            continue
-                        events = payload if isinstance(payload, list) else [payload]
-                        book_updated = False
-                        for ev in events:
-                            if not isinstance(ev, dict):
+
+                    async def _keepalive_and_watch() -> None:
+                        last_ping = time.monotonic()
+                        while (
+                            not self._stop_event.is_set()
+                            and not self.clob_tokens_changed.is_set()
+                        ):
+                            now_m = time.monotonic()
+                            if now_m - last_ping >= 10.0:
+                                await ws.send("PING")
+                                last_ping = now_m
+                            try:
+                                await asyncio.wait_for(self.clob_tokens_changed.wait(), timeout=0.5)
+                            except TimeoutError:
                                 continue
-                            etype = ev.get("event_type")
-                            if etype == "book":
-                                aid = str(ev.get("asset_id", ""))
-                                if aid:
-                                    self.books.setdefault(aid, LiveBook()).apply_snapshot(
-                                        ev.get("bids", []),
-                                        ev.get("asks", []),
-                                        now_ms,
-                                    )
-                                    book_updated = True
-                            elif etype == "price_change":
-                                for ch in ev.get("price_changes", []):
-                                    aid = str(ch.get("asset_id", ""))
-                                    if not aid or aid not in self.books:
-                                        continue
-                                    side = str(ch.get("side", ""))
-                                    px = float(ch.get("price", 0.0))
-                                    sz = float(ch.get("size", 0.0))
-                                    if side and px > 0.0:
-                                        self.books[aid].apply_delta(side, px, sz, now_ms)
+                        await ws.close()
+
+                    watcher = asyncio.create_task(_keepalive_and_watch())
+                    try:
+                        async for raw in ws:
+                            if self._stop_event.is_set() or self.clob_tokens_changed.is_set():
+                                break
+                            now_ms = int(time.time() * 1000)
+                            self.clob_alive_ms = now_ms
+                            if not isinstance(raw, str) or raw == "PONG":
+                                continue
+                            try:
+                                payload = json.loads(raw)
+                            except json.JSONDecodeError:
+                                continue
+                            events = payload if isinstance(payload, list) else [payload]
+                            book_updated = False
+                            for ev in events:
+                                if not isinstance(ev, dict):
+                                    continue
+                                etype = ev.get("event_type")
+                                if etype == "book":
+                                    aid = str(ev.get("asset_id", ""))
+                                    if aid and aid in sub_set:
+                                        self.books.setdefault(aid, LiveBook()).apply_snapshot(
+                                            ev.get("bids", []),
+                                            ev.get("asks", []),
+                                            now_ms,
+                                        )
                                         book_updated = True
-                        if book_updated:
-                            self._signal_inplay_wakeup()
+                                elif etype == "price_change":
+                                    for ch in ev.get("price_changes", []):
+                                        aid = str(ch.get("asset_id", ""))
+                                        if not aid or aid not in sub_set or aid not in self.books:
+                                            continue
+                                        side = str(ch.get("side", ""))
+                                        px = float(ch.get("price", 0.0))
+                                        sz = float(ch.get("size", 0.0))
+                                        if side and px > 0.0:
+                                            self.books[aid].apply_delta(side, px, sz, now_ms)
+                                            book_updated = True
+                            if book_updated:
+                                self._signal_inplay_wakeup()
+                    finally:
+                        watcher.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await watcher
             except (TimeoutError, ConnectionClosed, OSError, Exception) as exc:
-                if not self._stop_event.is_set():
+                if not self._stop_event.is_set() and not self.clob_tokens_changed.is_set():
                     LOG.warning("CLOB WS 断开重连: %s", exc)
                     await asyncio.sleep(1.5)
 
@@ -1229,8 +1388,8 @@ class PreOpenPaperRunner(
             active = self._active_tokens()
             if active and active != self._subscribed_tokens:
                 self.clob_tokens_changed.set()
-            # Prune very old metadata & in-play ring buffers from memory
-            stale = [k for k, m in self.markets.items() if m.end_epoch < now - 900]
+            # Prune expired metadata & books promptly to keep memory/lookup lean
+            stale = [k for k, m in self.markets.items() if m.end_epoch < now - 300]
             for k in stale:
                 old = self.markets.pop(k)
                 self.books.pop(old.up_token, None)
@@ -1309,8 +1468,8 @@ class PreOpenPaperRunner(
         self, sym: str, meta: MarketMeta, decision: PreOpenDecision
     ) -> str | None:
         """Return reason to capture a confirmed signal as SHADOW instead of live TRADE."""
-        if not self.accepting_new:
-            return "动态配置暂停新开仓(accepting_new=false)"
+        if getattr(self, "live_mode", False) and not self.accepting_new:
+            return "动态配置暂停实盘新开仓(accepting_new=false)"
         if sym not in self.enabled_symbols:
             return f"标的已禁用({sym})"
         can_submit, block_reason = self._can_submit_new_order(
@@ -1496,27 +1655,9 @@ class PreOpenPaperRunner(
         return cum_pnl, w_cnt, max(0, t_settled - w_cnt)
 
     def _startup_telegram_text(self) -> str:
-        dur = f"{self.duration_secs / 3600.0:.1f}h" if self.duration_secs > 0 else "24/7"
         if self.inplay_only:
-            return (
-                f"👻 [INPLAY-SHADOW 启动 ({self.inplay_profile})]\n"
-                f"时间：{fmt_bjt()} (+08:00)\n"
-                f"标的：{','.join(self.inplay_symbols)} (行情馈送 {','.join(self.symbols)}) | "
-                f"时长 {dur}\n"
-                f"配置：Taker(B={self.enable_inplay_module_b},A={self.enable_inplay_module_a},"
-                f"stake={self.inplay_snipe_usdc:g}u) + "
-                f"0费率Maker({self.enable_inplay_maker_shadow})\n"
-                f"模式：纯只读影子（无私钥，零实盘下单）"
-            )
-        return (
-            f"🚀 [PreOpen {self._log_tag()} 启动]\n"
-            f"时间：{fmt_bjt()} (+08:00)\n"
-            f"策略：{' / '.join(self.strategy_ids)} ({','.join(self.symbols)}) | 时长 {dur}\n"
-            f"决策：PreOpen + 盘中Shadow(enabled={self.enable_inplay_shadow},"
-            f"A={self.enable_inplay_module_a},B={self.enable_inplay_module_b}) | "
-            f"跳过推送={self.telegram_include_skips}\n"
-            f"结果：只读影子运行中"
-        )
+            return f"👻🚀 影子启动 · {','.join(self.inplay_symbols)}"
+        return f"🧪🚀 {self._log_tag()} 启动 · {','.join(self.symbols)}"
 
     def _extra_background_tasks(self, http: httpx.AsyncClient) -> list[asyncio.Task[Any]]:
         _ = http
@@ -1540,88 +1681,23 @@ class PreOpenPaperRunner(
                 pass
 
         headers = {"User-Agent": "preopen-alpha-paper/1.0"}
-        async with httpx.AsyncClient(timeout=8.0, headers=headers) as http:
-            await self.bootstrap_klines(http)
-            tasks = [
-                asyncio.create_task(self.binance_ws_loop(), name="binance_ws"),
-                asyncio.create_task(
-                    self.binance_perp_kline_ws_loop(), name="binance_perp_kline_ws"
-                ),
-                asyncio.create_task(
-                    self.binance_perp_book_ws_loop(), name="binance_perp_book_ws"
-                ),
-                asyncio.create_task(self.rtds_ws_loop(), name="rtds_ws"),
-                asyncio.create_task(self.market_discovery_loop(http), name="market_discovery"),
-                asyncio.create_task(self.clob_ws_loop(), name="clob_ws"),
-                asyncio.create_task(self.settlement_loop(http), name="settlement"),
-                asyncio.create_task(self.status_loop(), name="status"),
-            ]
-            if not self.inplay_only:
-                tasks.append(asyncio.create_task(self.decision_loop(http), name="decision"))
-            if self.enable_inplay_shadow:
-                tasks.append(
-                    asyncio.create_task(self.inplay_shadow_loop(http), name="inplay_shadow")
-                )
-            if self.notifier.enabled:
-                tasks.append(
-                    asyncio.create_task(
-                        self.notifier.worker_loop(http, self._stop_event),
-                        name="telegram_notifier",
+        summary: dict[str, Any] = self.store.summary()
+        while not self._stop_event.is_set():
+            async with httpx.AsyncClient(timeout=8.0, headers=headers) as http:
+                try:
+                    await self.bootstrap_klines(http)
+                except (httpx.HTTPError, OSError) as exc:
+                    LOG.warning(
+                        "启动预热连接失败（可能代理/VPN未就绪）: %s | 15s后重建连接重试...",
+                        exc,
                     )
-                )
-                self.notifier.enqueue(self._startup_telegram_text())
-            tasks.extend(self._extra_background_tasks(http))
-            for task in tasks:
-                task.add_done_callback(self._log_task_crash)
-            await self._stop_event.wait()
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            markout_tasks = list(self._markout_tasks)
-            for task in markout_tasks:
-                task.cancel()
-            if markout_tasks:
-                await asyncio.gather(*markout_tasks, return_exceptions=True)
-
-            summary = self.store.summary()
-            if self.notifier.enabled:
-                ip = summary.get("inplay_shadow") or {}
-                ma = ip.get("module_a") or {}
-                mb = ip.get("module_b") or {}
-                mk = summary.get("inplay_maker_shadow") or {}
-                ma_pnl = float(ma.get("total_pnl") or 0.0)
-                mb_pnl = float(mb.get("total_pnl") or 0.0)
-                if self.inplay_only:
-                    mk_pnl = float(mk.get("strict_pnl_usdc") or 0.0)
-                    await self.notifier.send_once(
-                        http,
-                        f"👻🏁 [INPLAY-SHADOW 结束 ({self.inplay_profile})]\n"
-                        f"时间：{fmt_bjt()} (+08:00)\n"
-                        f"标的：{','.join(self.inplay_symbols)}\n"
-                        f"Taker捡漏：{mb.get('triggered', 0)}笔 ({mb_pnl:+.2f}u)\n"
-                        f"0费率Maker：挂单 {mk.get('placed', 0)} | "
-                        f"严格成交 {mk.get('strict_fills', 0)}笔 ({mk_pnl:+.2f}u)",
-                    )
-                else:
-                    po_pnl = sum(
-                        float(st.get("total_pnl_usdc") or 0.0)
-                        for st in (summary.get("by_symbol") or {}).values()
-                    )
-                    po_tr = sum(
-                        int(st.get("trades_settled") or 0)
-                        for st in (summary.get("by_symbol") or {}).values()
-                    )
-                    await self.notifier.send_once(
-                        http,
-                        f"🏁 [PreOpen {self._log_tag()} 模拟结束]\n"
-                        f"时间：{fmt_bjt()} (+08:00)\n"
-                        f"标的：{','.join(self.symbols)}\n"
-                        f"决策：累计评估 {summary.get('total_windows', 0)} 窗 | "
-                        f"PreOpen={po_tr}笔 | 模块A={ma.get('triggered', 0)}笔 | "
-                        f"模块B={mb.get('triggered', 0)}笔\n"
-                        f"结果：PreOpen {po_pnl:+.2f}u | 模块A {ma_pnl:+.2f}u | "
-                        f"模块B {mb_pnl:+.2f}u",
-                    )
+                    try:
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=15.0)
+                    except TimeoutError:
+                        continue
+                    break
+                summary = await self._run_with_client(http)
+                break
 
         report = {
             "finished_at": _utc_iso(),
@@ -1633,3 +1709,77 @@ class PreOpenPaperRunner(
         self.store.close()
         return report
 
+    async def _run_with_client(self, http: httpx.AsyncClient) -> dict[str, Any]:
+        tasks = [
+            asyncio.create_task(self.binance_ws_loop(), name="binance_ws"),
+            asyncio.create_task(
+                self.binance_perp_kline_ws_loop(), name="binance_perp_kline_ws"
+            ),
+            asyncio.create_task(
+                self.binance_perp_book_ws_loop(), name="binance_perp_book_ws"
+            ),
+            asyncio.create_task(self.rtds_ws_loop(), name="rtds_ws"),
+            asyncio.create_task(self.market_discovery_loop(http), name="market_discovery"),
+            asyncio.create_task(self.clob_ws_loop(), name="clob_ws"),
+            asyncio.create_task(self.settlement_loop(http), name="settlement"),
+            asyncio.create_task(self.status_loop(), name="status"),
+        ]
+        if not self.inplay_only:
+            tasks.append(asyncio.create_task(self.decision_loop(http), name="decision"))
+        if self.enable_inplay_shadow:
+            tasks.append(
+                asyncio.create_task(self.inplay_shadow_loop(http), name="inplay_shadow")
+            )
+        if self.notifier.enabled:
+            tasks.append(
+                asyncio.create_task(
+                    self.notifier.worker_loop(http, self._stop_event),
+                    name="telegram_notifier",
+                )
+            )
+            if self.tg_bot is not None and self.tg_bot.enabled:
+                tasks.append(
+                    asyncio.create_task(
+                        self.tg_bot.run_loop(http, self._stop_event),
+                        name="telegram_commands",
+                    )
+                )
+            if not self.telegram_quiet_shadow:
+                self.notifier.enqueue(self._startup_telegram_text())
+        tasks.extend(self._extra_background_tasks(http))
+        for task in tasks:
+            task.add_done_callback(self._log_task_crash)
+        await self._stop_event.wait()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        markout_tasks = list(self._markout_tasks)
+        for task in markout_tasks:
+            task.cancel()
+        if markout_tasks:
+            await asyncio.gather(*markout_tasks, return_exceptions=True)
+
+        summary = self.store.summary()
+        if self.notifier.enabled and not self.telegram_quiet_shadow:
+            ip = summary.get("inplay_shadow") or {}
+            mb = ip.get("module_b") or {}
+            mb_pnl = float(mb.get("total_pnl") or 0.0)
+            if self.inplay_only:
+                await self.notifier.send_once(
+                    http,
+                    f"👻🏁 影子停止 · ⚡ {mb.get('triggered', 0)}笔 {mb_pnl:+.2f}u",
+                )
+            else:
+                po_pnl = sum(
+                    float(st.get("total_pnl_usdc") or 0.0)
+                    for st in (summary.get("by_symbol") or {}).values()
+                )
+                po_tr = sum(
+                    int(st.get("trades_settled") or 0)
+                    for st in (summary.get("by_symbol") or {}).values()
+                )
+                await self.notifier.send_once(
+                    http,
+                    f"🏁 {self._log_tag()} 停止 · {po_tr}笔 {po_pnl:+.2f}u",
+                )
+        return summary

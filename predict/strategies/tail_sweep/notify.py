@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime
 from typing import Any
 
 import httpx
 
-from ...core.notify import fmt_bjt, resolve_telegram_credentials
-from ...core.util import BJT
+from ...core.notify import resolve_telegram_credentials
 
 LOG = logging.getLogger("predict.strategies.tail_sweep.notify")
 
@@ -23,89 +21,35 @@ CATEGORY_EMOJI: dict[str, str] = {
 }
 
 
-def _fmt_end_bjt(end_iso: str) -> str:
-    try:
-        dt = datetime.fromisoformat(end_iso.replace("Z", "+00:00")).astimezone(BJT)
-        return dt.strftime("%m-%d %H:%M BJT")
-    except ValueError:
-        return end_iso
-
-
 def format_tail_candidate_msg(
     row: dict[str, Any],
     *,
     include_cli_hint: bool = True,
 ) -> str:
-    """Format a concise, rule-auditable Telegram alert card for human confirmation."""
+    """Format a concise Telegram alert card for human confirmation."""
     cat = str(row.get("category") or "")
     emoji = CATEGORY_EMOJI.get(cat, "🎯")
-    cat_label = str(row.get("category_label") or cat)
     tid = str(row["ticket_id"])
-    ver = str(row.get("protocol_version") or "v1")
     side = str(row["side"])
-    outcome = str(row.get("outcome_label") or side)
     hrs = float(row.get("hours_to_expiry") or 0.0)
-    bid = float(row.get("best_bid") or 0.0)
     ask = float(row.get("best_ask") or 0.0)
-    fee_pct = float(row.get("fee_rate") or 0.0) * 100.0
     net_c = float(row.get("net_profit_per_share") or 0.0) * 100.0
     roi_pct = float(row.get("expected_net_roi") or 0.0) * 100.0
     apr_pct = float(row.get("annualized_apr") or 0.0) * 100.0
     depth = float(row.get("eligible_depth_usdc") or 0.0)
     sug_usdc = float(row.get("suggested_usdc") or 0.0)
-    sug_sh = float(row.get("suggested_shares") or 0.0)
     lim_px = str(row.get("suggested_limit_price") or f"{ask:.3f}")
-    end_bjt = _fmt_end_bjt(str(row.get("end_date_iso") or ""))
-    res_src = str(row.get("resolution_source") or "(未提供，请人工核查)")
-    uma = str(row.get("uma_status") or "无争议")
     ev_slug = str(row.get("event_slug") or row.get("slug") or "")
     url = f"https://polymarket.com/event/{ev_slug}"
 
-    payload = {}
-    if isinstance(row.get("payload_json"), str):
-        try:
-            payload = json.loads(row["payload_json"])
-        except json.JSONDecodeError:
-            payload = {}
-    rule_summary = str(payload.get("rule_summary") or "")
-    if not rule_summary and row.get("description"):
-        rule_summary = " ".join(str(row["description"]).split())[:220]
-
     lines = [
-        f"{emoji} 尾盘扫盘候选 [{tid}] · {cat_label} ({ver})",
-        f"📌 {row['question']}",
-        f"🎯 方向: 买 {side} ({outcome}) · 剩 {hrs:.1f}h (到期 {end_bjt})",
-        f"💵 盘口: 买一 {bid:.3f} / 卖一 {ask:.3f} · 合格深度 ${depth:,.0f}",
-        (
-            f"📈 收益: 费率 {fee_pct:.1f}% · 净利 +{net_c:.2f}¢/份 · "
-            f"净回报 {roi_pct:.2f}% · 年化 {apr_pct:.0f}%"
-        ),
-        f"🛡 60%池建议: ${sug_usdc:.2f} ({sug_sh:.2f}份 @ 限价≤{lim_px})",
-        f"🔎 官方源: {res_src} · UMA: {uma}",
+        f"{emoji} [{tid}] {row['question']}",
+        f"🎯 {side} @{lim_px} · ${sug_usdc:.0f} · ⏱ {hrs:.1f}h · 深${depth:,.0f}",
+        f"📈 +{net_c:.2f}¢ · ROI {roi_pct:.2f}% · APR {apr_pct:.0f}%",
+        f"🔗 {url}",
     ]
-    z_val = payload.get("z_safety")
-    p_fair = payload.get("model_fair_prob")
-    m_edge = payload.get("model_edge")
-    if z_val is not None and p_fair is not None:
-        spot_v = payload.get("spot_price")
-        strike_v = payload.get("strike_price")
-        spot_part = f"现货 {spot_v:g} vs 行权 {strike_v:g} · " if spot_v and strike_v else ""
-        edge_part = f" · Edge {float(m_edge) * 100:+.2f}¢" if m_edge is not None else ""
-        lines.append(
-            f"📐 肥尾安全: {spot_part}{float(z_val):.2f}σ · P_fair {float(p_fair) * 100:.2f}%"
-            f"{edge_part}"
-        )
-    rng6 = payload.get("range_6h")
-    dw_h = payload.get("dwell_hours")
-    if rng6 is not None and dw_h is not None:
-        lines.append(f"🧊 盘口稳定: 6h振幅 {float(rng6) * 100:.2f}¢ · 高位驻留 {float(dw_h):.1f}h")
-    if rule_summary:
-        lines.append(f"📜 规则摘要: {rule_summary}")
-    lines.append(f"🔗 核对原文: {url}")
     if include_cli_hint:
-        lines.append(
-            f"⚡ 确认无歧义后一键买入:\nuv run predict tail-sweep buy {tid} --execute --yes"
-        )
+        lines.append(f"⚡ uv run predict tail-sweep buy {tid} --execute --yes")
     return "\n".join(lines)
 
 
@@ -115,13 +59,13 @@ def candidate_inline_keyboard(ticket_id: str, suggested_usdc: float) -> dict[str
         "inline_keyboard": [
             [
                 {
-                    "text": f"✅ 确认规则无歧义 · 买入 ~${suggested_usdc:.0f}",
+                    "text": f"✅ 确认买入 ~${suggested_usdc:.0f}",
                     "callback_data": f"ts:ask:{ticket_id}",
                 }
             ],
             [
-                {"text": "⏭ 忽略本次", "callback_data": f"ts:ign:{ticket_id}"},
-                {"text": "🚫 永久拉黑", "callback_data": f"ts:blk:{ticket_id}"},
+                {"text": "⏭ 忽略", "callback_data": f"ts:ign:{ticket_id}"},
+                {"text": "🚫 拉黑", "callback_data": f"ts:blk:{ticket_id}"},
             ],
         ]
     }
@@ -133,7 +77,7 @@ def confirm_buy_inline_keyboard(ticket_id: str) -> dict[str, Any]:
         "inline_keyboard": [
             [
                 {
-                    "text": f"🔥 确认立即实盘买入 [{ticket_id}]",
+                    "text": f"🔥 立即买入 [{ticket_id}]",
                     "callback_data": f"ts:buy:{ticket_id}",
                 },
                 {"text": "取消", "callback_data": f"ts:can:{ticket_id}"},
@@ -154,12 +98,12 @@ def format_tail_order_msg(
     order_mode: str,
     detail: str = "",
 ) -> str:
+    _ = (shares, order_mode)
     icon = "🟢" if status in ("filled", "open_limit") else ("⚠️" if status == "rejected" else "🚨")
-    tail = f"\nℹ️ {detail}" if detail else ""
+    tail = f" · {detail}" if detail else ""
     return (
-        f"{icon} 尾盘扫盘下单 [{ticket_id}] · {status.upper()} ({order_mode})\n"
-        f"📌 {question}\n"
-        f"买 {side} · ${amount_usdc:.2f} / {shares:.2f}份 @ ≤{limit_price} · {fmt_bjt()}{tail}"
+        f"{icon} [{ticket_id}] {side} ${amount_usdc:.2f} @≤{limit_price} ({status.upper()}){tail}\n"
+        f"📌 {question}"
     )
 
 

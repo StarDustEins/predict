@@ -25,9 +25,13 @@ def _compute_1m_feature_table(
     override_last_headstart: float | None = None,
     vol_7d_5m: float | None = None,
     perp_close: pd.Series | None = None,
+    perp_bars: pd.DataFrame | None = None,
     override_last_perp_basis_bps: float | None = None,
+    cross_bars: pd.DataFrame | None = None,
+    cross_perp_bars: pd.DataFrame | None = None,
+    override_last_cross_perp_basis_bps: float | None = None,
 ) -> pd.DataFrame:
-    """Compute all 91 causal features + p_mm + vol/jump shocks on a regular 1-minute bar grid."""
+    """Compute all 105 causal features + p_mm + vol/jump shocks on a regular 1-minute bar grid."""
     o = bars["open"].astype(float)
     h = bars["high"].astype(float)
     lo = bars["low"].astype(float)
@@ -331,9 +335,18 @@ def _compute_1m_feature_table(
     feats["vs7d_x_ret5"] = vol_shock_1h_7d * feats["m1_ret_5m_z"]
     feats["vs7d_x_crsi60"] = vol_shock_1h_7d * feats["crsi_60"]
 
-    # === 8. v5 Binance Perp-Spot Basis Impulse (3) ===
-    if perp_close is not None and len(perp_close) > 0:
+    # === 8 & 10. v5/v7 Binance Perp-Spot Basis Impulse, Level & Orderflow (11) ===
+    zero_s = pd.Series(0.0, index=bars.index, dtype=float)
+    pb_aligned: pd.DataFrame | None = None
+    if perp_bars is not None and len(perp_bars) > 0:
+        pb_aligned = perp_bars.reindex(bars.index)
+        pp_c: pd.Series | None = pb_aligned["close"].astype(float)
+    elif perp_close is not None and len(perp_close) > 0:
         pp_c = perp_close.reindex(bars.index).astype(float)
+    else:
+        pp_c = None
+
+    if pp_c is not None and len(pp_c) > 0:
         basis_bps = 10000.0 * np.log((pp_c + 1e-12) / (c + 1e-12))
         if (
             override_last_perp_basis_bps is not None
@@ -343,18 +356,103 @@ def _compute_1m_feature_table(
             basis_bps = basis_bps.copy()
             basis_bps.iloc[-1] = float(override_last_perp_basis_bps)
         sp_vol60_bps = (lr * 10000.0).rolling(60, min_periods=20).std().clip(lower=1.0)
-        for horizon in (1, 5, 15):
+        for horizon in (1, 3, 5, 15):
             d_bps = (basis_bps - basis_bps.shift(horizon)).clip(-40.0, 40.0)
             feats[f"perp_basis_chg_{horizon}m_v"] = (
                 np.tanh(d_bps / (sp_vol60_bps * 0.5)).fillna(0.0)
             )
+        for win in (60, 360):
+            min_p = max(20, win // 6)
+            mu = basis_bps.rolling(win, min_periods=min_p).mean()
+            sd = basis_bps.rolling(win, min_periods=min_p).std().clip(lower=0.5)
+            feats[f"perp_basis_z_{win}m"] = np.tanh((basis_bps - mu) / sd / 2.0).fillna(0.0)
         out_basis_bps = basis_bps.fillna(0.0)
     else:
-        zero_s = pd.Series(0.0, index=bars.index, dtype=float)
-        feats["perp_basis_chg_1m_v"] = zero_s
-        feats["perp_basis_chg_5m_v"] = zero_s
-        feats["perp_basis_chg_15m_v"] = zero_s
+        for horizon in (1, 3, 5, 15):
+            feats[f"perp_basis_chg_{horizon}m_v"] = zero_s
+        feats["perp_basis_z_60m"] = zero_s
+        feats["perp_basis_z_360m"] = zero_s
         out_basis_bps = zero_s
+
+    if pb_aligned is not None and "taker_buy_quote" in pb_aligned.columns:
+        pq = (
+            pb_aligned["quote_volume"].astype(float)
+            if "quote_volume" in pb_aligned.columns
+            else (pb_aligned["volume"].astype(float) * pb_aligned["close"].astype(float))
+        )
+        ptbq = pb_aligned["taker_buy_quote"].astype(float)
+        p_tbi_1m = (2.0 * ptbq / pq.replace(0.0, np.nan) - 1.0).clip(-1.0, 1.0).fillna(0.0)
+        p_tbi_5m = (
+            2.0
+            * ptbq.rolling(5, min_periods=1).sum()
+            / pq.rolling(5, min_periods=1).sum().replace(0.0, np.nan)
+            - 1.0
+        ).clip(-1.0, 1.0).fillna(0.0)
+        p_tbi_15m = (
+            2.0
+            * ptbq.rolling(15, min_periods=3).sum()
+            / pq.rolling(15, min_periods=3).sum().replace(0.0, np.nan)
+            - 1.0
+        ).clip(-1.0, 1.0).fillna(0.0)
+        s_tbi_1m = (2.0 * tbq / q.replace(0.0, np.nan) - 1.0).clip(-1.0, 1.0).fillna(0.0)
+        s_tbi_5m = (
+            2.0
+            * tbq.rolling(5, min_periods=1).sum()
+            / q.rolling(5, min_periods=1).sum().replace(0.0, np.nan)
+            - 1.0
+        ).clip(-1.0, 1.0).fillna(0.0)
+        feats["perp_tbi_1m"] = p_tbi_1m
+        feats["perp_tbi_5m"] = p_tbi_5m
+        feats["perp_tbi_15m"] = p_tbi_15m
+        feats["perp_spot_tbi_diff_1m"] = (p_tbi_1m - s_tbi_1m).clip(-2.0, 2.0)
+        feats["perp_spot_tbi_diff_5m"] = (p_tbi_5m - s_tbi_5m).clip(-2.0, 2.0)
+    else:
+        feats["perp_tbi_1m"] = zero_s
+        feats["perp_tbi_5m"] = zero_s
+        feats["perp_tbi_15m"] = zero_s
+        feats["perp_spot_tbi_diff_1m"] = zero_s
+        feats["perp_spot_tbi_diff_5m"] = zero_s
+
+    # === 11. v7 Cross-Asset (ETH<->BTC) Perp Basis Impulse & Level (6) ===
+    if (
+        cross_bars is not None
+        and len(cross_bars) > 0
+        and cross_perp_bars is not None
+        and len(cross_perp_bars) > 0
+    ):
+        xc = cross_bars["close"].astype(float).reindex(bars.index)
+        xpp_c = cross_perp_bars["close"].astype(float).reindex(bars.index)
+        x_basis_bps = 10000.0 * np.log((xpp_c + 1e-12) / (xc + 1e-12))
+        if (
+            override_last_cross_perp_basis_bps is not None
+            and math.isfinite(float(override_last_cross_perp_basis_bps))
+            and len(x_basis_bps) > 0
+        ):
+            x_basis_bps = x_basis_bps.copy()
+            x_basis_bps.iloc[-1] = float(override_last_cross_perp_basis_bps)
+        x_lr = np.log(xc).diff()
+        x_vol60_bps = (x_lr * 10000.0).rolling(60, min_periods=20).std().clip(lower=1.0)
+        x_mu60 = x_basis_bps.rolling(60, min_periods=20).mean()
+        x_sd60 = x_basis_bps.rolling(60, min_periods=20).std().clip(lower=0.5)
+        feats["x_perp_basis_z_60m"] = np.tanh((x_basis_bps - x_mu60) / x_sd60 / 2.0).fillna(0.0)
+        for horizon in (1, 5, 15):
+            xd_bps = (x_basis_bps - x_basis_bps.shift(horizon)).clip(-40.0, 40.0)
+            feats[f"x_basis_chg_{horizon}m_v"] = (
+                np.tanh(xd_bps / (x_vol60_bps * 0.5)).fillna(0.0)
+            )
+        feats["rel_basis_chg_1m_v"] = (
+            feats["perp_basis_chg_1m_v"] - feats["x_basis_chg_1m_v"]
+        ).fillna(0.0)
+        feats["rel_basis_chg_5m_v"] = (
+            feats["perp_basis_chg_5m_v"] - feats["x_basis_chg_5m_v"]
+        ).fillna(0.0)
+    else:
+        feats["x_perp_basis_z_60m"] = zero_s
+        feats["x_basis_chg_1m_v"] = zero_s
+        feats["x_basis_chg_5m_v"] = zero_s
+        feats["x_basis_chg_15m_v"] = zero_s
+        feats["rel_basis_chg_1m_v"] = zero_s
+        feats["rel_basis_chg_5m_v"] = zero_s
 
     # === 9. v6 Top-of-Hour Clock-Phase, NTM Final-Minute Push & Order-Flow Absorption (5) ===
     is_toh_centered = pd.Series(
@@ -372,7 +470,122 @@ def _compute_1m_feature_table(
     feats["ntm_x_tbi1"] = prev_ntm * tbi_1m
     feats["tbi_ret_div_5m"] = (tbi_5m - feats["m1_ret_5m_z"]).clip(-2.0, 2.0)
 
+    # === 12. v8 Wave/Swing Return & Consecutive 5m Streak Probability Distribution (18) ===
+    # Strictly causal 5m bar [T-5m, T) aligns to 1m index T-1m (minute % 5 == 4).
+    m5_mask = bars.index.minute % 5 == 4
+    s5_o = o.shift(4)[m5_mask]
+    s5_h = h.rolling(5, min_periods=5).max()[m5_mask]
+    s5_l = lo.rolling(5, min_periods=5).min()[m5_mask]
+    s5_c = c[m5_mask]
+    n5 = len(s5_c)
+    if n5 > 0:
+        o5_arr = s5_o.to_numpy(dtype=float)
+        c5_arr = s5_c.to_numpy(dtype=float)
+        streak_arr = np.zeros(n5, dtype=float)
+        sw_ret_arr = np.zeros(n5, dtype=float)
+        cur_start = math.nan
+        for i in range(n5):
+            oi = o5_arr[i]
+            ci = c5_arr[i]
+            if not (math.isfinite(oi) and math.isfinite(ci) and oi > 0.0 and ci > 0.0):
+                streak_arr[i] = 0.0
+                cur_start = math.nan
+                continue
+            prev_st = streak_arr[i - 1] if i > 0 else 0.0
+            if ci > oi:
+                if prev_st > 0.0:
+                    streak_arr[i] = prev_st + 1.0
+                else:
+                    streak_arr[i] = 1.0
+                    cur_start = oi
+            elif ci < oi:
+                if prev_st < 0.0:
+                    streak_arr[i] = prev_st - 1.0
+                else:
+                    streak_arr[i] = -1.0
+                    cur_start = oi
+            else:
+                streak_arr[i] = 0.0
+                cur_start = ci
+            if math.isfinite(cur_start) and cur_start > 0.0:
+                sw_ret_arr[i] = math.log(ci / cur_start)
+
+        idx5 = s5_c.index
+        st_s = pd.Series(streak_arr, index=idx5, dtype=float)
+        r5_ws = np.log(s5_c / s5_c.shift(1))
+        vol5_ws = r5_ws.rolling(72, min_periods=24).std().replace(0.0, np.nan)
+
+        def _re1m(series5: pd.Series) -> pd.Series:
+            return series5.reindex(bars.index).ffill().fillna(0.0)
+
+        streak_5m_raw = _re1m(np.clip(st_s, -7.0, 7.0))
+        feats["streak_emp_logit"] = zero_s
+        feats["streak_5m_lin"] = _re1m(np.clip(st_s, -8.0, 8.0) / 4.0)
+        st_ge2 = np.sign(st_s) * np.maximum(np.abs(st_s) - 1.0, 0.0).clip(0.0, 6.0) / 3.0
+        st_ge3 = np.sign(st_s) * np.maximum(np.abs(st_s) - 2.0, 0.0).clip(0.0, 5.0) / 2.5
+        st_sq = np.sign(st_s) * (np.minimum(np.abs(st_s), 7.0) ** 2) / 25.0
+        feats["streak_5m_ge2"] = _re1m(st_ge2)
+        feats["streak_5m_ge3"] = _re1m(st_ge3)
+        feats["streak_5m_sq"] = _re1m(st_sq)
+        feats["streak_wave_z"] = _re1m(
+            np.tanh((pd.Series(sw_ret_arr, index=idx5, dtype=float) / vol5_ws) / 2.5)
+        )
+        wave_ret_30m_5: pd.Series | None = None
+        for tag, k_bars in (("15m", 3), ("30m", 6), ("1h", 12), ("2h", 24), ("4h", 48)):
+            wret = np.log(s5_c / s5_c.shift(k_bars))
+            wz = np.tanh(wret / (vol5_ws * math.sqrt(float(k_bars))) / 2.0)
+            feats[f"wave_ret_{tag}_z"] = _re1m(wz)
+            if tag == "30m":
+                wave_ret_30m_5 = wz.fillna(0.0)
+        for tag, k_bars in (("1h", 12), ("4h", 48)):
+            hh5 = s5_h.rolling(k_bars, min_periods=k_bars).max()
+            ll5 = s5_l.rolling(k_bars, min_periods=k_bars).min()
+            rng5_ws = (hh5 - ll5).replace(0.0, np.nan)
+            pos5 = (2.0 * (s5_c - ll5) / rng5_ws - 1.0).fillna(0.0)
+            amp5 = np.tanh(
+                np.log((hh5 + 1e-12) / (ll5 + 1e-12))
+                / (vol5_ws * math.sqrt(float(k_bars)))
+                / 2.0
+            ).fillna(0.0)
+            feats[f"wave_pos_x_amp_{tag}"] = _re1m(pos5 * amp5)
+            up_from_lo = np.log((s5_c + 1e-12) / (ll5 + 1e-12)) / (
+                vol5_ws * math.sqrt(float(k_bars))
+            )
+            dn_from_hi = np.log((hh5 + 1e-12) / (s5_c + 1e-12)) / (
+                vol5_ws * math.sqrt(float(k_bars))
+            )
+            feats[f"wave_excursion_{tag}"] = _re1m(np.tanh((up_from_lo - dn_from_hi) / 2.0))
+        up_ind5 = (s5_c > s5_o).astype(float) * 2.0 - 1.0
+        feats["up_density_30m"] = _re1m(up_ind5.rolling(6, min_periods=6).mean())
+        feats["up_density_1h"] = _re1m(up_ind5.rolling(12, min_periods=12).mean())
+        w30_abs = np.abs(wave_ret_30m_5) if wave_ret_30m_5 is not None else 0.0
+        feats["streak_x_wave30m"] = _re1m(st_ge2 * w30_abs)
+    else:
+        streak_5m_raw = zero_s
+        for col in (
+            "streak_emp_logit",
+            "streak_5m_lin",
+            "streak_5m_ge2",
+            "streak_5m_ge3",
+            "streak_5m_sq",
+            "streak_wave_z",
+            "wave_ret_15m_z",
+            "wave_ret_30m_z",
+            "wave_ret_1h_z",
+            "wave_ret_2h_z",
+            "wave_ret_4h_z",
+            "wave_pos_x_amp_1h",
+            "wave_pos_x_amp_4h",
+            "wave_excursion_1h",
+            "wave_excursion_4h",
+            "up_density_30m",
+            "up_density_1h",
+            "streak_x_wave30m",
+        ):
+            feats[col] = zero_s
+
     out = pd.DataFrame(feats, index=bars.index)
+    out["streak_5m_raw"] = streak_5m_raw
     out["sig_sec"] = sig_sec
     out["z_hs"] = z_hs
     out["ohlc4"] = ohlc4
@@ -394,18 +607,43 @@ def _prepare_perp_close(raw_perp: pd.DataFrame | None) -> pd.Series | None:
     return s[~s.index.duplicated(keep="last")]
 
 
+def _prepare_aux_frame(raw_aux: pd.DataFrame | None) -> pd.DataFrame | None:
+    if raw_aux is None or len(raw_aux) == 0:
+        return None
+    cols = [
+        col
+        for col in ("open_time", "close", "volume", "quote_volume", "taker_buy_quote")
+        if col in raw_aux.columns
+    ]
+    if "open_time" not in cols or "close" not in cols:
+        return None
+    df = raw_aux[cols].copy()
+    df["open_time"] = pd.to_datetime(df["open_time"], utc=True)
+    bars = df.set_index("open_time").sort_index()
+    return bars[~bars.index.duplicated(keep="last")].asfreq("min")
+
+
 def preopen_features(
     raw: pd.DataFrame,
     *,
     raw_perp: pd.DataFrame | None = None,
+    raw_cross: pd.DataFrame | None = None,
+    raw_cross_perp: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Compute strictly causal T-1s pre-open features indexed by target 5m ``window_start``.
 
     Each row at index ``T`` uses ONLY 1m bars up through ``[T - 1m, T)``.
     """
     bars = _prepare_1m_frame(raw)
-    perp_close = _prepare_perp_close(raw_perp)
-    tbl = _compute_1m_feature_table(bars, perp_close=perp_close)
+    perp_bars = _prepare_aux_frame(raw_perp)
+    cross_bars = _prepare_aux_frame(raw_cross)
+    cross_perp_bars = _prepare_aux_frame(raw_cross_perp)
+    tbl = _compute_1m_feature_table(
+        bars,
+        perp_bars=perp_bars,
+        cross_bars=cross_bars,
+        cross_perp_bars=cross_perp_bars,
+    )
     # Bar [T - 1m, T) closes at T -> aligns causally to target window [T, T + 5m)
     tbl.index = tbl.index + pd.Timedelta(minutes=1)
     windows = tbl[tbl.index == tbl.index.floor("5min")].copy()
@@ -452,6 +690,11 @@ def latest_preopen_features(
     raw_perp_1m: pd.DataFrame | None = None,
     partial_perp_bar: dict | None = None,
     live_perp_basis_bps: float | None = None,
+    raw_cross_1m: pd.DataFrame | None = None,
+    partial_cross_bar: dict | None = None,
+    raw_cross_perp_1m: pd.DataFrame | None = None,
+    partial_cross_perp_bar: dict | None = None,
+    live_cross_perp_basis_bps: float | None = None,
 ) -> dict[str, float]:
     """Compute a single live [T-60s, T-1s] feature dict from recent 1m bars + forming bar."""
     frame = raw_1m.tail(MIN_WARMUP_1M_BARS + 150).copy()
@@ -460,23 +703,44 @@ def latest_preopen_features(
         frame = pd.concat([frame, pd.DataFrame([scaled_bar])], ignore_index=True)
     bars = _prepare_1m_frame(frame)
 
-    perp_close: pd.Series | None = None
+    perp_bars: pd.DataFrame | None = None
     if raw_perp_1m is not None and len(raw_perp_1m) > 0:
-        pframe = raw_perp_1m.tail(120).copy()
+        pframe = raw_perp_1m.tail(480).copy()
         if partial_perp_bar is not None:
-            pframe = pd.concat([pframe, pd.DataFrame([partial_perp_bar])], ignore_index=True)
-        perp_close = _prepare_perp_close(pframe)
+            scaled_pbar = _prorate_partial_bar(partial_perp_bar, partial_elapsed_secs)
+            pframe = pd.concat([pframe, pd.DataFrame([scaled_pbar])], ignore_index=True)
+        perp_bars = _prepare_aux_frame(pframe)
+
+    cross_bars: pd.DataFrame | None = None
+    if raw_cross_1m is not None and len(raw_cross_1m) > 0:
+        cframe = raw_cross_1m.tail(120).copy()
+        if partial_cross_bar is not None:
+            cframe = pd.concat([cframe, pd.DataFrame([partial_cross_bar])], ignore_index=True)
+        cross_bars = _prepare_aux_frame(cframe)
+
+    cross_perp_bars: pd.DataFrame | None = None
+    if raw_cross_perp_1m is not None and len(raw_cross_perp_1m) > 0:
+        cpframe = raw_cross_perp_1m.tail(120).copy()
+        if partial_cross_perp_bar is not None:
+            cpframe = pd.concat(
+                [cpframe, pd.DataFrame([partial_cross_perp_bar])], ignore_index=True
+            )
+        cross_perp_bars = _prepare_aux_frame(cpframe)
 
     tbl = _compute_1m_feature_table(
         bars,
         override_last_headstart=live_headstart_diff,
         vol_7d_5m=vol_7d_5m,
-        perp_close=perp_close,
+        perp_bars=perp_bars,
         override_last_perp_basis_bps=live_perp_basis_bps,
+        cross_bars=cross_bars,
+        cross_perp_bars=cross_perp_bars,
+        override_last_cross_perp_basis_bps=live_cross_perp_basis_bps,
     )
     row = tbl.iloc[-1]
     out_cols = (
         *FEATURES,
+        "streak_5m_raw",
         "z_hs",
         "sig_sec",
         "vol_shock_1h_7d",
@@ -498,8 +762,10 @@ def training_frame(
     raw: pd.DataFrame,
     *,
     raw_perp: pd.DataFrame | None = None,
+    raw_cross: pd.DataFrame | None = None,
+    raw_cross_perp: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """Attach 60s-TWAP (OHLC4 proxy) and Binance spot 5m direction targets to preopen features."""
+    """Attach 60s-TWAP (OHLC4 proxy), pure-future TWAP, and spot 5m direction targets."""
     bars = _prepare_1m_frame(raw)
     ohlc4 = 0.25 * (bars["open"] + bars["high"] + bars["low"] + bars["close"])
 
@@ -521,10 +787,17 @@ def training_frame(
     twap_df = twap_df[twap_df.index == twap_df.index.floor("5min")].dropna()
     twap_df["up_twap"] = (twap_df["close_twap"] > twap_df["open_twap"]).astype(float)
 
-    feats = preopen_features(raw, raw_perp=raw_perp)
+    feats = preopen_features(
+        raw,
+        raw_perp=raw_perp,
+        raw_cross=raw_cross,
+        raw_cross_perp=raw_cross_perp,
+    )
     joined = feats.join(twap_df, how="inner").join(spot_5m[["up_spot"]], how="inner")
+    # Pure-future target: strictly (close_twap(T+5m) > spot_close(T)), zero headstart leakage
+    joined["up_fut_twap"] = (joined["close_twap"] > joined["close_px"]).astype(float)
     sd_261 = (joined["close_px"] * joined["sig_sec"] * math.sqrt(261.0)).replace(0.0, np.nan)
     joined["fut_z"] = ((joined["close_twap"] - joined["close_px"]) / sd_261).clip(-2.5, 2.5)
-    return joined.dropna(subset=[*FEATURES, "up_twap", "logit_mm", "fut_z"])
+    return joined.dropna(subset=[*FEATURES, "up_twap", "up_fut_twap", "logit_mm", "fut_z"])
 
 

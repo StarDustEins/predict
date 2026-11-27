@@ -146,7 +146,7 @@ class TyperCliAndLayoutTests(unittest.TestCase):
             },
             mode_tag="LIVE",
         )
-        for kw in ("⚠️ LIVE 拒单", "BTC", "实盘未成交"):
+        for kw in ("⚠️ BTC 拒单", "实盘未成交"):
             self.assertIn(kw, rej_msg)
 
         redeem_msg = format_live_redeem_msg(
@@ -155,12 +155,14 @@ class TyperCliAndLayoutTests(unittest.TestCase):
             tx_hash="0x1234567890abcdef1234567890abcdef",
             collateral_usdc=54.29,
         )
-        for kw in ("💰 LIVE 赎回", "ETH", "成功", "54.29u"):
+        for kw in ("💰 ETH 赎回", "💳 54.29u"):
             self.assertIn(kw, redeem_msg)
+        self.assertNotIn("\n", redeem_msg)
 
         halt_msg = format_live_halt_msg(reason="日亏损超限", collateral_usdc=12.0)
-        for kw in ("🚨 LIVE 熔断", "停止新开仓", "日亏损超限", "12.00u"):
+        for kw in ("🚨 熔断", "日亏损超限", "💳 12.00u"):
             self.assertIn(kw, halt_msg)
+        self.assertNotIn("\n", halt_msg)
 
 
 if __name__ == "__main__":

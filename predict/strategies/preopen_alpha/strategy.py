@@ -276,7 +276,10 @@ class PreOpenAlpha5mStrategy(Strategy):
         else:
             regime = "contrarian"
 
-        if regime == "contrarian" and not self.allow_contrarian:
+        prior_opposite = (mm_diff <= -0.01 and side == "YES") or (
+            mm_diff >= 0.01 and side == "NO"
+        )
+        if not self.allow_contrarian and (regime == "contrarian" or prior_opposite):
             self._skip("逆盘口抄底过滤")
             return None
 

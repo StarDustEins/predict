@@ -18,11 +18,13 @@ from pathlib import Path
 from typing import Any
 
 from ..core.notify import resolve_telegram_credentials
+from ..strategies.preopen_alpha.paper.constants import ALL_INPLAY_SYMBOLS
 from .deploy_live import ENV_FILE as LIVE_SOURCE_ENV_FILE
 from .deploy_live import HOST, ROOT, ssh_python
 
 REMOTE = "/Users/elysioneins/eth-inplay-shadow"
 LABEL = "com.elysioneins.eth-inplay-shadow"
+DEFAULT_INPLAY_SYMBOLS = ",".join(ALL_INPLAY_SYMBOLS)
 SHADOW_ENV_FILE = f"{REMOTE}/.env"
 SHADOW_DATA_DIR = f"{REMOTE}/data/shadow"
 SHADOW_LOG_FILE = f"{REMOTE}/logs/shadow.log"
@@ -38,17 +40,28 @@ FORBIDDEN_ENV_KEYS = (
 )
 
 
+def parse_inplay_symbols(symbols: str = DEFAULT_INPLAY_SYMBOLS) -> list[str]:
+    out: list[str] = []
+    for tok in str(symbols).split(","):
+        sym = tok.strip().upper()
+        if sym and sym not in out:
+            out.append(sym)
+    if not out:
+        raise ValueError("symbols 不能为空")
+    return out
+
+
 def build_inplay_bundle() -> bytes:
-    """打包 ETH 盘中影子运行所需的代码与模型文件（不含任何 .env 或历史大文件）。"""
+    """打包全币种盘中影子运行所需的代码与模型文件（不含任何 .env 或历史大文件）。"""
     required_files = [
         "pyproject.toml",
         "uv.lock",
         "data/inplay_tail_eth_model.json",
-        "data/preopen_alpha_eth_model.json",
-        "data/preopen_alpha_btc_model.json",
     ]
     optional_files = [
         "data/inplay_tail_btc_model.json",
+        "data/preopen_alpha_eth_model.json",
+        "data/preopen_alpha_btc_model.json",
         "data/preopen_alpha_eth_model_calibration.json",
         "data/preopen_alpha_btc_model_calibration.json",
     ]
@@ -67,6 +80,8 @@ def build_inplay_bundle() -> bytes:
 
         predict_dir = ROOT / "predict"
         for path in sorted(predict_dir.rglob("*")):
+            if not path.is_file():
+                continue
             if "__pycache__" in path.parts or path.suffix in (".pyc", ".pyo"):
                 continue
             tar.add(path, arcname=str(path.relative_to(ROOT)))
@@ -77,7 +92,7 @@ def sync_bundle(*, host: str = HOST) -> None:
     """上传代码与模型到独立影子目录（不触碰 preopen-live）。"""
     payload = build_inplay_bundle()
     print(
-        f"[1/5] 上传 ETH 盘中影子代码包 ({len(payload) / 1024:.1f} KB) -> {host}:{REMOTE}",
+        f"[1/5] 上传全币种盘中影子代码包 ({len(payload) / 1024:.1f} KB) -> {host}:{REMOTE}",
         flush=True,
     )
     proc = subprocess.run(
@@ -175,11 +190,16 @@ if proc.returncode != 0:
 
 def _shadow_program_args(
     *,
-    profile: str = "eth-opt",
+    symbols: str = DEFAULT_INPLAY_SYMBOLS,
+    profile: str = "universal",
     stake: float = 10.0,
     maker_shadow: bool = True,
     telegram: bool = True,
 ) -> list[str]:
+    inplay_list = parse_inplay_symbols(symbols)
+    feed_list = list(inplay_list)
+    if "BTC" not in feed_list:
+        feed_list.append("BTC")
     args = [
         "/usr/bin/caffeinate",
         "-is",
@@ -187,11 +207,11 @@ def _shadow_program_args(
         "preopen",
         "paper",
         "--symbols",
-        "ETH,BTC",
+        ",".join(feed_list),
         "--inplay-shadow",
         "--inplay-only",
         "--inplay-symbols",
-        "ETH",
+        ",".join(inplay_list),
         "--inplay-profile",
         profile,
         "--no-inplay-module-a",
@@ -216,18 +236,25 @@ def _shadow_program_args(
 def start_shadow_service(
     *,
     host: str = HOST,
-    profile: str = "eth-opt",
+    symbols: str = DEFAULT_INPLAY_SYMBOLS,
+    profile: str = "universal",
     stake: float = 10.0,
     maker_shadow: bool = True,
     telegram: bool = True,
 ) -> None:
+    inplay_list = parse_inplay_symbols(symbols)
     prog_args = _shadow_program_args(
+        symbols=",".join(inplay_list),
         profile=profile,
         stake=stake,
         maker_shadow=maker_shadow,
         telegram=telegram,
     )
-    print(f"[4/5] 启动隔离影子 LaunchAgent ({LABEL}, profile={profile}) ...", flush=True)
+    print(
+        f"[4/5] 启动隔离影子 LaunchAgent ({LABEL}, profile={profile}, "
+        f"symbols={','.join(inplay_list)}) ...",
+        flush=True,
+    )
     res = ssh_python(
         f"""
 import os, pathlib, plistlib, subprocess, time
@@ -237,10 +264,12 @@ data_dir = pathlib.Path({SHADOW_DATA_DIR!r})
 log_dir = root / 'logs'
 data_dir.mkdir(parents=True, exist_ok=True)
 log_dir.mkdir(parents=True, exist_ok=True)
-domain = f'gui/{{os.getuid()}}'
+uid = os.getuid()
+domains = [f'user/{{uid}}', f'gui/{{uid}}']
 
 # 仅停止本影子服务自身，绝不触碰 preopen-live
-subprocess.run(['launchctl', 'bootout', domain + '/' + {LABEL!r}], capture_output=True)
+for dom in domains:
+    subprocess.run(['launchctl', 'bootout', dom + '/' + {LABEL!r}], capture_output=True)
 for _ in range(30):
     ps = subprocess.run(
         ['pgrep', '-fl', 'eth-inplay-shadow'],
@@ -256,6 +285,8 @@ settings = {{
     'ProgramArguments': {prog_args!r},
     'WorkingDirectory': str(root),
     'RunAtLoad': True,
+    'LimitLoadToSessionType': 'Background',
+    'ThrottleInterval': 30,
     'KeepAlive': {{'SuccessfulExit': False}},
     'StandardOutPath': str(log_dir / 'stdout_shadow.log'),
     'StandardErrorPath': str(log_dir / 'stderr_shadow.log'),
@@ -269,8 +300,17 @@ plist.parent.mkdir(parents=True, exist_ok=True)
 tmp = plist.with_suffix('.plist.tmp')
 tmp.write_bytes(plistlib.dumps(settings))
 tmp.replace(plist)
-subprocess.run(['launchctl', 'bootstrap', domain, str(plist)], check=True)
-print('已启动影子服务:', {LABEL!r})
+boot_ok = False
+last_err = ''
+for dom in domains:
+    r = subprocess.run(['launchctl', 'bootstrap', dom, str(plist)], capture_output=True, text=True)
+    if r.returncode == 0:
+        print(f'已启动影子服务 ({{dom}}):', {LABEL!r})
+        boot_ok = True
+        break
+    last_err = f'{{dom}}: rc={{r.returncode}} {{(r.stderr or r.stdout).strip()}}'
+if not boot_ok:
+    raise RuntimeError(f'launchctl bootstrap failed: {{last_err}}')
 """,
         host=host,
     )
@@ -280,11 +320,17 @@ print('已启动影子服务:', {LABEL!r})
 def verify_shadow_running(
     *,
     host: str = HOST,
-    expected_profile: str = "eth-opt",
+    expected_symbols: list[str] | None = None,
+    expected_profile: str = "universal",
     expect_maker: bool = True,
     expect_telegram: bool = True,
 ) -> dict[str, Any]:
-    print("[5/5] 核验影子进程、五路行情、ETH盘口缓存与 preopen-live 无干扰 ...", flush=True)
+    exp_syms = expected_symbols or list(ALL_INPLAY_SYMBOLS)
+    print(
+        f"[5/5] 核验影子进程、全币种行情 ({','.join(exp_syms)})、"
+        "CLOB盘口与 preopen-live 无干扰 ...",
+        flush=True,
+    )
     time.sleep(10)
     res = ssh_python(
         f"""
@@ -293,6 +339,7 @@ import json, pathlib, subprocess, time
 root = pathlib.Path({REMOTE!r})
 st_path = pathlib.Path({SHADOW_DATA_DIR!r}) / 'status.json'
 env_path = pathlib.Path({SHADOW_ENV_FILE!r})
+exp_syms = {exp_syms!r}
 
 # 1) 核验影子 .env 无私钥
 if env_path.exists():
@@ -315,22 +362,23 @@ if not shadow_lines:
 shadow_pids = {{int(ln.split()[0]) for ln in shadow_lines if ln.split()[0].isdigit()}}
 
 st = None
-for _ in range(30):
+for _ in range(35):
     st = json.loads(st_path.read_text()) if st_path.exists() else None
     feeds = (st or {{}}).get('feeds') or {{}}
-    eth_f = feeds.get('ETH') or {{}}
-    btc_f = feeds.get('BTC') or {{}}
-    fresh = (
-        eth_f.get('binance_age_ms') is not None
-        and eth_f.get('binance_age_ms') < 8000
-        and eth_f.get('chainlink_age_ms') is not None
-        and eth_f.get('chainlink_age_ms') < 15000
-        and eth_f.get('twap60_age_ms') is not None
-        and eth_f.get('twap60_age_ms') < 15000
-        and btc_f.get('binance_age_ms') is not None
-        and btc_f.get('binance_age_ms') < 8000
-        and feeds.get('books_cached', 0) >= 2
-    )
+    all_fresh = True
+    for s in exp_syms:
+        sf = feeds.get(s) or {{}}
+        if not (
+            sf.get('binance_age_ms') is not None
+            and sf.get('binance_age_ms') < 10000
+            and sf.get('chainlink_age_ms') is not None
+            and sf.get('chainlink_age_ms') < 20000
+            and sf.get('twap60_age_ms') is not None
+            and sf.get('twap60_age_ms') < 20000
+        ):
+            all_fresh = False
+            break
+    fresh = all_fresh and feeds.get('books_cached', 0) >= max(2, 2 * len(exp_syms))
     if st and st.get('pid') in shadow_pids and time.time() - st.get('ts', 0) < 20 and fresh:
         break
     time.sleep(1.0)
@@ -341,7 +389,7 @@ ip = st.get('inplay_shadow') or {{}}
 assert ip.get('enabled') is True, 'inplay_shadow 未启用'
 assert ip.get('inplay_only') is True, 'inplay_only 未启用'
 assert ip.get('profile') == {expected_profile!r}, f"profile 不匹配: {{ip.get('profile')}}"
-assert ip.get('symbols') == ['ETH'], f"inplay symbols 异常: {{ip.get('symbols')}}"
+assert ip.get('symbols') == exp_syms, f"inplay symbols 异常: {{ip.get('symbols')}} != {{exp_syms}}"
 if {expect_maker!r}:
     assert ip.get('maker_shadow_enabled') is True, 'maker_shadow 未启用'
 tg = st.get('telegram') or {{}}
@@ -355,6 +403,20 @@ live_procs = subprocess.run(
     text=True,
 ).stdout.strip()
 
+feeds_out = {{
+    'clob_age_ms': feeds.get('clob_age_ms'),
+    'books_cached': feeds.get('books_cached'),
+}}
+for s in exp_syms:
+    sf = feeds.get(s) or {{}}
+    feeds_out[s] = {{
+        k: sf.get(k)
+        for k in (
+            'bars_1m', 'perp_bars_1m', 'binance_age_ms', 'perp_age_ms',
+            'chainlink_age_ms', 'twap60_age_ms', 'open_ref', 'open_ref_reliable',
+        )
+    }}
+
 out = {{
     'label': {LABEL!r},
     'pid': st.get('pid'),
@@ -367,23 +429,7 @@ out = {{
         'maker_shadow': ip.get('maker_shadow_enabled'),
         'stake_usdc': ip.get('snipe_stake_usdc'),
     }},
-    'feeds': {{
-        'clob_age_ms': feeds.get('clob_age_ms'),
-        'books_cached': feeds.get('books_cached'),
-        'ETH': {{
-            k: (feeds.get('ETH') or {{}}).get(k)
-            for k in (
-                'bars_1m', 'perp_bars_1m', 'binance_age_ms', 'perp_age_ms',
-                'chainlink_age_ms', 'twap60_age_ms', 'open_ref', 'open_ref_reliable',
-            )
-        }},
-        'BTC': {{
-            k: (feeds.get('BTC') or {{}}).get(k)
-            for k in (
-                'bars_1m', 'perp_bars_1m', 'binance_age_ms', 'perp_age_ms', 'chainlink_age_ms',
-            )
-        }},
-    }},
+    'feeds': feeds_out,
     'telegram': tg,
     'preopen_live_untouched': bool(live_procs),
     'preopen_live_procs': live_procs,
@@ -500,9 +546,10 @@ def stop_shadow_service(*, host: str = HOST) -> None:
     res = ssh_python(
         f"""
 import os, subprocess
-domain = f'gui/{{os.getuid()}}'
-subprocess.run(['launchctl', 'bootout', domain + '/' + {LABEL!r}], capture_output=True)
-print('已停止 ETH 盘中影子服务:', {LABEL!r})
+uid = os.getuid()
+for dom in (f'user/{{uid}}', f'gui/{{uid}}'):
+    subprocess.run(['launchctl', 'bootout', dom + '/' + {LABEL!r}], capture_output=True)
+print('已停止盘中影子服务:', {LABEL!r})
 """,
         host=host,
     )

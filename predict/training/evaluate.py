@@ -13,7 +13,9 @@ from ..ops.live_archive import normalize_window_up_probabilities
 from ..strategies.preopen_alpha.model import (
     DEFAULT_FEE_RATES,
     fit_model,
+    load_cross_1m,
     logit,
+    predict_tilt,
     predict_up_prob,
     sigmoid,
     training_frame,
@@ -50,7 +52,7 @@ def evaluate_offline_models(
     *,
     days: int = 30,
     folds: int = 3,
-    min_ev: float = 0.02,
+    min_ev: float = 0.025,
     assumed_ask_spread: float = 0.01,
     train_days: int | None = None,
     half_life_days: float | None = None,
@@ -71,8 +73,16 @@ def evaluate_offline_models(
             results[sym] = {"error": f"缺少行情文件: {spot_p}"}
             continue
         spot = pd.read_parquet(spot_p)
-        perp = pd.read_parquet(perp_p) if perp_p.exists() else None
-        frame = training_frame(spot, raw_perp=perp)
+        perp = pd.read_parquet(perp_p) if perp_p.exists() else pd.DataFrame()
+        cross_spot, cross_perp = load_cross_1m(sym, data_dir=data_dir)
+        if cross_spot is None or cross_perp is None:
+            cross_spot, cross_perp = pd.DataFrame(), pd.DataFrame()
+        frame = training_frame(
+            spot,
+            raw_perp=perp,
+            raw_cross=cross_spot,
+            raw_cross_perp=cross_perp,
+        )
         if frame.empty:
             results[sym] = {"error": "无有效特征帧"}
             continue
@@ -83,8 +93,10 @@ def evaluate_offline_models(
         boundaries = [eval_start + span * (i / folds) for i in range(folds + 1)]
         fold_results: list[dict[str, Any]] = []
         y_parts: list[np.ndarray] = []
+        y_fut_parts: list[np.ndarray] = []
         mm_parts: list[np.ndarray] = []
         mod_parts: list[np.ndarray] = []
+        fut_mod_parts: list[np.ndarray] = []
         fee_parts: list[np.ndarray] = []
 
         for fold_idx in range(folds):
@@ -102,6 +114,8 @@ def evaluate_offline_models(
                 spot,
                 symbol=sym,
                 raw_perp=perp,
+                raw_cross=cross_spot,
+                raw_cross_perp=cross_perp,
                 train_end=fold_start.isoformat(),
                 train_days=train_days,
                 half_life_days=half_life_days,
@@ -120,14 +134,28 @@ def evaluate_offline_models(
                 )
 
             y = sub["up_twap"].to_numpy(dtype=float)
+            y_fut = (
+                sub["up_fut_twap"].to_numpy(dtype=float)
+                if "up_fut_twap" in sub.columns
+                else y
+            )
             p_mm = sub["p_mm"].to_numpy(dtype=float)
             p_mod = predict_up_prob(sub, model).to_numpy(dtype=float)
+            p_fut = (
+                np.asarray(
+                    sigmoid(predict_tilt(sub, model).to_numpy(dtype=float)), dtype=float
+                )
+                if "features" in model
+                else p_mod
+            )
             fee_rate = float(
                 model.get("default_fee_rate", DEFAULT_FEE_RATES.get(sym, 0.01))
             )
             y_parts.append(y)
+            y_fut_parts.append(y_fut)
             mm_parts.append(p_mm)
             mod_parts.append(p_mod)
+            fut_mod_parts.append(p_fut)
             fee_parts.append(np.full(len(sub), fee_rate, dtype=float))
             fold_results.append(
                 {
@@ -141,6 +169,7 @@ def evaluate_offline_models(
                     "eval_rows": int(len(sub)),
                     "logloss_mm": round(_binary_logloss(y, p_mm), 6),
                     "logloss_model": round(_binary_logloss(y, p_mod), 6),
+                    "fut_logloss_model": round(_binary_logloss(y_fut, p_fut), 6),
                     "brier_mm": round(_brier(y, p_mm), 6),
                     "brier_model": round(_brier(y, p_mod), 6),
                 }
@@ -150,8 +179,10 @@ def evaluate_offline_models(
             results[sym] = {"error": "评估区间无样本"}
             continue
         y = np.concatenate(y_parts)
+        y_fut = np.concatenate(y_fut_parts)
         p_mm = np.concatenate(mm_parts)
         p_mod = np.concatenate(mod_parts)
+        p_fut = np.concatenate(fut_mod_parts)
         fees = np.concatenate(fee_parts)
 
         # Constant-spread execution is a relative baseline, not a historical CLOB replay.
@@ -162,7 +193,7 @@ def evaluate_offline_models(
         fee_px = fees * ask_sim * (1.0 - ask_sim)
         unit_cost = ask_sim + fee_px
         ev_sim = p_side - unit_cost
-        trade_mask = (ev_sim >= min_ev) & (ask_sim >= 0.25) & (ask_sim <= 0.66)
+        trade_mask = (ev_sim >= min_ev) & (ask_sim >= 0.35) & (ask_sim <= 0.66)
 
         n_trades = int(trade_mask.sum())
         sim_wr_ci = None
@@ -207,6 +238,8 @@ def evaluate_offline_models(
                 }
             )
 
+        fut_ll_base = float(np.log(2.0))
+        fut_ll_mod = _binary_logloss(y_fut, p_fut)
         results[sym] = {
             "model_version": fold_results[-1]["model_version"],
             "evaluation_mode": "rolling_oos",
@@ -220,6 +253,9 @@ def evaluate_offline_models(
             "logloss_mm": round(_binary_logloss(y, p_mm), 6),
             "logloss_model": round(_binary_logloss(y, p_mod), 6),
             "logloss_gain": round(_binary_logloss(y, p_mm) - _binary_logloss(y, p_mod), 6),
+            "fut_logloss_base": round(fut_ll_base, 6),
+            "fut_logloss_model": round(fut_ll_mod, 6),
+            "fut_logloss_gain": round(fut_ll_base - fut_ll_mod, 6),
             "brier_mm": round(_brier(y, p_mm), 6),
             "brier_model": round(_brier(y, p_mod), 6),
             "ece_model": round(_ece(y, p_mod), 5),
@@ -241,8 +277,14 @@ def fit_probability_calibrator(
     *,
     min_samples: int = 500,
     l2: float = 25.0,
+    zero_intercept: bool = False,
 ) -> dict[str, Any]:
-    """Fit regularized Platt scaling around the identity map on OOF predictions."""
+    """Fit regularized Platt scaling around the identity map on OOF predictions.
+
+    When ``zero_intercept=True`` (used by ``tilt_only`` calibration for pure-future models),
+    only the temperature/amplitude slope ``a`` is fitted around 1.0 with ``b = 0.0`` fixed,
+    preventing short-horizon bull/bear drift from injecting directional bias.
+    """
     p = np.clip(np.asarray(p_raw, dtype=float), 1e-6, 1.0 - 1e-6)
     target = np.asarray(y, dtype=float)
     n = len(target)
@@ -251,7 +293,11 @@ def fit_probability_calibrator(
     if n < min_samples:
         return {
             "version": 1,
-            "method": "platt_identity_regularized",
+            "method": (
+                "platt_zero_intercept_regularized"
+                if zero_intercept
+                else "platt_identity_regularized"
+            ),
             "enabled": False,
             "reason": f"OOF校准样本不足: {n} < {min_samples}",
             "n_samples": n,
@@ -264,28 +310,46 @@ def fit_probability_calibrator(
         }
 
     x = np.asarray(logit(p), dtype=float)
-    design = np.column_stack([x, np.ones(n, dtype=float)])
-    theta = np.array([1.0, 0.0], dtype=float)
     reg = float(l2) / n
-    prior = np.array([1.0, 0.0])
-    for _ in range(50):
-        fitted = np.asarray(sigmoid(design @ theta), dtype=float)
-        wt = np.clip(fitted * (1.0 - fitted), 1e-6, 0.25) / n
-        grad = design.T @ ((fitted - target) / n) + reg * (theta - prior)
-        hess = (design.T * wt) @ design + reg * np.eye(2)
-        step = np.linalg.solve(hess, grad)
-        theta -= step
-        theta[0] = np.clip(theta[0], 0.25, 2.0)
-        theta[1] = np.clip(theta[1], -1.0, 1.0)
-        if float(np.max(np.abs(step))) < 1e-9:
-            break
-    calibrated = np.asarray(sigmoid(design @ theta), dtype=float)
+    if zero_intercept:
+        a = 1.0
+        for _ in range(50):
+            fitted = np.asarray(sigmoid(a * x), dtype=float)
+            wt = np.clip(fitted * (1.0 - fitted), 1e-6, 0.25) / n
+            grad = float(np.dot(x, (fitted - target) / n)) + reg * (a - 1.0)
+            hess = float(np.dot(x * x, wt)) + reg
+            step = grad / max(hess, 1e-12)
+            a = float(np.clip(a - step, 0.25, 2.0))
+            if abs(step) < 1e-9:
+                break
+        theta = np.array([a, 0.0], dtype=float)
+        calibrated = np.asarray(sigmoid(a * x), dtype=float)
+    else:
+        design = np.column_stack([x, np.ones(n, dtype=float)])
+        theta = np.array([1.0, 0.0], dtype=float)
+        prior = np.array([1.0, 0.0])
+        for _ in range(50):
+            fitted = np.asarray(sigmoid(design @ theta), dtype=float)
+            wt = np.clip(fitted * (1.0 - fitted), 1e-6, 0.25) / n
+            grad = design.T @ ((fitted - target) / n) + reg * (theta - prior)
+            hess = (design.T * wt) @ design + reg * np.eye(2)
+            step = np.linalg.solve(hess, grad)
+            theta -= step
+            theta[0] = np.clip(theta[0], 0.25, 2.0)
+            theta[1] = np.clip(theta[1], -1.0, 1.0)
+            if float(np.max(np.abs(step))) < 1e-9:
+                break
+        calibrated = np.asarray(sigmoid(design @ theta), dtype=float)
     cal_ll = _binary_logloss(target, calibrated)
     cal_brier = _brier(target, calibrated)
     enabled = cal_ll <= raw_ll
     return {
         "version": 1,
-        "method": "platt_identity_regularized",
+        "method": (
+            "platt_zero_intercept_regularized"
+            if zero_intercept
+            else "platt_identity_regularized"
+        ),
         "enabled": enabled,
         "reason": None if enabled else "OOF校准LogLoss未改善，保持恒等映射",
         "n_samples": n,
@@ -321,10 +385,19 @@ def calibrate_preopen_models(
             results[sym] = {"error": f"缺少生产模型: {model_path}"}
             continue
         production = json.loads(model_path.read_text(encoding="utf-8"))
+        is_pure_future = bool(production.get("pure_future_target", False))
         spot = pd.read_parquet(parquet_path_for(sym, "spot", data_dir))
         perp_path = parquet_path_for(sym, "perp", data_dir)
-        perp = pd.read_parquet(perp_path) if perp_path.exists() else None
-        frame = training_frame(spot, raw_perp=perp)
+        perp = pd.read_parquet(perp_path) if perp_path.exists() else pd.DataFrame()
+        cross_spot, cross_perp = load_cross_1m(sym, data_dir=data_dir)
+        if cross_spot is None or cross_perp is None:
+            cross_spot, cross_perp = pd.DataFrame(), pd.DataFrame()
+        frame = training_frame(
+            spot,
+            raw_perp=perp,
+            raw_cross=cross_spot,
+            raw_cross_perp=cross_perp,
+        )
         max_ts = frame.index.max()
         eval_start = max_ts - pd.Timedelta(days=int(days))
         span = max_ts - eval_start
@@ -346,20 +419,31 @@ def calibrate_preopen_models(
                 spot,
                 symbol=sym,
                 raw_perp=perp,
+                raw_cross=cross_spot,
+                raw_cross_perp=cross_perp,
                 train_end=fold_start.isoformat(),
                 train_days=train_days,
                 half_life_days=half_life_days,
                 l2=l2,
                 cont_alpha=cont_alpha,
                 enable_lgbm=enable_lgbm,
+                pure_future_target=is_pure_future,
             )
             observed_end = pd.Timestamp(
                 model.get("train_last_observed_at") or model["train_end"]
             )
             if observed_end >= fold_start:
                 raise ValueError(f"{sym} 校准 fold 训练数据泄漏")
-            p_parts.append(predict_up_prob(sub, model).to_numpy(dtype=float))
-            y_parts.append(sub["up_twap"].to_numpy(dtype=float))
+            if is_pure_future:
+                p_parts.append(
+                    np.asarray(
+                        sigmoid(predict_tilt(sub, model).to_numpy(dtype=float)), dtype=float
+                    )
+                )
+                y_parts.append(sub["up_fut_twap"].to_numpy(dtype=float))
+            else:
+                p_parts.append(predict_up_prob(sub, model).to_numpy(dtype=float))
+                y_parts.append(sub["up_twap"].to_numpy(dtype=float))
             fold_rows.append(
                 {
                     "fold": fold_idx + 1,
@@ -370,9 +454,14 @@ def calibrate_preopen_models(
         if not p_parts:
             results[sym] = {"error": "无可用 OOF 校准样本"}
             continue
-        cal = fit_probability_calibrator(np.concatenate(p_parts), np.concatenate(y_parts))
+        cal = fit_probability_calibrator(
+            np.concatenate(p_parts),
+            np.concatenate(y_parts),
+            zero_intercept=is_pure_future,
+        )
         cal.update(
             {
+                "mode": "tilt_only" if is_pure_future else "full_prob",
                 "symbol": sym,
                 "model_train_end": production.get("train_end"),
                 "model_version": production.get("version"),

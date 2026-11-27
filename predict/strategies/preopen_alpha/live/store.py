@@ -37,7 +37,9 @@ class LiveOrderStore:
     def __init__(self, db_path: Path) -> None:
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self.path = db_path
-        self.conn = sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None)
+        self.conn = sqlite3.connect(
+            str(db_path), timeout=15.0, isolation_level=None, check_same_thread=False
+        )
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL;")
         self.conn.execute("PRAGMA synchronous=FULL;")
@@ -308,6 +310,29 @@ class LiveOrderStore:
         except Exception:
             self.conn.execute("ROLLBACK")
             raise
+
+    def recent_orders(
+        self, *, limit: int = 50, symbol: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Most recent ledger rows (newest first) for API/status inspection."""
+        sql = (
+            "SELECT slug, symbol, side, status, requested_usdc, filled_usdc, filled_shares, "
+            "avg_fill_price, fee_rate, won, realized_pnl_usdc, created_at, settled_at "
+            "FROM live_orders"
+        )
+        params: list[Any] = []
+        if symbol:
+            sql += " WHERE symbol = ?"
+            params.append(symbol.upper())
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        params.append(int(limit))
+        rows = self.conn.execute(sql, params).fetchall()
+        cols = (
+            "slug", "symbol", "side", "status", "requested_usdc", "filled_usdc",
+            "filled_shares", "avg_fill_price", "fee_rate", "won", "realized_pnl_usdc",
+            "created_at", "settled_at",
+        )
+        return [dict(zip(cols, r, strict=True)) for r in rows]
 
     def summary(self) -> dict[str, Any]:
         rows = [

@@ -6,15 +6,16 @@ import argparse
 import asyncio
 import fcntl
 import json
-import logging
 import sys
 import time
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 from ....core.account import trading_approvals_state
 from ....core.clients import create_secure_client
 from ....core.config import load_settings
+from ....core.logging import setup_service_logging
 from ....core.trading import Trader
 from ..paper import LOG
 from ..profiles import (
@@ -72,6 +73,25 @@ def print_live_report(data_dir: Path) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
+    run_live_service(argv)
+
+
+def serve_main(
+    argv: list[str] | None = None,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8000,
+    token: str | None = None,
+) -> None:
+    """Run the live service with the FastAPI control plane in the same process."""
+    run_live_service(argv, serve={"host": host, "port": port, "token": token})
+
+
+def run_live_service(
+    argv: list[str] | None = None,
+    *,
+    serve: dict[str, Any] | None = None,
+) -> None:
     parser = argparse.ArgumentParser(
         description="Controlled real-money live trader for preopen-alpha-5m (v7.1-Clean)."
     )
@@ -328,19 +348,7 @@ def main(argv: list[str] | None = None) -> None:
         print(f"实盘进程已在运行中（锁文件: {lock_path}）", file=sys.stderr)
         sys.exit(1)
 
-    handlers: list[logging.Handler] = [logging.StreamHandler(sys.stdout)]
-    if args.log_file is not None:
-        args.log_file.parent.mkdir(parents=True, exist_ok=True)
-        handlers.append(logging.FileHandler(args.log_file, encoding="utf-8"))
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)sZ %(levelname)s %(message)s",
-        datefmt="%Y-%m-%dT%H:%M:%S",
-        handlers=handlers,
-    )
-    logging.Formatter.converter = time.gmtime
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    setup_service_logging(args.log_file)
 
     duration_hours = 0.0 if args.probe else args.duration_hours
 
@@ -421,7 +429,9 @@ def main(argv: list[str] | None = None) -> None:
             scan_interval_secs=scan_interval,
             confirm_scans=confirm_scans,
             instant_ev=instant_ev,
-            allow_contrarian=False,
+            allow_contrarian=(
+                bool(profiles_list[0].allow_contrarian) if profiles_list else False
+            ),
             enable_telegram=bool(args.telegram and not args.probe),
             telegram_include_skips=bool(args.telegram_include_skips),
             telegram_env_file=args.env_file,
@@ -455,6 +465,19 @@ def main(argv: list[str] | None = None) -> None:
             args.telegram_include_skips,
             runner.notifier.card_enabled,
         )
+
+        if serve is not None:
+            from ...api import run_api_server
+
+            asyncio.run(
+                run_api_server(
+                    runner,
+                    host=str(serve["host"]),
+                    port=int(serve["port"]),
+                    token=serve.get("token"),
+                )
+            )
+            return
 
         async def _run_with_probe_timer() -> None:
             if args.probe:

@@ -12,6 +12,7 @@ from typing import Any
 from predict.core.notify import (
     AsyncTelegramNotifier,
     format_inplay_settlement_msg,
+    format_inplay_shadow_digest_msg,
     format_inplay_trigger_msg,
     format_preopen_decision_msg,
     format_preopen_settlement_msg,
@@ -88,8 +89,9 @@ class TelegramNotifyTests(unittest.TestCase):
             "expected_ev": 0.041,
         }
         msg1 = format_preopen_decision_msg(row=preopen_row)
-        for kw in ("🟢 PAPER 开仓", "ETH", "买 UP 10.00u@0.480", "p=53.5%", "EV+4.1%"):
+        for kw in ("🧪 ETH 📈 10u @0.480", "(+4.1%)"):
             self.assertIn(kw, msg1)
+        self.assertNotIn("\n", msg1)
 
         msg2 = format_preopen_settlement_msg(
             item=preopen_row,
@@ -100,8 +102,7 @@ class TelegramNotifyTests(unittest.TestCase):
             cum_wins=1,
             cum_losses=0,
         )
-        for kw in ("✅ PAPER 结算", "ETH", "UP WIN", "+10.20u", "买 UP 10.00u@0.480"):
-            self.assertIn(kw, msg2)
+        self.assertEqual(msg2, "🧪✅ ETH 📈 +10.20u")
 
         ip_row = {
             "module": "MODULE_A",
@@ -124,8 +125,9 @@ class TelegramNotifyTests(unittest.TestCase):
             "total_compute_us": 265.0,
         }
         msg3 = format_inplay_trigger_msg(row=ip_row)
-        for kw in ("⚡ 模块A 跳车+反手", "BTC", "剩28s", "平 UP", "买 DOWN", "EV+4.2%"):
+        for kw in ("👻⚡ BTC 反手", "🔄 +1.78u", "📉 9.83u @0.910"):
             self.assertIn(kw, msg3)
+        self.assertNotIn("\n", msg3)
 
         msg4 = format_inplay_settlement_msg(
             ip=ip_row,
@@ -134,8 +136,7 @@ class TelegramNotifyTests(unittest.TestCase):
             salvage_delta=1.78,
             snipe_pnl=0.82,
         )
-        for kw in ("✅ 模块A 结算", "BTC", "DOWN WIN", "合+2.60u", "跳车+1.78u", "捡漏+0.82u"):
-            self.assertIn(kw, msg4)
+        self.assertEqual(msg4, "👻✅ BTC 反手 +2.60u")
 
     def test_status_card_formatting_live_and_paper(self) -> None:
         live_st = {
@@ -170,19 +171,16 @@ class TelegramNotifyTests(unittest.TestCase):
         }
         card = format_status_card(live_st)
         for kw in (
-            "📊 LIVE · v7.1-Clean",
-            "🟢 运行中",
-            "PID 34313",
-            "37.70u",
-            "持仓 3笔/19.57u",
-            "<pre>",
-            "6/2",
-            "75.0",
-            "+30.85",
-            "CLOB 38ms",
-            "ETH p192ms/c872ms",
+            "🟢 运行",
+            "💳 37.70u",
+            "📅 +30.85u",
+            "6/2 +30.85u",
+            "📦 3笔/19.6u",
         ):
             self.assertIn(kw, card)
+        self.assertLessEqual(len(card.splitlines()), 4)
+        self.assertNotIn("PID", card)
+        self.assertNotIn("CLOB", card)
 
         paper_st = {
             "mode": "paper_readonly",
@@ -207,18 +205,9 @@ class TelegramNotifyTests(unittest.TestCase):
             },
         }
         p_card = format_status_card(paper_st)
-        for kw in (
-            "📊 PAPER · v7.1-Clean",
-            "30m",
-            "3/1",
-            "75.0",
-            "+8.50",
-            "MOD-A",
-            "+1.20",
-            "MOD-B",
-            "+0.80",
-        ):
+        for kw in ("🧪 PAPER · ⏱ 30m", "ETH 3/1 +8.50u", "⚡ 2笔 +0.80u"):
             self.assertIn(kw, p_card)
+        self.assertLessEqual(len(p_card.splitlines()), 3)
 
     def test_sticky_bottom_card_edit_repost_and_restart_persistence(self) -> None:
         async def _scenario() -> None:
@@ -278,6 +267,226 @@ class TelegramNotifyTests(unittest.TestCase):
                 self.assertEqual(restarted.card_message_id, 104)
 
         asyncio.run(_scenario())
+
+    def test_telegram_command_bot_queries_pause_resume_and_security(self) -> None:
+        import json
+        import time
+
+        from predict.core.tg_bot import TelegramCommandBot
+
+        now = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            live_dir = Path(tmp) / "live"
+            shadow_dir = Path(tmp) / "shadow"
+            live_dir.mkdir()
+            shadow_dir.mkdir()
+            (live_dir / "status.json").write_text(
+                json.dumps(
+                    {
+                        "mode": "real_live",
+                        "symbols": ["ETH", "BTC"],
+                        "ts": now,
+                        "elapsed_hours": 2.5,
+                        "collateral_usdc": 42.5,
+                        "accepting_new": True,
+                        "risk_allowed": True,
+                        "hard_halted": False,
+                        "feeds": {"clob_age_ms": 9},
+                        "runtime_config": {
+                            "effective": {
+                                "stake_usdc": 10.0,
+                                "min_ev": 0.02,
+                                "min_ask": 0.25,
+                                "max_ask": 0.66,
+                                "daily_loss_limit_usdc": 20.0,
+                            }
+                        },
+                        "live_summary": {
+                            "wins": 5,
+                            "losses": 2,
+                            "realized_pnl_usdc": 18.2,
+                            "utc_daily_pnl_usdc": 6.9,
+                            "filled_open": 1,
+                            "open_exposure_usdc": 10.0,
+                            "redeemed_count": 4,
+                            "redeem_pending_count": 1,
+                            "by_symbol": {
+                                "ETH": {"wins": 3, "losses": 1, "realized_pnl_usdc": 12.1},
+                                "BTC": {"wins": 2, "losses": 1, "realized_pnl_usdc": 6.1},
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (shadow_dir / "status.json").write_text(
+                json.dumps(
+                    {
+                        "mode": "paper_readonly",
+                        "symbols": ["ETH", "BTC", "SOL"],
+                        "ts": now,
+                        "elapsed_hours": 3.0,
+                        "feeds": {"clob_age_ms": 8, "books_cached": 6},
+                        "inplay_shadow": {
+                            "enabled": True,
+                            "inplay_only": True,
+                            "symbols": ["ETH", "BTC", "SOL"],
+                            "risk_guard": {"guard_blocks": {"vol": 4, "spread": 2}},
+                        },
+                        "summary": {
+                            "inplay_shadow": {
+                                "module_b": {
+                                    "triggered": 3,
+                                    "snipe_wins": 2,
+                                    "snipe_losses": 1,
+                                    "snipe_pnl": 1.2,
+                                    "total_pnl": 2.1,
+                                }
+                            },
+                            "inplay_maker_shadow": {
+                                "by_tier": {
+                                    "d5c": {
+                                        "placed": 6,
+                                        "strict_fills": 4,
+                                        "strict_wins": 4,
+                                        "strict_losses": 0,
+                                        "rescued_pnl_usdc": 3.4,
+                                        "cancelled": 2,
+                                        "salvaged": 1,
+                                        "salvage_saved_usdc": 4.2,
+                                    }
+                                }
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            lock_path = Path(tmp) / "bot.lock"
+            bot = TelegramCommandBot(
+                token="123:abc",
+                chat_id="99999",
+                data_dir=shadow_dir,
+                extra_dirs=[live_dir],
+                auto_discover=False,
+                lock_path=lock_path,
+            )
+
+            # Query commands
+            s_out = bot.handle_command("/s@mybot") or ""
+            self.assertIn("🟢 运行 LIVE", s_out)
+            self.assertIn("💳 42.50u", s_out)
+            self.assertIn("👻 影子(3币)", s_out)
+
+            pnl_out = bot.handle_command("/pnl") or ""
+            self.assertIn("ETH 3W/1L +12.10u", pnl_out)
+            self.assertIn("⚡ 3笔 2W/1L +2.10u", pnl_out)
+            self.assertIn("🎯 -5c 4/6 4W/0L +3.40u", pnl_out)
+
+            sh_out = bot.handle_command("/sh") or ""
+            self.assertIn("⚡ Taker 3笔 · 2W/1L · +2.10u", sh_out)
+            self.assertIn("🛡️ 拦截 6", sh_out)
+            digest = format_inplay_shadow_digest_msg(
+                json.loads((shadow_dir / "status.json").read_text(encoding="utf-8"))
+            )
+            self.assertIn("⚡ 3笔 2W/1L +2.10u", digest)
+
+            pos_out = bot.handle_command("/pos") or ""
+            self.assertIn("在途 1笔/10.0u", pos_out)
+            self.assertIn("⏳1", pos_out)
+
+            risk_out = bot.handle_command("/risk") or ""
+            self.assertIn("LIVE · 💳 42.50u", risk_out)
+
+            health_out = bot.handle_command("/health") or ""
+            self.assertIn("CLOB 9ms", health_out)
+            self.assertIn("盘口6", health_out)
+
+            cfg_out = bot.handle_command("/cfg") or ""
+            self.assertIn("10u", cfg_out)
+            self.assertIn("EV≥2.0%", cfg_out)
+
+            help_out = bot.handle_command("/help") or ""
+            self.assertIn("/pause", help_out)
+            self.assertIn("/resume", help_out)
+
+            # /pause & /resume write runtime_config.json safely
+            p_out = bot.handle_command("/pause") or ""
+            self.assertIn("已暂停实盘", p_out)
+            cfg_data = json.loads((live_dir / "runtime_config.json").read_text(encoding="utf-8"))
+            self.assertIs(cfg_data["overrides"]["accepting_new"], False)
+
+            r_out = bot.handle_command("/resume") or ""
+            self.assertIn("已恢复实盘", r_out)
+            cfg_data2 = json.loads((live_dir / "runtime_config.json").read_text(encoding="utf-8"))
+            self.assertIs(cfg_data2["overrides"]["accepting_new"], True)
+
+            # Leader lock prevents multi-process 409 conflicts
+            bot2 = TelegramCommandBot(
+                token="123:abc",
+                chat_id="99999",
+                data_dir=live_dir,
+                auto_discover=False,
+                lock_path=lock_path,
+            )
+            self.assertTrue(bot._try_acquire_leader())
+            self.assertFalse(bot2._try_acquire_leader())
+            bot._release_leader()
+            self.assertTrue(bot2._try_acquire_leader())
+            bot2._release_leader()
+
+            # poll_once enforces chat_id allowlist and skips stale updates > 120s
+            class _FakePollHttp:
+                def __init__(self) -> None:
+                    self.sent: list[dict[str, str]] = []
+
+                async def get(self, url: str, params: dict | None = None, timeout: float = 0):
+                    _ = (url, params, timeout)
+                    return _FakeResp(
+                        200,
+                        {
+                            "ok": True,
+                            "result": [
+                                {
+                                    "update_id": 10,
+                                    "message": {
+                                        "date": now - 500.0,
+                                        "chat": {"id": 99999},
+                                        "text": "/s",
+                                    },
+                                },
+                                {
+                                    "update_id": 11,
+                                    "message": {
+                                        "date": now,
+                                        "chat": {"id": 11111},
+                                        "text": "/pause",
+                                    },
+                                },
+                                {
+                                    "update_id": 12,
+                                    "message": {
+                                        "date": now,
+                                        "chat": {"id": 99999},
+                                        "text": "/s",
+                                    },
+                                },
+                            ],
+                        },
+                    )
+
+                async def post(self, url: str, data: dict | None = None, timeout: float = 0):
+                    _ = (url, timeout)
+                    self.sent.append(dict(data or {}))
+                    return _FakeResp(200, {"ok": True})
+
+            fake_http = _FakePollHttp()
+            handled = asyncio.run(bot.poll_once(fake_http, poll_timeout=1))  # type: ignore[arg-type]
+            self.assertEqual(handled, 1)
+            self.assertEqual(len(fake_http.sent), 1)
+            self.assertIn("📊 总览", fake_http.sent[0]["text"])
+            self.assertEqual(bot._offset, 13)
 
 
 if __name__ == "__main__":

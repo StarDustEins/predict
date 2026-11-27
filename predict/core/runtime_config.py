@@ -36,6 +36,13 @@ PARAM_SPECS: dict[str, ParamSpec] = {
     "tilt_weight": ParamSpec(
         "tilt_weight", "float", 0.10, 1.50, "残差 alpha_tilt 融合权重(防先验重复计入)"
     ),
+    "allow_contrarian": ParamSpec(
+        "allow_contrarian",
+        "bool",
+        None,
+        None,
+        "是否允许中低价区间(min_ask<=ask<0.47)逆先验均值回归开仓",
+    ),
     "btc_opp_mult": ParamSpec(
         "btc_opp_mult", "float", 0.0, 1.50, "ETH 遇 BTC 逆势时的仓位衰减系数"
     ),
@@ -78,7 +85,11 @@ PARAM_SPECS: dict[str, ParamSpec] = {
     ),
     # Operational switches & notifications
     "accepting_new": ParamSpec(
-        "accepting_new", "bool", None, None, "是否允许新开仓(关闭时仍捕获影子信号、结算与赎回)"
+        "accepting_new",
+        "bool",
+        None,
+        None,
+        "是否允许实盘新开仓(仅限实盘，关闭时不影响影子盘、结算与赎回)",
     ),
     "enabled_symbols": ParamSpec(
         "enabled_symbols", "symbols", None, None, "允许开仓的标的列表(如 ETH,BTC 或 ETH)"
@@ -92,6 +103,73 @@ PARAM_SPECS: dict[str, ParamSpec] = {
 }
 
 
+# Per-strategy hot-overridable params (subset of PARAM_SPECS) plus the "enabled" toggle.
+STRATEGY_OVERRIDABLE_PARAMS: tuple[str, ...] = (
+    "min_ev",
+    "min_ask",
+    "max_ask",
+    "max_spread",
+    "tick_buffer",
+    "tilt_weight",
+    "max_vol_shock",
+    "allow_contrarian",
+    "stake_usdc",
+    "max_order_usdc",
+)
+
+
+def _coerce_bool(name: str, raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off"):
+            return False
+    raise ValueError(f"参数 {name} 需要布尔值 (true/false)，收到: {raw!r}")
+
+
+def normalize_strategy_symbol(key: str) -> str:
+    """Resolve a strategy id (``eth-5min``), alias (``eth``), or symbol (``ETH``) to symbol."""
+    k = str(key).strip().lower()
+    if k in STRATEGY_REGISTRY:
+        return STRATEGY_REGISTRY[k].symbol
+    for prof in STRATEGY_REGISTRY.values():
+        if k in (prof.name, prof.symbol.lower(), prof.strategy_id):
+            return prof.symbol
+    opts = ", ".join(sorted(STRATEGY_REGISTRY))
+    raise ValueError(f"未知策略: {key!r}（可选: {opts} 或对应标的符号）")
+
+
+def validate_strategy_overrides(raw: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Validate per-strategy override map ``{strategy: {param: value, enabled: bool}}``."""
+    out: dict[str, dict[str, Any]] = {}
+    if not raw:
+        return out
+    if not isinstance(raw, dict):
+        raise ValueError("strategy_overrides 必须为对象 {策略: {参数: 值}}")
+    for key, params in raw.items():
+        sym = normalize_strategy_symbol(str(key))
+        if not isinstance(params, dict):
+            raise ValueError(f"策略 {key} 的覆盖项必须为对象，收到: {params!r}")
+        clean: dict[str, Any] = {}
+        for k, v in params.items():
+            if k == "enabled":
+                clean["enabled"] = _coerce_bool("enabled", v)
+            elif k in STRATEGY_OVERRIDABLE_PARAMS:
+                clean[k] = coerce_param_value(k, v)
+            else:
+                opts = ", ".join(("enabled", *STRATEGY_OVERRIDABLE_PARAMS))
+                raise ValueError(f"策略 {key} 不支持覆盖参数 {k!r}（可选: {opts}）")
+        lo, hi = clean.get("min_ask"), clean.get("max_ask")
+        if lo is not None and hi is not None and float(lo) >= float(hi):
+            raise ValueError(f"策略 {key} 无效组合: min_ask ({lo}) 必须小于 max_ask ({hi})")
+        if clean:
+            out[sym] = clean
+    return out
+
+
 def utc_now_iso() -> str:
     return utc_iso()
 
@@ -103,15 +181,7 @@ def coerce_param_value(name: str, raw: Any) -> Any:
         raise ValueError(f"不支持的动态参数: {name}（可选: {', '.join(sorted(PARAM_SPECS))}）")
 
     if spec.kind == "bool":
-        if isinstance(raw, bool):
-            return raw
-        if isinstance(raw, str):
-            low = raw.strip().lower()
-            if low in ("true", "1", "yes", "on"):
-                return True
-            if low in ("false", "0", "no", "off"):
-                return False
-        raise ValueError(f"参数 {name} 需要布尔值 (true/false)，收到: {raw!r}")
+        return _coerce_bool(name, raw)
 
     if spec.kind == "symbols":
         if isinstance(raw, str):
@@ -199,8 +269,10 @@ def load_runtime_config_file(path: Path) -> dict[str, Any]:
         raw_ov = {k: v for k, v in data.items() if k in PARAM_SPECS}
     if not isinstance(raw_ov, dict):
         raise ValueError("runtime_config.json overrides 必须为对象")
+    raw_sov = data.get("strategy_overrides")
     return {
         "overrides": validate_overrides(raw_ov),
+        "strategy_overrides": validate_strategy_overrides(raw_sov),
         "updated_at": data.get("updated_at"),
         "updated_by": data.get("updated_by"),
         "reason": data.get("reason"),
@@ -211,13 +283,24 @@ def save_runtime_config_file(
     path: Path,
     overrides: dict[str, Any],
     *,
+    strategy_overrides: dict[str, dict[str, Any]] | None = None,
     reason: str = "",
     updated_by: str = "cli",
 ) -> dict[str, Any]:
-    """Validate and atomically write ``runtime_config.json``."""
+    """Validate and atomically write ``runtime_config.json``.
+
+    ``strategy_overrides=None`` preserves whatever the file already holds.
+    """
     clean = validate_overrides(overrides)
+    if strategy_overrides is None:
+        try:
+            strategy_overrides = load_runtime_config_file(path).get("strategy_overrides") or {}
+        except Exception:
+            strategy_overrides = {}
+    clean_sov = validate_strategy_overrides(strategy_overrides)
     payload = {
         "overrides": clean,
+        "strategy_overrides": clean_sov,
         "updated_at": utc_now_iso(),
         "updated_by": updated_by,
         "reason": reason or None,

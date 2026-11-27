@@ -80,11 +80,14 @@ def paper_cmd(
     ] = False,
     inplay_profile: Annotated[
         str,
-        typer.Option("--inplay-profile", help="盘中配置档: default / eth-opt"),
+        typer.Option("--inplay-profile", help="盘中配置档: default / eth-opt / universal"),
     ] = "default",
     inplay_symbols: Annotated[
         str | None,
-        typer.Option("--inplay-symbols", help="仅对指定标的运行盘中 Shadow（如 ETH）"),
+        typer.Option(
+            "--inplay-symbols",
+            help="仅对指定标的运行盘中 Shadow（如 ETH,BTC,SOL,XRP,BNB,HYPE,DOGE）",
+        ),
     ] = None,
     inplay_maker_shadow: Annotated[
         bool,

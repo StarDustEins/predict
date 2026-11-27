@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,7 +10,16 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from predict.core.notify import format_inplay_settlement_msg, format_inplay_trigger_msg
+from predict.core.notify import (
+    format_inplay_circuit_breaker_msg,
+    format_inplay_maker_fill_msg,
+    format_inplay_maker_salvage_msg,
+    format_inplay_maker_settlement_msg,
+    format_inplay_settlement_msg,
+    format_inplay_shadow_digest_msg,
+    format_inplay_trigger_msg,
+)
+from predict.ops import deploy_inplay_shadow
 from predict.strategies.preopen_alpha.inplay import (
     DATA_DIR,
     INPLAY_CORE_FEATURES,
@@ -22,15 +32,25 @@ from predict.strategies.preopen_alpha.inplay import (
     brownian_twap_variance_factor,
     build_inplay_training_frame,
     compute_causal_twap_state,
+    compute_inplay_side_win_prob,
+    default_inplay_maker_tiers,
     eth_optimized_inplay_config,
     evaluate_inplay_maker_bid,
     extract_inplay_features_fast,
     load_inplay_model,
+    maker_tiers_for_symbol,
     predict_inplay_prob,
     student_t_cdf,
+    universal_inplay_config,
 )
 from predict.strategies.preopen_alpha.inplay.mathops import norm_cdf as normal_cdf
 from predict.strategies.preopen_alpha.paper import MarketMeta, PaperStore, PreOpenPaperRunner
+from predict.strategies.preopen_alpha.paper.constants import ALL_INPLAY_SYMBOLS
+from predict.strategies.preopen_alpha.paper.market import (
+    LiveBook,
+    PricePoint,
+    books_are_consistent,
+)
 
 
 def _make_synthetic_bars(
@@ -69,7 +89,16 @@ def _make_synthetic_bars(
     return spot, perp
 
 
+_PARITY_DATA = [
+    DATA_DIR / f"{sym}{suffix}_1m.parquet" for sym in ("eth", "btc") for suffix in ("", "_perp")
+]
+
+
 class TestInPlayTailEngine(unittest.TestCase):
+    @unittest.skipUnless(
+        all(p.exists() for p in _PARITY_DATA),
+        "需要本地 ETH/BTC 1m parquet 数据（CI 无数据时跳过）",
+    )
     def test_offline_online_feature_parity_and_latency(self) -> None:
         """Offline vectorized frame vs online O(1) NumPy extractor must match < 1e-4 on all 48."""
         eth_s = pd.read_parquet(DATA_DIR / "eth_1m.parquet").tail(3500).reset_index(drop=True)
@@ -560,11 +589,11 @@ class TestInPlayTailEngine(unittest.TestCase):
         q = evaluate_inplay_maker_bid(
             slug="eth-updown-5m-1770020000",
             symbol="ETH",
-            secs_left=75.0,
+            secs_left=48.0,
             open_ref=3000.0,
             open_ref_reliable=True,
             live_eff_px=3012.0,
-            known_twap_points=[],
+            known_twap_points=[3012.0] * 12,
             cl_lag_secs=0.3,
             sig_30m_1m=0.0007,
             sig_5m_1m=0.0007,
@@ -587,11 +616,11 @@ class TestInPlayTailEngine(unittest.TestCase):
         q_high_fee = evaluate_inplay_maker_bid(
             slug="eth-updown-5m-1770020300",
             symbol="ETH",
-            secs_left=75.0,
+            secs_left=48.0,
             open_ref=3000.0,
             open_ref_reliable=True,
             live_eff_px=3012.0,
-            known_twap_points=[],
+            known_twap_points=[3012.0] * 12,
             cl_lag_secs=0.3,
             sig_30m_1m=0.0007,
             sig_5m_1m=0.0007,
@@ -673,8 +702,8 @@ class TestInPlayTailEngine(unittest.TestCase):
                 "snipe_avg_price": 0.90,
             }
         )
-        self.assertIn("[SHADOW]", trig_msg)
-        self.assertIn("10.00u", trig_msg)
+        self.assertIn("👻⚡ ETH 捡漏", trig_msg)
+        self.assertIn("10u @0.900", trig_msg)
 
         settle_msg = format_inplay_settlement_msg(
             ip={
@@ -692,7 +721,7 @@ class TestInPlayTailEngine(unittest.TestCase):
             salvage_delta=0.0,
             snipe_pnl=1.05,
         )
-        self.assertIn("[SHADOW]", settle_msg)
+        self.assertIn("👻✅ ETH 捡漏 +1.05u", settle_msg)
 
     def test_runner_inplay_only_eth_opt_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -730,14 +759,13 @@ class TestInPlayTailEngine(unittest.TestCase):
                         5.0,
                         0.01,
                     )
-            # Only ETH tokens subscribed on CLOB WS when inplay_only + inplay_symbols=["ETH"]
+            # Subscribe cur_epoch ETH tokens only in inplay_only mode (prevents 1013 slow consumer)
+            self.assertTrue(runner.telegram_quiet_shadow)
             self.assertEqual(
                 runner._active_tokens(),
                 {
                     f"up-ETH-{cur_ep}",
                     f"dn-ETH-{cur_ep}",
-                    f"up-ETH-{cur_ep + 300}",
-                    f"dn-ETH-{cur_ep + 300}",
                 },
             )
             snap = runner.build_status_snapshot()
@@ -745,7 +773,1372 @@ class TestInPlayTailEngine(unittest.TestCase):
             self.assertTrue(snap["inplay_shadow"]["inplay_only"])
             self.assertTrue(snap["inplay_shadow"]["maker_shadow_enabled"])
             self.assertEqual(snap["inplay_shadow"]["symbols"], ["ETH"])
+            self.assertEqual(
+                [c.tier for c in runner.inplay_maker_configs],
+                ["d5c", "d3c", "mid"],
+            )
             runner.store.close()
+
+    def test_inplay_maker_multitier_migration_and_tg_alerts(self) -> None:
+        tiers = default_inplay_maker_tiers(stake_usdc=10.0)
+        self.assertEqual([t.tier for t in tiers], ["d5c", "d3c"])
+        self.assertAlmostEqual(tiers[0].discount, 0.05)
+        self.assertAlmostEqual(tiers[1].discount, 0.03)
+
+        # 1) Legacy v1 DB (PK=slug, no tier column) migrates cleanly preserving all rows as d5c
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "legacy.sqlite3"
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(
+                """
+                CREATE TABLE inplay_maker_shadow (
+                    slug TEXT PRIMARY KEY,
+                    symbol TEXT NOT NULL,
+                    start_epoch INTEGER NOT NULL,
+                    end_epoch INTEGER NOT NULL,
+                    placed_at TEXT NOT NULL,
+                    secs_left REAL NOT NULL,
+                    side TEXT NOT NULL,
+                    z_v3 REAL NOT NULL,
+                    p_fair REAL NOT NULL,
+                    best_bid REAL NOT NULL,
+                    best_ask REAL NOT NULL,
+                    limit_price REAL NOT NULL,
+                    shares REAL NOT NULL,
+                    stake_usdc REAL NOT NULL,
+                    fee_rate REAL NOT NULL,
+                    touched INTEGER NOT NULL DEFAULT 0,
+                    strict_filled INTEGER NOT NULL DEFAULT 0,
+                    filled_at TEXT,
+                    fill_secs_left REAL,
+                    min_seen_ask REAL,
+                    up_won INTEGER,
+                    won INTEGER,
+                    pnl_strict_usdc REAL,
+                    pnl_touch_usdc REAL,
+                    settled_at TEXT,
+                    payload_json TEXT NOT NULL
+                );
+                INSERT INTO inplay_maker_shadow (
+                    slug, symbol, start_epoch, end_epoch, placed_at, secs_left, side,
+                    z_v3, p_fair, best_bid, best_ask, limit_price, shares, stake_usdc, fee_rate,
+                    touched, strict_filled, min_seen_ask, up_won, won,
+                    pnl_strict_usdc, pnl_touch_usdc, settled_at, payload_json
+                ) VALUES (
+                    'eth-updown-5m-1770030000', 'ETH', 1770030000, 1770030300,
+                    '2026-11-26T00:00:00Z', 75.0, 'YES',
+                    2.5, 0.94, 0.89, 0.91, 0.89, 11.236, 10.0, 0.01,
+                    1, 1, 0.84, 1, 1, 1.236, 1.236, '2026-11-26T00:06:00Z', '{}'
+                );
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            store = PaperStore(db_path)
+            self.assertTrue(store.has_inplay_maker("eth-updown-5m-1770030000", tier="d5c"))
+            self.assertFalse(store.has_inplay_maker("eth-updown-5m-1770030000", tier="d3c"))
+
+            # Insert parallel d5c + d3c orders for a new window
+            slug2 = "eth-updown-5m-1770030300"
+            for tier, lim, sh in (("d5c", 0.89, 11.236), ("d3c", 0.91, 10.989)):
+                self.assertTrue(
+                    store.record_inplay_maker(
+                        {
+                            "slug": slug2,
+                            "tier": tier,
+                            "symbol": "ETH",
+                            "start_epoch": 1770030300,
+                            "end_epoch": 1770030600,
+                            "placed_at": "2026-11-26T00:08:00Z",
+                            "secs_left": 70.0,
+                            "side": "YES",
+                            "z_v3": 2.4,
+                            "p_fair": 0.94,
+                            "best_bid": 0.91,
+                            "best_ask": 0.93,
+                            "limit_price": lim,
+                            "shares": sh,
+                            "stake_usdc": 10.0,
+                            "fee_rate": 0.01,
+                            "min_seen_ask": 0.93,
+                            "payload_json": "{}",
+                        }
+                    )
+                )
+            # Only d3c fills when ask dips to 0.90
+            store.update_inplay_maker_fill(
+                slug2,
+                tier="d3c",
+                touched=True,
+                strict_filled=True,
+                min_seen_ask=0.90,
+                fill_secs_left=40.0,
+            )
+            store.settle_inplay_maker(
+                slug2, tier="d5c", up_won=True, won=1, pnl_strict_usdc=0.0, pnl_touch_usdc=0.0
+            )
+            store.settle_inplay_maker(
+                slug2, tier="d3c", up_won=True, won=1, pnl_strict_usdc=0.989, pnl_touch_usdc=0.989
+            )
+            summ = store.inplay_maker_summary()
+            self.assertEqual(summ["primary_tier"], "d5c")
+            self.assertEqual(summ["placed"], 2)
+            self.assertEqual(summ["strict_fills"], 1)
+            self.assertEqual(summ["by_tier"]["d3c"]["placed"], 1)
+            self.assertEqual(summ["by_tier"]["d3c"]["strict_fills"], 1)
+            self.assertAlmostEqual(summ["by_tier"]["d3c"]["strict_pnl_usdc"], 0.989, places=3)
+            store.close()
+
+        # 2) Maker strict fill & settlement Telegram formatting
+        fill_msg = format_inplay_maker_fill_msg(
+            row={
+                "symbol": "ETH",
+                "tier": "d3c",
+                "side": "YES",
+                "stake_usdc": 10.0,
+                "limit_price": 0.91,
+                "p_fair": 0.942,
+            },
+            cur_ask=0.89,
+            fill_secs_left=40.0,
+        )
+        self.assertIn("👻🎯 ETH", fill_msg)
+        self.assertIn("[-3c]", fill_msg)
+        self.assertIn("@0.91", fill_msg)
+
+        mk_settle = format_inplay_maker_settlement_msg(
+            mk={
+                "symbol": "ETH",
+                "tier": "d5c",
+                "start_epoch": 1770030000,
+                "end_epoch": 1770030300,
+                "side": "YES",
+                "stake_usdc": 10.0,
+                "limit_price": 0.85,
+                "min_seen_ask": 0.82,
+            },
+            up_won=True,
+            won=True,
+            pnl_strict=1.7647,
+        )
+        self.assertIn("👻✅ ETH", mk_settle)
+        self.assertIn("[-5c]", mk_settle)
+        self.assertIn("+1.76u", mk_settle)
+
+    def test_universal_all_coin_inplay_shadow_and_doge_precision(self) -> None:
+        # 1) All 7 coins init cleanly in inplay_only + universal without PreOpen models
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = PreOpenPaperRunner(
+                symbols=list(ALL_INPLAY_SYMBOLS),
+                data_dir=Path(tmp) / "all_shadow",
+                enable_inplay_shadow=True,
+                enable_inplay_module_a=False,
+                enable_inplay_module_b=True,
+                inplay_only=True,
+                inplay_profile="universal",
+                inplay_symbols=list(ALL_INPLAY_SYMBOLS),
+                enable_inplay_maker_shadow=True,
+            )
+            self.assertEqual(runner.symbols, list(ALL_INPLAY_SYMBOLS))
+            self.assertEqual(runner.strategies, {})
+            self.assertEqual(runner.models, {})
+            self.assertEqual(set(runner.inplay_engines.keys()), set(ALL_INPLAY_SYMBOLS))
+
+            # Majors (ETH/BTC): df=6, basis=0.85; alts: df=4, basis=1.80
+            for sym in ("ETH", "BTC"):
+                eng = runner.inplay_engines[sym]
+                self.assertEqual(eng.config.tail_df, 6)
+                self.assertAlmostEqual(eng.config.basis_noise_bps, 0.85)
+            for sym in ("SOL", "XRP", "BNB", "HYPE", "DOGE"):
+                eng = runner.inplay_engines[sym]
+                self.assertTrue(eng.physics_only)
+                self.assertIsNone(eng.model)
+                self.assertEqual(eng.config.tail_df, 4)
+                self.assertAlmostEqual(eng.config.basis_noise_bps, 1.80)
+                self.assertAlmostEqual(eng.config.min_ev, 0.025)
+
+            # BTC Maker tiers allow fee_rate=0.05 (0% Maker on takerOnly), while Taker blocks it
+            btc_tiers = runner.inplay_maker_configs_by_sym["BTC"]
+            self.assertEqual([t.tier for t in btc_tiers], ["d5c", "d3c", "mid"])
+            self.assertGreaterEqual(btc_tiers[0].max_fee_rate, 0.05)
+            doge_tiers = runner.inplay_maker_configs_by_sym["DOGE"]
+            self.assertEqual(doge_tiers[0].tail_df, 4)
+            self.assertAlmostEqual(doge_tiers[0].p_min, 0.91)
+
+            # Status snapshot & runtime config capture work with empty self.strategies
+            snap = runner.build_status_snapshot()
+            self.assertEqual(snap["inplay_shadow"]["profile"], "universal")
+            self.assertEqual(snap["inplay_shadow"]["symbols"], list(ALL_INPLAY_SYMBOLS))
+            rt = runner._capture_current_runtime_values()
+            self.assertIn("min_ev", rt)
+            runner.store.close()
+
+        # 2) DOGE physics_only engine handles 6-decimal sub-$0.10 prices cleanly
+        doge_cfg = universal_inplay_config("DOGE", enable_module_a=False, enable_module_b=True)
+        doge_eng = InPlayTailEngine("DOGE", model=None, config=doge_cfg, physics_only=True)
+        spot_arr, perp_arr = _make_synthetic_bars(base_px=0.05685, drift_4m=0.008, noise=0.0007)
+        cross_spot, cross_perp = _make_synthetic_bars(base_px=95000.0, drift_4m=0.002, noise=0.0005)
+        open_ref = float(spot_arr.close[-5])
+        cur_cl = float(spot_arr.close[-1])
+        dec = doge_eng.evaluate(
+            slug="doge-updown-5m-1770040000",
+            window_start_ts=1770040000,
+            secs_left=20.0,
+            open_ref=open_ref,
+            open_ref_reliable=True,
+            live_eff_px=cur_cl,
+            known_twap_points=[cur_cl] * 40,
+            cl_lag_secs=0.5,
+            spot=spot_arr,
+            perp=perp_arr,
+            cross_spot=cross_spot,
+            cross_perp=cross_perp,
+            up_bids=[(0.86, 120.0)],
+            up_asks=[(0.88, 120.0)],
+            down_bids=[(0.11, 120.0)],
+            down_asks=[(0.13, 120.0)],
+            fee_rate=0.01,
+        )
+        self.assertEqual(dec.symbol, "DOGE")
+        self.assertEqual(dec.action, "MODULE_B")
+        self.assertEqual(dec.lead_side, "YES")
+        self.assertAlmostEqual(dec.p_lgbm, dec.p_cl_gauss, places=5)
+        self.assertEqual(dec.lgbm_us, 0.0)
+        self.assertGreater(dec.open_ref, 0.05)
+        self.assertGreater(dec.live_eff_px, dec.open_ref)
+
+        # 3) BTC 0%-fee Maker passes fee_rate=0.05 while BTC Taker blocks fee_rate=0.05
+        btc_tiers = maker_tiers_for_symbol("BTC", stake_usdc=10.0)
+        btc_open = float(cross_spot.close[-5])
+        btc_cur = btc_open * 1.004
+        q_btc = evaluate_inplay_maker_bid(
+            symbol="BTC",
+            slug="btc-updown-5m-1770040000",
+            secs_left=48.0,
+            open_ref=btc_open,
+            open_ref_reliable=True,
+            live_eff_px=btc_cur,
+            known_twap_points=[btc_cur] * 20,
+            cl_lag_secs=0.5,
+            sig_30m_1m=0.0005,
+            sig_5m_1m=0.0005,
+            up_best_bid=0.90,
+            up_best_ask=0.92,
+            down_best_bid=0.07,
+            down_best_ask=0.09,
+            fee_rate=0.05,
+            config=btc_tiers[0],
+        )
+        self.assertIsNotNone(q_btc)
+        assert q_btc is not None
+        self.assertEqual(q_btc.side, "YES")
+        self.assertGreater(q_btc.p_fair, 0.90)
+        self.assertLess(q_btc.limit_price, 0.92)
+        self.assertGreater(q_btc.shares, 10.0)
+
+    def test_multicoin_store_by_symbol_and_deploy_args(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PaperStore(Path(tmp) / "multi.sqlite3")
+            for sym, slug, pnl in (
+                ("ETH", "eth-updown-5m-1770050000", 1.50),
+                ("SOL", "sol-updown-5m-1770050000", 1.25),
+                ("DOGE", "doge-updown-5m-1770050000", -10.0),
+            ):
+                store.record_inplay_maker(
+                    {
+                        "slug": slug,
+                        "tier": "d5c",
+                        "symbol": sym,
+                        "start_epoch": 1770050000,
+                        "end_epoch": 1770050300,
+                        "placed_at": "2026-11-26T00:00:00Z",
+                        "secs_left": 70.0,
+                        "side": "YES",
+                        "z_v3": 2.4,
+                        "p_fair": 0.94,
+                        "best_bid": 0.89,
+                        "best_ask": 0.91,
+                        "limit_price": 0.88,
+                        "shares": 11.36,
+                        "stake_usdc": 10.0,
+                        "fee_rate": 0.01,
+                        "min_seen_ask": 0.86,
+                        "payload_json": "{}",
+                    }
+                )
+                store.update_inplay_maker_fill(
+                    slug,
+                    tier="d5c",
+                    touched=True,
+                    strict_filled=True,
+                    min_seen_ask=0.86,
+                    fill_secs_left=40.0,
+                )
+                store.settle_inplay_maker(
+                    slug,
+                    tier="d5c",
+                    up_won=(pnl > 0),
+                    won=1 if pnl > 0 else 0,
+                    pnl_strict_usdc=pnl,
+                    pnl_touch_usdc=pnl,
+                )
+            mk_sum = store.inplay_maker_summary()
+            self.assertEqual(set(mk_sum["by_symbol"].keys()), {"ETH", "SOL", "DOGE"})
+            self.assertAlmostEqual(
+                mk_sum["by_symbol"]["SOL"]["d5c"]["strict_pnl_usdc"], 1.25, places=3
+            )
+            self.assertEqual(mk_sum["by_symbol"]["DOGE"]["d5c"]["strict_losses"], 1)
+            store.close()
+
+        # Deploy args default to all 7 symbols + universal profile, never touching --execute
+        args = deploy_inplay_shadow._shadow_program_args()
+        self.assertIn("--inplay-only", args)
+        self.assertIn("universal", args)
+        self.assertIn(",".join(ALL_INPLAY_SYMBOLS), args)
+        self.assertNotIn("--execute", args)
+        # Single altcoin symbol automatically appends BTC to --symbols for cross-asset feed
+        sol_args = deploy_inplay_shadow._shadow_program_args(symbols="sol,doge")
+        sym_idx = sol_args.index("--symbols") + 1
+        ip_idx = sol_args.index("--inplay-symbols") + 1
+        self.assertEqual(sol_args[sym_idx], "SOL,DOGE,BTC")
+        self.assertEqual(sol_args[ip_idx], "SOL,DOGE")
+
+    def test_extreme_volatility_intrabar_vol_and_four_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = PreOpenPaperRunner(
+                symbols=["ETH", "BTC", "SOL"],
+                inplay_symbols=["ETH", "BTC", "SOL"],
+                data_dir=Path(tmp) / "risk",
+                enable_inplay_shadow=True,
+                inplay_only=True,
+                inplay_profile="universal",
+                enable_inplay_maker_shadow=True,
+            )
+            spot_arr, perp_arr = _make_synthetic_bars(base_px=3000.0, drift_4m=0.004, noise=0.0004)
+            # Calm intrabar vs sudden flash-crash wick inside forming 1m bar
+            sig30_calm, live_calm, rng_calm, spike_calm = runner._live_intrabar_vol_state(
+                "ETH", spot_arr, [3010.0] * 10
+            )
+            runner.partial_bars["ETH"] = {
+                "open": 3010.0,
+                "high": 3015.0,
+                "low": 2985.0,  # ~1.0% intrabar range
+                "close": 2990.0,
+            }
+            sig30_hot, live_hot, rng_hot, spike_hot = runner._live_intrabar_vol_state(
+                "ETH", spot_arr, [3010.0, 3005.0, 2998.0, 2991.0, 2987.0, 2992.0]
+            )
+            self.assertAlmostEqual(sig30_calm, sig30_hot, places=8)
+            self.assertGreater(live_hot, live_calm * 3.0)
+            self.assertGreater(rng_hot, 0.009)
+            self.assertGreater(spike_hot, 3.5)
+
+            # Live intrabar vol inflation reduces Taker p_cl_gauss
+            eng = runner.inplay_engines["ETH"]
+            open_ref = float(spot_arr.close[-5])
+            cur_px = float(spot_arr.close[-1])
+            common_kw = dict(
+                slug="eth-updown-5m-1770060000",
+                window_start_ts=1770060000,
+                secs_left=25.0,
+                open_ref=open_ref,
+                open_ref_reliable=True,
+                live_eff_px=cur_px,
+                known_twap_points=[cur_px] * 25,
+                cl_lag_secs=0.3,
+                spot=spot_arr,
+                perp=perp_arr,
+                cross_spot=spot_arr,
+                cross_perp=perp_arr,
+                up_asks=[(0.88, 200.0)],
+                up_bids=[(0.86, 200.0)],
+                down_asks=[(0.14, 200.0)],
+                down_bids=[(0.12, 200.0)],
+                fee_rate=0.01,
+            )
+            dec_calm = eng.evaluate(**common_kw, live_sig_1m=live_calm)
+            dec_hot = eng.evaluate(**common_kw, live_sig_1m=live_hot)
+            self.assertLess(dec_hot.p_cl_gauss, dec_calm.p_cl_gauss)
+
+            # 4-gate extreme market guard checks (use quiet timestamp away from macro events)
+            quiet_ts = 1770060000.0
+            quiet_ms = int(quiet_ts * 1000)
+            self.assertIsNone(
+                runner._check_extreme_market_guard(
+                    "ETH",
+                    now=quiet_ts,
+                    now_ms=quiet_ms,
+                    sig_30m=0.0006,
+                    live_sig_1m=0.0008,
+                    bar_range_pct=0.0020,
+                    vol_spike_ratio=1.3,
+                )
+            )
+            # Gate 1: intrabar_range
+            self.assertEqual(
+                runner._check_extreme_market_guard(
+                    "ETH",
+                    now=quiet_ts,
+                    now_ms=quiet_ms,
+                    sig_30m=0.0006,
+                    live_sig_1m=0.0010,
+                    bar_range_pct=0.0070,
+                    vol_spike_ratio=1.6,
+                ),
+                "intrabar_range",
+            )
+            # Gate 2: vol_spike
+            self.assertEqual(
+                runner._check_extreme_market_guard(
+                    "ETH",
+                    now=quiet_ts,
+                    now_ms=quiet_ms,
+                    sig_30m=0.0005,
+                    live_sig_1m=0.0020,
+                    bar_range_pct=0.0030,
+                    vol_spike_ratio=4.0,
+                ),
+                "vol_spike",
+            )
+            # Gate 3: basis_blowout (>20bps for major)
+            runner.spot_book_mid["ETH"] = PricePoint(3012.0, quiet_ms, quiet_ms)
+            runner.chainlink_spot["ETH"] = PricePoint(3000.0, quiet_ms, quiet_ms)
+            runner.spot_cl_basis_ema["ETH"] = 0.0
+            self.assertEqual(
+                runner._check_extreme_market_guard(
+                    "ETH",
+                    now=quiet_ts,
+                    now_ms=quiet_ms,
+                    sig_30m=0.0006,
+                    live_sig_1m=0.0008,
+                    bar_range_pct=0.0020,
+                    vol_spike_ratio=1.3,
+                ),
+                "basis_blowout",
+            )
+            runner.spot_book_mid["ETH"] = PricePoint(3000.5, quiet_ms, quiet_ms)
+            # Gate 4: btc_shock blocks non-BTC coins
+            runner.partial_bars["BTC"] = {
+                "open": 90000.0,
+                "high": 90650.0,
+                "low": 90000.0,
+                "close": 90600.0,
+            }
+            self.assertEqual(
+                runner._check_extreme_market_guard(
+                    "SOL",
+                    now=quiet_ts,
+                    now_ms=quiet_ms,
+                    sig_30m=0.0006,
+                    live_sig_1m=0.0008,
+                    bar_range_pct=0.0020,
+                    vol_spike_ratio=1.3,
+                ),
+                "btc_shock",
+            )
+            runner.partial_bars.pop("BTC", None)
+
+            # Portfolio cooldown & global circuit breaker:
+            # 2 losses on SAME symbol (e.g. d5c + d3c) => symbol_cooldown only, NOT global_circuit
+            runner._record_inplay_loss_event("ETH", reason="maker_loss", now=quiet_ts)
+            runner._record_inplay_loss_event("ETH", reason="maker_loss", now=quiet_ts + 1.0)
+            self.assertEqual(
+                runner._check_extreme_market_guard(
+                    "ETH",
+                    now=quiet_ts + 10.0,
+                    now_ms=quiet_ms + 10_000,
+                    sig_30m=0.0006,
+                    live_sig_1m=0.0008,
+                    bar_range_pct=0.0010,
+                    vol_spike_ratio=1.2,
+                ),
+                "symbol_cooldown",
+            )
+            self.assertIsNone(
+                runner._check_extreme_market_guard(
+                    "SOL",
+                    now=quiet_ts + 10.0,
+                    now_ms=quiet_ms + 10_000,
+                    sig_30m=0.0006,
+                    live_sig_1m=0.0008,
+                    bar_range_pct=0.0010,
+                    vol_spike_ratio=1.2,
+                )
+            )
+            # Second DISTINCT symbol loss within 15m => 30m global_circuit across all coins
+            runner._record_inplay_loss_event("SOL", reason="maker_salvage", now=quiet_ts + 20.0)
+            self.assertEqual(
+                runner._check_extreme_market_guard(
+                    "BTC",
+                    now=quiet_ts + 30.0,
+                    now_ms=quiet_ms + 30_000,
+                    sig_30m=0.0006,
+                    live_sig_1m=0.0008,
+                    bar_range_pct=0.0010,
+                    vol_spike_ratio=1.2,
+                ),
+                "global_circuit",
+            )
+            cb_msg = format_inplay_circuit_breaker_msg(
+                symbols=["ETH", "SOL"], pause_mins=30, reason="maker_salvage"
+            )
+            self.assertIn("👻🚨 熔断 30m", cb_msg)
+            self.assertIn("ETH,SOL", cb_msg)
+            snap = runner.build_status_snapshot(now=quiet_ts + 30.0)
+            self.assertGreater(snap["inplay_shadow"]["risk_guard"]["global_cooldown_secs"], 1700.0)
+            runner.store.close()
+
+    def test_maker_dynamic_cancel_no_lookahead_and_dodged_loss(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = PreOpenPaperRunner(
+                symbols=["ETH"],
+                inplay_symbols=["ETH"],
+                data_dir=Path(tmp) / "cancel",
+                enable_inplay_shadow=True,
+                inplay_only=True,
+                inplay_profile="universal",
+                enable_inplay_maker_shadow=True,
+            )
+            runner.inplay_maker_configs_by_sym["ETH"] = (
+                InPlayMakerShadowConfig(tier="d5c", stake_usdc=10.0),
+            )
+            meta1 = MarketMeta(
+                "ETH",
+                "eth-updown-5m-1770070000",
+                1770070000,
+                1770070300,
+                "c1",
+                "u1",
+                "d1",
+                0.01,
+                5.0,
+                0.01,
+            )
+            up_book = LiveBook(bids={0.90: 100.0}, asks={0.93: 100.0}, updated_ms=1)
+            dn_book = LiveBook(bids={0.06: 100.0}, asks={0.09: 100.0}, updated_ms=1)
+
+            # Case A: Place bid cleanly while ETH is strongly up
+            runner._update_maker_shadow_tick(
+                sym="ETH",
+                slug=meta1.slug,
+                cur_epoch=meta1.start_epoch,
+                secs_left=50.0,
+                meta=meta1,
+                up_book=up_book,
+                dn_book=dn_book,
+                open_ref=3000.0,
+                open_ref_reliable=True,
+                live_eff_px=3012.0,
+                known_twap_points=[3012.0] * 10,
+                cl_lag_secs=0.3,
+                sig_30m=0.0006,
+                live_sig_1m=0.0006,
+                extreme_reason=None,
+                now_mono=100.0,
+            )
+            row_a = runner.store.get_inplay_maker(meta1.slug, tier="d5c")
+            self.assertIsNotNone(row_a)
+            assert row_a is not None
+            lim_a = float(row_a["limit_price"])
+            self.assertGreaterEqual(lim_a, 0.85)
+
+            # Spot flips below open_ref BEFORE ask crosses lim_a -> cancels cleanly!
+            runner._update_maker_shadow_tick(
+                sym="ETH",
+                slug=meta1.slug,
+                cur_epoch=meta1.start_epoch,
+                secs_left=40.0,
+                meta=meta1,
+                up_book=LiveBook(bids={0.89: 100.0}, asks={0.92: 100.0}, updated_ms=2),
+                dn_book=dn_book,
+                open_ref=3000.0,
+                open_ref_reliable=True,
+                live_eff_px=2998.0,
+                known_twap_points=[3012.0] * 10 + [2998.0],
+                cl_lag_secs=0.3,
+                sig_30m=0.0006,
+                live_sig_1m=0.0006,
+                extreme_reason=None,
+                now_mono=130.0,
+            )
+            # Then ask crashes to 0.25 after cancel -> silently recorded in min_seen_ask, NOT filled
+            runner._update_maker_shadow_tick(
+                sym="ETH",
+                slug=meta1.slug,
+                cur_epoch=meta1.start_epoch,
+                secs_left=20.0,
+                meta=meta1,
+                up_book=LiveBook(bids={0.22: 100.0}, asks={0.25: 100.0}, updated_ms=3),
+                dn_book=dn_book,
+                open_ref=3000.0,
+                open_ref_reliable=True,
+                live_eff_px=2985.0,
+                known_twap_points=[2985.0] * 20,
+                cl_lag_secs=0.3,
+                sig_30m=0.0006,
+                live_sig_1m=0.0006,
+                extreme_reason=None,
+                now_mono=150.0,
+            )
+            row_a2 = runner.store.get_inplay_maker(meta1.slug, tier="d5c")
+            assert row_a2 is not None
+            self.assertEqual(int(row_a2["cancelled"]), 1)
+            self.assertEqual(row_a2["cancel_reason"], "spot_flip")
+            self.assertEqual(int(row_a2["strict_filled"]), 0)
+            self.assertAlmostEqual(float(row_a2["min_seen_ask"]), 0.25, places=3)
+            runner.store.settle_inplay_maker(
+                meta1.slug,
+                tier="d5c",
+                up_won=False,
+                won=0,
+                pnl_strict_usdc=0.0,
+                pnl_touch_usdc=0.0,
+                pnl_rescued_usdc=0.0,
+            )
+            summ = runner.store.inplay_maker_summary()
+            self.assertEqual(summ["cancelled"], 1)
+            self.assertEqual(summ["cancel_dodged_losses"], 1)
+            self.assertEqual(summ["cancel_missed_wins"], 0)
+            self.assertEqual(summ["strict_fills"], 0)
+
+            # Case B (No look-ahead cheating): if ask already smashed < lim before tick evaluates,
+            # fill detection runs FIRST and records strict_filled=1 (NOT cancelled).
+            meta2 = MarketMeta(
+                "ETH",
+                "eth-updown-5m-1770070300",
+                1770070300,
+                1770070600,
+                "c2",
+                "u2",
+                "d2",
+                0.01,
+                5.0,
+                0.01,
+            )
+            runner._update_maker_shadow_tick(
+                sym="ETH",
+                slug=meta2.slug,
+                cur_epoch=meta2.start_epoch,
+                secs_left=50.0,
+                meta=meta2,
+                up_book=up_book,
+                dn_book=dn_book,
+                open_ref=3000.0,
+                open_ref_reliable=True,
+                live_eff_px=3012.0,
+                known_twap_points=[3012.0] * 10,
+                cl_lag_secs=0.3,
+                sig_30m=0.0006,
+                live_sig_1m=0.0006,
+                extreme_reason=None,
+                now_mono=200.0,
+            )
+            runner._update_maker_shadow_tick(
+                sym="ETH",
+                slug=meta2.slug,
+                cur_epoch=meta2.start_epoch,
+                secs_left=40.0,
+                meta=meta2,
+                up_book=LiveBook(bids={0.68: 100.0}, asks={0.70: 100.0}, updated_ms=4),
+                dn_book=dn_book,
+                open_ref=3000.0,
+                open_ref_reliable=True,
+                live_eff_px=2996.0,
+                known_twap_points=[2996.0] * 15,
+                cl_lag_secs=0.3,
+                sig_30m=0.0006,
+                live_sig_1m=0.0006,
+                extreme_reason="intrabar_range",
+                now_mono=215.0,
+            )
+            row_b = runner.store.get_inplay_maker(meta2.slug, tier="d5c")
+            assert row_b is not None
+            self.assertEqual(int(row_b["strict_filled"]), 1)
+            self.assertEqual(int(row_b["cancelled"]), 0)
+            runner.store.close()
+
+    def test_maker_post_fill_salvage_exit_and_v2_to_v3_migration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Post-fill salvage exit rescues a filled losing position
+            runner = PreOpenPaperRunner(
+                symbols=["ETH"],
+                inplay_symbols=["ETH"],
+                data_dir=Path(tmp) / "salvage",
+                enable_inplay_shadow=True,
+                inplay_only=True,
+                inplay_profile="universal",
+                enable_inplay_maker_shadow=True,
+            )
+            cfg = InPlayMakerShadowConfig(tier="d5c", stake_usdc=10.0)
+            runner.inplay_maker_configs_by_sym["ETH"] = (cfg,)
+            meta = MarketMeta(
+                "ETH",
+                "eth-updown-5m-1770080000",
+                1770080000,
+                1770080300,
+                "c1",
+                "u1",
+                "d1",
+                0.01,
+                5.0,
+                0.01,
+            )
+            dn_book = LiveBook(bids={0.06: 100.0}, asks={0.09: 100.0}, updated_ms=1)
+
+            # Place at t=50s
+            runner._update_maker_shadow_tick(
+                sym="ETH",
+                slug=meta.slug,
+                cur_epoch=meta.start_epoch,
+                secs_left=50.0,
+                meta=meta,
+                up_book=LiveBook(bids={0.90: 100.0}, asks={0.93: 100.0}, updated_ms=1),
+                dn_book=dn_book,
+                open_ref=3000.0,
+                open_ref_reliable=True,
+                live_eff_px=3012.0,
+                known_twap_points=[3012.0] * 10,
+                cl_lag_secs=0.3,
+                sig_30m=0.0006,
+                live_sig_1m=0.0006,
+                extreme_reason=None,
+                now_mono=100.0,
+            )
+            # Fill at t=40s (ask crosses strictly below lim)
+            runner._update_maker_shadow_tick(
+                sym="ETH",
+                slug=meta.slug,
+                cur_epoch=meta.start_epoch,
+                secs_left=40.0,
+                meta=meta,
+                up_book=LiveBook(bids={0.85: 100.0}, asks={0.87: 100.0}, updated_ms=2),
+                dn_book=dn_book,
+                open_ref=3000.0,
+                open_ref_reliable=True,
+                live_eff_px=3007.0,
+                known_twap_points=[3010.0] * 15,
+                cl_lag_secs=0.3,
+                sig_30m=0.0006,
+                live_sig_1m=0.0006,
+                extreme_reason=None,
+                now_mono=110.0,
+            )
+            # Sharp reversal at t=25s (>2s after fill): p_hold crashes while CLOB bid lags at 0.62
+            p_now, _, _ = compute_inplay_side_win_prob(
+                side="YES",
+                secs_left=25.0,
+                open_ref=3000.0,
+                live_eff_px=2993.0,
+                known_twap_points=[3002.0] * 5 + [2993.0] * 30,
+                cl_lag_secs=0.3,
+                sig_30m_1m=0.0006,
+                sig_5m_1m=0.0006,
+                config=cfg,
+            )
+            self.assertLess(p_now, 0.20)
+            runner._update_maker_shadow_tick(
+                sym="ETH",
+                slug=meta.slug,
+                cur_epoch=meta.start_epoch,
+                secs_left=25.0,
+                meta=meta,
+                up_book=LiveBook(bids={0.62: 50.0, 0.60: 50.0}, asks={0.66: 50.0}, updated_ms=3),
+                dn_book=dn_book,
+                open_ref=3000.0,
+                open_ref_reliable=True,
+                live_eff_px=2993.0,
+                known_twap_points=[3002.0] * 5 + [2993.0] * 30,
+                cl_lag_secs=0.3,
+                sig_30m=0.0006,
+                live_sig_1m=0.0006,
+                extreme_reason=None,
+                now_mono=145.0,
+            )
+            row = runner.store.get_inplay_maker(meta.slug, tier="d5c")
+            assert row is not None
+            self.assertEqual(int(row["strict_filled"]), 1)
+            self.assertEqual(int(row["salvaged"]), 1)
+            salv_net = float(row["salvage_net_usdc"])
+            self.assertGreater(salv_net, 6.5)
+            # Salvage also triggered ETH symbol cooldown
+            self.assertIn("ETH", runner._inplay_symbol_cooldown_until)
+
+            salv_msg = format_inplay_maker_salvage_msg(
+                row=row,
+                p_hold=p_now,
+                salvage_px=float(row["salvage_px"]),
+                salvage_net_usdc=salv_net,
+                secs_left=25.0,
+            )
+            self.assertIn("👻🛟 ETH", salv_msg)
+
+            # Settle as LOSS: hold-to-expiry is -10.0u, rescued is salv_net - 10.0u
+            pnl_rescued = salv_net - float(row["stake_usdc"])
+            runner.store.settle_inplay_maker(
+                meta.slug,
+                tier="d5c",
+                up_won=False,
+                won=0,
+                pnl_strict_usdc=-10.0,
+                pnl_touch_usdc=-10.0,
+                pnl_rescued_usdc=pnl_rescued,
+            )
+            summ = runner.store.inplay_maker_summary()
+            self.assertEqual(summ["salvaged"], 1)
+            self.assertAlmostEqual(summ["strict_pnl_usdc"], -10.0, places=3)
+            self.assertGreater(summ["rescued_pnl_usdc"], -3.5)
+            self.assertGreater(summ["salvage_saved_usdc"], 6.5)
+            settle_msg = format_inplay_maker_settlement_msg(
+                mk=row, up_won=False, won=False, pnl_strict=-10.0, pnl_rescued=pnl_rescued
+            )
+            self.assertIn("👻🛟 ETH", settle_msg)
+            self.assertIn("省+", settle_msg)
+            runner.store.close()
+
+            # 2) Lossless v2 -> v3 SQLite schema migration preserves existing rows
+            v2_db = Path(tmp) / "legacy_v2.sqlite3"
+            conn = sqlite3.connect(v2_db)
+            conn.executescript(
+                """
+                CREATE TABLE inplay_maker_shadow (
+                    slug TEXT NOT NULL,
+                    tier TEXT NOT NULL DEFAULT 'd5c',
+                    symbol TEXT NOT NULL,
+                    start_epoch INTEGER NOT NULL,
+                    end_epoch INTEGER NOT NULL,
+                    placed_at TEXT NOT NULL,
+                    secs_left REAL NOT NULL,
+                    side TEXT NOT NULL,
+                    z_v3 REAL NOT NULL,
+                    p_fair REAL NOT NULL,
+                    best_bid REAL NOT NULL,
+                    best_ask REAL NOT NULL,
+                    limit_price REAL NOT NULL,
+                    shares REAL NOT NULL,
+                    stake_usdc REAL NOT NULL,
+                    fee_rate REAL NOT NULL,
+                    touched INTEGER NOT NULL DEFAULT 0,
+                    strict_filled INTEGER NOT NULL DEFAULT 0,
+                    filled_at TEXT,
+                    fill_secs_left REAL,
+                    min_seen_ask REAL,
+                    up_won INTEGER,
+                    won INTEGER,
+                    pnl_strict_usdc REAL,
+                    pnl_touch_usdc REAL,
+                    settled_at TEXT,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY (slug, tier)
+                );
+                INSERT INTO inplay_maker_shadow (
+                    slug, tier, symbol, start_epoch, end_epoch, placed_at, secs_left, side,
+                    z_v3, p_fair, best_bid, best_ask, limit_price, shares, stake_usdc, fee_rate,
+                    touched, strict_filled, min_seen_ask, up_won, won, pnl_strict_usdc,
+                    pnl_touch_usdc, settled_at, payload_json
+                ) VALUES (
+                    'eth-updown-5m-1770090000', 'd5c', 'ETH', 1770090000, 1770090300,
+                    '2026-11-26T00:00:00Z', 70.0, 'YES', 2.5, 0.95, 0.89, 0.91, 0.88,
+                    11.36, 10.0, 0.01, 1, 1, 0.86, 1, 1, 1.36, 1.36, '2026-11-26T00:05:15Z', '{}'
+                );
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            migrated = PaperStore(v2_db)
+            old_row = migrated.get_inplay_maker("eth-updown-5m-1770090000", tier="d5c")
+            assert old_row is not None
+            self.assertEqual(int(old_row["cancelled"]), 0)
+            self.assertEqual(int(old_row["salvaged"]), 0)
+            self.assertAlmostEqual(float(old_row["pnl_strict_usdc"]), 1.36, places=3)
+            m_sum = migrated.inplay_maker_summary()
+            self.assertAlmostEqual(m_sum["strict_pnl_usdc"], 1.36, places=3)
+            self.assertAlmostEqual(m_sum["rescued_pnl_usdc"], 1.36, places=3)
+            migrated.close()
+
+    def test_postmortem_1795704300_filters_and_quiet_shadow_digest(self) -> None:
+        # 1) Pre-TWAP60 (>55s) and <5 known TWAP seconds are strictly blocked
+        eth_cfg = maker_tiers_for_symbol("ETH", stake_usdc=10.0)[0]
+        self.assertEqual(eth_cfg.max_secs_left, 55.0)
+        self.assertEqual(eth_cfg.min_known_twap_secs, 5)
+        self.assertAlmostEqual(eth_cfg.min_sig_1m, 0.0007)
+
+        q_pre_twap = evaluate_inplay_maker_bid(
+            slug="eth-updown-5m-1795704300",
+            symbol="ETH",
+            secs_left=75.0,
+            open_ref=1697.715,
+            open_ref_reliable=True,
+            live_eff_px=1690.0,
+            known_twap_points=[1690.0] * 10,
+            cl_lag_secs=0.3,
+            sig_30m_1m=0.0007,
+            sig_5m_1m=0.0007,
+            up_best_bid=0.06,
+            up_best_ask=0.09,
+            down_best_bid=0.90,
+            down_best_ask=0.92,
+            fee_rate=0.01,
+            config=eth_cfg,
+        )
+        self.assertIsNone(q_pre_twap)
+
+        q_few_twap = evaluate_inplay_maker_bid(
+            slug="eth-updown-5m-1795704300",
+            symbol="ETH",
+            secs_left=52.0,
+            open_ref=1697.715,
+            open_ref_reliable=True,
+            live_eff_px=1690.0,
+            known_twap_points=[1690.0] * 3,
+            cl_lag_secs=0.3,
+            sig_30m_1m=0.0007,
+            sig_5m_1m=0.0007,
+            up_best_bid=0.06,
+            up_best_ask=0.09,
+            down_best_bid=0.90,
+            down_best_ask=0.92,
+            fee_rate=0.01,
+            config=eth_cfg,
+        )
+        self.assertIsNone(q_few_twap)
+
+        # 2) Quiet-chop tiny move (BNB 1795704300: -6.9 bps with sig=0.0004) blocked by min_sig_1m
+        bnb_cfg = maker_tiers_for_symbol("BNB", stake_usdc=10.0)[1]
+        self.assertAlmostEqual(bnb_cfg.min_sig_1m, 0.0010)
+        q_bnb_chop = evaluate_inplay_maker_bid(
+            slug="bnb-updown-5m-1795704300",
+            symbol="BNB",
+            secs_left=48.0,
+            open_ref=551.561,
+            open_ref_reliable=True,
+            live_eff_px=551.181,
+            known_twap_points=[551.181] * 12,
+            cl_lag_secs=0.3,
+            sig_30m_1m=0.0004,
+            sig_5m_1m=0.0004,
+            up_best_bid=0.08,
+            up_best_ask=0.10,
+            down_best_bid=0.89,
+            down_best_ask=0.91,
+            fee_rate=0.01,
+            config=bnb_cfg,
+        )
+        self.assertIsNone(q_bnb_chop)
+
+        # 3) BTC cross-asset lead-lag conflict blocks ETH NO entry & cancels resting ETH NO bid
+        q_eth_blocked = evaluate_inplay_maker_bid(
+            slug="eth-updown-5m-1795704600",
+            symbol="ETH",
+            secs_left=48.0,
+            open_ref=1700.0,
+            open_ref_reliable=True,
+            live_eff_px=1693.0,
+            known_twap_points=[1693.0] * 12,
+            cl_lag_secs=0.3,
+            sig_30m_1m=0.0007,
+            sig_5m_1m=0.0007,
+            up_best_bid=0.06,
+            up_best_ask=0.09,
+            down_best_bid=0.90,
+            down_best_ask=0.92,
+            fee_rate=0.01,
+            config=eth_cfg,
+            btc_lead_bps=+5.0,
+        )
+        self.assertIsNone(q_eth_blocked)
+
+        q_eth_aligned = evaluate_inplay_maker_bid(
+            slug="eth-updown-5m-1795704600",
+            symbol="ETH",
+            secs_left=48.0,
+            open_ref=1700.0,
+            open_ref_reliable=True,
+            live_eff_px=1693.0,
+            known_twap_points=[1693.0] * 12,
+            cl_lag_secs=0.3,
+            sig_30m_1m=0.0007,
+            sig_5m_1m=0.0007,
+            up_best_bid=0.06,
+            up_best_ask=0.09,
+            down_best_bid=0.90,
+            down_best_ask=0.92,
+            fee_rate=0.01,
+            config=eth_cfg,
+            btc_lead_bps=-5.0,
+        )
+        self.assertIsNotNone(q_eth_aligned)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = PreOpenPaperRunner(
+                symbols=["ETH", "BTC"],
+                inplay_symbols=["ETH", "BTC"],
+                data_dir=Path(tmp) / "btc_div",
+                enable_inplay_shadow=True,
+                inplay_only=True,
+                inplay_profile="universal",
+                enable_inplay_maker_shadow=True,
+            )
+            runner.inplay_maker_configs_by_sym["ETH"] = (eth_cfg,)
+            meta = MarketMeta(
+                "ETH",
+                "eth-updown-5m-1795704900",
+                1795704900,
+                1795705200,
+                "c1",
+                "u1",
+                "d1",
+                0.01,
+                5.0,
+                0.01,
+            )
+            up_book = LiveBook(bids={0.06: 100.0}, asks={0.09: 100.0}, updated_ms=1)
+            dn_book = LiveBook(bids={0.90: 100.0}, asks={0.92: 100.0}, updated_ms=1)
+
+            # Place ETH NO bid while BTC also down (-5 bps)
+            runner._update_maker_shadow_tick(
+                sym="ETH",
+                slug=meta.slug,
+                cur_epoch=meta.start_epoch,
+                secs_left=48.0,
+                meta=meta,
+                up_book=up_book,
+                dn_book=dn_book,
+                open_ref=1700.0,
+                open_ref_reliable=True,
+                live_eff_px=1693.0,
+                known_twap_points=[1693.0] * 12,
+                cl_lag_secs=0.3,
+                sig_30m=0.0007,
+                live_sig_1m=0.0007,
+                extreme_reason=None,
+                now_mono=100.0,
+                btc_lead_bps=-5.0,
+            )
+            placed = runner.store.get_inplay_maker(meta.slug, tier="d5c")
+            self.assertIsNotNone(placed)
+
+            # BTC suddenly rips UP +9.5 bps before ETH ask crosses lim -> btc_divergence cancel!
+            runner._update_maker_shadow_tick(
+                sym="ETH",
+                slug=meta.slug,
+                cur_epoch=meta.start_epoch,
+                secs_left=35.0,
+                meta=meta,
+                up_book=up_book,
+                dn_book=LiveBook(bids={0.89: 100.0}, asks={0.91: 100.0}, updated_ms=2),
+                open_ref=1700.0,
+                open_ref_reliable=True,
+                live_eff_px=1694.0,
+                known_twap_points=[1693.0] * 12 + [1694.0],
+                cl_lag_secs=0.3,
+                sig_30m=0.0007,
+                live_sig_1m=0.0007,
+                extreme_reason=None,
+                now_mono=113.0,
+                btc_lead_bps=+9.5,
+            )
+            cancelled = runner.store.get_inplay_maker(meta.slug, tier="d5c")
+            assert cancelled is not None
+            self.assertEqual(int(cancelled["cancelled"]), 1)
+            self.assertEqual(cancelled["cancel_reason"], "btc_divergence")
+            self.assertEqual(int(cancelled["strict_filled"]), 0)
+
+            # 4) Quiet shadow 2h digest formatter renders compact summary cleanly
+            snap = runner.build_status_snapshot()
+            digest = format_inplay_shadow_digest_msg(snap)
+            self.assertIn("👻📊 影子简报", digest)
+            self.assertIn("🎯 -5c", digest)
+            runner.store.close()
+
+    def test_five_low_payout_edge_case_defenses(self) -> None:
+        # 1) CLOB book consistency (crossed & complementary ask/bid desync detection)
+        ok_up = LiveBook(bids={0.89: 100.0}, asks={0.91: 100.0}, updated_ms=1)
+        ok_dn = LiveBook(bids={0.09: 100.0}, asks={0.11: 100.0}, updated_ms=1)
+        self.assertTrue(books_are_consistent(ok_up, ok_dn))
+        crossed_up = LiveBook(bids={0.92: 100.0}, asks={0.91: 100.0}, updated_ms=1)
+        self.assertTrue(crossed_up.is_crossed())
+        self.assertFalse(books_are_consistent(crossed_up, ok_dn))
+        ghost_ask_up = LiveBook(bids={0.78: 100.0}, asks={0.80: 100.0}, updated_ms=1)
+        self.assertFalse(books_are_consistent(ghost_ask_up, ok_dn))
+        ghost_bid_up = LiveBook(bids={0.95: 100.0}, asks={0.97: 100.0}, updated_ms=1)
+        self.assertFalse(books_are_consistent(ghost_bid_up, ok_dn))
+
+        # 2) Maker anti-falling-knife gates: divergence, spread, min_gap_bps, retrace, OFI
+        eth_cfg = maker_tiers_for_symbol("ETH", stake_usdc=10.0)[0]
+        base_kw = dict(
+            slug="eth-updown-5m-1795710000",
+            symbol="ETH",
+            secs_left=40.0,
+            open_ref=3000.0,
+            open_ref_reliable=True,
+            live_eff_px=3012.0,
+            known_twap_points=[3012.0] * 15,
+            cl_lag_secs=0.3,
+            sig_30m_1m=0.0007,
+            sig_5m_1m=0.0007,
+            up_best_bid=0.90,
+            up_best_ask=0.92,
+            down_best_bid=0.08,
+            down_best_ask=0.10,
+            fee_rate=0.01,
+            config=eth_cfg,
+        )
+        # Baseline clean setup passes
+        self.assertIsNotNone(evaluate_inplay_maker_bid(**base_kw))
+        # 2a. CLOB Smart Money veto: p_fair (~0.97) - best_ask (0.82) = 0.15 > 0.08
+        self.assertIsNone(
+            evaluate_inplay_maker_bid(**{**base_kw, "up_best_bid": 0.80, "up_best_ask": 0.82})
+        )
+        # 2b. Wide spread (>0.05) blocked
+        self.assertIsNone(
+            evaluate_inplay_maker_bid(**{**base_kw, "up_best_bid": 0.86, "up_best_ask": 0.93})
+        )
+        # 2c. Razor-thin gap (+4 bps < 6 bps major floor) blocked even at secs_left=12s
+        self.assertIsNone(
+            evaluate_inplay_maker_bid(
+                **{
+                    **base_kw,
+                    "secs_left": 12.0,
+                    "live_eff_px": 3001.2,
+                    "known_twap_points": [3001.2] * 45,
+                }
+            )
+        )
+        # 2d. Spike exhaustion pullback (>45% retrace from final-60s peak +40bps -> +18bps)
+        self.assertIsNone(
+            evaluate_inplay_maker_bid(
+                **{
+                    **base_kw,
+                    "live_eff_px": 3005.4,
+                    "known_twap_points": [3012.0] * 10 + [3008.0] * 5,
+                }
+            )
+        )
+        # 2e. Adverse Binance 10s Spot/Perp OFI blocks passive YES bid
+        self.assertIsNone(evaluate_inplay_maker_bid(**base_kw, spot_ofi_10s=-0.60))
+        self.assertIsNone(evaluate_inplay_maker_bid(**base_kw, perp_ofi_10s=-0.55))
+        self.assertIsNotNone(evaluate_inplay_maker_bid(**base_kw, spot_ofi_10s=+0.30))
+
+        # 3) Time-weighted forward-filled TWAP60, Chainlink freshness, rollover guard, window_cap
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = PreOpenPaperRunner(
+                symbols=["ETH", "BTC", "SOL"],
+                inplay_symbols=["ETH", "BTC", "SOL"],
+                data_dir=Path(tmp) / "edge_def",
+                enable_inplay_shadow=True,
+                inplay_only=True,
+                inplay_profile="universal",
+                enable_inplay_maker_shadow=True,
+            )
+            cur_ep = 1795710000
+            # 3a. Time-weighted forward-fill weights flat 10s period accurately (10/12, not 1/3)
+            sparse_map = {cur_ep + 240: 3000.0, cur_ep + 250: 3015.0, cur_ep + 251: 3015.0}
+            tw_pts = runner._build_time_weighted_twap_points(sparse_map, cur_ep, cur_ep + 251.5)
+            self.assertEqual(len(tw_pts), 12)
+            self.assertAlmostEqual(sum(tw_pts) / len(tw_pts), 3002.5, places=3)
+            # Fewer than 3 raw packets must NOT be forward-filled
+            too_few = {cur_ep + 240: 3000.0, cur_ep + 255: 3015.0}
+            self.assertEqual(
+                len(runner._build_time_weighted_twap_points(too_few, cur_ep, cur_ep + 256.0)),
+                2,
+            )
+
+            # 3b. Stale Chainlink (>4.5s) blocks _live_eff_price even when Binance Spot is fresh
+            now_ms = 1_795_710_260_000
+            runner.spot_book_mid["ETH"] = PricePoint(3010.0, now_ms, now_ms)
+            runner.spot_cl_basis_ema["ETH"] = 1.0
+            runner.chainlink_spot["ETH"] = PricePoint(3009.0, now_ms - 8000, now_ms - 8000)
+            px_stale, _ = runner._live_eff_price("ETH", now_ms)
+            self.assertIsNone(px_stale)
+            runner.chainlink_spot["ETH"] = PricePoint(3009.0, now_ms - 500, now_ms - 500)
+            px_fresh, _ = runner._live_eff_price("ETH", now_ms)
+            self.assertAlmostEqual(px_fresh or 0.0, 3009.0, places=3)
+
+            # 3c. Minute-rollover guard: violent previous closed 1m bar still trips intrabar_range
+            # even right after partial_bars resets at T-60s!
+            spot_arr, _ = _make_synthetic_bars(base_px=3000.0, drift_4m=0.002, noise=0.0003)
+            spot_arr.open[-1] = 3000.0
+            spot_arr.high[-1] = 3015.0
+            spot_arr.low[-1] = 2988.0  # 0.90% range on just-closed [T-120s, T-60s) bar
+            runner.partial_bars["ETH"] = {
+                "open": 3002.0,
+                "high": 3002.5,
+                "low": 3001.8,  # Calm brand-new 1m bar at T-55s
+                "close": 3002.2,
+            }
+            _, _, rng_rollover, _ = runner._live_intrabar_vol_state("ETH", spot_arr, [3002.0] * 10)
+            self.assertGreater(rng_rollover, 0.0085)
+
+            # BTC previous closed 1m shock also trips btc_shock for SOL after minute rollover
+            runner.partial_bars["BTC"] = {
+                "open": 90000.0,
+                "high": 90020.0,
+                "low": 89990.0,
+                "close": 90010.0,
+            }
+            runner.bars["BTC"] = pd.DataFrame(
+                [{"open": 90000.0, "high": 90700.0, "low": 90000.0, "close": 90600.0}]
+            )
+            self.assertEqual(
+                runner._check_extreme_market_guard(
+                    "SOL",
+                    now=1770060000.0,
+                    now_ms=1770060000_000,
+                    sig_30m=0.0006,
+                    live_sig_1m=0.0008,
+                    bar_range_pct=0.0010,
+                    vol_spike_ratio=1.2,
+                ),
+                "btc_shock",
+            )
+
+            # 3d. Per-window concurrent symbol cap (window_cap) blocks 3rd coin
+            runner._inplay_maker_active[(f"eth-updown-5m-{cur_ep}", "d5c")] = {
+                "symbol": "ETH",
+                "cancelled": False,
+            }
+            runner._inplay_maker_active[(f"btc-updown-5m-{cur_ep}", "d5c")] = {
+                "symbol": "BTC",
+                "cancelled": False,
+            }
+            runner._inplay_maker_active[(f"xrp-updown-5m-{cur_ep}", "d5c")] = {
+                "symbol": "XRP",
+                "cancelled": True,  # Cancelled bid frees its slot
+            }
+            self.assertEqual(runner._active_inplay_window_symbols(cur_ep), {"ETH", "BTC"})
+
+            sol_meta = MarketMeta(
+                "SOL",
+                f"sol-updown-5m-{cur_ep}",
+                cur_ep,
+                cur_ep + 300,
+                "c-sol",
+                "u-sol",
+                "d-sol",
+                0.01,
+                5.0,
+                0.01,
+            )
+            runner._update_maker_shadow_tick(
+                sym="SOL",
+                slug=sol_meta.slug,
+                cur_epoch=cur_ep,
+                secs_left=40.0,
+                meta=sol_meta,
+                up_book=ok_up,
+                dn_book=ok_dn,
+                open_ref=100.0,
+                open_ref_reliable=True,
+                live_eff_px=100.6,
+                known_twap_points=[100.6] * 15,
+                cl_lag_secs=0.3,
+                sig_30m=0.0010,
+                live_sig_1m=0.0010,
+                extreme_reason=None,
+                now_mono=100.0,
+                allow_new_placement=False,
+            )
+            self.assertIsNone(runner.store.get_inplay_maker(sol_meta.slug, tier="d5c"))
+            self.assertEqual(runner._inplay_guard_counts.get("window_cap"), 1)
+            self.assertEqual(runner._inplay_max_secs_left(), 110.0)
+            runner.store.close()
+
+    def test_maker_anti_adverse_caps_and_mid_tier(self) -> None:
+        """Verify dead-book cap, behind-bid cap, and early-tail balanced-odds mid tier."""
+        eth_tiers = maker_tiers_for_symbol("ETH", stake_usdc=10.0)
+        self.assertEqual([c.tier for c in eth_tiers], ["d5c", "d3c", "mid"])
+        d5c_cfg, _d3c_cfg, mid_cfg = eth_tiers
+
+        # 1) Dead 0.99 / 0.999 book is blocked by max_ask_for_maker=0.96 (no crash-catcher bid)
+        q_dead = evaluate_inplay_maker_bid(
+            slug="hype-updown-5m-1795800000",
+            symbol="HYPE",
+            secs_left=40.0,
+            open_ref=40.0,
+            open_ref_reliable=True,
+            live_eff_px=40.40,
+            known_twap_points=[40.40] * 15,
+            cl_lag_secs=0.3,
+            sig_30m_1m=0.0010,
+            sig_5m_1m=0.0010,
+            up_best_bid=0.98,
+            up_best_ask=0.99,
+            down_best_bid=0.01,
+            down_best_ask=0.02,
+            fee_rate=0.01,
+            config=d5c_cfg,
+        )
+        self.assertIsNone(q_dead)
+
+        # 2) Bid sitting >2c behind best_bid is blocked by max_behind_best_bid=0.02
+        q_far_behind = evaluate_inplay_maker_bid(
+            slug="eth-updown-5m-1795800000",
+            symbol="ETH",
+            secs_left=40.0,
+            open_ref=3000.0,
+            open_ref_reliable=True,
+            live_eff_px=3003.6,
+            known_twap_points=[3003.6] * 15,
+            cl_lag_secs=0.3,
+            sig_30m_1m=0.0018,
+            sig_5m_1m=0.0018,
+            up_best_bid=0.94,
+            up_best_ask=0.95,
+            down_best_bid=0.05,
+            down_best_ask=0.06,
+            fee_rate=0.01,
+            config=d5c_cfg,  # p_fair ~0.94, discount 0.05 -> lim=0.89 (5c behind best_bid=0.94)
+        )
+        self.assertIsNone(q_far_behind)
+
+        # 3) Balanced-odds mid tier triggers cleanly at secs_left=90s with empty final-60s TWAP
+        q_mid = evaluate_inplay_maker_bid(
+            slug="eth-updown-5m-1795800300",
+            symbol="ETH",
+            secs_left=90.0,
+            open_ref=3000.0,
+            open_ref_reliable=True,
+            live_eff_px=3002.4,
+            known_twap_points=[],
+            cl_lag_secs=0.3,
+            sig_30m_1m=0.0007,
+            sig_5m_1m=0.0007,
+            up_best_bid=0.79,
+            up_best_ask=0.81,
+            down_best_bid=0.19,
+            down_best_ask=0.21,
+            fee_rate=0.01,
+            config=mid_cfg,
+        )
+        self.assertIsNotNone(q_mid)
+        assert q_mid is not None
+        self.assertEqual(q_mid.side, "YES")
+        self.assertGreaterEqual(q_mid.limit_price, 0.77)
+        self.assertLessEqual(q_mid.limit_price, 0.79)
+        self.assertLessEqual(q_mid.best_bid - q_mid.limit_price, 0.02 + 1e-9)
+
+        # Mid tier rejects overextended 0.92 ask (> max_ask_for_maker=0.90)
+        q_mid_too_high = evaluate_inplay_maker_bid(
+            slug="eth-updown-5m-1795800300",
+            symbol="ETH",
+            secs_left=90.0,
+            open_ref=3000.0,
+            open_ref_reliable=True,
+            live_eff_px=3010.0,
+            known_twap_points=[],
+            cl_lag_secs=0.3,
+            sig_30m_1m=0.0007,
+            sig_5m_1m=0.0007,
+            up_best_bid=0.90,
+            up_best_ask=0.92,
+            down_best_bid=0.08,
+            down_best_ask=0.10,
+            fee_rate=0.01,
+            config=mid_cfg,
+        )
+        self.assertIsNone(q_mid_too_high)
 
 
 if __name__ == "__main__":

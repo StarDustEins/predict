@@ -33,11 +33,14 @@ from predict.strategies.preopen_alpha.live import (
 from predict.strategies.preopen_alpha.model import (
     BTC_FEATURES,
     ETH_FEATURES,
+    FEATURES,
     fit_fixed_offset_logistic,
+    latest_preopen_features,
     load_model,
     model_spec_for,
     predict_tilt,
     predict_tilt_dict,
+    preopen_features,
 )
 from predict.strategies.preopen_alpha.paper import PaperStore, PreOpenPaperRunner
 from predict.strategies.preopen_alpha.profiles import (
@@ -106,13 +109,21 @@ class SplitAndShadowTests(unittest.TestCase):
         self.assertEqual(btc.strategy_id, "btc-5min")
         self.assertEqual(eth.symbol, "ETH")
         self.assertEqual(btc.symbol, "BTC")
-        self.assertEqual(eth.trigger_secs, 15.0)
-        self.assertEqual(btc.trigger_secs, 15.0)
+        self.assertEqual(eth.trigger_secs, 6.0)
+        self.assertEqual(btc.trigger_secs, 6.0)
+        self.assertEqual(eth.early_confirm_cutoff_secs, 4.0)
+        self.assertEqual(btc.early_confirm_cutoff_secs, 4.0)
         self.assertEqual(eth.tick_buffer, 0.01)
         self.assertEqual(btc.tick_buffer, 0.01)
-        self.assertEqual(eth.tilt_weight, 0.65)
-        self.assertEqual(btc.tilt_weight, 0.65)
-        self.assertGreater(btc.min_ev, eth.min_ev)
+        self.assertEqual(eth.tilt_weight, 1.0)
+        self.assertEqual(btc.tilt_weight, 1.0)
+        self.assertEqual(eth.min_ev, 0.025)
+        self.assertEqual(btc.min_ev, 0.025)
+        self.assertEqual(eth.min_ask, 0.35)
+        self.assertEqual(btc.min_ask, 0.35)
+        self.assertFalse(eth.allow_contrarian)
+        self.assertFalse(btc.allow_contrarian)
+        self.assertGreater(btc.instant_ev, eth.instant_ev)
         for prof in (eth, btc):
             self.assertEqual(prof.sizing_mode, "fixed")
             self.assertEqual(prof.stake_usdc, 10.0)
@@ -290,8 +301,8 @@ class SplitAndShadowTests(unittest.TestCase):
                         "feeds": {},
                     }
                 )
-                self.assertIn("👻 影子待命", card)
-                self.assertIn("可用余额不足", card)
+                self.assertIn("👻 待命", card)
+                self.assertIn("余额不足", card)
             finally:
                 ledger.close()
 
@@ -385,11 +396,17 @@ class SplitAndShadowTests(unittest.TestCase):
                 self.assertIsNone(
                     runner._shadow_block_reason("ETH", dummy, dummy)  # type: ignore[arg-type]
                 )
+                # 暂停开仓仅限实盘，纯影子/模拟盘不受 accepting_new=False 影响
                 runner.accepting_new = False
+                self.assertIsNone(
+                    runner._shadow_block_reason("ETH", dummy, dummy)  # type: ignore[arg-type]
+                )
+                runner.live_mode = True  # type: ignore[attr-defined]
                 self.assertIn(
-                    "暂停新开仓",
+                    "暂停实盘新开仓",
                     runner._shadow_block_reason("ETH", dummy, dummy) or "",  # type: ignore[arg-type]
                 )
+                runner.live_mode = False  # type: ignore[attr-defined]
                 runner.accepting_new = True
                 runner.enabled_symbols = set()
                 self.assertIn(
@@ -621,7 +638,7 @@ class SplitAndShadowTests(unittest.TestCase):
             },
             mode_tag="LIVE",
         )
-        for kw in ("👻 LIVE 影子信号", "拟买 UP 6.00u@0.490", "未实盘(余额不足"):
+        for kw in ("👻 ETH 📈 6u @0.490", "余额不足"):
             self.assertIn(kw, dec_msg)
 
         # 2) Settlement push for SHADOW distinguishes simulated PnL from real TRADE PnL
@@ -645,12 +662,7 @@ class SplitAndShadowTests(unittest.TestCase):
             collateral_usdc=1.90,
             is_shadow=True,
         )
-        for kw in (
-            "👻✅ LIVE 影子结算",
-            "模拟WIN +6.12u",
-            "拟买 UP 6.00u@0.490",
-            "原因:余额不足(余额=1.90u)",
-        ):
+        for kw in ("👻✅ ETH 📈 +6.12u",):
             self.assertIn(kw, sh_settle)
 
         # 3) PaperStore.unsettled_windows includes skip_reason for settlement notification
@@ -703,8 +715,8 @@ class SplitAndShadowTests(unittest.TestCase):
                 "telegram": {"sent": 1, "failed": 0},
             }
         )
-        self.assertIn("👻 影子待命", card)
-        self.assertIn("余额不足(1.90u)", card)
+        self.assertIn("👻 待命(余额不足)", card)
+        self.assertIn("💳 1.90u", card)
 
     def test_walk_ask_depth_level1_no_phantom_tax_and_negative_ev_cap(self) -> None:
         levels = (DepthLevel(price=0.50, size=100.0),)
@@ -806,46 +818,80 @@ class SplitAndShadowTests(unittest.TestCase):
         self.assertAlmostEqual(t_dict - t_uncent, -0.15 * ind_mean, places=6)
 
     def test_per_symbol_model_specs_and_feature_isolation(self) -> None:
+        from predict.strategies.preopen_alpha.model import (
+            WAVE_STREAK_FEATURES,
+            calibrated_alpha_tilt,
+        )
+
         eth_spec = model_spec_for("ETH")
         btc_spec = model_spec_for("BTC")
-        self.assertEqual(len(ETH_FEATURES), 60)
-        self.assertEqual(len(BTC_FEATURES), 62)
+        self.assertEqual(len(ETH_FEATURES), 41)
+        self.assertEqual(len(BTC_FEATURES), 31)
         self.assertEqual(eth_spec.features, ETH_FEATURES)
         self.assertEqual(btc_spec.features, BTC_FEATURES)
         self.assertNotEqual(set(eth_spec.features), set(btc_spec.features))
         self.assertFalse(eth_spec.enable_lgbm)
         self.assertFalse(btc_spec.enable_lgbm)
-        self.assertEqual(eth_spec.train_days, 365)
-        self.assertEqual(btc_spec.train_days, 365)
-        self.assertEqual(eth_spec.l2, 2500.0)
-        self.assertEqual(btc_spec.l2, 2500.0)
+        self.assertTrue(eth_spec.pure_future_target)
+        self.assertTrue(btc_spec.pure_future_target)
+        self.assertEqual(eth_spec.train_days, 730)
+        self.assertEqual(btc_spec.train_days, 730)
+        self.assertEqual(eth_spec.half_life_days, 180.0)
+        self.assertEqual(btc_spec.half_life_days, 240.0)
+        self.assertEqual(eth_spec.l2, 5000.0)
+        self.assertEqual(btc_spec.l2, 4000.0)
 
-        # Neither coin uses v3 headstart interactions (already priced by real CLOB)
-        self.assertFalse(any(f.startswith("v3_") for f in eth_spec.features))
-        self.assertFalse(any(f.startswith("v3_") for f in btc_spec.features))
-        # ETH keeps key intraday quality signals & oscillators/MA, prunes noisy return bars
-        self.assertIn("m1_clv_1m", eth_spec.features)
-        self.assertIn("m1_intra5_signed_er", eth_spec.features)
-        self.assertIn("m1_clv_5m", eth_spec.features)
-        self.assertIn("crsi_14", eth_spec.features)
+        # Neither coin uses headstart-collinear or perp-spot latency-illusion features
+        for bad_prefix in ("v3_", "perp_basis", "x_perp_basis", "rel_basis"):
+            self.assertFalse(any(f.startswith(bad_prefix) for f in eth_spec.features))
+            self.assertFalse(any(f.startswith(bad_prefix) for f in btc_spec.features))
+        self.assertNotIn("m1_clv_1m", eth_spec.features)
+        self.assertNotIn("m1_clv_1m", btc_spec.features)
+
+        # Both coins include all 18 Wave & Consecutive-Streak features + oscillators + clock/shock
+        for feat in (*WAVE_STREAK_FEATURES, "crsi_14", "crsi_60", "toh_x_crsi60", "vs7d_x_crsi60"):
+            self.assertIn(feat, eth_spec.features)
+            self.assertIn(feat, btc_spec.features)
+
+        # ETH retains MA/BOLL family; BTC prunes it
         self.assertIn("ma_dev_20", eth_spec.features)
-        self.assertNotIn("tz_1m", eth_spec.features)
-        # BTC prunes redundant MA/BOLL/VWAP family while retaining return bars & orderflow
-        self.assertIn("tz_1m", btc_spec.features)
-        self.assertIn("m1_tbi_1m", btc_spec.features)
+        self.assertIn("boll_b_1m_20", eth_spec.features)
         self.assertNotIn("ma_dev_20", btc_spec.features)
         self.assertNotIn("boll_b_1m_20", btc_spec.features)
-        self.assertNotIn("vwap_dev_60m", btc_spec.features)
 
         for sym, expected in (("ETH", eth_spec), ("BTC", btc_spec)):
             model = load_model(sym)
             self.assertEqual(tuple(model["features"]), expected.features)
+            self.assertTrue(model.get("pure_future_target"))
             self.assertIsNone(model.get("lgbm_fusion"))
             self.assertEqual(float(model.get("l2", 0.0)), expected.l2)
+            tbl = model.get("streak_prob_table")
+            self.assertIsInstance(tbl, dict)
+            assert isinstance(tbl, dict)
+            for k in range(-7, 8):
+                self.assertIn(str(k), tbl)
+            # Zero-centered at mean (omit streak_5m_raw so streak_emp_logit uses mean directly)
             row_dict = {f: float(model["mean"][f]) for f in model["features"]}
             self.assertAlmostEqual(
                 predict_tilt_dict(row_dict, model, apply_damping=False), 0.0, places=9
             )
+
+        # Verify tilt_only calibration never distorts prior_logit when raw_tilt == 0
+        cal_model = {
+            "probability_calibrator": {
+                "enabled": True,
+                "method": "platt_zero_intercept_regularized",
+                "mode": "tilt_only",
+                "a": 0.85,
+                "b": 0.0,
+            }
+        }
+        eff_t, raw_p, cal_p = calibrated_alpha_tilt(0.62, 0.0, cal_model)
+        self.assertAlmostEqual(eff_t, 0.0, places=9)
+        self.assertAlmostEqual(raw_p, 0.62, places=6)
+        self.assertAlmostEqual(cal_p, 0.62, places=6)
+        eff_t2, _, _ = calibrated_alpha_tilt(0.62, 0.20, cal_model)
+        self.assertAlmostEqual(eff_t2, 0.17, places=6)
 
     def test_directional_same_side_consecutive_loss_cooldown(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -968,6 +1014,21 @@ class SplitAndShadowTests(unittest.TestCase):
         self.assertEqual(dec.fill.amount_usdc, 10.0)
         self.assertEqual(dec.stake_mult, 1.0)
 
+        # Prior-opposite (>=1c skew against YES) is blocked when allow_contrarian=False
+        prior_opp_snap = PreOpenOrderbookSnapshot(
+            slug="eth-updown-5m-2001",
+            secs_before_open=5.0,
+            up_bid=0.48,
+            up_ask=0.49,
+            down_bid=0.51,
+            down_ask=0.52,
+            up_depth=(DepthLevel(price=0.49, size=100.0),),
+            down_depth=(DepthLevel(price=0.52, size=100.0),),
+            available_cash=50.0,
+            fee_rate=0.01,
+        )
+        self.assertIsNone(strat.evaluate_orderbook(prior_opp_snap, alpha_tilt=0.40))
+
         # 2) Unified paper runner loads eth-5min & btc-5min with separate thresholds
         with tempfile.TemporaryDirectory() as tmp:
             runner = PreOpenPaperRunner(
@@ -978,8 +1039,14 @@ class SplitAndShadowTests(unittest.TestCase):
             )
             try:
                 self.assertEqual(runner.strategy_ids, ["eth-5min", "btc-5min"])
-                self.assertEqual(runner.strategies["ETH"].min_ev, 0.02)
-                self.assertEqual(runner.strategies["BTC"].min_ev, 0.03)
+                self.assertEqual(runner.strategies["ETH"].min_ev, 0.025)
+                self.assertEqual(runner.strategies["BTC"].min_ev, 0.025)
+                self.assertEqual(runner.strategies["ETH"].min_ask, 0.35)
+                self.assertEqual(runner.strategies["BTC"].min_ask, 0.35)
+                self.assertEqual(runner.strategies["ETH"].tilt_weight, 1.0)
+                self.assertEqual(runner.strategies["BTC"].tilt_weight, 1.0)
+                self.assertFalse(runner.strategies["ETH"].allow_contrarian)
+                self.assertFalse(runner.strategies["BTC"].allow_contrarian)
                 snap = runner.build_status_snapshot(now=time.time())
                 self.assertEqual(snap["strategy_variant"], SERVICE_VARIANT)
                 self.assertEqual(snap["strategies"], ["eth-5min", "btc-5min"])
@@ -1030,9 +1097,194 @@ class SplitAndShadowTests(unittest.TestCase):
         prog_args = _program_args_for_service(profs, telegram=True, telegram_include_skips=False)
         self.assertIn("eth-5min,btc-5min", prog_args)
         self.assertIn("--sizing-mode", prog_args)
+        self.assertIn("--no-telegram-card", prog_args)
         self.assertEqual(prog_args[prog_args.index("--sizing-mode") + 1], "fixed")
         self.assertEqual(prog_args[prog_args.index("--stake") + 1], "10")
         self.assertNotIn("--min-ev", prog_args)
+
+    def test_live_vs_offline_feature_parity_with_perp_and_cross(self) -> None:
+        """All 123 features (incl. Wave/Streak, perp & cross-asset) match live vs offline."""
+        rng = np.random.default_rng(2026)
+        n = 1500  # 25h ending at a 5m boundary (T - 1m closes at T = 5m mark)
+        times = pd.date_range("2026-01-01 00:00:00+00:00", periods=n, freq="min")
+
+        def _make_1m(base_px: float, drift_noise: float) -> pd.DataFrame:
+            rets = rng.normal(0.0, drift_noise, size=n)
+            close = base_px * np.exp(np.cumsum(rets))
+            open_ = np.concatenate([[base_px], close[:-1]])
+            high = np.maximum(open_, close) * (1.0 + rng.uniform(0.0001, 0.0012, size=n))
+            low = np.minimum(open_, close) * (1.0 - rng.uniform(0.0001, 0.0012, size=n))
+            vol = rng.uniform(20.0, 200.0, size=n)
+            qvol = vol * close
+            tb_ratio = rng.uniform(0.25, 0.75, size=n)
+            return pd.DataFrame(
+                {
+                    "open_time": times,
+                    "open": open_,
+                    "high": high,
+                    "low": low,
+                    "close": close,
+                    "volume": vol,
+                    "quote_volume": qvol,
+                    "taker_buy_quote": qvol * tb_ratio,
+                    "trades": rng.integers(50, 500, size=n).astype(float),
+                }
+            )
+
+        spot = _make_1m(3000.0, 0.0012)
+        perp = spot.copy()
+        perp["close"] = spot["close"] * (1.0 + rng.normal(0.0002, 0.0003, size=n))
+        perp["quote_volume"] = spot["quote_volume"] * rng.uniform(1.5, 3.0, size=n)
+        perp["taker_buy_quote"] = perp["quote_volume"] * rng.uniform(0.2, 0.8, size=n)
+
+        cross_spot = _make_1m(90000.0, 0.0009)
+        cross_perp = cross_spot.copy()
+        cross_perp["close"] = cross_spot["close"] * (1.0 + rng.normal(0.0001, 0.00025, size=n))
+        cross_perp["quote_volume"] = cross_spot["quote_volume"] * rng.uniform(1.5, 3.0, size=n)
+        cross_perp["taker_buy_quote"] = cross_perp["quote_volume"] * rng.uniform(0.2, 0.8, size=n)
+
+        offline = preopen_features(
+            spot,
+            raw_perp=perp,
+            raw_cross=cross_spot,
+            raw_cross_perp=cross_perp,
+        )
+        self.assertGreater(len(offline), 0)
+        off_last = offline.iloc[-1]
+
+        live = latest_preopen_features(
+            spot.iloc[:-1],
+            partial_bar=spot.iloc[-1].to_dict(),
+            partial_elapsed_secs=59.0,
+            raw_perp_1m=perp.iloc[:-1],
+            partial_perp_bar=perp.iloc[-1].to_dict(),
+            raw_cross_1m=cross_spot.iloc[:-1],
+            partial_cross_bar=cross_spot.iloc[-1].to_dict(),
+            raw_cross_perp_1m=cross_perp.iloc[:-1],
+            partial_cross_perp_bar=cross_perp.iloc[-1].to_dict(),
+        )
+
+        self.assertEqual(len(FEATURES), 123)
+        for feat in (*FEATURES, "streak_5m_raw"):
+            self.assertIn(feat, live)
+            self.assertAlmostEqual(
+                float(live[feat]),
+                float(off_last[feat]),
+                places=6,
+                msg=f"Parity mismatch on feature {feat}",
+            )
+
+        # Ensure Wave & Streak + perp/cross features are genuinely active (not zero-filled fallback)
+        active_feats = (
+            "perp_basis_chg_3m_v",
+            "perp_basis_z_60m",
+            "perp_basis_z_360m",
+            "perp_tbi_1m",
+            "perp_tbi_5m",
+            "perp_tbi_15m",
+            "perp_spot_tbi_diff_1m",
+            "perp_spot_tbi_diff_5m",
+            "x_perp_basis_z_60m",
+            "x_basis_chg_1m_v",
+            "x_basis_chg_5m_v",
+            "x_basis_chg_15m_v",
+            "rel_basis_chg_1m_v",
+            "rel_basis_chg_5m_v",
+            "wave_ret_15m_z",
+            "wave_ret_30m_z",
+            "wave_ret_1h_z",
+            "wave_ret_4h_z",
+            "wave_pos_x_amp_1h",
+            "wave_excursion_1h",
+            "up_density_1h",
+        )
+        self.assertTrue(all(abs(float(live[f])) > 1e-9 for f in active_feats))
+
+        # Verify scalar predict_tilt_dict == vectorized predict_tilt with dynamic streak_prob_table
+        dummy_table = {
+            str(k): {"p_up": 0.5 - 0.01 * k, "logit": -0.04 * k, "w_eff": 1000.0}
+            for k in range(-7, 8)
+        }
+        test_model = {
+            "features": ["streak_emp_logit", "wave_ret_15m_z", "wave_pos_x_amp_1h"],
+            "mean": {"streak_emp_logit": 0.0, "wave_ret_15m_z": 0.0, "wave_pos_x_amp_1h": 0.0},
+            "scale": {"streak_emp_logit": 1.0, "wave_ret_15m_z": 1.0, "wave_pos_x_amp_1h": 1.0},
+            "coef": {"streak_emp_logit": 0.5, "wave_ret_15m_z": -0.2, "wave_pos_x_amp_1h": -0.15},
+            "streak_prob_table": dummy_table,
+        }
+        t_live = predict_tilt_dict(live, test_model, apply_damping=False)
+        t_off = float(predict_tilt(offline.iloc[[-1]], test_model, apply_damping=False).iloc[0])
+        self.assertAlmostEqual(t_live, t_off, places=9)
+
+    def test_pause_live_only_and_low_balance_notice_dedup(self) -> None:
+        from predict.core.notify import format_low_balance_notice_msg
+        from predict.strategies.preopen_alpha.paper.constants import is_low_balance_reason
+
+        # 1) Low-balance keyword classifier matches all insufficient-fund reasons
+        for txt in (
+            "定额下单要求10.00u，可用额度不足(余额=1.90u,在途=0.00u)",
+            "余额不足(余额=1.90u,可用=0.00u,最小需=3.26u+保留2.0u)",
+            "额度含费不足(可用=2.00u)",
+            "净值比例上限不足最小下单额",
+            "额度/余额不足(CLOB可用余额不足含在途占资)",
+            "实盘未成交:insufficient_balance",
+        ):
+            self.assertTrue(is_low_balance_reason(txt), txt)
+        self.assertFalse(is_low_balance_reason("滚动24h亏损熔断(PnL=-69.51u <= -50.00u)"))
+        self.assertFalse(is_low_balance_reason("动态配置暂停实盘新开仓(accepting_new=false)"))
+
+        # 2) One-time low-balance notice formatting is concise and clear
+        notice = format_low_balance_notice_msg(
+            symbol="ETH",
+            reason="定额下单要求10.00u，可用额度不足(余额=1.90u)",
+            collateral_usdc=1.90,
+            mode_tag="LIVE",
+        )
+        for kw in ("💸 余额不足", "1.90u", "已切影子"):
+            self.assertIn(kw, notice)
+        self.assertNotIn("\n", notice)
+
+        # 3) Status card shows compact pause and risk states
+        card_pause = format_status_card(
+            {
+                "mode": "real_live",
+                "strategy_variant": "v7.4-Unified",
+                "symbols": ["ETH"],
+                "elapsed_hours": 0.5,
+                "ts": 1795653600,
+                "collateral_usdc": 25.0,
+                "accepting_new": False,
+                "risk_allowed": True,
+                "hard_halted": False,
+                "live_summary": {},
+                "summary": {"by_symbol": {}},
+                "feeds": {"clob_age_ms": 40, "ETH": {"perp_age_ms": 60, "chainlink_age_ms": 800}},
+                "telegram": {"sent": 1, "failed": 0},
+            }
+        )
+        self.assertIn("⏸ 暂停", card_pause)
+        self.assertIn("💳 25.00u", card_pause)
+
+        card_risk = format_status_card(
+            {
+                "mode": "real_live",
+                "strategy_variant": "v7.4-Unified",
+                "symbols": ["ETH"],
+                "elapsed_hours": 0.5,
+                "ts": 1795653600,
+                "collateral_usdc": 25.0,
+                "accepting_new": True,
+                "risk_allowed": False,
+                "risk_block_reason": "滚动24h亏损熔断(PnL=-69.51u <= -50.00u)",
+                "hard_halted": False,
+                "live_summary": {},
+                "summary": {"by_symbol": {}},
+                "feeds": {"clob_age_ms": 40, "ETH": {"perp_age_ms": 60, "chainlink_age_ms": 800}},
+                "telegram": {"sent": 1, "failed": 0},
+            }
+        )
+        self.assertIn("⏸ 风控", card_risk)
+        self.assertIn("滚动24h亏损熔断", card_risk)
 
 
 if __name__ == "__main__":

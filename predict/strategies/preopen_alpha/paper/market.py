@@ -74,6 +74,32 @@ class LiveBook:
             if sz > 0.0
         )
 
+    def is_crossed(self) -> bool:
+        bb = self.best_bid()
+        ba = self.best_ask()
+        return bb is not None and ba is not None and bb >= ba - 1e-9
+
+
+def books_are_consistent(up_book: LiveBook | None, dn_book: LiveBook | None) -> bool:
+    """Detect crossed or desynced Polymarket UP/DOWN CLOB books from dropped WS deltas."""
+    if up_book is None or dn_book is None:
+        return False
+    if up_book.is_crossed() or dn_book.is_crossed():
+        return False
+    ub = up_book.best_bid()
+    ua = up_book.best_ask()
+    db = dn_book.best_bid()
+    da = dn_book.best_ask()
+    if ua is not None and da is not None:
+        ask_sum = ua + da
+        if ask_sum < 0.98 or ask_sum > 1.15:
+            return False
+    if ub is not None and db is not None:
+        bid_sum = ub + db
+        if bid_sum > 1.02:
+            return False
+    return True
+
 
 @dataclass
 class PricePoint:

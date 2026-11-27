@@ -10,10 +10,11 @@ import httpx
 
 from ..execution import all_in_unit_cost
 from ..notify import (
+    format_inplay_maker_settlement_msg,
     format_inplay_settlement_msg,
     format_preopen_settlement_msg,
 )
-from .constants import GAMMA_MARKET_URL, LOG
+from .constants import GAMMA_MARKET_URL, LOG, is_low_balance_reason
 
 
 class SettlementMixin:
@@ -150,7 +151,11 @@ class SettlementMixin:
                                     is_shadow=False,
                                 )
                             )
-                        elif item["action"] == "SHADOW" and won is not None:
+                        elif (
+                            item["action"] == "SHADOW"
+                            and won is not None
+                            and not is_low_balance_reason(item.get("skip_reason"))
+                        ):
                             st_sym = (self.store.summary().get("by_symbol") or {}).get(sym) or {}
                             sh_w = int(st_sym.get("shadow_wins") or 0)
                             sh_l = int(st_sym.get("shadow_losses") or 0)
@@ -210,6 +215,8 @@ class SettlementMixin:
                         salvage_delta_pnl=salvage_delta,
                         snipe_pnl=snipe_pnl,
                     )
+                    if snipe_won == 0:
+                        self._record_inplay_loss_event(str(ip["symbol"]), reason="taker_loss")
                     LOG.info(
                         "[SETTLE %s] %s | up_won=%s snipe=%s(%s) | "
                         "salv_delta=%+.3fu snipe_pnl=%+.3fu total=%+.3fu",
@@ -222,7 +229,7 @@ class SettlementMixin:
                         snipe_pnl,
                         salvage_delta + snipe_pnl,
                     )
-                    if self.notifier.enabled:
+                    if self.notifier.enabled and not getattr(self, "telegram_quiet_shadow", False):
                         self.notifier.enqueue(
                             format_inplay_settlement_msg(
                                 ip=ip,
@@ -233,13 +240,16 @@ class SettlementMixin:
                             )
                         )
 
-                # Settle any 0%-fee passive maker shadow bids
+                # Settle any 0%-fee passive maker shadow bids (multi-tier)
                 pending_mk = self.store.unsettled_inplay_makers(now_epoch)
                 for mk in pending_mk:
                     slug = mk["slug"]
+                    tier = str(mk.get("tier") or "d5c")
                     up_won = resolved_cache.get(slug)
                     if up_won is None:
                         up_won = await self._fetch_slug_resolution(http, slug)
+                        if up_won is not None:
+                            resolved_cache[slug] = up_won
                     if up_won is None:
                         continue
                     won_bool = (mk["side"] == "YES" and up_won) or (
@@ -248,28 +258,70 @@ class SettlementMixin:
                     shares = float(mk["shares"] or 0.0)
                     stake = float(mk["stake_usdc"] or 0.0)
                     filled_pnl = (shares - stake) if won_bool else -stake
-                    pnl_strict = filled_pnl if int(mk["strict_filled"] or 0) == 1 else 0.0
-                    pnl_touch = filled_pnl if int(mk["touched"] or 0) == 1 else 0.0
+                    is_cancelled = int(mk.get("cancelled") or 0) == 1
+                    is_salvaged = int(mk.get("salvaged") or 0) == 1
+                    is_strict = int(mk["strict_filled"] or 0) == 1
+                    is_touch = int(mk["touched"] or 0) == 1
+                    if is_cancelled:
+                        pnl_strict = 0.0
+                        pnl_touch = 0.0
+                        pnl_rescued = 0.0
+                    elif is_strict and is_salvaged:
+                        pnl_strict = filled_pnl
+                        pnl_touch = filled_pnl if is_touch else 0.0
+                        pnl_rescued = float(mk.get("salvage_net_usdc") or 0.0) - stake
+                    else:
+                        pnl_strict = filled_pnl if is_strict else 0.0
+                        pnl_touch = filled_pnl if is_touch else 0.0
+                        pnl_rescued = pnl_strict
                     self.store.settle_inplay_maker(
                         slug,
+                        tier=tier,
                         up_won=up_won,
                         won=int(won_bool),
                         pnl_strict_usdc=pnl_strict,
                         pnl_touch_usdc=pnl_touch,
+                        pnl_rescued_usdc=pnl_rescued,
                     )
-                    self._inplay_maker_active.pop(slug, None)
-                    LOG.info(
-                        "[SETTLE INPLAY-MAKER] %s | up=%s side=%s lim=%.2f | "
-                        "strict=%s(%+.3fu) touch=%s(%+.3fu)",
+                    self._inplay_maker_active.pop((slug, tier), None)
+                    if is_strict and not is_cancelled and not is_salvaged and not won_bool:
+                        self._record_inplay_loss_event(str(mk["symbol"]), reason="maker_loss")
+                    log_fn = (
+                        LOG.info
+                        if (is_strict or is_touch or is_cancelled or is_salvaged)
+                        else LOG.debug
+                    )
+                    log_fn(
+                        "[SETTLE INPLAY-MAKER] %s | tier=%s up=%s side=%s lim=%.2f | "
+                        "canc=%s salv=%s strict=%s(%+.3fu,resc=%+.3fu) touch=%s(%+.3fu)",
                         slug,
+                        tier,
                         up_won,
                         mk["side"],
                         float(mk["limit_price"]),
-                        bool(mk["strict_filled"]),
+                        is_cancelled,
+                        is_salvaged,
+                        is_strict,
                         pnl_strict,
-                        bool(mk["touched"]),
+                        pnl_rescued,
+                        is_touch,
                         pnl_touch,
                     )
+                    if (
+                        self.notifier.enabled
+                        and is_strict
+                        and not is_cancelled
+                        and not getattr(self, "telegram_quiet_shadow", False)
+                    ):
+                        self.notifier.enqueue(
+                            format_inplay_maker_settlement_msg(
+                                mk=mk,
+                                up_won=up_won,
+                                won=won_bool,
+                                pnl_strict=pnl_strict,
+                                pnl_rescued=pnl_rescued,
+                            )
+                        )
 
                 # If past deadline and all pending settled (or waited > 7m past deadline), exit!
                 if time.time() >= self.deadline_at:

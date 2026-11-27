@@ -18,10 +18,13 @@ from ..strategies.preopen_alpha.inplay import (
 )
 from ..strategies.preopen_alpha.model import (
     fit_model,
+    load_cross_1m,
     model_path_for,
     model_spec_for,
+    predict_tilt,
     predict_up_prob,
     save_model,
+    sigmoid,
     training_frame,
 )
 from .market_data import DATA_DIR, inspect_parquet_coverage, parquet_path_for
@@ -55,6 +58,8 @@ def evaluate_preopen_holdout(
     perp: pd.DataFrame | None,
     *,
     symbol: str,
+    cross_spot: pd.DataFrame | None = None,
+    cross_perp: pd.DataFrame | None = None,
     val_days: int = 30,
     train_days: int | None = None,
     half_life_days: float | None = None,
@@ -63,7 +68,12 @@ def evaluate_preopen_holdout(
     enable_lgbm: bool | None = None,
 ) -> dict[str, Any]:
     """Chronological out-of-sample evaluation on the last ``val_days`` of 5m windows."""
-    frame = training_frame(spot, raw_perp=perp)
+    frame = training_frame(
+        spot,
+        raw_perp=perp,
+        raw_cross=cross_spot,
+        raw_cross_perp=cross_perp,
+    )
     if frame.empty:
         raise ValueError(f"{symbol} 无可用训练特征帧")
     max_ts = frame.index.max()
@@ -76,6 +86,8 @@ def evaluate_preopen_holdout(
         spot,
         symbol=symbol,
         raw_perp=perp,
+        raw_cross=cross_spot,
+        raw_cross_perp=cross_perp,
         train_end=split_ts.isoformat(),
         train_days=train_days,
         half_life_days=half_life_days,
@@ -84,11 +96,21 @@ def evaluate_preopen_holdout(
         enable_lgbm=enable_lgbm,
     )
     y_val = val_frame["up_twap"].to_numpy(dtype=float)
+    y_fut = (
+        val_frame["up_fut_twap"].to_numpy(dtype=float)
+        if "up_fut_twap" in val_frame.columns
+        else y_val
+    )
     p_mm = val_frame["p_mm"].to_numpy(dtype=float)
     p_mod = predict_up_prob(val_frame, val_model).to_numpy(dtype=float)
+    p_fut = np.asarray(
+        sigmoid(predict_tilt(val_frame, val_model).to_numpy(dtype=float)), dtype=float
+    )
 
     ll_mm = _binary_logloss(y_val, p_mm)
     ll_mod = _binary_logloss(y_val, p_mod)
+    fut_ll_base = float(np.log(2.0))
+    fut_ll_mod = _binary_logloss(y_fut, p_fut)
     brier_mm = _brier(y_val, p_mm)
     brier_mod = _brier(y_val, p_mod)
 
@@ -110,9 +132,13 @@ def evaluate_preopen_holdout(
         "train_rows_holdout": int(val_model["train_rows"]),
         "n_features": len(val_model.get("features") or ()),
         "enable_lgbm": bool(val_model.get("lgbm_fusion") is not None),
+        "pure_future_target": bool(val_model.get("pure_future_target", False)),
         "logloss_mm": round(ll_mm, 6),
         "logloss_model": round(ll_mod, 6),
         "logloss_gain": round(ll_mm - ll_mod, 6),
+        "fut_logloss_base": round(fut_ll_base, 6),
+        "fut_logloss_model": round(fut_ll_mod, 6),
+        "fut_logloss_gain": round(fut_ll_base - fut_ll_mod, 6),
         "brier_mm": round(brier_mm, 6),
         "brier_model": round(brier_mod, 6),
         "edge3pct_count": edge_n,
@@ -159,7 +185,10 @@ def train_preopen_models(
         if not spot_path.exists():
             raise FileNotFoundError(f"缺少现货 1m Parquet: {spot_path}")
         spot = pd.read_parquet(spot_path)
-        perp = pd.read_parquet(perp_path) if perp_path.exists() else None
+        perp = pd.read_parquet(perp_path) if perp_path.exists() else pd.DataFrame()
+        cross_spot, cross_perp = load_cross_1m(sym, data_dir=data_dir)
+        if cross_spot is None or cross_perp is None:
+            cross_spot, cross_perp = pd.DataFrame(), pd.DataFrame()
         spec = model_spec_for(sym)
 
         oos = (
@@ -167,6 +196,8 @@ def train_preopen_models(
                 spot,
                 perp,
                 symbol=sym,
+                cross_spot=cross_spot,
+                cross_perp=cross_perp,
                 val_days=val_days,
                 train_days=train_days,
                 half_life_days=half_life_days,
@@ -201,6 +232,8 @@ def train_preopen_models(
                 spot,
                 symbol=sym,
                 raw_perp=perp,
+                raw_cross=cross_spot,
+                raw_cross_perp=cross_perp,
                 train_days=train_days,
                 half_life_days=half_life_days,
                 l2=l2,
@@ -224,6 +257,7 @@ def train_preopen_models(
                     "n_eff": prod_model.get("n_eff"),
                     "n_features": len(prod_model.get("features") or ()),
                     "enable_lgbm": bool(prod_model.get("lgbm_fusion") is not None),
+                    "cross_enabled": bool(prod_model.get("cross_enabled")),
                 }
             )
         manifest["symbols"][sym] = entry

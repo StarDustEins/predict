@@ -23,6 +23,12 @@ def sigmoid(z: np.ndarray | float) -> np.ndarray | float:
     return 1.0 / (1.0 + np.exp(-np.clip(np.asarray(z, dtype=float), -30.0, 30.0)))
 
 
+_SUPPORTED_PLATT_METHODS = (
+    "platt_identity_regularized",
+    "platt_zero_intercept_regularized",
+)
+
+
 def apply_probability_calibrator(
     p: np.ndarray | float, model: dict
 ) -> np.ndarray | float:
@@ -30,7 +36,7 @@ def apply_probability_calibrator(
     cal = model.get("probability_calibrator")
     if not isinstance(cal, dict) or not cal.get("enabled", True):
         return p
-    if cal.get("method") != "platt_identity_regularized":
+    if cal.get("method") not in _SUPPORTED_PLATT_METHODS:
         return p
     a = min(max(float(cal.get("a", 1.0)), 0.25), 2.0)
     b = min(max(float(cal.get("b", 0.0)), -1.0), 1.0)
@@ -43,7 +49,20 @@ def calibrated_alpha_tilt(
     """Return calibrated residual alpha plus raw/calibrated Up probabilities."""
     prior = min(max(float(prior_up), 1e-6), 1.0 - 1e-6)
     prior_logit = float(logit(prior))
-    raw_p = float(sigmoid(prior_logit + float(alpha_tilt)))
+    raw_tilt = float(alpha_tilt)
+    raw_p = float(sigmoid(prior_logit + raw_tilt))
+    cal = model.get("probability_calibrator")
+    if (
+        isinstance(cal, dict)
+        and cal.get("enabled", True)
+        and cal.get("method") in _SUPPORTED_PLATT_METHODS
+        and cal.get("mode") == "tilt_only"
+    ):
+        a = min(max(float(cal.get("a", 1.0)), 0.25), 2.0)
+        b = min(max(float(cal.get("b", 0.0)), -1.0), 1.0)
+        calibrated_alpha = float(min(max(a * raw_tilt + b, -4.0), 4.0))
+        calibrated_p = float(sigmoid(prior_logit + calibrated_alpha))
+        return calibrated_alpha, raw_p, calibrated_p
     calibrated_p = float(apply_probability_calibrator(raw_p, model))
     calibrated_alpha = float(logit(calibrated_p)) - prior_logit
     return calibrated_alpha, raw_p, calibrated_p

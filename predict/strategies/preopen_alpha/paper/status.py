@@ -12,7 +12,7 @@ import numpy as np
 
 from ....core.util import atomic_write_json as _atomic_write_json
 from ..events import macro_event_status
-from ..notify import format_status_card
+from ..notify import format_inplay_shadow_digest_msg, format_status_card
 from ..profiles import SERVICE_VARIANT
 from .constants import _utc_iso
 
@@ -24,6 +24,7 @@ class StatusMixin:
                 "version": m.get("version"),
                 "n_features": len(m.get("features", ())),
                 "perp_enabled": m.get("perp_enabled"),
+                "cross_enabled": bool(m.get("cross_enabled", False)),
                 "feature_centered": bool(m.get("feature_centered", False)),
                 "calibration": (
                     {
@@ -52,6 +53,8 @@ class StatusMixin:
     def _strategy_configs_summary(self) -> dict[str, Any]:
         configs: dict[str, Any] = {}
         for sym in self.symbols:
+            if sym not in self.strategies or sym not in self.models:
+                continue
             profile = self.strategy_profiles.get(sym)
             sid = self._strategy_id_for_symbol(sym)
             strat = self.strategies[sym]
@@ -72,6 +75,10 @@ class StatusMixin:
                 "stake_usdc": strat.fixed_stake_usdc,
                 "max_order_usdc": strat.max_order_usdc,
                 "min_ev": strat.min_ev,
+                "min_ask": strat.min_ask,
+                "max_ask": strat.max_ask,
+                "tilt_weight": strat.tilt_weight,
+                "allow_contrarian": strat.allow_contrarian,
                 "instant_ev": inst_ev,
                 "fee_rate": strat.fee_rate,
                 "model_version": m.get("version"),
@@ -119,20 +126,28 @@ class StatusMixin:
                 "perp_micro_dev_bps": pp_ofi["micro_dev_bps"] if pp_ofi else None,
                 "chainlink_age_ms": (now_ms - cl.recv_ms) if cl else None,
                 "twap60_age_ms": (now_ms - tw.recv_ms) if tw else None,
-                "chainlink_px": round(cl.value, 4) if cl else None,
-                "twap60_px": round(tw.value, 4) if tw else None,
+                "chainlink_px": round(cl.value, 6) if cl else None,
+                "twap60_px": round(tw.value, 6) if tw else None,
                 "spot_cl_basis_ema": (
-                    round(self.spot_cl_basis_ema[sym], 4)
+                    round(self.spot_cl_basis_ema[sym], 6)
                     if sym in self.spot_cl_basis_ema
                     else None
                 ),
-                "open_ref": round(ref_pair[0], 4) if ref_pair is not None else None,
+                "open_ref": round(ref_pair[0], 6) if ref_pair is not None else None,
                 "open_ref_reliable": bool(ref_pair[1]) if ref_pair is not None else False,
             }
         models_meta = self._models_summary()
         first_model = next(iter(models_meta.values()), {})
         mcal = macro_event_status(int(now))
         comp_samples = list(self._inplay_compute_samples_us)
+        sym_cds = {
+            s: round(until - now, 1)
+            for s, until in getattr(self, "_inplay_symbol_cooldown_until", {}).items()
+            if until > now
+        }
+        glob_cd = round(
+            max(0.0, float(getattr(self, "_inplay_global_cooldown_until", 0.0)) - now), 1
+        )
         inplay_telemetry = {
             "enabled": self.enable_inplay_shadow,
             "inplay_only": self.inplay_only,
@@ -149,6 +164,11 @@ class StatusMixin:
             "p95_compute_us": (
                 round(float(np.percentile(comp_samples, 95)), 1) if comp_samples else None
             ),
+            "risk_guard": {
+                "global_cooldown_secs": glob_cd,
+                "symbol_cooldowns": sym_cds,
+                "guard_blocks": dict(getattr(self, "_inplay_guard_counts", {})),
+            },
             "last_status": self.inplay_last_status,
             "maker_summary": self.store.inplay_maker_summary()
             if self.enable_inplay_maker_shadow
@@ -210,6 +230,7 @@ class StatusMixin:
             "enabled_symbols": [s for s in self.symbols if s in self.enabled_symbols],
             "runtime_config": {
                 "overrides": dict(self._runtime_overrides),
+                "strategy_overrides": {k: dict(v) for k, v in self._strategy_overrides.items()},
                 "effective": self._capture_current_runtime_values(),
                 "updated_at": self._runtime_updated_at,
                 "updated_by": self._runtime_updated_by,
@@ -237,7 +258,27 @@ class StatusMixin:
         while not self._stop_event.is_set():
             status = self.build_status_snapshot()
             _atomic_write_json(self.status_path, status)
-            if self.notifier.card_enabled:
+            if self.notifier.enabled and getattr(self, "telegram_quiet_shadow", False):
+                summ = status.get("summary") or {}
+                ip_tot = int((summ.get("inplay_shadow") or {}).get("total") or 0)
+                mk_tiers = ((summ.get("inplay_maker_shadow") or {}).get("by_tier") or {}).values()
+                sig = (
+                    ip_tot,
+                    sum(int(v.get("strict_fills") or 0) for v in mk_tiers),
+                    sum(int(v.get("cancelled") or 0) for v in mk_tiers),
+                    sum(int(v.get("salvaged") or 0) for v in mk_tiers),
+                )
+                if self._last_shadow_digest_sig is None:
+                    self._last_shadow_digest_sig = sig
+                elif (
+                    sig != self._last_shadow_digest_sig
+                    and (time.monotonic() - self._last_shadow_digest_mono)
+                    >= self._shadow_digest_interval_secs
+                ):
+                    self._last_shadow_digest_mono = time.monotonic()
+                    self._last_shadow_digest_sig = sig
+                    self.notifier.enqueue(format_inplay_shadow_digest_msg(status))
+            if self.notifier.enabled and self.notifier.card_enabled:
                 self.notifier.update_status_card(format_status_card(status))
             await asyncio.sleep(10.0)
             self.maybe_reload_runtime_config()

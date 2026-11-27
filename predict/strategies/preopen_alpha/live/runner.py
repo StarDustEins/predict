@@ -8,12 +8,11 @@ from typing import Any
 
 import httpx
 
-from ....core.notify import fmt_bjt, format_live_halt_msg, format_live_redeem_msg
+from ....core.notify import format_live_halt_msg, format_live_redeem_msg
 from ....core.util import append_jsonl as _append_jsonl
 from ....core.util import utc_iso as _utc_iso
 from ..execution import polymarket_fee
 from ..paper import LOG, MarketMeta, PreOpenPaperRunner
-from ..profiles import SERVICE_VARIANT
 from ..strategy import PreOpenDecision
 from .executor import LiveOrderExecutor
 from .store import _mask_address
@@ -60,26 +59,10 @@ class PreOpenLiveRunner(PreOpenPaperRunner):
         bal = (
             f"{self.executor.collateral_usdc:.2f}u"
             if self.executor.collateral_usdc is not None
-            else "刷新中"
+            else "-"
         )
         sym_lbl = "/".join(self.symbols)
-        strat_lbl = " / ".join(self.strategy_ids)
-        stake_note = (
-            f"定额 {self.executor.fixed_stake_usdc:.0f}u"
-            if self.executor.sizing_mode == "fixed"
-            else f"上限 {self.executor.max_order_usdc:.0f}u"
-        )
-        return (
-            f"🚀 [PreOpen LIVE [{sym_lbl}] 实盘启动]\n"
-            f"时间：{fmt_bjt()} (+08:00)\n"
-            f"策略：{strat_lbl} ({sym_lbl}) | 钱包 {_mask_address(self.executor.wallet_address)}\n"
-            f"决策：{SERVICE_VARIANT} {self.executor.order_type} "
-            f"(T-{self.trigger_secs:.0f}s~T-{self.min_secs_before_open:.0f}s / "
-            f"{stake_note} & {self.executor.max_equity_pct * 100:.0f}%净值 / "
-            f"日亏熔断 {self.executor.daily_loss_limit_usdc:.0f}u / "
-            f"滑点缓冲 {self.tick_buffer:.2f})\n"
-            f"结果：实盘+影子采集运行中 | 可用余额 {bal} | 自动赎回={self.auto_redeem}"
-        )
+        return f"🚀 LIVE 启动 · {sym_lbl} · 💳 {bal}"
 
     def _available_cash(self) -> float:
         if self.live_mode and self.executor is not None:
@@ -234,6 +217,14 @@ class PreOpenLiveRunner(PreOpenPaperRunner):
         while not self._stop_event.is_set():
             try:
                 await self.executor.refresh_collateral()
+                if getattr(self, "_low_balance_notified", False):
+                    min_req = (
+                        float(self.executor.fixed_stake_usdc)
+                        if self.executor.sizing_mode == "fixed"
+                        else 2.0
+                    )
+                    if self.executor.available_cash_for_sizing() >= min_req:
+                        self._low_balance_notified = False
             except Exception as exc:
                 LOG.warning("刷新钱包 USDC 余额失败: %s", exc)
             await asyncio.sleep(15.0)

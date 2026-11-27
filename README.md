@@ -10,27 +10,35 @@ Polymarket 5 分钟（ETH / BTC Up/Down）实时交易与研究系统，基于 `
 - **影子信号采集与历史回补（`SHADOW`）**：即使余额不足、暂停开仓（`accepting_new=false`）、单策略/单标的禁用、同向连亏冷却或 FAK 未成交，策略仍按名义 `10u` 仓位完成真实盘口与净 EV 评估，将有效信号持久化为 `action="SHADOW"` 并自动模拟结算；`predict deploy backup` / `export` 合并 `live` / `legacy` / `eth` / `btc` 账本并导出 `live_shadow_signals.parquet`（`p_model`/`p_side_model` 统一为已选方向胜率，`p_up_model` 为 Up 概率，低余额回补严格限定于历史 `legacy` 跳过）。
 - **候选全生命周期与前向对照**：候选的 WATCH/FINAL 扫描写入 `candidate_scans.jsonl`，记录统一 Up/方向概率、双边盘口、五档深度、费用后 EV、模型/校准/配置版本；最终候选在 +1s/+5s 记录公共盘口 markout。本地导出生成 `live_candidate_scans.parquet`、`live_markouts.parquet` 和 `forward_shadow_summary.json`，分别比较 EV `.02/.03/.04/.05/.06` 与 FAK `.01/.02/+1s重报` 的名义 Shadow 结果；余额不足不混入执行对照。
 - **盘中最后 60 秒 Shadow（`--inplay-shadow`）**：纯本地只读模拟，使用 Brownian Bridge TWAP + LightGBM 残差模型评估尾盘对冲/反手（Module A）与空窗尾盘狙击（Module B），不接实盘。
-- **Telegram 异步推送与底部状态看板**：非阻塞推送 `时间 / 标的 / 决策 / 结果`（区分 `TRADE` / `SHADOW` / `SKIP`），单一合并服务统一维护底部粘性状态看板（展示组合策略、余额、分标的实盘与影子统计及行情延迟）。
+- **Telegram 异步推送与指令助手**：非阻塞推送成交、结算、风控和配置变更，影子盘按事件聚合简报，避免逐笔刷屏；`/s`、`/pnl`、`/sh`、`/pos`、`/risk`、`/health`、`/cfg` 提供按需查询，`/pause` / `/resume` 只控制实盘开仓。多进程通过文件锁保证仅一个指令消费者；底部精简常驻卡默认关闭，可通过实盘 `--telegram-card` 显式开启，避免陈旧卡片与多服务抢写。
 - **全链路 CLI 闭环（数据 / 训练 / 评估 / 归档）**：提供 `predict train`（`sync-data` 增量同步 Binance 现货/永续 1m K 线、`preopen` 按标的 `--symbols ETH` / `--symbols BTC` 分别独立训练 OOS 验证与版本归档、`evaluate` 逐 fold 重新训练的滚动 OOS + 实盘 + 影子信号闭环评估、`calibrate` 分标的滚动 OOF 概率校准）与 `predict deploy backup`（WAL 在线安全备份 Mac mini 账本并导出 Parquet 迭代数据集）。
-- **零停机动态参数热更新（`predict config`）**：通过共享 `data/live/runtime_config.json` 提供 29 项带硬边界与跨字段校验的动态运行参数（含 `stake_usdc`、`max_order_usdc`、`max_equity_pct`、`min_ev`、`tick_buffer`、`tilt_weight`、`max_same_side_losses`、`accepting_new`、`enabled_symbols` 等），支持在线热调、自动审计与 TG 通知。
+- **零停机动态参数热更新（`predict config`）**：通过共享 `data/live/runtime_config.json` 提供 29 项带硬边界与跨字段校验的动态运行参数（含 `stake_usdc`、`max_order_usdc`、`max_equity_pct`、`min_ev`、`tick_buffer`、`tilt_weight`、`max_same_side_losses`、`accepting_new`、`enabled_symbols` 等），支持在线热调、自动审计与 TG 通知；也可通过 **FastAPI 控制面（`predict serve`）** 按策略独立开关、设置独立下注额并热调参数（HTTP API，Bearer token 鉴权）。
 - **Rust 执行引擎归档**：早期 Rust 版本已完整归档至 `archive/twap-exec/`（仅保留源码，不含 `target/` 构建产物）。
 
 ## 目录结构
 
 ```text
 predict/
-  cli/                      Typer + Rich 命令行入口（preopen / tail-sweep / train / config / deploy / notify / market）
+  api/                      FastAPI 控制面（状态/参数/单策略开关与注额/账本，Bearer token 鉴权）
+  cli/                      Typer + Rich 命令行入口（preopen / tail-sweep / train / config / deploy / serve / notify / market / price-action）
   core/                     Polymarket 客户端、钱包、交易、行情流、Telegram 推送、动态配置热更新
+                            （util.py 共享 JSON/时间工具，logging.py 统一服务日志）
   ops/                      Mac mini 多策略合并服务远端部署、探针校验、WAL 在线归档与影子信号回补导出
   training/                 Binance 1m 增量同步、PreOpen/InPlay 分标的独立训练流水线、模型评估与版本归档
   strategies/
     tail_sweep/             尾盘确定性扫盘（Gamma v1+v2 双扫、低费过滤、客观白名单、60% 池、人工一键买入）
-    price_action/             纯 OHLC、多周期 MA、插针反向信号与方向回测
-    preopen_alpha/          v7.3-Unified 可扩展策略注册表(profiles)、中心化模型、定额10u执行器、模拟盘、实盘、盘中 Shadow
+    price_action/           纯 OHLC、多周期 MA、插针反向信号与方向回测
+    preopen_alpha/
+      profiles.py           可扩展策略注册表（STRATEGY_REGISTRY）
+      paper/                模拟盘包：runner 核心 + decision/inplay_loop/settlement/status 四个 Mixin + market/store
+      live/                 实盘包：store（账本）/ risk（共享钱包风控）/ executor（下单执行）/ runner / report
+      model/                模型包：constants / mathops / features / fit（训练）/ predict（推理）
+      inplay/               盘中包：dataset / model / features / engine（尾盘决策）/ cli
+      （各包 __init__ 再导出，原有 import 路径与 python -m 入口不变）
 archive/
   twap-exec/                已归档的 Rust 版本源码（Cargo workspace）
 data/                       分资产模型权重、1m 历史行情、模型历史归档与实盘备份快照（不提交密钥）
-tests/                      CLI、多策略合并、尾盘扫盘、定额10u、影子采集/回补、盘中 Shadow、TG 卡片、训练归档与热更新单测
+tests/                      CLI、多策略合并、尾盘扫盘、定额10u、影子采集/回补、盘中 Shadow、TG 卡片、训练归档、热更新与 FastAPI 控制面单测
 ```
 
 ## 安装与配置
@@ -89,11 +97,11 @@ uv run predict price-action backtest --symbol ETH --days 30 --min-timeframes 2
 
 默认插针定义：实体不超过振幅 30%，主导影线至少占振幅 50% 且为实体 2 倍，反向影线不超过 25%，收盘位置确认。支撑/压力容差为当根振幅的 10%。回测标签是下一根完整 5m 的收盘价相对开盘价，平盘剔除；命中率不含盘口费用，不等于交易收益。
 
-### 1. 策略运行（`predict preopen`）
+### 2. 策略运行（`predict preopen`）
 
 ```bash
 # 只读五路 WebSocket 行情探针（验证 Binance Spot/Perp + Chainlink + CLOB 延迟）
-uv run predict preopen probe --seconds 20
+uv run predict preopen probe --probe-secs 20
 
 # 本地纯只读模拟盘（默认同时加载已注册策略 eth-5min,btc-5min，定额 10u；可用 --strategies 指定组合）
 uv run predict preopen paper --strategies eth-5min,btc-5min --duration-hours 6 --telegram
@@ -112,7 +120,7 @@ uv run predict preopen check --env-file .env
 uv run predict preopen live --strategies eth-5min,btc-5min --execute --yes --env-file .env --telegram
 ```
 
-### 2. 数据同步、独立训练与闭环评估（`predict train`）
+### 3. 数据同步、独立训练与闭环评估（`predict train`）
 
 ```bash
 # 盘点本地 Parquet 覆盖度、已训练模型、历史归档与实盘备份快照
@@ -139,7 +147,7 @@ uv run predict train calibrate --symbols ETH --days 60 --folds 3
 uv run predict train calibrate --symbols BTC --days 60 --folds 3
 ```
 
-### 3. 零停机动态参数热更新（`predict config`）
+### 4. 零停机动态参数热更新（`predict config`）
 
 ```bash
 # 查看 29 项支持热更新的参数清单与硬安全边界（含定额/止损/回撤/全局及同向连败冷却）
@@ -160,7 +168,7 @@ uv run predict config reset --all --target live --reason "恢复默认预设"
 uv run predict config history --target live --limit 10
 ```
 
-### 4. Mac mini 实盘运维与数据归档（`predict deploy`）
+### 5. Mac mini 实盘运维与数据归档（`predict deploy`）
 
 ```bash
 # 查看 Mac mini 多策略合并实盘实时状态（含分策略战绩、影子统计与延迟；可选 --logs / --raw）
@@ -197,14 +205,16 @@ uv run predict deploy cutover --target all
 uv run predict deploy stop --target all
 ```
 
-### 5. Telegram 推送（`predict notify`）
+### 6. Telegram 推送（`predict notify`）
 
 ```bash
 uv run predict notify check              # 脱敏核验本地或指定 --env-file 的凭证
 uv run predict notify test               # 发送一条测试消息验证通路
 ```
 
-### 6. 市场与账户工具（`predict market`）
+实盘或影子服务启用 Telegram 后，可直接在聊天中使用 `/s`（总览）、`/pnl`（盈亏）、`/sh`（盘中影子）、`/pos`（持仓）、`/risk`（风控）、`/health`（行情延迟）和 `/cfg`（核心参数）。`/pause` 仅暂停实盘新开仓，结算、赎回与影子采集继续；`/resume` 仅解除该人工开关，其他风控限制仍然有效。常驻底部卡片默认关闭，需要时在实盘启动或 `deploy cutover` 中显式添加 `--telegram-card`。
+
+### 7. 市场与账户工具（`predict market`）
 
 ```bash
 uv run predict market events --query "bitcoin" --limit 10
@@ -216,6 +226,29 @@ uv run predict market session-key-authorize
 uv run predict market session-key-browser
 ```
 
+### 8. FastAPI 控制面服务（`predict serve`）
+
+将统一多策略实盘服务与 HTTP 控制面跑在同一进程/事件循环，支持不停机动态管理：
+
+```bash
+# 启动（实盘需 --execute --yes；建议设置 --api-token）
+uv run predict serve live --execute --yes --telegram --api-token <TOKEN> --port 8000
+```
+
+| 端点 | 说明 |
+| --- | --- |
+| `GET /health` | 存活探针（免鉴权） |
+| `GET /status` | 完整状态快照（同 status.json） |
+| `GET /strategies` / `GET /strategies/{id}` | 每个策略的开关状态、生效参数、实盘/影子战绩 |
+| `PATCH /strategies/{id}` | 单策略热调整：`enabled` 开关、独立 `stake_usdc` 下注额、`min_ev`/`max_ask`/`tick_buffer` 等 |
+| `DELETE /strategies/{id}/overrides` | 清除该策略全部覆盖，恢复 profile 默认 |
+| `GET /params` / `PATCH /params` / `DELETE /params/{name}` | 全局动态参数（含风控阈值）查看/合并/移除 |
+| `GET /orders?limit=&symbol=` | 最近实盘成交账本（实盘模式） |
+
+- 所有修改经 `runtime_config.json` 校验（边界+跨字段约束）后原子落盘、立即热加载，并写入审计历史 `runtime_config_history.jsonl`；Telegram 推送变更摘要。
+- 策略级覆盖优先级：策略覆盖 > 全局覆盖 > profile 默认；`enabled=false` 等价于将该标的移出开仓白名单（影子信号、结算、赎回不受影响）。
+- API token 解析顺序：`--api-token` > `PREDICT_API_TOKEN` 环境变量 > `.env`（避免明文出现在进程列表/launchd plist）；设置后除 `/health` 外均需 `Authorization: Bearer <token>`。**绑定非本机地址（如 `0.0.0.0`）且无 token 时拒绝启动**；不设置 token 时仅限本机使用。
+
 ## 安全与风控约定
 
 - 所有命令行默认只读；实盘必须显式传入 `--execute --yes`，并受 `--max-order-usdc`、共享钱包日净亏损、UTC 日峰值回撤、滚动 24h 亏损、全局及同向连续亏损冷却（`--max-same-side-losses`）、`--min-cash-reserve`、价格上限保护（FAK）约束。
@@ -223,9 +256,19 @@ uv run predict market session-key-browser
 - 特征与决策严格遵守无未来函数原则，仅使用决策时刻已收到的数据。
 - 本地只读测试与 Mac mini 实盘物理隔离，切勿将测试脚本指向实盘凭证或数据目录。
 
+## CI / CD
+
+- **CI（`.github/workflows/ci.yml`）**：push/PR 触发，`uv sync --frozen` → ruff lint → 全量 unittest → CLI smoke（`predict --help` / `serve live --help` / `preopen live --help`）。并发自动取消旧运行；依赖本地 parquet 数据的用例在数据缺失时自动 skip。
+- **CD（`.github/workflows/deploy.yml`）**：手动 `workflow_dispatch`（默认 **dry-run**：只验证 SSH、模型取回与部署包，不重启实盘）或 push 到 `main` 自动部署。步骤：lint+test → 配置 SSH → **从 Mac mini 取回线上模型资产**（模型不入 git，保证代码升级不夹带旧模型）→ 部署包安全校验（无 `.env`、无 `__pycache__`/`.pyc`）→ `predict deploy cutover`（探针 + 平滑重启 + 核验）。`concurrency: deploy-macmini` 防止并发部署；`environment: production` 可在 GitHub 端配置人工审批。
+- **CD 所需 Secrets**：`MACMINI_SSH_HOST`（SSH 主机/IP）、`MACMINI_SSH_KEY`（私钥全文）、`TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID`（可选，缺省保留远端已有 TG 配置）。
+- **本机一键部署**：`scripts/deploy.sh [--target all] [--dry-run]`，与 CD 相同的检查与部署步骤。
+- **依赖更新**：`.github/dependabot.yml` 每周检查 GitHub Actions 与 uv 依赖。
+
 ## 开发验证
 
 ```bash
 uv run ruff check predict/ tests/
 uv run python -m unittest discover -s tests -v
 ```
+
+- 可选 pre-commit 钩子：`uvx pre-commit install`（提交时自动 `ruff check --fix`）。

@@ -22,7 +22,7 @@ app = typer.Typer(
 )
 console = Console()
 
-DEFAULT_SYMBOLS = "ETH,BTC,SOL,HYPE"
+DEFAULT_SYMBOLS = "ETH,BTC"
 
 
 def _parse_symbols(raw: str) -> list[str]:

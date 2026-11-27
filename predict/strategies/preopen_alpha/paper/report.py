@@ -6,11 +6,10 @@ import argparse
 import asyncio
 import fcntl
 import json
-import logging
 import sys
-import time
 from pathlib import Path
 
+from ....core.logging import setup_service_logging
 from ..profiles import (
     SERVICE_VARIANT,
     apply_profile_overrides,
@@ -91,28 +90,64 @@ def print_report(data_dir: Path) -> None:
                     f"捡漏PnL={m['snipe_pnl']:+.3f}u (ROI={s_roi:+.2f}%) | "
                     f"合计={m['total_pnl']:+.3f}u"
                 )
+        ip_by_sym = ip.get("by_symbol") or {}
+        if len(ip_by_sym) > 1:
+            print("  分币种 Taker:")
+            for sym, m in ip_by_sym.items():
+                s_roi = float(m.get("snipe_roi") or 0.0) * 100.0
+                print(
+                    f"    {sym:<5}: 触发={m['triggered']} (已结={m['settled']}) | "
+                    f"{m['snipe_wins']}W/{m['snipe_losses']}L "
+                    f"({m['snipe_win_rate'] * 100:.1f}%) | "
+                    f"PnL={m['snipe_pnl']:+.3f}u (ROI={s_roi:+.2f}%)"
+                )
 
     mk = summary.get("inplay_maker_shadow") or {}
-    if mk.get("placed", 0) > 0:
-        print(
-            f"\n[盘中0费率 Maker 挂单 Shadow] 挂单={mk['placed']} (已结算={mk['settled']})"
-        )
-        print(
-            f"  严格穿透成交(ask<lim): {mk['strict_fills']}笔 "
-            f"(成交率={mk.get('strict_fill_rate', 0.0) * 100:.1f}%) | "
-            f"胜率={mk.get('strict_win_rate', 0.0) * 100:.1f}% "
-            f"({mk.get('strict_wins', 0)}W/{mk.get('strict_losses', 0)}L) | "
-            f"PnL={mk.get('strict_pnl_usdc', 0.0):+.3f}u "
-            f"(ROI={mk.get('strict_roi', 0.0) * 100:+.2f}%)"
-        )
-        print(
-            f"  触价成交(ask<=lim): {mk['touch_fills']}笔 "
-            f"(成交率={mk.get('touch_fill_rate', 0.0) * 100:.1f}%) | "
-            f"胜率={mk.get('touch_win_rate', 0.0) * 100:.1f}% "
-            f"({mk.get('touch_wins', 0)}W/{mk.get('touch_losses', 0)}L) | "
-            f"PnL={mk.get('touch_pnl_usdc', 0.0):+.3f}u "
-            f"(ROI={mk.get('touch_roi', 0.0) * 100:+.2f}%)"
-        )
+    by_tier = mk.get("by_tier") or ({mk.get("primary_tier", "d5c"): mk} if mk.get("placed") else {})
+    if by_tier:
+        print("\n[盘中0费率 Maker 挂单 Shadow]")
+        for tier, tm in by_tier.items():
+            label = {"d5c": "d5c (-5c)", "d3c": "d3c (-3c)"}.get(tier, tier)
+            print(f"  [{label}] 挂单={tm['placed']} (已结算={tm['settled']})")
+            print(
+                f"    严格穿透(ask<lim): {tm['strict_fills']}笔 "
+                f"(成交率={tm.get('strict_fill_rate', 0.0) * 100:.1f}%) | "
+                f"胜率={tm.get('strict_win_rate', 0.0) * 100:.1f}% "
+                f"({tm.get('strict_wins', 0)}W/{tm.get('strict_losses', 0)}L) | "
+                f"PnL={tm.get('strict_pnl_usdc', 0.0):+.3f}u "
+                f"(ROI={tm.get('strict_roi', 0.0) * 100:+.2f}%)"
+            )
+            print(
+                f"    触价成交(ask<=lim): {tm['touch_fills']}笔 "
+                f"(成交率={tm.get('touch_fill_rate', 0.0) * 100:.1f}%) | "
+                f"胜率={tm.get('touch_win_rate', 0.0) * 100:.1f}% "
+                f"({tm.get('touch_wins', 0)}W/{tm.get('touch_losses', 0)}L) | "
+                f"PnL={tm.get('touch_pnl_usdc', 0.0):+.3f}u "
+                f"(ROI={tm.get('touch_roi', 0.0) * 100:+.2f}%)"
+            )
+            if tm.get("cancelled", 0) > 0 or tm.get("salvaged", 0) > 0:
+                print(
+                    f"    补救统计: 撤单={tm.get('cancelled', 0)}笔"
+                    f"(避坑={tm.get('cancel_dodged_losses', 0)} / "
+                    f"误撤={tm.get('cancel_missed_wins', 0)}) | "
+                    f"止损回血={tm.get('salvaged', 0)}笔 | "
+                    f"补救后PnL={tm.get('rescued_pnl_usdc', 0.0):+.3f}u "
+                    f"(ROI={tm.get('rescued_roi', 0.0) * 100:+.2f}%, "
+                    f"净省={tm.get('salvage_saved_usdc', 0.0):+.3f}u)"
+                )
+        mk_by_sym = mk.get("by_symbol") or {}
+        if mk_by_sym:
+            print("  分币种 Maker (严格穿透):")
+            for sym, tiers_d in mk_by_sym.items():
+                parts = []
+                for tier, tm in tiers_d.items():
+                    parts.append(
+                        f"{tier}:挂{tm['placed']}/成{tm['strict_fills']} "
+                        f"({tm.get('strict_wins', 0)}W/{tm.get('strict_losses', 0)}L,"
+                        f"{tm.get('rescued_pnl_usdc', tm.get('strict_pnl_usdc', 0.0)):+.2f}u,"
+                        f"ROI{tm.get('rescued_roi', tm.get('strict_roi', 0.0)) * 100:+.1f}%)"
+                    )
+                print(f"    {sym:<5}: " + " | ".join(parts))
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -209,9 +244,9 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument(
         "--inplay-profile",
-        choices=("default", "eth-opt"),
+        choices=("default", "eth-opt", "universal"),
         default="default",
-        help="盘中配置档: default / eth-opt",
+        help="盘中配置档: default / eth-opt / universal",
     )
     parser.add_argument(
         "--inplay-symbols",
@@ -381,19 +416,7 @@ def main(argv: list[str] | None = None) -> None:
         print(f"模拟盘已在运行中（锁文件: {lock_path}）", file=sys.stderr)
         sys.exit(1)
 
-    handlers: list[logging.Handler] = [logging.StreamHandler(sys.stdout)]
-    if args.log_file is not None:
-        args.log_file.parent.mkdir(parents=True, exist_ok=True)
-        handlers.append(logging.FileHandler(args.log_file, encoding="utf-8"))
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)sZ %(levelname)s %(message)s",
-        datefmt="%Y-%m-%dT%H:%M:%S",
-        handlers=handlers,
-    )
-    logging.Formatter.converter = time.gmtime
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    setup_service_logging(args.log_file)
 
     inplay_syms = (
         [s.strip().upper() for s in args.inplay_symbols.split(",") if s.strip()]
@@ -490,18 +513,35 @@ def main(argv: list[str] | None = None) -> None:
             info["n_eff"],
         )
     if runner.enable_inplay_shadow:
-        for sym, im in runner.inplay_models.items():
-            LOG.info(
-                "盘中模型[%s]: v%s | %d特征 | trees=%s | cal=(%s,%+.4f) | val_LL=%.5f->%.5f",
-                sym,
-                im.get("version"),
-                len(im.get("features", ())),
-                im.get("tree_counts"),
-                im.get("cal_a"),
-                float(im.get("cal_b", 0.0)),
-                float(im.get("val_logloss_base_twap", 0.0)),
-                float(im.get("val_logloss_lgbm", 0.0)),
-            )
+        for sym, eng in runner.inplay_engines.items():
+            im = runner.inplay_models.get(sym)
+            if im is not None:
+                LOG.info(
+                    "盘中模型[%s]: v%s | %d特征 | trees=%s | cal=(%s,%+.4f) | "
+                    "val_LL=%.5f->%.5f | df=%.0f basis=%.2fbps",
+                    sym,
+                    im.get("version"),
+                    len(im.get("features", ())),
+                    im.get("tree_counts"),
+                    im.get("cal_a"),
+                    float(im.get("cal_b", 0.0)),
+                    float(im.get("val_logloss_base_twap", 0.0)),
+                    float(im.get("val_logloss_lgbm", 0.0)),
+                    eng.config.tail_df,
+                    eng.config.basis_noise_bps,
+                )
+            else:
+                LOG.info(
+                    "盘中引擎[%s]: 纯无量纲物理模型(physics_only) | df=%.0f | "
+                    "basis=%.2fbps | vol_mult=%.2f | z>=%.2f/%.2f | min_ev=%.3f",
+                    sym,
+                    eng.config.tail_df,
+                    eng.config.basis_noise_bps,
+                    eng.config.vol_5m_mult,
+                    eng.config.z_v3_60_30_min,
+                    eng.config.z_v3_30_5_min,
+                    eng.config.min_ev,
+                )
     asyncio.run(runner.run())
     print_report(data_dir)
 

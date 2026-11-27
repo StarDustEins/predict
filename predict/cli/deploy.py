@@ -193,6 +193,7 @@ def cutover_cmd(
     host: Annotated[str, typer.Option("--host")] = deploy_live.HOST,
     probe_secs: Annotated[int, typer.Option("--probe-secs")] = 22,
     telegram: Annotated[bool, typer.Option("--telegram/--no-telegram")] = True,
+    telegram_card: Annotated[bool, typer.Option("--telegram-card/--no-telegram-card")] = False,
     include_skips: Annotated[bool, typer.Option("--include-skips/--no-include-skips")] = False,
 ) -> None:
     """全量校验 + 同步 TG 凭证 + 平滑切换至多策略合并实盘服务。"""
@@ -207,6 +208,7 @@ def cutover_cmd(
         target=target,
         telegram=telegram,
         telegram_include_skips=include_skips,
+        telegram_card=telegram_card,
     )
     deploy_live.verify_live_running(host=host, target=target, expect_telegram=telegram)
     console.print(f"[bold green]Mac mini 多策略合并实盘升级核验通过 (target={target})[/bold green]")
@@ -323,9 +325,16 @@ def export_cmd(
 @app.command("inplay-start")
 def inplay_start_cmd(
     host: Annotated[str, typer.Option("--host")] = deploy_inplay_shadow.HOST,
+    symbols: Annotated[
+        str,
+        typer.Option(
+            "--symbols",
+            help="盘中影子标的列表（逗号分隔，默认全币种 5m）",
+        ),
+    ] = deploy_inplay_shadow.DEFAULT_INPLAY_SYMBOLS,
     profile: Annotated[
-        str, typer.Option("--profile", help="盘中配置档: eth-opt / default")
-    ] = "eth-opt",
+        str, typer.Option("--profile", help="盘中配置档: universal / eth-opt / default")
+    ] = "universal",
     stake: Annotated[float, typer.Option("--stake", help="模拟单笔金额(USDC)")] = 10.0,
     maker_shadow: Annotated[
         bool, typer.Option("--maker-shadow/--no-maker-shadow", help="并行记录 0% 费率 Maker 影子")
@@ -337,7 +346,9 @@ def inplay_start_cmd(
         Path | None, typer.Option("--env-file", help="可选本地 Telegram .env 路径")
     ] = None,
 ) -> None:
-    """部署并启动隔离的 ETH 盘中捡漏影子服务（零私钥，不触碰线上 preopen-live）。"""
+    """部署并启动隔离的全币种 5m 盘中捡漏影子服务（零私钥，不触碰线上 preopen-live）。"""
+    sym_list = deploy_inplay_shadow.parse_inplay_symbols(symbols)
+    sym_csv = ",".join(sym_list)
     deploy_inplay_shadow.sync_bundle(host=host)
     tg_ok = False
     if telegram:
@@ -345,6 +356,7 @@ def inplay_start_cmd(
     deploy_inplay_shadow.install_env(host=host)
     deploy_inplay_shadow.start_shadow_service(
         host=host,
+        symbols=sym_csv,
         profile=profile,
         stake=stake,
         maker_shadow=maker_shadow,
@@ -352,13 +364,14 @@ def inplay_start_cmd(
     )
     deploy_inplay_shadow.verify_shadow_running(
         host=host,
+        expected_symbols=sym_list,
         expected_profile=profile,
         expect_maker=maker_shadow,
         expect_telegram=tg_ok,
     )
     console.print(
-        f"[bold green]Mac mini ETH 盘中影子服务已上线 ({deploy_inplay_shadow.LABEL}, "
-        f"profile={profile}, maker={maker_shadow})[/bold green]"
+        f"[bold green]Mac mini 全币种盘中影子服务已上线 ({deploy_inplay_shadow.LABEL}, "
+        f"symbols={sym_csv}, profile={profile}, maker={maker_shadow})[/bold green]"
     )
 
 
@@ -368,7 +381,7 @@ def inplay_status_cmd(
     logs: Annotated[bool, typer.Option("--logs", help="附加显示最近 15 行影子日志")] = False,
     raw: Annotated[bool, typer.Option("--raw", help="输出原始 JSON")] = False,
 ) -> None:
-    """查看 Mac mini 隔离 ETH 盘中影子服务的实时状态、行情延迟与账本汇总。"""
+    """查看 Mac mini 隔离盘中影子服务的实时状态、全币种行情延迟与账本汇总。"""
     data = deploy_inplay_shadow.fetch_shadow_status(host=host)
     if raw:
         console.print_json(json.dumps(data, ensure_ascii=False))
@@ -383,13 +396,15 @@ def inplay_status_cmd(
 
     ip = st.get("inplay_shadow") or {}
     feeds = st.get("feeds") or {}
-    eth_f = feeds.get("ETH") or {}
-    btc_f = feeds.get("BTC") or {}
     summ = st.get("summary") or {}
     ip_sum = summ.get("inplay_shadow") or {}
     mb = ip_sum.get("module_b") or {}
+    ip_by_sym = ip_sum.get("by_symbol") or {}
     mk = summ.get("inplay_maker_shadow") or {}
+    mk_by_tier = mk.get("by_tier") or {}
+    mk_by_sym = mk.get("by_symbol") or {}
     tg = st.get("telegram") or {}
+    active_syms = list(ip.get("symbols") or st.get("symbols") or [])
 
     alive_badge = "[green]ALIVE[/green]" if data.get("alive") else "[red]STOPPED[/red]"
     live_badge = (
@@ -398,7 +413,7 @@ def inplay_status_cmd(
         else "[yellow]NOT DETECTED[/yellow]"
     )
     tbl = Table(
-        title=f"Mac mini ETH 盘中影子服务 · {data.get('label')} ({ip.get('profile', '-')})"
+        title=f"Mac mini 盘中影子服务 · {data.get('label')} ({ip.get('profile', '-')})"
     )
     tbl.add_column("项目", style="cyan")
     tbl.add_column("状态", style="bold")
@@ -408,38 +423,66 @@ def inplay_status_cmd(
     )
     tbl.add_row(
         "策略配置",
-        f"profile={ip.get('profile')} | syms={','.join(ip.get('symbols') or [])} | "
+        f"profile={ip.get('profile')} | syms={','.join(active_syms)} ({len(active_syms)}币) | "
         f"Taker(B={ip.get('module_b_enabled')},A={ip.get('module_a_enabled')},"
         f"stake={ip.get('snipe_stake_usdc')}u) | Maker0%={ip.get('maker_shadow_enabled')}",
     )
     tbl.add_row(
-        "ETH 行情",
-        f"CLOB {feeds.get('clob_age_ms')}ms (books={feeds.get('books_cached')}) | "
-        f"Spot {eth_f.get('binance_age_ms')}ms | Perp {eth_f.get('perp_age_ms')}ms | "
-        f"CL {eth_f.get('chainlink_age_ms')}ms | TWAP60 {eth_f.get('twap60_age_ms')}ms | "
-        f"open_ref={eth_f.get('open_ref')}({eth_f.get('open_ref_reliable')})",
-    )
-    tbl.add_row(
-        "BTC 跨资产",
-        f"Spot {btc_f.get('binance_age_ms')}ms | Perp {btc_f.get('perp_age_ms')}ms | "
-        f"CL {btc_f.get('chainlink_age_ms')}ms",
+        "CLOB 盘口",
+        f"CLOB {feeds.get('clob_age_ms')}ms | books_cached={feeds.get('books_cached')}",
     )
     tbl.add_row(
         "Taker 捡漏 (B)",
         f"触发 {mb.get('triggered', 0)} (已结 {mb.get('settled', 0)}) | "
         f"{mb.get('snipe_wins', 0)}W/{mb.get('snipe_losses', 0)}L | "
-        f"PnL {float(mb.get('snipe_pnl') or 0.0):+.2f}u "
+        f"PnL {float(mb.get('total_pnl', mb.get('snipe_pnl')) or 0.0):+.2f}u "
         f"(ROI {float(mb.get('snipe_roi') or 0.0) * 100:+.1f}%) | "
         f"markouts={data.get('markout_rows', 0)}条",
     )
+    if mk_by_tier:
+        tier_parts = [
+            f"{t}: 挂{v.get('placed', 0)}/严成{v.get('strict_fills', 0)}"
+            f"({v.get('strict_wins', 0)}W/{v.get('strict_losses', 0)}L,"
+            f"{float(v.get('strict_pnl_usdc') or 0.0):+.2f}u)"
+            for t, v in mk_by_tier.items()
+        ]
+        maker_txt = " | ".join(tier_parts)
+    else:
+        maker_txt = (
+            f"挂单 {mk.get('placed', 0)} (已结 {mk.get('settled', 0)}) | "
+            f"严格成交 {mk.get('strict_fills', 0)} "
+            f"({mk.get('strict_wins', 0)}W/{mk.get('strict_losses', 0)}L, "
+            f"PnL {float(mk.get('strict_pnl_usdc') or 0.0):+.2f}u, "
+            f"ROI {float(mk.get('strict_roi') or 0.0) * 100:+.1f}%) | "
+            f"触价 {mk.get('touch_fills', 0)}"
+        )
+    tbl.add_row("0% Maker 影子", maker_txt)
+    rg = ip.get("risk_guard") or {}
+    glob_cd = float(rg.get("global_cooldown_secs") or 0.0)
+    sym_cds = rg.get("symbol_cooldowns") or {}
+    blocks = rg.get("guard_blocks") or {}
+    canc_tot = sum(int(v.get("cancelled") or 0) for v in mk_by_tier.values())
+    dodge_tot = sum(int(v.get("cancel_dodged_losses") or 0) for v in mk_by_tier.values())
+    salv_tot = sum(int(v.get("salvaged") or 0) for v in mk_by_tier.values())
+    saved_tot = sum(float(v.get("salvage_saved_usdc") or 0.0) for v in mk_by_tier.values())
+    cd_txt = (
+        f"[red]全币种熔断 {glob_cd:.0f}s[/red]"
+        if glob_cd > 0
+        else (
+            "单币冷却 " + ",".join(f"{k}({v:.0f}s)" for k, v in sym_cds.items())
+            if sym_cds
+            else "[green]正常[/green]"
+        )
+    )
+    blk_txt = (
+        " ".join(f"{k}:{v}" for k, v in sorted(blocks.items()))
+        if blocks
+        else "0"
+    )
     tbl.add_row(
-        "0% Maker 影子",
-        f"挂单 {mk.get('placed', 0)} (已结 {mk.get('settled', 0)}) | "
-        f"严格成交 {mk.get('strict_fills', 0)} "
-        f"({mk.get('strict_wins', 0)}W/{mk.get('strict_losses', 0)}L, "
-        f"PnL {float(mk.get('strict_pnl_usdc') or 0.0):+.2f}u, "
-        f"ROI {float(mk.get('strict_roi') or 0.0) * 100:+.1f}%) | "
-        f"触价 {mk.get('touch_fills', 0)}",
+        "风控 / 补救",
+        f"{cd_txt} | 拦截({blk_txt}) | 撤单 {canc_tot}(避坑{dodge_tot}) | "
+        f"止损回血 {salv_tot}(省{saved_tot:+.2f}u)",
     )
     tbl.add_row(
         "Telegram / 线上实盘",
@@ -447,6 +490,55 @@ def inplay_status_cmd(
         f"preopen-live: {live_badge}",
     )
     console.print(tbl)
+
+    if active_syms:
+        sym_tbl = Table(title="各币种实时馈送与影子战绩")
+        sym_tbl.add_column("币种", style="cyan")
+        sym_tbl.add_column("Spot / Perp / CL / TWAP 延迟")
+        sym_tbl.add_column("open_ref")
+        sym_tbl.add_column("Taker (B)")
+        sym_tbl.add_column("Maker 0% (严格成交)")
+        for s in active_syms:
+            sf = feeds.get(s) or {}
+            st_ip = ip_by_sym.get(s) or {}
+            st_mk_tiers = mk_by_sym.get(s) or {}
+            sp_ms = (
+                sf.get("spot_book_age_ms")
+                if sf.get("spot_book_age_ms") is not None
+                else sf.get("binance_age_ms")
+            )
+            pe_ms = (
+                sf.get("perp_book_age_ms")
+                if sf.get("perp_book_age_ms") is not None
+                else sf.get("perp_age_ms")
+            )
+            delay_s = (
+                f"Sp {sp_ms}ms | Pe {pe_ms}ms | "
+                f"CL {sf.get('chainlink_age_ms')}ms | TW {sf.get('twap60_age_ms')}ms"
+            )
+            oref = sf.get("open_ref")
+            oref_s = (
+                f"{oref}({'✓' if sf.get('open_ref_reliable') else '?'})"
+                if oref is not None
+                else "-"
+            )
+            tk_s = (
+                f"{st_ip.get('triggered', 0)}笔 "
+                f"{st_ip.get('snipe_wins', 0)}W/{st_ip.get('snipe_losses', 0)}L "
+                f"({float(st_ip.get('snipe_pnl') or 0.0):+.2f}u)"
+            )
+            if st_mk_tiers:
+                mk_s = " | ".join(
+                    f"{t}:{v.get('strict_fills', 0)}/{v.get('placed', 0)}"
+                    f"({v.get('strict_wins', 0)}W/{v.get('strict_losses', 0)}L,"
+                    f"{float(v.get('rescued_pnl_usdc', v.get('strict_pnl_usdc')) or 0.0):+.2f}u)"
+                    for t, v in st_mk_tiers.items()
+                )
+            else:
+                mk_s = "-"
+            sym_tbl.add_row(s, delay_s, oref_s, tk_s, mk_s)
+        console.print(sym_tbl)
+
     if logs:
         for line in (data.get("log_tail") or [])[-15:]:
             console.print(str(line), highlight=False)
@@ -456,7 +548,7 @@ def inplay_status_cmd(
 def inplay_report_cmd(
     host: Annotated[str, typer.Option("--host")] = deploy_inplay_shadow.HOST,
 ) -> None:
-    """查看 Mac mini ETH 盘中影子 SQLite 账本与到达滑点统计报告。"""
+    """查看 Mac mini 全币种盘中影子 SQLite 账本与到达滑点统计报告。"""
     deploy_inplay_shadow.show_shadow_report(host=host)
 
 
@@ -464,6 +556,6 @@ def inplay_report_cmd(
 def inplay_stop_cmd(
     host: Annotated[str, typer.Option("--host")] = deploy_inplay_shadow.HOST,
 ) -> None:
-    """停止 Mac mini 隔离的 ETH 盘中影子服务（绝不影响线上 preopen-live）。"""
+    """停止 Mac mini 隔离的盘中影子服务（绝不影响线上 preopen-live）。"""
     deploy_inplay_shadow.stop_shadow_service(host=host)
 

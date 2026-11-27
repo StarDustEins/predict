@@ -99,6 +99,134 @@ def _rows_to_frame(raw_rows: list[list[object]]) -> pd.DataFrame:
     return normalize_klines_frame(pd.DataFrame(records))
 
 
+VISION_SPOT_BASE = "https://data.binance.vision/data/spot/monthly/klines"
+VISION_PERP_BASE = "https://data.binance.vision/data/futures/um/monthly/klines"
+
+
+def _fetch_binance_vision_months(
+    http: httpx.Client,
+    *,
+    pair: str,
+    market: MarketKind,
+    start_ms: int,
+    end_ms: int,
+) -> list[pd.DataFrame]:
+    """Download bulk monthly 1m ZIP archives from data.binance.vision for fast backfill."""
+    import io
+    import zipfile
+
+    base = VISION_PERP_BASE if market == "perp" else VISION_SPOT_BASE
+    start_dt = datetime.fromtimestamp(start_ms / 1000.0, tz=UTC).replace(
+        day=1, hour=0, minute=0, second=0, microsecond=0
+    )
+    end_dt = datetime.fromtimestamp(end_ms / 1000.0, tz=UTC)
+    chunks: list[pd.DataFrame] = []
+    cur = start_dt
+    while cur <= end_dt:
+        ym = cur.strftime("%Y-%m")
+        url = f"{base}/{pair}/1m/{pair}-1m-{ym}.zip"
+        try:
+            resp = http.get(url, timeout=30.0)
+            if resp.status_code == 200:
+                with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                    csv_name = zf.namelist()[0]
+                    with zf.open(csv_name) as fh:
+                        df_raw = pd.read_csv(fh, header=None)
+                # Some archives include a header row ("open_time,open,...")
+                first_cell = str(df_raw.iloc[0, 0]) if not df_raw.empty else ""
+                if not first_cell.isdigit():
+                    df_raw = df_raw.iloc[1:].reset_index(drop=True)
+                if not df_raw.empty:
+                    ts_raw = pd.to_numeric(df_raw.iloc[:, 0], errors="coerce")
+                    unit = "us" if float(ts_raw.max()) > 1e14 else "ms"
+                    ct_raw = pd.to_numeric(df_raw.iloc[:, 6], errors="coerce")
+                    ct_unit = "us" if float(ct_raw.max()) > 1e14 else "ms"
+                    df = pd.DataFrame(
+                        {
+                            "open_time": pd.to_datetime(ts_raw, unit=unit, utc=True),
+                            "open": df_raw.iloc[:, 1],
+                            "high": df_raw.iloc[:, 2],
+                            "low": df_raw.iloc[:, 3],
+                            "close": df_raw.iloc[:, 4],
+                            "volume": df_raw.iloc[:, 5],
+                            "close_time": pd.to_datetime(ct_raw, unit=ct_unit, utc=True),
+                            "quote_volume": df_raw.iloc[:, 7],
+                            "trades": df_raw.iloc[:, 8],
+                            "taker_buy_base": df_raw.iloc[:, 9],
+                            "taker_buy_quote": df_raw.iloc[:, 10],
+                        }
+                    )
+                    norm = normalize_klines_frame(df)
+                    lo_ts = pd.to_datetime(start_ms, unit="ms", utc=True)
+                    hi_ts = pd.to_datetime(end_ms, unit="ms", utc=True)
+                    norm = norm[(norm["open_time"] >= lo_ts) & (norm["open_time"] <= hi_ts)]
+                    if not norm.empty:
+                        chunks.append(norm)
+        except (httpx.HTTPError, zipfile.BadZipFile, ValueError):
+            pass
+        if cur.month == 12:
+            cur = cur.replace(year=cur.year + 1, month=1)
+        else:
+            cur = cur.replace(month=cur.month + 1)
+    return chunks
+
+
+def _fetch_kline_range(
+    http: httpx.Client,
+    *,
+    url: str,
+    pair: str,
+    start_ms: int,
+    end_ms: int,
+    limit: int,
+) -> list[pd.DataFrame]:
+    """Fetch closed 1m klines over ``[start_ms, end_ms]`` in ascending pages."""
+    chunks: list[pd.DataFrame] = []
+    cursor = start_ms
+    while cursor <= end_ms:
+        params = {
+            "symbol": pair,
+            "interval": "1m",
+            "startTime": cursor,
+            "endTime": end_ms,
+            "limit": limit,
+        }
+        resp = None
+        for attempt in range(6):
+            try:
+                resp = http.get(url, params=params)
+                if resp.status_code == 200:
+                    break
+                if resp.status_code in (418, 429, 500, 502, 503):
+                    retry_after = float(resp.headers.get("Retry-After", 0) or 0)
+                    time.sleep(max(retry_after, 1.5 * (attempt + 1)))
+                    continue
+                resp.raise_for_status()
+            except httpx.HTTPError:
+                if attempt == 5:
+                    raise
+                time.sleep(1.5 * (attempt + 1))
+        assert resp is not None
+        resp.raise_for_status()
+        raw = resp.json()
+        if not isinstance(raw, list):
+            raise RuntimeError(f"Unexpected Binance klines payload for {pair}: {raw!r}")
+        if not raw:
+            break
+        chunk = _rows_to_frame(raw)
+        if chunk.empty:
+            break
+        chunks.append(chunk)
+        next_cursor = int(chunk["open_time"].iloc[-1].value // 1_000_000) + 60_000
+        if next_cursor <= cursor:
+            break
+        cursor = next_cursor
+        if len(raw) < limit:
+            break
+        time.sleep(0.12)
+    return chunks
+
+
 def sync_binance_1m(
     symbol: str,
     *,
@@ -107,10 +235,15 @@ def sync_binance_1m(
     days: int = 365,
     client: httpx.Client | None = None,
 ) -> SyncResult:
-    """Incrementally fetch missing closed 1m Binance Spot or USD-M Perp K-lines into Parquet."""
+    """Incrementally fetch missing closed 1m Binance Spot or USD-M Perp K-lines into Parquet.
+
+    Supports both forward catch-up to the latest closed 1m bar and fast backward backfill
+    via ``data.binance.vision`` monthly archives + REST gap fill.
+    """
     sym = symbol.upper()
     pair = f"{sym}USDT"
     url = PERP_KLINES_URL if market == "perp" else SPOT_KLINES_URL
+    page_limit = 1500 if market == "perp" else 1000
     path = parquet_path_for(sym, market, data_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -118,62 +251,66 @@ def sync_binance_1m(
     # Last fully closed 1m bar open_time is current minute - 1m
     last_closed_open = now_utc.replace(second=0, microsecond=0) - timedelta(minutes=1)
     end_ms = int(last_closed_open.timestamp() * 1000)
+    desired_start_ms = int((last_closed_open - timedelta(days=days)).timestamp() * 1000)
 
     existing = pd.DataFrame(columns=KLINE_COLUMNS)
     rows_before = 0
+    ranges: list[tuple[int, int]] = []
     if path.exists():
         existing = normalize_klines_frame(pd.read_parquet(path))
         rows_before = len(existing)
         if rows_before > 0:
+            first_open_ms = int(existing["open_time"].iloc[0].value // 1_000_000)
             last_open_ms = int(existing["open_time"].iloc[-1].value // 1_000_000)
-            start_ms = last_open_ms + 60_000
+            # Backfill earlier history if requested days spans before existing coverage
+            if desired_start_ms + 3_600_000 < first_open_ms:
+                ranges.append((desired_start_ms, first_open_ms - 60_000))
+            if last_open_ms + 60_000 <= end_ms:
+                ranges.append((last_open_ms + 60_000, end_ms))
         else:
-            start_ms = int((last_closed_open - timedelta(days=days)).timestamp() * 1000)
+            ranges.append((desired_start_ms, end_ms))
     else:
-        start_ms = int((last_closed_open - timedelta(days=days)).timestamp() * 1000)
+        ranges.append((desired_start_ms, end_ms))
 
     fetched_chunks: list[pd.DataFrame] = []
     owns_client = client is None
-    http = client or httpx.Client(timeout=15.0, headers={"User-Agent": "predict-train-sync/1.0"})
+    http = client or httpx.Client(timeout=20.0, headers={"User-Agent": "predict-train-sync/1.0"})
     try:
-        cursor = start_ms
-        while cursor <= end_ms:
-            params = {
-                "symbol": pair,
-                "interval": "1m",
-                "startTime": cursor,
-                "endTime": end_ms,
-                "limit": 1000,
-            }
-            resp = None
-            for attempt in range(4):
-                try:
-                    resp = http.get(url, params=params)
-                    if resp.status_code == 200:
-                        break
-                    if resp.status_code in (418, 429, 500, 502, 503):
-                        time.sleep(1.0 * (attempt + 1))
-                        continue
-                    resp.raise_for_status()
-                except httpx.HTTPError:
-                    if attempt == 3:
-                        raise
-                    time.sleep(1.0 * (attempt + 1))
-            assert resp is not None
-            raw = resp.json()
-            if not raw:
-                break
-            chunk = _rows_to_frame(raw)
-            if chunk.empty:
-                break
-            fetched_chunks.append(chunk)
-            next_cursor = int(chunk["open_time"].iloc[-1].value // 1_000_000) + 60_000
-            if next_cursor <= cursor:
-                break
-            cursor = next_cursor
-            if len(raw) < 1000:
-                break
-            time.sleep(0.08)
+        for r_start, r_end in ranges:
+            if r_start > r_end:
+                continue
+            # Use fast bulk monthly archives when range spans > 30 days
+            if (r_end - r_start) > 30 * 86_400_000:
+                vis_chunks = _fetch_binance_vision_months(
+                    http, pair=pair, market=market, start_ms=r_start, end_ms=r_end
+                )
+                if vis_chunks:
+                    fetched_chunks.extend(vis_chunks)
+                    vis_max_ms = max(
+                        int(c["open_time"].iloc[-1].value // 1_000_000) for c in vis_chunks
+                    )
+                    if vis_max_ms + 60_000 <= r_end:
+                        fetched_chunks.extend(
+                            _fetch_kline_range(
+                                http,
+                                url=url,
+                                pair=pair,
+                                start_ms=vis_max_ms + 60_000,
+                                end_ms=r_end,
+                                limit=page_limit,
+                            )
+                        )
+                    continue
+            fetched_chunks.extend(
+                _fetch_kline_range(
+                    http,
+                    url=url,
+                    pair=pair,
+                    start_ms=r_start,
+                    end_ms=r_end,
+                    limit=page_limit,
+                )
+            )
     finally:
         if owns_client:
             http.close()
@@ -210,7 +347,7 @@ def sync_all_market_data(
 ) -> list[SyncResult]:
     """Sync Spot and USD-M Perp 1m Parquet files for all requested symbols."""
     results: list[SyncResult] = []
-    with httpx.Client(timeout=15.0, headers={"User-Agent": "predict-train-sync/1.0"}) as http:
+    with httpx.Client(timeout=20.0, headers={"User-Agent": "predict-train-sync/1.0"}) as http:
         for sym in symbols:
             for market in ("spot", "perp"):
                 results.append(
