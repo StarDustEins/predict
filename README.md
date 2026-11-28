@@ -238,6 +238,10 @@ uv run predict market session-key-browser
 # 与生产部署相同，可在同一进程启用七币种 InPlay/Maker Shadow
 uv run predict serve live --execute --yes --telegram --api-token <TOKEN> --port 8000 \
   --inplay-shadow --inplay-symbols ETH,BTC,SOL,XRP,BNB,HYPE,DOGE --inplay-maker-shadow
+
+# 只读部署：FastAPI + 行情探针；不加载钱包、不创建交易执行器
+# 若 data/live 已有 live.sqlite3，报告会以 SQLite mode=ro 读取历史实盘订单
+uv run predict serve live --probe --host 127.0.0.1 --port 8000 --data-dir data/live
 ```
 
 | 端点 | 说明 |
@@ -249,9 +253,12 @@ uv run predict serve live --execute --yes --telegram --api-token <TOKEN> --port 
 | `DELETE /strategies/{id}/overrides` | 清除该策略全部覆盖，恢复 profile 默认 |
 | `GET /params` / `PATCH /params` / `DELETE /params/{name}` | 全局动态参数（含风控阈值）查看/合并/移除 |
 | `GET /orders?limit=&symbol=` | 最近实盘成交账本（实盘模式） |
+| `GET /report` | 交互式成交复盘：版本对比、实盘/影子 Taker、Maker 限价与结果图；页面本身不含账本数据 |
+| `GET /report/data?days=30` | 报告脱敏数据（1–90 天），沿用 Bearer 鉴权且 `Cache-Control: no-store` |
 
 - 所有修改经 `runtime_config.json` 校验（边界+跨字段约束）后原子落盘、立即热加载，并写入审计历史 `runtime_config_history.jsonl`；Telegram 推送变更摘要。
 - 策略级覆盖优先级：策略覆盖 > 全局覆盖 > profile 默认。七个币种均可独立设置 `enabled`、`stake_usdc`、`min_ev`、买卖价区间等；ETH/BTC 的同一组覆盖同时作用于其 PreOpen/InPlay，纯影子币种只作用于 InPlay/Maker。`enabled=false` 会停止该币新的 PreOpen 真实订单和 InPlay/Maker 信号，PreOpen 只读影子采集、已有仓位管理、结算与赎回继续；清除覆盖后恢复原始默认值。
+- 在浏览器打开 `/report` 即可查看报告；若配置了 token，页面会要求输入一次，并通过 `Authorization: Bearer` 请求 `/report/data`，不会把 token 写入 URL 或本地存储。价格与版本来自 `paper_windows`，Maker 使用严格成交 PnL，真实与影子盈亏不合并。
 - API token 解析顺序：`--api-token` > `PREDICT_API_TOKEN` 环境变量 > `.env`（避免明文出现在进程列表/launchd plist）；设置后除 `/health` 外均需 `Authorization: Bearer <token>`。**绑定非本机地址（如 `0.0.0.0`）且无 token 时拒绝启动**；不设置 token 时仅限本机使用。
 
 ## 安全与风控约定
