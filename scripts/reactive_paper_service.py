@@ -41,11 +41,14 @@ from predict.strategies.reactive_inplay import (
 
 LOG = logging.getLogger("reactive_paper")
 
-RUN_TAG = "v3.4"
+RUN_TAG = "v3.5"
 BJT_TZ = timezone(timedelta(hours=8))
 
 # Phase 1 Optimization: Filter cheap price traps and low-liquidity hours
-MIN_ASK_THRESHOLD = 0.35  # Avoid extreme cheap prices (v3.3 diagnosis: ask<0.4 had 15.4% win rate)
+# v3.5: raised MIN_ASK to 0.45 (0.40-0.45 zone had 16% win, negative EV)
+#        added MAX_ASK 0.70 (0.55-0.65 zone had 67% win but avg win $1.45 vs loss $5.85 → neg EV)
+MIN_ASK_THRESHOLD = 0.45  # Sweet spot: 0.45-0.55 has 57% win, +$62 PnL
+MAX_ASK_THRESHOLD = 0.70  # Cut high-price neg-EV zone (0.55-0.65: 67% win but -$35 PnL)
 BLACKOUT_HOURS_UTC = {2, 3}  # Low liquidity hours (v3.3 hour 2: 9.1% win rate, -92.8 USD)
 MAX_MODEL_AGE_HOURS = 18  # Ensure model freshness within 18h of validation end
 
@@ -73,8 +76,8 @@ CLOB_URL = "https://clob.polymarket.com"
 CLOB_WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 RTDS_WS_URL = "wss://ws-live-data.polymarket.com"
 CL_SYM_MAP = {"btc/usd": "BTC", "eth/usd": "ETH"}
-BINANCE_SPOT_WS = "wss://stream.binance.com:9443/stream?streams=btcusdt@aggTrade/ethusdt@aggTrade"
-BINANCE_PERP_WS = "wss://fstream.binance.com/stream?streams=btcusdt@trade/ethusdt@trade"
+BINANCE_SPOT_WS = "wss://stream.binance.com:9443/stream?streams=btcusdt@kline_1s/ethusdt@kline_1s"
+BINANCE_PERP_TICKER = "https://fapi.binance.com/fapi/v1/ticker/price"
 
 
 def _calibrate_live_prob(p: float, horizon_min: int) -> float:
@@ -110,16 +113,16 @@ def taker_entry_signal(
 ) -> tuple[str, float, float] | None:
     """Generate taker entry signal with Phase 1 price filters.
 
-    Phase 1 optimization: MIN_ASK_THRESHOLD=0.35 to avoid cheap price traps.
-    v3.3 diagnosis showed ask<0.4 had only 15.4% win rate with -72.1 USD PnL.
+    v3.5: MIN_ASK=0.45 (sweet spot), MAX_ASK=0.70 (cuts neg-EV high-price zone).
+    Data shows 0.45-0.55 has 57% win and positive EV; 0.55-0.65 has 67% win but
+    avg win $1.45 vs avg loss $5.85 → net negative EV per trade.
     """
     up_ev = p_up - up_ask - polymarket_fee(up_ask, fee)
     down_ev = 1.0 - p_up - down_ask - polymarket_fee(down_ask, fee)
 
-    # Phase 1: Filter extreme cheap prices (price trap avoidance)
-    if up_ev >= down_ev and up_ev >= threshold and MIN_ASK_THRESHOLD <= up_ask <= 0.75 and ret3 >= -8:
+    if up_ev >= down_ev and up_ev >= threshold and MIN_ASK_THRESHOLD <= up_ask <= MAX_ASK_THRESHOLD and ret3 >= -8:
         return "UP", up_ask, up_ev
-    if down_ev > up_ev and down_ev >= threshold and MIN_ASK_THRESHOLD <= down_ask <= 0.75 and ret3 <= 8:
+    if down_ev > up_ev and down_ev >= threshold and MIN_ASK_THRESHOLD <= down_ask <= MAX_ASK_THRESHOLD and ret3 <= 8:
         return "DOWN", down_ask, down_ev
     return None
 
@@ -459,6 +462,72 @@ class MarketFeedState:
             cut_m = min_sec - 720 * 60
             for k in [kk for kk in b1m if kk < cut_m]:
                 del b1m[k]
+
+    def ingest_kline_1s(self, sym: str, is_perp: bool, k: dict[str, Any]) -> None:
+        """Replace per-second OHLCV from Binance 1s kline (running or closed)."""
+        price = float(k["c"])
+        if price <= 0.0 or not math.isfinite(price):
+            return
+        sec = int(int(k["t"]) // 1000)
+        o, h, low, c = float(k["o"]), float(k["h"]), float(k["l"]), price
+        qty, tb = float(k["v"]), float(k.get("V") or 0.0)
+        if is_perp:
+            self.last_perp[sym] = price
+            self.perp_msg_count += 1
+            b1s = self.perp_1s[sym]
+            b1m = self.perp_bars[sym]
+        else:
+            self.last_spot[sym] = price
+            self.spot_msg_count += 1
+            b1s = self.spot_1s[sym]
+            b1m = self.spot_bars[sym]
+        prev = b1s.get(sec)
+        b1s[sec] = [o, h, low, c, qty, tb]
+        if k.get("x"):
+            added_vol = qty - (prev[4] if prev is not None else 0.0)
+            added_tb = tb - (prev[5] if prev is not None else 0.0)
+            if added_vol < 0.0:
+                added_vol = qty
+                added_tb = tb
+            min_sec = (sec // 60) * 60
+            mrec = b1m.get(min_sec)
+            if mrec is None:
+                b1m[min_sec] = [o, h, low, c, max(added_vol, 0.0), max(added_tb, 0.0)]
+            else:
+                if h > mrec[1]:
+                    mrec[1] = h
+                if low < mrec[2]:
+                    mrec[2] = low
+                mrec[3] = c
+                mrec[4] += max(added_vol, 0.0)
+                mrec[5] += max(added_tb, 0.0)
+        if len(b1s) > 1200:
+            cut = sec - 960
+            for kk in [key for key in b1s if key < cut]:
+                del b1s[kk]
+        if len(b1m) > 850:
+            cut_m = (sec // 60) * 60 - 720 * 60
+            for kk in [key for key in b1m if key < cut_m]:
+                del b1m[kk]
+
+    def ingest_last_price(self, sym: str, is_perp: bool, price: float, ts_ms: int) -> None:
+        """1s last-price tick without volume (REST ticker; fstream WS is silent via HK)."""
+        if price <= 0.0 or not math.isfinite(price):
+            return
+        self.ingest_kline_1s(
+            sym,
+            is_perp,
+            {
+                "t": (int(ts_ms) // 1000) * 1000,
+                "o": price,
+                "h": price,
+                "l": price,
+                "c": price,
+                "v": 0.0,
+                "V": 0.0,
+                "x": False,
+            },
+        )
 
     def get_window_open_price(self, sym: str, start_epoch: int) -> float | None:
         """Spot close right at boundary start_epoch (i.e. bar closing at start_epoch)."""
@@ -895,7 +964,7 @@ class ReactivePaperService:
     async def hydrate_history(self, cli: httpx.AsyncClient) -> None:
         for sym in SYMBOLS_BINANCE:
             r_sp = await cli.get(
-                "https://api.binance.com/api/v3/klines",
+                "https://data-api.binance.vision/api/v3/klines",
                 params={"symbol": sym, "interval": "1m", "limit": 720},
             )
             r_sp.raise_for_status()
@@ -934,7 +1003,13 @@ class ReactivePaperService:
                         raw = await asyncio.wait_for(ws.recv(), timeout=15.0)
                         msg = json.loads(raw)
                         d = msg.get("data") or msg
-                        sym = d.get("s")
+                        k = d.get("k") if isinstance(d, dict) else None
+                        if isinstance(k, dict):
+                            sym = str(k.get("s") or d.get("s") or "")
+                            if sym in SYMBOLS_BINANCE:
+                                self.feed.ingest_kline_1s(sym, is_perp, k)
+                                continue
+                        sym = d.get("s") if isinstance(d, dict) else None
                         if sym in SYMBOLS_BINANCE and "p" in d and "q" in d:
                             self.feed.ingest_trade(
                                 sym,
@@ -948,6 +1023,31 @@ class ReactivePaperService:
                 if self.stop_event.is_set():
                     break
                 LOG.warning("%s WS reconnect (%s)", name, exc)
+                await asyncio.sleep(2.0)
+
+    async def _run_binance_perp_ticker(self) -> None:
+        """fapi last price ~1 Hz. fstream WS connects via yecaoyun but never delivers frames."""
+        while not self.stop_event.is_set():
+            try:
+                async with self._http() as cli:
+                    LOG.info("Connected BinancePerp REST ticker")
+                    while not self.stop_event.is_set():
+                        ts_fallback = int(time.time() * 1000)
+                        for sym in SYMBOLS_BINANCE:
+                            r = await cli.get(BINANCE_PERP_TICKER, params={"symbol": sym})
+                            r.raise_for_status()
+                            d = r.json()
+                            self.feed.ingest_last_price(
+                                sym,
+                                True,
+                                float(d["price"]),
+                                int(d.get("time") or ts_fallback),
+                            )
+                        await asyncio.sleep(1.0)
+            except Exception as exc:
+                if self.stop_event.is_set():
+                    break
+                LOG.warning("BinancePerp REST reconnect (%s)", exc)
                 await asyncio.sleep(2.0)
 
     async def _run_clob_ws(self) -> None:
@@ -965,7 +1065,7 @@ class ReactivePaperService:
                     proxy=self.proxy,
                     ping_interval=None,
                     open_timeout=12,
-                    max_queue=4096,
+                    max_queue=128,
                 ) as ws:
                     await ws.send(json.dumps({"assets_ids": toks, "type": "market"}))
                     LOG.info("Subscribed CLOB WS for %d tokens", len(toks))
@@ -2293,7 +2393,7 @@ class ReactivePaperService:
         tasks = [
             asyncio.create_task(self._poll_loop()),
             asyncio.create_task(self._run_binance_ws(BINANCE_SPOT_WS, False, "BinanceSpot")),
-            asyncio.create_task(self._run_binance_ws(BINANCE_PERP_WS, True, "BinancePerp")),
+            asyncio.create_task(self._run_binance_perp_ticker()),
             asyncio.create_task(self._run_rtds_ws()),
             asyncio.create_task(self._run_clob_ws()),
             asyncio.create_task(self._decision_loop()),
