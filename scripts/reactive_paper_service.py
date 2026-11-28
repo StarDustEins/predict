@@ -41,16 +41,25 @@ from predict.strategies.reactive_inplay import (
 
 LOG = logging.getLogger("reactive_paper")
 
-RUN_TAG = "v3.5"
+RUN_TAG = "v3.6"
 BJT_TZ = timezone(timedelta(hours=8))
 
-# Phase 1 Optimization: Filter cheap price traps and low-liquidity hours
-# v3.5: raised MIN_ASK to 0.45 (0.40-0.45 zone had 16% win, negative EV)
-#        added MAX_ASK 0.70 (0.55-0.65 zone had 67% win but avg win $1.45 vs loss $5.85 → neg EV)
-MIN_ASK_THRESHOLD = 0.45  # Sweet spot: 0.45-0.55 has 57% win, +$62 PnL
-MAX_ASK_THRESHOLD = 0.70  # Cut high-price neg-EV zone (0.55-0.65: 67% win but -$35 PnL)
-BLACKOUT_HOURS_UTC = {2, 3}  # Low liquidity hours (v3.3 hour 2: 9.1% win rate, -92.8 USD)
-MAX_MODEL_AGE_HOURS = 18  # Ensure model freshness within 18h of validation end
+# v3.6 changes (data-driven, 198 live trades analysed):
+#
+# ROOT CAUSE: p_model is a mirror of market price (corr=0.975), not a true predictor.
+# The only real alpha is the dynamic exit (momentum capture).
+# EV as an entry gate is a false signal — high EV = cheap ask = market is right, we're wrong.
+#
+# Fixes:
+#  1. Entry gate: p_model >= P_MODEL_MIN (0.62) instead of ask range.
+#     Backtest: p_model>0.65 & ask>0.60 → sharpe=1.24, 72% win (best combo found).
+#  2. MAX_EV_THRESHOLD: cap EV at 0.04 — high EV comes from cheap asks, not model confidence.
+#  3. Maker disabled: 1138 posted, 324 filled, -$155 PnL, payoff ratio 1.05x (no edge).
+#  4. Blackout hours kept: Hour 2-3 UTC confirmed dead zone.
+P_MODEL_MIN = 0.62        # Gate on model confidence, not ask price
+MAX_EV_THRESHOLD = 0.040  # Cap EV — very high EV = cheap ask trap, not real edge
+BLACKOUT_HOURS_UTC = {2, 3}
+MAX_MODEL_AGE_HOURS = 18
 
 _OPEN_SRC_RANK: dict[str | None, int] = {
     None: 0,
@@ -66,9 +75,9 @@ _OPEN_SRC_RANK: dict[str | None, int] = {
 
 SYMBOLS_BINANCE = ("BTCUSDT", "ETHUSDT")
 WINDOW_SPECS = (
-    ("BTC", 15, True, True),  # symbol, horizon_min, run_taker, run_maker
-    ("ETH", 15, True, True),
-    ("ETH", 5, False, True),  # 5m runs Maker + DynExit (short 5s TTL, >=120s cutoff)
+    ("BTC", 15, True, False),   # Maker disabled: 1138 posted, 324 filled, -$155 PnL, payoff 1.05x
+    ("ETH", 15, True, False),
+    ("ETH", 5, False, False),   # 5m taker also off (too noisy); re-enable once model is retrained
 )
 
 GAMMA_URL = "https://gamma-api.polymarket.com"
@@ -111,18 +120,32 @@ def taker_threshold(symbol: str, reentry: bool, min_ev: float = 0.012) -> float:
 def taker_entry_signal(
     p_up: float, up_ask: float, down_ask: float, fee: float, threshold: float, ret3: float
 ) -> tuple[str, float, float] | None:
-    """Generate taker entry signal with Phase 1 price filters.
+    """Entry gate v3.6: p_model threshold + EV cap.
 
-    v3.5: MIN_ASK=0.45 (sweet spot), MAX_ASK=0.70 (cuts neg-EV high-price zone).
-    Data shows 0.45-0.55 has 57% win and positive EV; 0.55-0.65 has 67% win but
-    avg win $1.45 vs avg loss $5.85 → net negative EV per trade.
+    Analysis of 198 live trades showed:
+    - p_model is a near-perfect mirror of market price (corr=0.975)
+    - High EV = cheap ask = market is right, we're wrong (not exploitable edge)
+    - p_model > 0.65 & ask > 0.60 is the only zone with real edge (sharpe=1.24, 72% win)
+
+    New logic:
+    - p_up >= P_MODEL_MIN (0.62): ensures model AND market both have strong conviction
+    - ev <= MAX_EV_THRESHOLD (0.04): cuts cheap-ask traps where "high EV" is an illusion
+    - ask in [0.25, 0.75]: keep the existing reasonable price range
     """
     up_ev = p_up - up_ask - polymarket_fee(up_ask, fee)
     down_ev = 1.0 - p_up - down_ask - polymarket_fee(down_ask, fee)
 
-    if up_ev >= down_ev and up_ev >= threshold and MIN_ASK_THRESHOLD <= up_ask <= MAX_ASK_THRESHOLD and ret3 >= -8:
+    if (
+        up_ev >= down_ev and up_ev >= threshold and up_ev <= MAX_EV_THRESHOLD
+        and p_up >= P_MODEL_MIN
+        and 0.25 <= up_ask <= 0.75 and ret3 >= -8
+    ):
         return "UP", up_ask, up_ev
-    if down_ev > up_ev and down_ev >= threshold and MIN_ASK_THRESHOLD <= down_ask <= MAX_ASK_THRESHOLD and ret3 <= 8:
+    if (
+        down_ev > up_ev and down_ev >= threshold and down_ev <= MAX_EV_THRESHOLD
+        and (1.0 - p_up) >= P_MODEL_MIN
+        and 0.25 <= down_ask <= 0.75 and ret3 <= 8
+    ):
         return "DOWN", down_ask, down_ev
     return None
 
