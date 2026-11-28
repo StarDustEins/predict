@@ -21,21 +21,23 @@ from .model import (
 
 @dataclass(slots=True)
 class InPlayTailConfig:
-    """Risk and signal parameters for real-time last-60s In-Play decisions."""
+    """Risk and signal parameters for real-time In-Play tail/mid-tail snipe decisions."""
 
     enable_module_a: bool = True  # Losing PreOpen: Salvage + Reverse Flip
-    enable_module_b: bool = True  # Empty window: Standalone last-60s tail-snipe
+    enable_module_b: bool = True  # Empty window: Standalone in-play snipe
     min_secs_left: float = 5.0
     max_secs_left: float = 60.0
-    z_v3_60_30_min: float = 1.00  # Hard Chainlink TWAP z floor in [30s, 60s]
-    z_v3_30_5_min: float = 0.70  # Hard Chainlink TWAP z floor in [5s, 30s]
-    tail_df: int | None = None  # None=Gaussian; 6=Student-t(df=6) fat-tail CDF
+    z_v3_60_30_min: float = 1.00  # Hard Chainlink TWAP z floor when secs_left > 30s
+    z_v3_30_5_min: float = 0.70  # Hard Chainlink TWAP z floor when secs_left <= 30s
+    vol_mode: Literal["legacy_max", "ewma_blend"] = "legacy_max"
+    tail_df: int | None = None  # None=Gaussian; 6/8=Student-t fat-tail CDF
     basis_noise_bps: float = 0.0  # Causal Binance-vs-Chainlink basis noise floor (bps)
-    vol_5m_mult: float = 0.0  # When >0, use max(sig_30m, vol_5m_mult * sig_5m)
+    vol_5m_mult: float = 0.0  # When >0 (legacy_max), use max(sig_30m, vol_5m_mult * sig_5m)
     min_sig_1m: float = 0.0  # Volatility floor to prevent quiet-chop low-vol illusion
     min_gap_bps: float = 0.0  # Minimum absolute lead vs open_ref (bps) to avoid tie/noise traps
+    clob_blend_weight: float = 1.0  # Logit shrinkage vs CLOB mid (1.0=pure physics)
     max_lgbm_upgrade: float = 0.035  # <=0 means LGBM veto-only (never inflates p_cl)
-    max_divergence: float = 0.15  # Anti-adverse-selection guard: p_final - ask <= 0.15
+    max_divergence: float = 0.15  # Anti-adverse-selection guard: p_final - ask <= max_divergence
     min_ask: float = 0.70
     max_ask: float = 0.96
     max_spread: float | None = None  # Optional target-side bid-ask spread cap
@@ -43,19 +45,23 @@ class InPlayTailConfig:
     min_ev: float = 0.015
     min_net: float = 0.015
     execution_buffer: float = 0.005
+    # Short-term anti-falling-knife & cross-asset orderflow guards (validated on real CLOB ticks)
+    min_spot_ret_10s_bps: float | None = None  # Signed 10s spot return aligned with side (bps)
+    max_adverse_ofi: float | None = None  # Block when opposing spot/perp/BTC OFI exceeds threshold
+    max_clob_drop_10s: float | None = None  # Block when CLOB mid fell >X against side in last 10s
     snipe_stake_usdc: float = 10.0
     max_snipe_usdc: float = 15.0
     salvage_min_bid: float = 0.04
     salvage_min_edge: float = 0.015
 
 
-def eth_optimized_inplay_config(
+def eth_legacy_inplay_config(
     *,
     enable_module_a: bool = False,
     enable_module_b: bool = True,
     snipe_stake_usdc: float = 10.0,
 ) -> InPlayTailConfig:
-    """ETH-optimized fat-tail + LGBM-veto-only config validated on 1y physics + tick-exact L2."""
+    """Legacy v1 last-50s high-ask tail-snipe preset (retained for A/B backtest benchmarking)."""
     stake = float(snipe_stake_usdc)
     return InPlayTailConfig(
         enable_module_a=enable_module_a,
@@ -64,11 +70,13 @@ def eth_optimized_inplay_config(
         max_secs_left=50.0,
         z_v3_60_30_min=1.20,
         z_v3_30_5_min=1.00,
+        vol_mode="legacy_max",
         tail_df=6,
         basis_noise_bps=0.85,
         vol_5m_mult=0.85,
         min_sig_1m=0.0007,
         min_gap_bps=5.0,
+        clob_blend_weight=1.0,
         max_lgbm_upgrade=0.0,
         max_divergence=0.15,
         min_ask=0.75,
@@ -78,6 +86,50 @@ def eth_optimized_inplay_config(
         min_ev=0.020,
         min_net=0.015,
         execution_buffer=0.005,
+        snipe_stake_usdc=stake,
+        max_snipe_usdc=max(stake, 15.0),
+    )
+
+
+def eth_optimized_inplay_config(
+    *,
+    enable_module_a: bool = False,
+    enable_module_b: bool = True,
+    snipe_stake_usdc: float = 10.0,
+) -> InPlayTailConfig:
+    """Calibrated v2 mid-tail config validated on 2y 1m OOS (105k windows) + real CLOB ticks.
+
+    Key upgrades over v1 legacy:
+    - Causal EWMA(hl=5/10) realized volatility replaces the inflated 7bps/m floor (+9% prob bias).
+    - Mid-tail sweet spot: secs_left in [20s, 180s], ask in [0.55, 0.88] (drops negative-EV >0.90).
+    - Empirical-Bayes CLOB logit shrinkage (w=0.80) + 3.5c EV floor + anti-falling-knife 10s guard.
+    """
+    stake = float(snipe_stake_usdc)
+    return InPlayTailConfig(
+        enable_module_a=enable_module_a,
+        enable_module_b=enable_module_b,
+        min_secs_left=20.0,
+        max_secs_left=180.0,
+        z_v3_60_30_min=0.30,
+        z_v3_30_5_min=0.30,
+        vol_mode="ewma_blend",
+        tail_df=8,
+        basis_noise_bps=0.50,
+        vol_5m_mult=0.0,
+        min_sig_1m=0.0002,
+        min_gap_bps=2.5,
+        clob_blend_weight=0.80,
+        max_lgbm_upgrade=0.0,
+        max_divergence=0.18,
+        min_ask=0.55,
+        max_ask=0.88,
+        max_spread=0.05,
+        max_fee_rate=0.02,
+        min_ev=0.035,
+        min_net=0.020,
+        execution_buffer=0.005,
+        min_spot_ret_10s_bps=-1.0,
+        max_adverse_ofi=0.30,
         snipe_stake_usdc=stake,
         max_snipe_usdc=max(stake, 15.0),
     )
@@ -95,9 +147,9 @@ def universal_inplay_config(
 ) -> InPlayTailConfig:
     """Universal 2-tier liquidity preset for all 5m Chainlink-TWAP60 crypto markets.
 
-    - Majors (BTC, ETH): tail_df=6, basis_noise=0.85 bps, vol_5m_mult=0.85, min_sig_1m=7 bps/m.
-    - Altcoins (SOL, XRP, BNB, HYPE, DOGE, ...): fatter tail_df=4, basis_noise=1.80 bps,
-      vol_5m_mult=0.95, min_sig_1m=10 bps/m, z>=1.35/1.10, min_ev=2.5%.
+    - Majors (BTC, ETH): EWMA(5/10) vol, tail_df=8, clob_blend=0.80, ask [0.55, 0.88], ev>=3.5c.
+    - Altcoins (SOL, XRP, BNB, HYPE, DOGE, ...): fatter tail_df=6, basis_noise=1.20 bps,
+      clob_blend=0.75, min_sig_1m=4 bps/m, ask [0.58, 0.88], ev>=4.0c, stricter OFI/momentum guard.
     """
     sym = symbol.upper()
     if sym in MAJOR_INPLAY_SYMBOLS:
@@ -110,24 +162,28 @@ def universal_inplay_config(
     return InPlayTailConfig(
         enable_module_a=enable_module_a,
         enable_module_b=enable_module_b,
-        min_secs_left=5.0,
-        max_secs_left=50.0,
-        z_v3_60_30_min=1.35,
-        z_v3_30_5_min=1.10,
-        tail_df=4,
-        basis_noise_bps=1.80,
-        vol_5m_mult=0.95,
-        min_sig_1m=0.0010,
-        min_gap_bps=8.0,
+        min_secs_left=20.0,
+        max_secs_left=180.0,
+        z_v3_60_30_min=0.45,
+        z_v3_30_5_min=0.45,
+        vol_mode="ewma_blend",
+        tail_df=6,
+        basis_noise_bps=1.20,
+        vol_5m_mult=0.0,
+        min_sig_1m=0.0004,
+        min_gap_bps=4.0,
+        clob_blend_weight=0.75,
         max_lgbm_upgrade=0.0,
-        max_divergence=0.15,
-        min_ask=0.75,
-        max_ask=0.96,
-        max_spread=0.08,
+        max_divergence=0.16,
+        min_ask=0.58,
+        max_ask=0.88,
+        max_spread=0.05,
         max_fee_rate=0.02,
-        min_ev=0.025,
-        min_net=0.015,
+        min_ev=0.040,
+        min_net=0.020,
         execution_buffer=0.005,
+        min_spot_ret_10s_bps=-0.5,
+        max_adverse_ofi=0.25,
         snipe_stake_usdc=stake,
         max_snipe_usdc=max(stake, 15.0),
     )
@@ -400,6 +456,59 @@ def walk_orderbook_sell(
     )
 
 
+def compute_ewma_vol_1m(
+    closes: np.ndarray,
+    *,
+    halflife_fast: float = 5.0,
+    halflife_slow: float = 10.0,
+    min_sig_1m: float = 0.0002,
+) -> float:
+    """Compute strictly causal blended EWMA 1m realized volatility from close prices.
+
+    Uses equal variance blend of fast (hl=5m) and slow (hl=10m) exponentially weighted
+    squared log-returns, validated across 2y 1m OOS (105k windows) + real CLOB ticks
+    to eliminate the 30m ghost-spike distortion and +9% probability under-prediction bias.
+    """
+    arr = np.asarray(closes, dtype=np.float64)
+    if arr.size < 3:
+        return max(float(min_sig_1m), 1e-4)
+    valid = arr[arr > 0.0]
+    if valid.size < 3:
+        return max(float(min_sig_1m), 1e-4)
+    lr = np.diff(np.log(valid))
+    lr2 = lr * lr
+    if lr2.size == 0:
+        return max(float(min_sig_1m), 1e-4)
+
+    def _ewma_var(hl: float) -> float:
+        alpha = 1.0 - math.exp(-math.log(2.0) / max(hl, 1.0))
+        v = float(lr2[0])
+        for x in lr2[1:]:
+            v = alpha * float(x) + (1.0 - alpha) * v
+        return max(v, 1e-12)
+
+    v_fast = _ewma_var(halflife_fast)
+    v_slow = _ewma_var(halflife_slow)
+    sig = math.sqrt(0.5 * v_fast + 0.5 * v_slow)
+    return max(sig, float(min_sig_1m), 1e-5)
+
+
+def blend_prob_with_clob_mid(
+    p_phys: float,
+    clob_mid: float | None,
+    weight_model: float,
+) -> float:
+    """Empirical-Bayes logit shrinkage blending physics fair prob with CLOB consensus mid."""
+    w = float(weight_model)
+    if clob_mid is None or not math.isfinite(clob_mid) or w >= 0.999:
+        return max(0.001, min(0.999, float(p_phys)))
+    if w <= 0.001:
+        return max(0.001, min(0.999, float(clob_mid)))
+    pm = max(0.002, min(0.998, float(p_phys)))
+    pc = max(0.002, min(0.998, float(clob_mid)))
+    return max(0.001, min(0.999, sigmoid(w * logit(pm) + (1.0 - w) * logit(pc))))
+
+
 def compute_causal_twap_state(
     *,
     open_ref: float,
@@ -502,6 +611,11 @@ class InPlayTailEngine:
         cross_open_ref: float | None = None,
         cross_live_eff_px: float | None = None,
         live_sig_1m: float | None = None,
+        spot_ret_10s_bps: float | None = None,
+        spot_ofi_10s: float | None = None,
+        perp_ofi_10s: float | None = None,
+        btc_ofi_10s: float | None = None,
+        clob_mid_chg_10s: float | None = None,
     ) -> InPlayDecision:
         cfg = self.config
         fee = self.fee_rate if fee_rate is None else float(fee_rate)
@@ -583,13 +697,23 @@ class InPlayTailEngine:
         if live_sig_1m is not None and math.isfinite(live_sig_1m) and live_sig_1m > 0.0:
             sig_5m_1m = max(sig_5m_1m or 0.0, float(live_sig_1m))
 
-        # 2. Causal final-60s TWAP60 Brownian-bridge locking (with optional 5m vol & basis floor)
+        # Select strictly causal 1m volatility estimator
+        if cfg.vol_mode == "ewma_blend":
+            base_sig_1m = compute_ewma_vol_1m(spot.close, min_sig_1m=cfg.min_sig_1m)
+            if live_sig_1m is not None and math.isfinite(live_sig_1m) and live_sig_1m > 0.0:
+                # Only triggers on genuine intrabar volatility spikes (>2x closed-bar EWMA),
+                # leaving normal-regime EWMA calibration completely untouched.
+                base_sig_1m = max(base_sig_1m, 0.50 * float(live_sig_1m))
+        else:
+            base_sig_1m = sig_30m_1m
+
+        # 2. Causal final-60s TWAP60 Brownian-bridge locking
         mean_final, _sigma_final, z_signed_cl, n_known = compute_causal_twap_state(
             open_ref=open_ref,
             live_eff_px=live_eff_px,
             known_twap_points=known_twap_points,
             secs_left=secs_left,
-            sig_30m_1m=sig_30m_1m,
+            sig_30m_1m=base_sig_1m,
             cl_lag_secs=cl_lag_secs,
             sig_5m_1m=sig_5m_1m,
             vol_5m_mult=cfg.vol_5m_mult,
@@ -602,8 +726,9 @@ class InPlayTailEngine:
         base_cdf = student_t_cdf(z_v3, cfg.tail_df) if cfg.tail_df else norm_cdf(z_v3)
         p_cl_gauss = max(0.001, min(0.999, base_cdf))
 
-        # 3. Optional LightGBM veto inference (~90us); physics-only coins skip LGBM cleanly.
-        if self.model is None:
+        # 3. Optional LightGBM veto inference (~90us) for final-60s regime only;
+        # mid-tail windows (>60s) and physics-only coins skip the t=60s LGBM cleanly.
+        if self.model is None or secs_left > 60.0:
             p_lgbm = p_cl_gauss
             lgb_us = 0.0
         else:
@@ -723,6 +848,77 @@ class InPlayTailEngine:
                 ref_px=mean_final,
             )
 
+        # 5b-2. Short-term anti-falling-knife & cross-asset orderflow guards
+        side_sign = 1.0 if lead_up else -1.0
+        if (
+            cfg.min_spot_ret_10s_bps is not None
+            and spot_ret_10s_bps is not None
+            and math.isfinite(spot_ret_10s_bps)
+        ):
+            aligned_ret_10s = side_sign * float(spot_ret_10s_bps)
+            if aligned_ret_10s < cfg.min_spot_ret_10s_bps:
+                return _skip(
+                    f"10s现货动量逆向回撤 ({aligned_ret_10s:+.1f}bps "
+                    f"< {cfg.min_spot_ret_10s_bps:+.1f}bps)",
+                    lead_side=lead_side,
+                    z_v3=z_v3,
+                    z_30m=z_30m,
+                    p_cl=p_cl_gauss,
+                    p_lgb=p_lgbm,
+                    p_fin=min(p_cl_gauss, p_lgbm),
+                    feat_us=feat_us,
+                    lgb_us=lgb_us,
+                    n_known=n_known,
+                    ref_px=mean_final,
+                )
+
+        if cfg.max_adverse_ofi is not None and cfg.max_adverse_ofi > 0.0:
+            for ofi_name, ofi_val in (
+                ("spot", spot_ofi_10s),
+                ("perp", perp_ofi_10s),
+                ("btc", btc_ofi_10s),
+            ):
+                if ofi_val is None or not math.isfinite(ofi_val):
+                    continue
+                aligned_ofi = side_sign * float(ofi_val)
+                if aligned_ofi < -cfg.max_adverse_ofi:
+                    return _skip(
+                        f"短线订单流({ofi_name})逆向压制 "
+                        f"({aligned_ofi:+.2f} < {-cfg.max_adverse_ofi:+.2f})",
+                        lead_side=lead_side,
+                        z_v3=z_v3,
+                        z_30m=z_30m,
+                        p_cl=p_cl_gauss,
+                        p_lgb=p_lgbm,
+                        p_fin=min(p_cl_gauss, p_lgbm),
+                        feat_us=feat_us,
+                        lgb_us=lgb_us,
+                        n_known=n_known,
+                        ref_px=mean_final,
+                    )
+
+        if (
+            cfg.max_clob_drop_10s is not None
+            and cfg.max_clob_drop_10s > 0.0
+            and clob_mid_chg_10s is not None
+            and math.isfinite(clob_mid_chg_10s)
+        ):
+            aligned_mid_chg = side_sign * float(clob_mid_chg_10s)
+            if aligned_mid_chg < -cfg.max_clob_drop_10s:
+                return _skip(
+                    f"盘口近10s逆向急跌 ({aligned_mid_chg:+.3f} < {-cfg.max_clob_drop_10s:+.3f})",
+                    lead_side=lead_side,
+                    z_v3=z_v3,
+                    z_30m=z_30m,
+                    p_cl=p_cl_gauss,
+                    p_lgb=p_lgbm,
+                    p_fin=min(p_cl_gauss, p_lgbm),
+                    feat_us=feat_us,
+                    lgb_us=lgb_us,
+                    n_known=n_known,
+                    ref_px=mean_final,
+                )
+
         # 5c. Asymmetric probability fusion:
         # LGBM residual may freely veto/downgrade (vol shock / pullback trap),
         # while upward upgrade over Chainlink Brownian-bridge is capped at max_lgbm_upgrade.
@@ -739,6 +935,17 @@ class InPlayTailEngine:
         best_rev_ask = min((px for px, sz in rev_asks if sz > 0.0), default=None)
         best_rev_bid = max((px for px, sz in rev_bids if sz > 0.0), default=None)
         best_hold_bid = max((px for px, sz in hold_bids if sz > 0.0), default=None)
+
+        # 5d. Empirical-Bayes CLOB logit shrinkage (guards against overconfident tail errors)
+        if (
+            0.0 < cfg.clob_blend_weight < 1.0
+            and best_rev_bid is not None
+            and best_rev_ask is not None
+            and best_rev_bid > 0.0
+            and best_rev_ask > best_rev_bid
+        ):
+            rev_mid = 0.5 * (best_rev_bid + best_rev_ask)
+            p_final = blend_prob_with_clob_mid(p_final, rev_mid, cfg.clob_blend_weight)
 
         # 6. Evaluate Step 1 (Salvage old losing position for Module A)
         salvage_plan: SalvageSellPlan | None = None
@@ -790,7 +997,7 @@ class InPlayTailEngine:
             if (1.0 - unit_top) < cfg.min_net:
                 snipe_skip_reason = f"毛净利空间不足 ({1.0 - unit_top:.4f} < {cfg.min_net:.4f})"
             elif (p_final - unit_top) < cfg.min_ev:
-                snipe_skip_reason = f"LGBM融合EV不足 ({p_final - unit_top:+.4f} < {cfg.min_ev:.4f})"
+                snipe_skip_reason = f"融合EV不足 ({p_final - unit_top:+.4f} < {cfg.min_ev:.4f})"
             else:
                 target_usdc = min(cfg.snipe_stake_usdc, cfg.max_snipe_usdc)
                 # Salvage cash becomes immediately reusable if Module A also sells old position

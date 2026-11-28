@@ -29,17 +29,24 @@ from predict.strategies.preopen_alpha.inplay import (
     InPlayTailConfig,
     InPlayTailEngine,
     PerpWindowArrays,
+    blend_prob_with_clob_mid,
     brownian_twap_variance_factor,
     build_inplay_training_frame,
+    compare_configs_report,
+    compute_causal_1m_vol_frame,
     compute_causal_twap_state,
+    compute_ewma_vol_1m,
     compute_inplay_side_win_prob,
     default_inplay_maker_tiers,
+    eth_legacy_inplay_config,
     eth_optimized_inplay_config,
     evaluate_inplay_maker_bid,
     extract_inplay_features_fast,
     load_inplay_model,
     maker_tiers_for_symbol,
     predict_inplay_prob,
+    replay_inplay_config,
+    run_chronological_oos_split,
     student_t_cdf,
     universal_inplay_config,
 )
@@ -560,34 +567,62 @@ class TestInPlayTailEngine(unittest.TestCase):
             perp=perp,
             cross_spot=cspot,
             cross_perp=cperp,
-            up_asks=[(0.89, 200.0), (0.90, 200.0)],
-            up_bids=[(0.86, 200.0)],
-            down_asks=[(0.14, 200.0)],
-            down_bids=[(0.10, 200.0)],
+            up_asks=[(0.84, 200.0), (0.85, 200.0)],
+            up_bids=[(0.82, 200.0)],
+            down_asks=[(0.18, 200.0)],
+            down_bids=[(0.15, 200.0)],
             fee_rate=0.01,
             min_shares=5.0,
             tick_size=0.01,
             available_cash=500.0,
         )
 
-        # 1) Rejects secs_left > 50s (avoids t=240s adverse selection)
-        dec_early = eng.evaluate(**{**base_kw, "secs_left": 58.0})
+        # 1) Rejects secs_left > 180s (outside v2 mid-tail [20s, 180s] window)
+        dec_early = eng.evaluate(**{**base_kw, "secs_left": 195.0})
         self.assertEqual(dec_early.action, "SKIP")
 
-        # 2) Rejects fee_rate > 2%
+        # 1b) Mid-tail secs_left=120s skips t=60s LGBM cleanly (lgbm_us == 0.0)
+        dec_mid = eng.evaluate(
+            **{
+                **base_kw,
+                "secs_left": 120.0,
+                "known_twap_points": [],
+                "up_asks": [(0.75, 200.0)],
+                "up_bids": [(0.73, 200.0)],
+            }
+        )
+        self.assertEqual(dec_mid.lgbm_us, 0.0)
+
+        # 2) Rejects extreme high ask > 0.88 (negative-EV wick trap)
+        dec_high_ask = eng.evaluate(
+            **{**base_kw, "up_asks": [(0.91, 200.0)], "up_bids": [(0.89, 200.0)]}
+        )
+        self.assertEqual(dec_high_ask.action, "SKIP")
+        self.assertIn("超出安全区间", dec_high_ask.skip_reason or "")
+
+        # 3) Rejects fee_rate > 2%
         dec_fee = eng.evaluate(**{**base_kw, "fee_rate": 0.05})
         self.assertEqual(dec_fee.action, "SKIP")
         self.assertIn("费率", dec_fee.skip_reason or "")
 
-        # 3) Rejects wide spread > 8c
+        # 4) Rejects wide spread > 5c
         dec_spread = eng.evaluate(
-            **{**base_kw, "up_bids": [(0.75, 200.0)], "up_asks": [(0.89, 200.0)]}
+            **{**base_kw, "up_bids": [(0.75, 200.0)], "up_asks": [(0.84, 200.0)]}
         )
         self.assertEqual(dec_spread.action, "SKIP")
         self.assertIn("点差", dec_spread.skip_reason or "")
 
-        # 4) Triggers cleanly in-window with LGBM veto-only (p_final <= p_cl_gauss)
-        dec_ok = eng.evaluate(**base_kw)
+        # 5) Rejects 10s falling-knife spot pullback & adverse cross-asset BTC OFI
+        dec_pullback = eng.evaluate(**{**base_kw, "spot_ret_10s_bps": -3.5})
+        self.assertEqual(dec_pullback.action, "SKIP")
+        self.assertIn("10s现货动量", dec_pullback.skip_reason or "")
+
+        dec_btc_ofi = eng.evaluate(**{**base_kw, "btc_ofi_10s": -0.45})
+        self.assertEqual(dec_btc_ofi.action, "SKIP")
+        self.assertIn("订单流", dec_btc_ofi.skip_reason or "")
+
+        # 6) Triggers cleanly in-window with LGBM veto-only + CLOB logit shrinkage
+        dec_ok = eng.evaluate(**{**base_kw, "spot_ret_10s_bps": 1.2, "btc_ofi_10s": 0.15})
         self.assertEqual(dec_ok.action, "MODULE_B")
         self.assertLessEqual(dec_ok.p_final, dec_ok.p_cl_gauss + 1e-12)
 
@@ -746,8 +781,10 @@ class TestInPlayTailEngine(unittest.TestCase):
             self.assertEqual(runner.symbols, ["ETH", "BTC"])
             self.assertEqual(runner.inplay_symbols, ["ETH"])
             self.assertEqual(list(runner.inplay_engines.keys()), ["ETH"])
-            self.assertEqual(runner.inplay_engines["ETH"].config.tail_df, 6)
-            self.assertEqual(runner.inplay_engines["ETH"].config.max_secs_left, 50.0)
+            self.assertEqual(runner.inplay_engines["ETH"].config.tail_df, 8)
+            self.assertEqual(runner.inplay_engines["ETH"].config.max_secs_left, 180.0)
+            self.assertEqual(runner.inplay_engines["ETH"].config.vol_mode, "ewma_blend")
+            self.assertAlmostEqual(runner.inplay_engines["ETH"].config.clob_blend_weight, 0.80)
             self.assertEqual(runner.inplay_engines["ETH"].config.max_lgbm_upgrade, 0.0)
             self.assertTrue(runner.enable_inplay_maker_shadow)
 
@@ -952,18 +989,23 @@ class TestInPlayTailEngine(unittest.TestCase):
             self.assertEqual(runner.models, {})
             self.assertEqual(set(runner.inplay_engines.keys()), set(ALL_INPLAY_SYMBOLS))
 
-            # Majors (ETH/BTC): df=6, basis=0.85; alts: df=4, basis=1.80
+            # Majors (ETH/BTC): ewma_blend, df=8, basis=0.50; alts: df=6, basis=1.20
             for sym in ("ETH", "BTC"):
                 eng = runner.inplay_engines[sym]
-                self.assertEqual(eng.config.tail_df, 6)
-                self.assertAlmostEqual(eng.config.basis_noise_bps, 0.85)
+                self.assertEqual(eng.config.vol_mode, "ewma_blend")
+                self.assertEqual(eng.config.tail_df, 8)
+                self.assertAlmostEqual(eng.config.basis_noise_bps, 0.50)
+                self.assertAlmostEqual(eng.config.clob_blend_weight, 0.80)
+                self.assertAlmostEqual(eng.config.min_ev, 0.035)
             for sym in ("SOL", "XRP", "BNB", "HYPE", "DOGE"):
                 eng = runner.inplay_engines[sym]
                 self.assertTrue(eng.physics_only)
                 self.assertIsNone(eng.model)
-                self.assertEqual(eng.config.tail_df, 4)
-                self.assertAlmostEqual(eng.config.basis_noise_bps, 1.80)
-                self.assertAlmostEqual(eng.config.min_ev, 0.025)
+                self.assertEqual(eng.config.vol_mode, "ewma_blend")
+                self.assertEqual(eng.config.tail_df, 6)
+                self.assertAlmostEqual(eng.config.basis_noise_bps, 1.20)
+                self.assertAlmostEqual(eng.config.clob_blend_weight, 0.75)
+                self.assertAlmostEqual(eng.config.min_ev, 0.040)
 
             # BTC Maker tiers allow fee_rate=0.05 (0% Maker on takerOnly), while Taker blocks it
             btc_tiers = runner.inplay_maker_configs_by_sym["BTC"]
@@ -2049,7 +2091,7 @@ class TestInPlayTailEngine(unittest.TestCase):
             )
             self.assertIsNone(runner.store.get_inplay_maker(sol_meta.slug, tier="d5c"))
             self.assertEqual(runner._inplay_guard_counts.get("window_cap"), 1)
-            self.assertEqual(runner._inplay_max_secs_left(), 110.0)
+            self.assertEqual(runner._inplay_max_secs_left(), 180.0)
             runner.store.close()
 
     def test_maker_anti_adverse_caps_and_mid_tier(self) -> None:
@@ -2146,6 +2188,226 @@ class TestInPlayTailEngine(unittest.TestCase):
             config=mid_cfg,
         )
         self.assertIsNone(q_mid_too_high)
+
+    def test_v2_ewma_vol_clob_shrinkage_and_clob_drop_guard(self) -> None:
+        """Verify causal EWMA vol, CLOB logit shrinkage bounds, and 10s CLOB drop guard."""
+        # 1) EWMA vol respects min_sig_1m floor on flat series
+        flat = np.full(66, 3000.0, dtype=np.float64)
+        self.assertAlmostEqual(compute_ewma_vol_1m(flat, min_sig_1m=0.0002), 0.0002, places=8)
+
+        # 2) After an old spike 25 bars ago subsides into calm 3bps returns, EWMA < sig_30m
+        rng = np.random.default_rng(42)
+        rets = rng.normal(0.0, 0.0003, size=65)
+        rets[40] = 0.012  # old 1.2% spike 25m ago
+        closes = 3000.0 * np.exp(np.concatenate([[0.0], np.cumsum(rets)]))
+        sig_30m = float(np.std(rets[-30:], ddof=1))
+        sig_ewma = compute_ewma_vol_1m(closes, min_sig_1m=0.0002)
+        self.assertLess(sig_ewma, sig_30m * 0.70)
+        self.assertGreater(sig_ewma, 0.0002)
+
+        # 3) CLOB logit shrinkage properties
+        self.assertAlmostEqual(blend_prob_with_clob_mid(0.85, 0.70, 1.0), 0.85, places=6)
+        self.assertAlmostEqual(blend_prob_with_clob_mid(0.85, 0.70, 0.0), 0.70, places=6)
+        self.assertAlmostEqual(blend_prob_with_clob_mid(0.85, None, 0.80), 0.85, places=6)
+        shrunk = blend_prob_with_clob_mid(0.85, 0.70, 0.80)
+        self.assertGreater(shrunk, 0.70)
+        self.assertLess(shrunk, 0.85)
+
+        # 4) Legacy v1 vs optimized v2 config differentiation & max_clob_drop_10s guard
+        v1 = eth_legacy_inplay_config()
+        v2 = eth_optimized_inplay_config()
+        self.assertEqual(v1.vol_mode, "legacy_max")
+        self.assertEqual(v1.max_secs_left, 50.0)
+        self.assertEqual(v2.vol_mode, "ewma_blend")
+        self.assertEqual(v2.max_secs_left, 180.0)
+
+        cfg_drop = InPlayTailConfig(
+            enable_module_a=False,
+            enable_module_b=True,
+            min_secs_left=20.0,
+            max_secs_left=180.0,
+            vol_mode="ewma_blend",
+            tail_df=8,
+            min_sig_1m=0.0002,
+            min_ask=0.55,
+            max_ask=0.88,
+            min_ev=0.02,
+            min_net=0.01,
+            max_clob_drop_10s=0.04,
+        )
+        eng = InPlayTailEngine("ETH", model=None, config=cfg_drop, physics_only=True)
+        spot, perp = _make_synthetic_bars(base_px=3000.0, drift_4m=0.004, noise=0.0004)
+        open_ref = float(spot.close[-5])
+        live_up = float(spot.close[-1])
+        dec_drop = eng.evaluate(
+            slug="eth-updown-5m-1770099000",
+            window_start_ts=1770099000,
+            secs_left=90.0,
+            open_ref=open_ref,
+            open_ref_reliable=True,
+            live_eff_px=live_up,
+            known_twap_points=[],
+            cl_lag_secs=0.3,
+            spot=spot,
+            perp=perp,
+            cross_spot=spot,
+            cross_perp=perp,
+            up_asks=[(0.74, 200.0)],
+            up_bids=[(0.72, 200.0)],
+            down_asks=[(0.28, 200.0)],
+            down_bids=[(0.26, 200.0)],
+            fee_rate=0.01,
+            clob_mid_chg_10s=-0.06,
+        )
+        self.assertEqual(dec_drop.action, "SKIP")
+        self.assertIn("盘口近10s逆向急跌", dec_drop.skip_reason or "")
+
+    def test_v2_inplay_loop_mid_tail_arrays_and_10s_lookback(self) -> None:
+        """Verify mid-tail secs_left > 120s builds causal arrays without T+180 and 10s lookback."""
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = PreOpenPaperRunner(
+                symbols=["ETH", "BTC"],
+                data_dir=Path(tmp) / "v2_mid_loop",
+                enable_inplay_shadow=True,
+                enable_inplay_module_a=False,
+                enable_inplay_module_b=True,
+                inplay_only=True,
+                inplay_profile="eth-opt",
+                inplay_symbols=["ETH"],
+            )
+            self.assertEqual(runner._inplay_max_secs_left(), 180.0)
+
+            cur_ep = 1770100200
+            # Build 70 closed 1m bars ending at cur_ep + 60 (T+180 does NOT exist yet!)
+            ts_list = [
+                pd.to_datetime(cur_ep + 60 - 60 * i, unit="s", utc=True)
+                for i in range(69, -1, -1)
+            ]
+            prices = np.linspace(2990.0, 3010.0, 70)
+            df = pd.DataFrame(
+                {
+                    "open_time": ts_list,
+                    "open": prices,
+                    "high": prices + 1.0,
+                    "low": prices - 1.0,
+                    "close": prices,
+                    "quote_volume": np.full(70, 5e5),
+                    "taker_buy_quote": np.full(70, 2.5e5),
+                    "trades": np.full(70, 100.0),
+                }
+            )
+            runner.bars["ETH"] = df
+
+            # Strict T+180 mode (secs_left=None or secs_left=40s) must return None
+            self.assertIsNone(runner._build_inplay_arrays("ETH", cur_ep))
+            self.assertIsNone(runner._build_inplay_arrays("ETH", cur_ep, secs_left=40.0))
+
+            # Mid-tail mode (secs_left=150s) succeeds and does NOT poison _inplay_bar_cache
+            arrs = runner._build_inplay_arrays("ETH", cur_ep, secs_left=150.0)
+            self.assertIsNotNone(arrs)
+            assert arrs is not None
+            self.assertEqual(len(arrs[0].close), 66)
+            self.assertNotIn(("ETH", cur_ep), runner._inplay_bar_cache)
+
+            # Causal 10s rolling spot return & CLOB mid change helpers
+            t0 = 1000.0
+            self.assertIsNone(runner._record_and_get_10s_spot_ret_bps("ETH", t0, 3000.0))
+            self.assertIsNone(runner._record_and_get_10s_spot_ret_bps("ETH", t0 + 5.0, 3001.5))
+            ret_10s = runner._record_and_get_10s_spot_ret_bps("ETH", t0 + 10.0, 3003.0)
+            self.assertIsNotNone(ret_10s)
+            assert ret_10s is not None
+            self.assertAlmostEqual(ret_10s, 10.0, places=3)
+
+            self.assertIsNone(runner._record_and_get_10s_clob_mid_chg("eth-1", t0, 0.70))
+            mid_chg = runner._record_and_get_10s_clob_mid_chg("eth-1", t0 + 10.0, 0.76)
+            self.assertIsNotNone(mid_chg)
+            assert mid_chg is not None
+            self.assertAlmostEqual(mid_chg, 0.06, places=6)
+            runner.store.close()
+
+    def test_inplay_backtest_engine_causal_replay_and_oos(self) -> None:
+        """Verify inplay.backtest causal 1m vol frame, replay, OOS split, and slippage impact."""
+        # 1) Causal 1m vol frame: available_epoch == open_epoch + 60
+        base_ep = 1770200000
+        n_bars = 90
+        rng = np.random.default_rng(123)
+        closes = 3000.0 * np.exp(np.cumsum(rng.normal(0.0, 0.0004, size=n_bars)))
+        df_1m = pd.DataFrame(
+            {
+                "open_time": [
+                    pd.to_datetime(base_ep + 60 * i, unit="s", utc=True) for i in range(n_bars)
+                ],
+                "close": closes,
+            }
+        )
+        vol_df = compute_causal_1m_vol_frame(df_1m)
+        self.assertEqual(len(vol_df), n_bars)
+        self.assertEqual(int(vol_df["avail_ts"].iloc[0]), base_ep + 60)
+        self.assertTrue((vol_df["sig_ewma_blend"] >= 0.0001).all())
+
+        # 2) Deterministic synthetic CLOB dataset: 12 windows with +8bps spot lead at 90s left
+        #    while CLOB ask lags at 0.72 (underpriced vs calibrated EWMA p_phys ~ 0.87).
+        rows = []
+        for i in range(12):
+            ep = base_ep + 300 * i
+            slug = f"eth-updown-5m-{ep}"
+            won_up = 1 if i < 10 else 0  # 10/12 = 83.33% actual win rate
+            for secs in (150.0, 90.0, 35.0):
+                rows.append(
+                    {
+                        "slug": slug,
+                        "symbol": "ETH",
+                        "horizon_min": 5,
+                        "start_epoch": ep,
+                        "end_epoch": ep + 300,
+                        "ts": ep + 300 - secs,
+                        "secs_to_end": secs,
+                        "spot_open": 3000.0,
+                        "spot_now": 3002.4,  # +8 bps above open_ref
+                        "yes_bid": 0.70,
+                        "yes_ask": 0.72,
+                        "no_bid": 0.26,
+                        "no_ask": 0.28,
+                        "mid_yes": 0.71,
+                        "taker_fee_rate": 0.01,
+                        "up_won": won_up,
+                        "spot_ret_10s_bps": 1.5,
+                        "clob_mid_chg_10s": 0.02,
+                        "btc_tbi_15s": 0.10,
+                        "known_twap_points": [3002.4] * 10 if secs <= 60.0 else [],
+                        "sig_30m": 0.00045,
+                        "sig_5m": 0.00045,
+                        "sig_ewma_blend": 0.00045,
+                    }
+                )
+        clob_df = pd.DataFrame(rows)
+
+        v1_cfg = eth_legacy_inplay_config()
+        v2_cfg = eth_optimized_inplay_config()
+
+        s_v1, _ = replay_inplay_config(clob_df, v1_cfg, slippage_penalty=0.005)
+        s_v2, t_v2 = replay_inplay_config(clob_df, v2_cfg, slippage_penalty=0.005)
+        s_v2_stress, _ = replay_inplay_config(clob_df, v2_cfg, slippage_penalty=0.015)
+
+        # v1 (ask >= 0.75 & vol floor 7bps) misses all 12 mid-tail opportunities; v2 captures them
+        self.assertEqual(s_v1.n_trades, 0)
+        self.assertEqual(s_v2.n_trades, 12)
+        self.assertAlmostEqual(s_v2.win_rate, 83.33, places=2)
+        self.assertGreater(s_v2.total_pnl, 0.0)
+        # Higher slippage strictly reduces PnL
+        self.assertLess(s_v2_stress.total_pnl, s_v2.total_pnl)
+        # Single-entry-per-window invariant
+        self.assertEqual(len({t.slug for t in t_v2}), len(t_v2))
+
+        # Chronological OOS split & comparison report
+        s_h1, s_h2 = run_chronological_oos_split(clob_df, v2_cfg, slippage_penalty=0.005)
+        self.assertEqual(s_h1.n_windows + s_h2.n_windows, 12)
+        self.assertEqual(s_h1.n_trades + s_h2.n_trades, 12)
+
+        report = compare_configs_report(
+            clob_df, [("v1", v1_cfg), ("v2", v2_cfg)], slippage_penalty=0.005
+        )
+        self.assertEqual([r["name"] for r in report], ["v1", "v2"])
 
 
 if __name__ == "__main__":

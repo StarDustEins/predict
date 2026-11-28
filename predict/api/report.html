@@ -1,0 +1,1029 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PreOpen 策略成交复盘</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+  /* Compact trading research desk: summary rail, linked charts, auditable ledger. */
+  :root {
+    --bg: var(--background, #f9f9f9);
+    --surface: var(--card, #ffffff);
+    --ink: var(--card-foreground, #191919);
+    --muted: var(--muted-foreground, #666666);
+    --faint: var(--muted-foreground, #8a8a8a);
+    --grid: var(--border, #e7e7e7);
+    --line: var(--border, #c2c2c2);
+    --edge: var(--border, rgba(11, 11, 11, 0.10));
+    --accent: var(--chart-1, #257de0);
+    --accent-soft: color-mix(in srgb, var(--chart-1, #257de0) 9%, transparent);
+    --good: #0aac23;
+    --good-ink: #0aac23;
+    --good-soft: rgba(10, 172, 35, 0.10);
+    --bad: var(--destructive, #dc3c3d);
+    --bad-soft: color-mix(in srgb, var(--destructive, #dc3c3d) 10%, transparent);
+    --warning: #fbb315;
+    --warning-soft: rgba(251, 179, 21, 0.13);
+    --shadow: 0 16px 44px rgba(11, 11, 11, 0.14);
+    --font-ui: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
+    --font-data: var(--font-mono, ui-monospace, "SFMono-Regular", Consolas, monospace);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--font-ui);
+    font-size: 14px;
+    line-height: 1.55;
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+    padding-block: 30px 56px;
+  }
+  button, select { font: inherit; }
+  button { color: inherit; }
+  button:focus-visible, select:focus-visible, [tabindex]:focus-visible {
+    outline: 3px solid var(--ring, #257de0);
+    outline-offset: 3px;
+  }
+  .page { max-width: 1320px; margin: 0 auto; display: grid; gap: 22px; min-width: 0; }
+  .masthead { display: flex; justify-content: space-between; align-items: flex-start; gap: 24px; padding-block: 4px 20px; border-bottom: 1px solid var(--edge); }
+  .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .brand-mark { width: 34px; height: 34px; display: grid; place-items: center; background: var(--ink); color: var(--surface); font: 700 13px/1 var(--font-data); letter-spacing: -1px; flex: 0 0 auto; }
+  .brand-copy { display: grid; gap: 1px; }
+  .brand-copy strong { font-size: 13px; letter-spacing: .12em; }
+  .brand-copy span, .snapshot { color: var(--muted); font-size: 12px; }
+  .snapshot { text-align: right; max-width: 460px; }
+  .hero { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(270px, .75fr); gap: 40px; align-items: end; padding-block: 22px 6px; }
+  .eyebrow { margin: 0 0 10px; color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: .16em; text-transform: uppercase; }
+  h1 { font-size: clamp(30px, 4.4vw, 54px); line-height: 1.06; letter-spacing: -.045em; margin: 0; max-width: 760px; text-wrap: balance; }
+  .hero-copy { color: var(--muted); max-width: 640px; margin: 16px 0 0; font-size: 15px; }
+  .hero-number { border-left: 1px solid var(--edge); padding-left: 30px; display: grid; gap: 4px; }
+  .hero-number .label { color: var(--muted); font-size: 12px; }
+  #hero-pnl { font-size: clamp(42px, 5.8vw, 70px); line-height: 1; letter-spacing: -.055em; font-weight: 720; }
+  .negative { color: var(--bad); }
+  .positive { color: var(--good-ink); }
+  #hero-sub { color: var(--muted); font-size: 13px; }
+  .filter-rail { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px; padding: 12px 14px; background: var(--surface); border: 1px solid var(--edge); }
+  .filter-group { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; min-width: 0; }
+  .filter-label { color: var(--muted); font-size: 12px; font-weight: 650; }
+  .segmented { display: inline-flex; flex-wrap: wrap; gap: 3px; background: var(--bg); padding: 3px; }
+  .segmented button { border: 0; background: transparent; padding: 7px 15px; cursor: pointer; font-size: 12px; font-weight: 650; }
+  .segmented button[aria-pressed="true"] { background: var(--ink); color: var(--surface); }
+  select { background: var(--bg); color: var(--ink); border: 1px solid var(--edge); padding: 8px 30px 8px 11px; border-radius: 0; }
+  .scope-note { color: var(--muted); font-size: 12px; margin-left: auto; }
+  .kpis { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); border-block: 1px solid var(--edge); }
+  .kpi { padding: 18px 20px; border-right: 1px solid var(--edge); min-width: 0; }
+  .kpi:first-child { padding-left: 0; }
+  .kpi:last-child { border-right: 0; }
+  .kpi-label { color: var(--muted); font-size: 11px; letter-spacing: .05em; }
+  .kpi-value { font-size: clamp(23px, 2.5vw, 31px); font-weight: 690; letter-spacing: -.035em; margin-top: 4px; white-space: nowrap; }
+  .kpi-detail { color: var(--muted); font-size: 11px; margin-top: 3px; }
+  .insight-band { display: grid; grid-template-columns: 1.25fr 1fr 1fr; gap: 0; background: var(--ink); color: var(--surface); }
+  .insight { padding: 18px 22px; border-right: 1px solid var(--line); min-width: 0; }
+  .insight:last-child { border-right: 0; }
+  .insight-label { display: block; color: var(--line); font-size: 10px; font-weight: 700; letter-spacing: .13em; margin-bottom: 5px; }
+  .insight p { margin: 0; font-size: 13px; line-height: 1.55; }
+  .panel { background: var(--surface); border: 1px solid var(--edge); min-width: 0; }
+  .panel-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 18px; padding: 21px 22px 0; }
+  .panel-head h2, .section-heading h2 { font-size: 18px; letter-spacing: -.02em; margin: 0; text-wrap: balance; }
+  .panel-head p, .section-heading p { color: var(--muted); font-size: 12px; margin: 5px 0 0; max-width: 720px; }
+  .chart { width: 100%; min-width: 0; }
+  #cumulative-chart { height: 300px; }
+  #daily-chart { height: 280px; }
+  .daily-table-wrap { margin: 18px 22px 0; max-height: 360px; }
+  .time-audit { margin: 18px 22px 22px; padding: 13px 15px; background: var(--bg); border-left: 3px solid var(--accent); color: var(--muted); font-size: 12px; }
+  .time-audit strong { color: var(--ink); }
+  .source-warning { padding: 13px 16px; border: 1px solid var(--warning); background: var(--warning-soft); color: var(--ink); font-size: 12px; }
+  @media (max-width: 560px) { #daily-chart { height: 250px; } .daily-table-wrap, .time-audit { margin-left: 12px; margin-right: 12px; } }
+  #price-chart { height: 560px; }
+  .chart-fallback { padding: 24px; color: var(--muted); }
+  .chart-legend { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; color: var(--muted); font-size: 11px; }
+  .legend-item { display: inline-flex; align-items: center; gap: 7px; }
+  .legend-line { width: 19px; height: 2px; background: var(--accent); }
+  .legend-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--good); border: 2px solid var(--surface); box-shadow: 0 0 0 1px var(--good); }
+  .legend-loss { width: 10px; height: 10px; background: var(--bad); transform: rotate(45deg); border: 2px solid var(--surface); box-shadow: 0 0 0 1px var(--bad); }
+  .legend-reject { width: 10px; height: 10px; background: var(--surface); border: 2px solid var(--warning); }
+  .price-layout { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .trade-detail { border-top: 1px solid var(--edge); padding: 18px 22px 20px; display: grid; gap: 14px; background: var(--bg); }
+  .detail-top { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .detail-top strong { font-size: 15px; }
+  .detail-id { color: var(--muted); font: 11px/1.4 var(--font-data); overflow-wrap: anywhere; }
+  .status-badge { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; font-size: 11px; font-weight: 700; white-space: nowrap; }
+  .status-badge.win { color: var(--good-ink); background: var(--good-soft); }
+  .status-badge.loss { color: var(--bad); background: var(--bad-soft); }
+  .status-badge.rejected { color: var(--muted); background: var(--warning-soft); }
+  .detail-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 14px; margin: 0; }
+  .detail-grid div { min-width: 0; }
+  .detail-grid dt { color: var(--muted); font-size: 10px; margin-bottom: 3px; }
+  .detail-grid dd { margin: 0; font-size: 13px; font-weight: 650; overflow-wrap: anywhere; }
+  .analysis-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(300px, .8fr); gap: 22px; }
+  .breakdown { padding: 22px; display: grid; gap: 22px; }
+  .breakdown-row { display: grid; grid-template-columns: 64px minmax(0, 1fr) 85px; gap: 12px; align-items: center; }
+  .breakdown-label strong { display: block; }
+  .breakdown-label span { color: var(--muted); font-size: 11px; }
+  .delta-track { position: relative; height: 22px; background: var(--bg); }
+  .delta-track::after { content: ""; position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: var(--line); }
+  .delta-fill { position: absolute; top: 3px; bottom: 3px; max-width: 48%; }
+  .delta-fill.gain { left: 50%; background: var(--good); }
+  .delta-fill.loss { right: 50%; background: var(--bad); }
+  .breakdown-value { text-align: right; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .economics { padding: 22px; }
+  .economics dl { display: grid; gap: 0; margin: 16px 0 0; }
+  .economics dl div { display: flex; justify-content: space-between; gap: 20px; padding: 11px 0; border-bottom: 1px solid var(--edge); }
+  .economics dl div:last-child { border-bottom: 0; }
+  .economics dt { color: var(--muted); }
+  .economics dd { margin: 0; font-weight: 700; font-variant-numeric: tabular-nums; text-align: right; }
+  .ledger { min-width: 0; }
+  .section-heading { display: flex; justify-content: space-between; align-items: end; flex-wrap: wrap; gap: 16px; margin-bottom: 12px; }
+  .tabs { display: inline-flex; gap: 4px; }
+  .tabs button { border: 1px solid var(--edge); background: var(--surface); padding: 8px 12px; cursor: pointer; font-size: 12px; }
+  .tabs button[aria-selected="true"] { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+  .table-wrap { overflow: auto; max-height: 560px; background: var(--surface); border: 1px solid var(--edge); }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; white-space: nowrap; }
+  th { position: sticky; top: 0; z-index: 1; background: var(--surface); color: var(--muted); text-align: left; font-size: 10px; letter-spacing: .05em; font-weight: 700; }
+  th, td { padding: 11px 13px; border-bottom: 1px solid var(--edge); font-variant-numeric: tabular-nums; }
+  tbody tr:hover, tbody tr.selected { background: var(--accent-soft); }
+  tbody tr:last-child td { border-bottom: 0; }
+  td.numeric, th.numeric { text-align: right; }
+  .row-button { border: 0; padding: 0; background: transparent; color: var(--ink); cursor: pointer; text-align: left; font-variant-numeric: tabular-nums; }
+  .row-button:hover { text-decoration: underline; text-decoration-color: var(--accent); text-underline-offset: 3px; }
+  .direction { font-weight: 700; }
+  .muted { color: var(--muted); }
+  .wrap-cell { white-space: normal; min-width: 180px; max-width: 280px; }
+  .methodology { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; padding-top: 22px; border-top: 1px solid var(--edge); }
+  .methodology h3 { font-size: 12px; margin: 0 0 6px; }
+  .methodology p { color: var(--muted); font-size: 12px; margin: 0; }
+  .footer { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; color: var(--muted); font-size: 11px; }
+  @media (max-width: 900px) {
+    .hero { grid-template-columns: 1fr; gap: 24px; }
+    .hero-number { border-left: 0; border-top: 1px solid var(--edge); padding: 20px 0 0; }
+    .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .kpi:nth-child(3) { border-right: 0; }
+    .kpi:nth-child(n+4) { border-top: 1px solid var(--edge); }
+    .kpi:first-child { padding-left: 20px; }
+    .insight-band { grid-template-columns: 1fr; }
+    .insight { border-right: 0; border-bottom: 1px solid var(--line); }
+    .insight:last-child { border-bottom: 0; }
+    .analysis-grid { grid-template-columns: 1fr; }
+    .detail-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .methodology { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 560px) {
+    body { padding-block: 18px 36px; }
+    .page { gap: 16px; }
+    .masthead { display: grid; gap: 10px; }
+    .snapshot { text-align: left; }
+    .hero { padding-top: 12px; }
+    .filter-rail { align-items: stretch; }
+    .filter-group { width: 100%; }
+    .scope-note { margin-left: 0; }
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .kpi { padding: 15px 12px; border-top: 1px solid var(--edge); }
+    .kpi:nth-child(odd) { border-right: 1px solid var(--edge); }
+    .kpi:nth-child(even) { border-right: 0; }
+    .kpi:nth-child(-n+2) { border-top: 0; }
+    .kpi:nth-child(3) { border-right: 1px solid var(--edge); }
+    .kpi:first-child { padding-left: 12px; }
+    .kpi:last-child { grid-column: 1 / -1; border-right: 0; }
+    .panel-head { display: grid; padding: 17px 16px 0; }
+    .chart-legend { gap: 11px; }
+    #cumulative-chart { height: 270px; }
+    .trade-detail { padding: 16px; }
+    .detail-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .breakdown-row { grid-template-columns: 52px minmax(0, 1fr) 75px; gap: 8px; }
+    .section-heading { align-items: flex-start; }
+    h1 { font-size: 34px; }
+  }
+
+  .strategy-lab, .lab-view { display: grid; gap: 18px; min-width: 0; }
+  .strategy-tabs { flex-wrap: wrap; }
+  .version-name { display: grid; gap: 2px; }
+  .version-name strong { font-size: 12px; }
+  .version-name span { color: var(--muted); font-size: 10px; }
+  .env-badge { display: inline-flex; padding: 3px 8px; font-size: 11px; font-weight: 700; background: var(--accent-soft); color: var(--ink); white-space: nowrap; }
+  .env-badge.shadow { background: var(--bg); color: var(--muted); }
+  .version-legend { padding: 12px 22px 0; }
+  .version-legend .legend-line.dashed { background: transparent; border-top: 2px dashed var(--muted); }
+  #version-chart { height: 340px; }
+  #maker-chart { height: 360px; }
+  .mini-kpis { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); border: 1px solid var(--edge); background: var(--surface); }
+  .mini-kpi { padding: 15px 18px; border-right: 1px solid var(--edge); }
+  .mini-kpi:last-child { border-right: 0; }
+  .mini-kpi span { display: block; color: var(--muted); font-size: 10px; }
+  .mini-kpi strong { display: block; margin-top: 4px; font-size: 22px; letter-spacing: -.025em; }
+  .maker-filter { padding: 10px 14px; }
+  .maker-note { color: var(--muted); font-size: 11px; }
+  .tier-pill { display: inline-block; min-width: 38px; text-align: center; padding: 2px 6px; background: var(--bg); font: 11px/1.5 var(--font-data); }
+  .maker-status { font-size: 11px; font-weight: 650; }
+  @media (max-width: 900px) {
+    .mini-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .mini-kpi { border-bottom: 1px solid var(--edge); }
+  }
+  @media (max-width: 560px) {
+    .mini-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .mini-kpi { padding: 13px 12px; }
+    .mini-kpi strong { font-size: 19px; }
+    #version-chart { height: 310px; }
+    #maker-chart { height: 330px; }
+  }
+
+  .auth-panel, .loading-panel { max-width: 560px; margin: 10vh auto; background: var(--surface); border: 1px solid var(--edge); padding: 30px; }
+  .auth-panel h1 { font-size: 30px; }
+  .auth-panel p:not(.eyebrow) { color: var(--muted); }
+  .auth-panel label { display: block; margin: 20px 0 6px; font-size: 12px; font-weight: 650; }
+  .auth-row { display: flex; gap: 8px; }
+  .auth-row input { min-width: 0; flex: 1; background: var(--bg); color: var(--ink); border: 1px solid var(--edge); padding: 10px 12px; }
+  .auth-row button { border: 0; background: var(--ink); color: var(--surface); padding: 10px 18px; cursor: pointer; }
+  .loading-panel { color: var(--muted); text-align: center; }
+  .loading-panel.error { color: var(--bad); }
+  .report-toolbar { display: flex; justify-content: flex-end; align-items: center; gap: 12px; margin-top: -8px; }
+  .report-toolbar button { border: 1px solid var(--edge); background: var(--surface); padding: 7px 11px; cursor: pointer; font-size: 11px; }
+  @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
+  @media (forced-colors: active) {
+    .legend-dot, .legend-loss, .legend-reject { border: 2px solid CanvasText; }
+    .delta-fill { background: CanvasText; }
+  }
+</style>
+
+
+</head>
+<body>
+<section id="report-auth" class="auth-panel" hidden aria-labelledby="auth-title">
+  <p class="eyebrow">Protected research data</p>
+  <h1 id="auth-title">查看成交复盘</h1>
+  <p>请输入此 FastAPI 服务的 Bearer token。Token 仅保留在当前页面内存，不写入 URL 或浏览器存储。</p>
+  <form id="auth-form"><label for="api-token-input">API token</label><div class="auth-row"><input id="api-token-input" type="password" autocomplete="off" required><button type="submit">加载报告</button></div></form>
+</section>
+<section id="report-loading" class="loading-panel">正在读取当前账本…</section>
+<main class="page" id="report-page" hidden>
+  <header class="masthead">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">P/5</div>
+      <div class="brand-copy"><strong>PREDICT · RESEARCH</strong><span>Polymarket 5m Up/Down · PreOpen · FAK</span></div>
+    </div>
+    <div class="snapshot" id="snapshot-meta">当前服务账本 · 实盘与影子分开</div>
+  </header>
+
+  <section class="hero" aria-labelledby="page-title">
+    <div>
+      <p class="eyebrow" id="report-eyebrow">Execution review / order.created_at</p>
+      <h1 id="page-title">PreOpen 实盘 Taker 复盘</h1>
+      <p class="hero-copy">本页首先复盘真实 PreOpen Taker；下方策略实验室分别展示各版本影子 Taker 与 Maker，实盘和模拟收益始终分开。</p>
+    </div>
+    <div class="hero-number">
+      <span class="label">累计已实现净盈亏</span>
+      <strong id="hero-pnl" class="negative">—</strong>
+      <span id="hero-sub">等待当前账本数据</span>
+    </div>
+  </section>
+
+  <section class="filter-rail" aria-label="报告筛选">
+    <div class="filter-group">
+      <span class="filter-label">币种</span>
+      <div class="segmented" role="group" aria-label="按币种筛选">
+        <button id="filter-all" type="button" data-symbol="ALL" aria-pressed="true">全部</button>
+        <button id="filter-eth" type="button" data-symbol="ETH" aria-pressed="false">ETH</button>
+        <button id="filter-btc" type="button" data-symbol="BTC" aria-pressed="false">BTC</button>
+      </div>
+    </div>
+    <div class="filter-group">
+      <label class="filter-label" for="price-source">价格源</label>
+      <select id="price-source">
+        <option value="spot">Binance 现货中间价</option>
+        <option value="perp">Binance 永续中间价</option>
+        <option value="cl">Chainlink 实时价</option>
+      </select>
+    </div>
+    <span class="scope-note" id="order-range"></span>
+  </section>
+
+  <section class="kpis" aria-label="核心交易指标">
+    <div class="kpi"><div class="kpi-label">真实成交</div><div class="kpi-value" id="kpi-trades">—</div><div class="kpi-detail" id="kpi-trades-detail"></div></div>
+    <div class="kpi"><div class="kpi-label">结算胜率</div><div class="kpi-value" id="kpi-winrate">—</div><div class="kpi-detail" id="kpi-record"></div></div>
+    <div class="kpi"><div class="kpi-label">成交额回报率</div><div class="kpi-value" id="kpi-roi">—</div><div class="kpi-detail">净盈亏 ÷ 实际买入金额</div></div>
+    <div class="kpi"><div class="kpi-label">最大回撤</div><div class="kpi-value" id="kpi-drawdown">—</div><div class="kpi-detail">按下单顺序的累计净盈亏</div></div>
+    <div class="kpi"><div class="kpi-label">FAK 未成交</div><div class="kpi-value" id="kpi-rejected">—</div><div class="kpi-detail" id="kpi-fillrate"></div></div>
+  </section>
+
+  <section class="insight-band" aria-label="关键发现">
+    <div class="insight"><span class="insight-label">收益来源</span><p id="insight-symbol">BTC 的亏损抵消了 ETH 的盈利。</p></div>
+    <div class="insight"><span class="insight-label">盈亏结构</span><p id="insight-asymmetry">平均盈利小于平均亏损，50% 胜率不足以打平。</p></div>
+    <div class="insight"><span class="insight-label">执行成本</span><p id="insight-cost">费用与未成交分开披露。</p></div>
+  </section>
+
+  <section class="panel" aria-labelledby="daily-title">
+    <div class="panel-head">
+      <div><h2 id="daily-title">按实际下单日汇总</h2><p>只按账本 <code>order.created_at</code> 的实际时间归入 UTC+8 交易日，不使用市场窗口归属日、结算日或决策日替代。金额为已成交买入额与已实现净盈亏。</p></div>
+      <div class="chart-legend" aria-label="每日盈亏图例"><span class="legend-item"><i class="legend-dot"></i>✓ 盈利日</span><span class="legend-item"><i class="legend-loss"></i>× 亏损日</span></div>
+    </div>
+    <div id="daily-chart" class="chart" role="img" aria-label="按实际下单日统计的已实现净盈亏柱状图"></div>
+    <div id="daily-fallback" class="chart-fallback" hidden>图表库未加载，请使用下方逐日汇总表。</div>
+    <div class="table-wrap daily-table-wrap">
+      <table><thead><tr><th>交易日 · UTC+8</th><th>UTC 日期</th><th class="numeric">下单尝试</th><th class="numeric">真实成交</th><th class="numeric">未成交</th><th class="numeric">实际买入</th><th class="numeric">胜 / 负</th><th class="numeric">胜率</th><th class="numeric">净盈亏</th><th>首笔下单</th><th>末笔下单</th></tr></thead><tbody id="daily-body"></tbody></table>
+    </div>
+    <div class="time-audit" id="time-audit"></div>
+  </section>
+
+  <section class="panel" aria-labelledby="cumulative-title">
+    <div class="panel-head">
+      <div><h2 id="cumulative-title">累计已实现盈亏</h2><p>按下单顺序累加后续结算结果；零轴以上为正收益，未成交订单不进入曲线。</p></div>
+    </div>
+    <div id="cumulative-chart" class="chart" role="img" aria-label="累计已实现盈亏折线图"></div>
+    <div id="cumulative-fallback" class="chart-fallback" hidden>图表库未加载，请使用下方交易明细表读取同一组数据。</div>
+  </section>
+
+  <section class="panel" aria-labelledby="price-title">
+    <div class="panel-head">
+      <div><h2 id="price-title">价格走势、决策点与结果</h2><p>每个点是该 5 分钟窗口的开盘前最终决策快照。成交标记位于决策时刻的标的价格，形状与标签表示之后的结算结果。</p></div>
+      <div class="chart-legend" aria-label="图例">
+        <span class="legend-item"><i class="legend-line" aria-hidden="true"></i>标的价格</span>
+        <span class="legend-item"><i class="legend-dot" aria-hidden="true"></i>✓ 盈利</span>
+        <span class="legend-item"><i class="legend-loss" aria-hidden="true"></i>× 亏损</span>
+        <span class="legend-item"><i class="legend-reject" aria-hidden="true"></i>— 未成交</span>
+      </div>
+    </div>
+    <div class="price-layout">
+      <div id="price-chart" class="chart" role="img" aria-label="分币种价格走势及成交结果标记"></div>
+      <div id="price-fallback" class="chart-fallback" hidden>图表库未加载，请切换到下方“价格快照”表读取同一组数据。</div>
+      <aside class="trade-detail" aria-live="polite" aria-label="选中交易详情">
+        <div class="detail-top" id="detail-top"></div>
+        <div class="detail-id" id="detail-id"></div>
+        <dl class="detail-grid" id="detail-grid"></dl>
+      </aside>
+    </div>
+  </section>
+
+  <section class="analysis-grid" aria-label="收益拆解">
+    <div class="panel">
+      <div class="panel-head"><div><h2>分币种净贡献</h2><p>同一零轴比较已实现净盈亏；下方同时给出胜率和实际投入。</p></div></div>
+      <div class="breakdown" id="symbol-breakdown"></div>
+    </div>
+    <div class="panel economics">
+      <div class="panel-head" style="padding:0"><div><h2>单笔经济性</h2><p>只看真实成交且已结算的订单。</p></div></div>
+      <dl id="economics-list"></dl>
+    </div>
+  </section>
+
+  <section class="ledger" aria-labelledby="ledger-title">
+    <div class="section-heading">
+      <div><h2 id="ledger-title">可核验明细</h2><p>交易表与累计图共用同一订单序列；价格快照表与价格图共用同一批决策记录。</p></div>
+      <div class="tabs" role="tablist" aria-label="明细数据视图">
+        <button id="tab-orders" type="button" role="tab" aria-selected="true" aria-controls="orders-view">交易明细</button>
+        <button id="tab-prices" type="button" role="tab" aria-selected="false" aria-controls="prices-view">价格快照</button>
+      </div>
+    </div>
+    <div id="orders-view" role="tabpanel" aria-labelledby="tab-orders">
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>决策时间 · UTC+8</th><th>币种</th><th>方向</th><th>策略版本</th><th>状态</th><th class="numeric">成交价 / 上限</th><th class="numeric">金额</th><th class="numeric">模型方向概率</th><th class="numeric">预期 EV</th><th class="numeric">单笔盈亏</th><th class="numeric">累计盈亏</th></tr></thead>
+          <tbody id="orders-body"></tbody>
+        </table>
+      </div>
+    </div>
+    <div id="prices-view" role="tabpanel" aria-labelledby="tab-prices" hidden>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>快照时间 · UTC+8</th><th>币种</th><th class="numeric" id="price-column-name">现货中间价</th><th class="numeric">模型 Up 概率</th><th>动作</th><th>方向</th><th class="numeric">方向卖价</th><th class="numeric">预期 EV</th><th>过滤原因</th></tr></thead>
+          <tbody id="prices-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+
+  <section class="strategy-lab" aria-labelledby="strategy-lab-title">
+    <div class="section-heading">
+      <div><p class="eyebrow">Strategy & execution matrix</p><h2 id="strategy-lab-title">策略版本与执行方式</h2><p>版本、Profile、模型号与成交方式分别披露。实盘 Taker 和影子结果不合并；Maker 严格成交采用保守成交口径。</p></div>
+      <div class="tabs strategy-tabs" role="tablist" aria-label="策略与执行视图">
+        <button id="lab-tab-versions" type="button" role="tab" aria-selected="true" aria-controls="versions-view">版本对比</button>
+        <button id="lab-tab-takers" type="button" role="tab" aria-selected="false" aria-controls="takers-view">Taker 影子明细</button>
+        <button id="lab-tab-makers" type="button" role="tab" aria-selected="false" aria-controls="makers-view">Maker 影子分析</button>
+      </div>
+    </div>
+
+    <div id="versions-view" class="lab-view" role="tabpanel" aria-labelledby="lab-tab-versions">
+      <div class="panel">
+        <div class="panel-head"><div><h2>全策略账本总览</h2><p>“成交 / 尝试”对 Maker 表示严格成交 / 挂单；PreOpen 影子只统计 action=SHADOW 的已结算信号。</p></div></div>
+        <div class="table-wrap" style="max-height:none;border:0;margin-top:16px">
+          <table>
+            <thead><tr><th>策略</th><th>执行</th><th>环境</th><th>版本 / Profile</th><th>模型 / 模块</th><th class="numeric">成交 / 尝试</th><th class="numeric">胜率</th><th class="numeric">名义投入</th><th class="numeric">净盈亏</th><th class="numeric">ROI</th></tr></thead>
+            <tbody id="versions-body"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><div><h2>PreOpen Taker 分版本累计结果</h2><p>每条线从各自首笔开始累计。实线为真实成交，虚线为影子结算；颜色固定对应版本，末端直接标注结果。</p></div></div>
+        <div class="chart-legend version-legend" id="version-legend"></div>
+        <div id="version-chart" class="chart" role="img" aria-label="PreOpen Taker 各策略版本累计盈亏"></div>
+        <div id="version-fallback" class="chart-fallback" hidden>图表库未加载，请使用上方版本总览与 Taker 明细表。</div>
+      </div>
+    </div>
+
+    <div id="takers-view" class="lab-view" role="tabpanel" aria-labelledby="lab-tab-takers" hidden>
+      <div class="panel">
+        <div class="panel-head"><div><h2>PreOpen + InPlay Taker 影子明细</h2><p>70 笔 PreOpen SHADOW 与 1 笔 InPlay Module B。所有金额均为名义模拟，不是钱包收益。</p></div></div>
+        <div class="table-wrap" style="border:0;margin-top:16px">
+          <table>
+            <thead><tr><th>触发时间 · UTC+8</th><th>策略</th><th>版本 / Profile</th><th>币种</th><th>方向</th><th class="numeric">模拟成交价</th><th class="numeric">注额</th><th class="numeric">方向概率</th><th class="numeric">EV</th><th>结果</th><th class="numeric">影子盈亏</th></tr></thead>
+            <tbody id="takers-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div id="makers-view" class="lab-view" role="tabpanel" aria-labelledby="lab-tab-makers" hidden>
+      <div class="mini-kpis" id="maker-overall" aria-label="Maker 总体指标"></div>
+      <div class="panel">
+        <div class="panel-head"><div><h2>分档位执行质量</h2><p>严格成交要求后续卖一真正触及限价；仅 touch 不计入严格成交。撤单和未成交的 PnL 均为 0。</p></div></div>
+        <div class="table-wrap" style="max-height:none;border:0;margin-top:16px">
+          <table><thead><tr><th>档位</th><th class="numeric">挂单</th><th class="numeric">严格成交</th><th class="numeric">成交率</th><th class="numeric">胜 / 负</th><th class="numeric">严格 PnL</th><th class="numeric">Touch PnL</th><th class="numeric">撤单</th></tr></thead><tbody id="maker-tiers-body"></tbody></table>
+        </div>
+      </div>
+      <div class="filter-rail maker-filter" aria-label="Maker 图表与明细筛选">
+        <div class="filter-group"><label class="filter-label" for="maker-symbol">Maker 币种</label><select id="maker-symbol"><option>ETH</option><option>BTC</option><option>SOL</option><option>XRP</option><option>BNB</option><option>HYPE</option><option>DOGE</option></select></div>
+        <div class="filter-group"><label class="filter-label" for="maker-tier">挂单档位</label><select id="maker-tier"><option value="d5c">d5c</option><option value="d3c">d3c</option><option value="mid">mid</option></select></div>
+        <span class="maker-note">筛选作用于下方限价图与明细；上方总体统计始终保留全部 Maker。</span>
+      </div>
+      <div class="panel">
+        <div class="panel-head">
+          <div><h2>Maker 限价、模型公平价与结果</h2><p>限价和公平概率都使用 0–1 的合约价格尺度。标记位于挂单时刻的限价，成交结果来自后续严格成交与结算。</p></div>
+          <div class="chart-legend" aria-label="Maker 图例"><span class="legend-item"><i class="legend-line"></i>挂单价</span><span class="legend-item"><i class="legend-line" id="fair-legend-line"></i>公平价</span><span class="legend-item"><i class="legend-dot"></i>严格成交 · 盈</span><span class="legend-item"><i class="legend-loss"></i>严格成交 · 亏</span><span class="legend-item"><i class="legend-reject"></i>仅 Touch / 撤单</span></div>
+        </div>
+        <div id="maker-chart" class="chart" role="img" aria-label="Maker 挂单价、公平价及成交结果"></div>
+        <div id="maker-fallback" class="chart-fallback" hidden>图表库未加载，请使用下方 Maker 明细表。</div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><div><h2>Maker 挂单明细</h2><p id="maker-table-caption"></p></div></div>
+        <div class="table-wrap" style="border:0;margin-top:16px">
+          <table><thead><tr><th>挂单时间 · UTC+8</th><th>币种 / 档位</th><th>方向</th><th>策略版本</th><th>状态</th><th class="numeric">限价</th><th class="numeric">公平价</th><th class="numeric">注额</th><th class="numeric">最低后续卖价</th><th class="numeric">严格 PnL</th><th class="numeric">Touch PnL</th><th>撤单原因</th></tr></thead><tbody id="makers-body"></tbody></table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="methodology" aria-label="数据口径">
+    <div><h3>收益口径</h3><p id="method-pnl">真实订单与影子账本严格分开；未成交不计入胜率或收益，净盈亏采用账本 realized_pnl_usdc。</p></div>
+    <div><h3>价格口径</h3><p>价格来自 <code>decisions.jsonl</code> 的开盘前最终快照，每个 5 分钟窗口一个点，不是逐秒回放。标记的纵轴是标的价格，不是 Polymarket 合约价格；成交价在明细中单列。</p></div>
+    <div><h3>结果与费用</h3><p>盈利/亏损由账本 <code>won</code> 判定。结算费用由盈利单的“份额兑付 − 买入金额 − 已实现盈亏”计算；未成交订单的请求金额不计入实际投入。</p></div>
+  </section>
+
+  <div class="report-toolbar"><span class="muted" id="report-range-label"></span><button id="report-refresh" type="button">刷新账本</button></div>
+  <footer class="footer"><span id="source-footer"></span><span>FastAPI 实时账本报告 · 只读 · 金额单位 USDC</span></footer>
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/echarts/5.6.0/echarts.min.js"></script>
+<script>
+let DATA = null;
+let state = null;
+const sourceNames = { spot: '现货中间价', perp: '永续中间价', cl: 'Chainlink 实时价' };
+const timeFormatter = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+const dayTimeFormatter = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+let cumulativeChart = null;
+let dailyChart = null;
+let priceChart = null;
+let versionChart = null;
+let makerChart = null;
+const makerState = { symbol: 'ETH', tier: 'd5c' };
+let apiToken = '';
+
+const $ = id => document.getElementById(id);
+const isExecuted = order => order.status === 'filled' || order.status === 'partial';
+const esc = value => String(value ?? '—').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+const fmt = (v, digits = 2) => Number.isFinite(v) ? v.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits }) : '—';
+const signed = (v, digits = 2) => Number.isFinite(v) ? `${v > 0 ? '+' : v < 0 ? '−' : ''}${fmt(Math.abs(v), digits)}` : '—';
+const cents = v => Number.isFinite(v) ? `${fmt(v * 100, 1)}¢` : '—';
+const pct = (v, digits = 1) => Number.isFinite(v) ? `${fmt(v * 100, digits)}%` : '—';
+const time = ts => timeFormatter.format(new Date(ts));
+const fullTime = ts => `${dayTimeFormatter.format(new Date(ts))} UTC+8`;
+function dayKey(ts, zone = 'Asia/Shanghai') {
+  const parts = new Intl.DateTimeFormat('en', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date(ts));
+  const get = type => parts.find(p => p.type === type)?.value;
+  return `${get('year')}-${get('month')}-${get('day')}`;
+}
+const utcDayKey = ts => new Date(ts).toISOString().slice(0, 10);
+const shortDay = key => `${Number(key.slice(5, 7))}月${Number(key.slice(8))}日`;
+const sideName = side => side === 'YES' ? 'YES / 看涨' : side === 'NO' ? 'NO / 看跌' : '—';
+const statusOf = o => !isExecuted(o) ? 'rejected' : o.won === 1 ? 'win' : 'loss';
+const statusLabel = o => !isExecuted(o) ? '— FAK 未成交' : o.won === 1 ? '✓ 盈利' : '× 亏损';
+const filteredOrders = () => DATA.orders.filter(o => state.symbol === 'ALL' || o.sym === state.symbol);
+const filteredDecisions = () => DATA.decisions.filter(d => state.symbol === 'ALL' || d.sym === state.symbol);
+
+function theme() {
+  const s = getComputedStyle(document.documentElement);
+  const get = name => s.getPropertyValue(name).trim();
+  return { surface: get('--surface'), ink: get('--ink'), muted: get('--muted'), grid: get('--grid'), line: get('--line'), border: get('--border'), accent: get('--accent'), accentSoft: get('--accent-soft'), good: get('--good'), goodInk: get('--good-ink'), bad: get('--bad'), warning: get('--warning'), font: get('--font-ui') };
+}
+
+function statsFor(orders) {
+  const fills = orders.filter(o => isExecuted(o));
+  const wins = fills.filter(o => o.won === 1);
+  const losses = fills.filter(o => o.won === 0);
+  const pnl = fills.reduce((sum, o) => sum + (o.pnl || 0), 0);
+  const stake = fills.reduce((sum, o) => sum + (o.fill || 0), 0);
+  const grossWin = wins.reduce((sum, o) => sum + (o.pnl || 0), 0);
+  const grossLoss = losses.reduce((sum, o) => sum + (o.pnl || 0), 0);
+  const fees = wins.reduce((sum, o) => sum + ([o.shares, o.fill, o.pnl].every(Number.isFinite) ? Math.max(0, o.shares - o.fill - o.pnl) : 0), 0);
+  let equity = 0, peak = 0, drawdown = 0, streak = 0, longestLoss = 0;
+  [...fills].sort((a, b) => a.created - b.created).forEach(o => {
+    equity += o.pnl || 0; peak = Math.max(peak, equity); drawdown = Math.min(drawdown, equity - peak);
+    streak = o.won === 0 ? (streak < 0 ? streak - 1 : -1) : 0;
+    longestLoss = Math.max(longestLoss, Math.abs(streak));
+  });
+  return { fills, wins, losses, rejected: orders.filter(o => !isExecuted(o)), pnl, stake, grossWin, grossLoss, fees, drawdown, longestLoss,
+    winRate: fills.length ? wins.length / fills.length : NaN,
+    roi: stake ? pnl / stake : NaN,
+    avgWin: wins.length ? grossWin / wins.length : NaN,
+    avgLoss: losses.length ? grossLoss / losses.length : NaN,
+    profitFactor: grossLoss ? grossWin / Math.abs(grossLoss) : NaN };
+}
+
+function renderSummary() {
+  const orders = filteredOrders();
+  const s = statsFor(orders);
+  const hero = $('hero-pnl');
+  hero.textContent = `${signed(s.pnl)}u`;
+  hero.className = s.pnl >= 0 ? 'positive' : 'negative';
+  $('hero-sub').textContent = `总投入 ${fmt(s.stake)}u · ${s.fills.length} 笔已执行`;
+  $('method-pnl').textContent = `${s.fills.length} 笔真实成交，${s.rejected.length} 笔未成交；未成交不计入胜率或收益。净盈亏采用账本 realized_pnl_usdc，影子模拟收益不合并。`;
+  $('kpi-trades').textContent = s.fills.length;
+  $('kpi-trades-detail').textContent = `${orders.length} 次下单尝试`;
+  $('kpi-winrate').textContent = pct(s.winRate);
+  $('kpi-record').textContent = `${s.wins.length} 胜 / ${s.losses.length} 负`;
+  $('kpi-roi').textContent = `${signed(s.roi * 100)}%`;
+  $('kpi-roi').className = `kpi-value ${s.roi >= 0 ? 'positive' : 'negative'}`;
+  $('kpi-drawdown').textContent = `${signed(s.drawdown)}u`;
+  $('kpi-rejected').textContent = s.rejected.length;
+  $('kpi-fillrate').textContent = `成交率 ${pct(s.fills.length / orders.length)} · 不计收益`;
+  $('order-range').textContent = orders.length ? `${fullTime(Math.min(...orders.map(o => o.created)))} — ${time(Math.max(...orders.map(o => o.created)))}` : '当前范围无实盘订单';
+  const bySymbol = ['ETH', 'BTC'].map(sym => ({ sym, stats: statsFor(orders.filter(o => o.sym === sym)) })).filter(x => x.stats.fills.length);
+  if (bySymbol.length === 2) {
+    const eth = bySymbol[0].stats, btc = bySymbol[1].stats;
+    $('insight-symbol').textContent = `ETH ${signed(eth.pnl)}u，BTC ${signed(btc.pnl)}u；BTC 的亏损抵消了 ETH 的盈利。`;
+  } else {
+    const row = bySymbol[0];
+    $('insight-symbol').textContent = row ? `${row.sym} 共 ${row.stats.fills.length} 笔，胜率 ${pct(row.stats.winRate)}，净盈亏 ${signed(row.stats.pnl)}u。` : '当前筛选范围没有真实成交。';
+  }
+  $('insight-asymmetry').textContent = `平均盈利 ${signed(s.avgWin)}u，平均亏损 ${signed(s.avgLoss)}u；${pct(s.winRate)} 胜率下盈亏比 ${fmt(s.profitFactor)}，最长连亏 ${s.longestLoss} 笔。`;
+  $('insight-cost').textContent = `${s.rejected.length} 次 FAK 未成交未计收益；盈利单结算费用合计 ${fmt(s.fees)}u，费用率字段按币种分别为 1% / 5%。`;
+}
+
+
+function dailyRows() {
+  const groups = new Map();
+  [...filteredOrders()].sort((a, b) => a.created - b.created).forEach(o => {
+    const key = dayKey(o.created);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(o);
+  });
+  return [...groups].map(([day, orders]) => ({ day, utcDays: [...new Set(orders.map(o => utcDayKey(o.created)))], orders, stats: statsFor(orders), first: orders[0], last: orders.at(-1) }));
+}
+
+function renderDaily() {
+  const rows = dailyRows();
+  $('daily-body').innerHTML = rows.map(row => {
+    const s = row.stats;
+    return `<tr><td><strong>${esc(row.day)}</strong></td><td class="muted">${esc(row.utcDays.join(' / '))}</td><td class="numeric">${row.orders.length}</td><td class="numeric">${s.fills.length}</td><td class="numeric">${s.rejected.length}</td><td class="numeric">${fmt(s.stake, 4)}u</td><td class="numeric">${s.wins.length} / ${s.losses.length}</td><td class="numeric">${pct(s.winRate)}</td><td class="numeric ${s.pnl >= 0 ? 'positive' : 'negative'}"><strong>${signed(s.pnl, 4)}u</strong></td><td>${esc(fullTime(row.first.created))}</td><td>${esc(fullTime(row.last.created))}</td></tr>`;
+  }).join('') || '<tr><td colspan="11" class="muted">当前筛选范围没有订单。</td></tr>';
+  if (!rows.length) {
+    $('time-audit').textContent = '无可核验的下单时间。';
+    dailyChart?.clear();
+    return;
+  }
+  const all = filteredOrders();
+  const first = Math.min(...all.map(o => o.created));
+  const last = Math.max(...all.map(o => o.created));
+  const utcDays = new Set(all.map(o => utcDayKey(o.created)));
+  $('time-audit').innerHTML = `<strong>时间审计：</strong>首笔 ${esc(fullTime(first))}（${esc(new Date(first).toISOString())}），末笔 ${esc(fullTime(last))}（${esc(new Date(last).toISOString())}）。UTC+8 共 ${rows.length} 个下单日，UTC 共 ${utcDays.size} 个下单日。这里的“首末笔”严格取 <code>order.created_at</code>；脱敏数据未提供交易所 event_ts，因此不将其混作交易所撮合时间。`;
+  if (!dailyChart) return;
+  const t = theme();
+  dailyChart.setOption({
+    animation: !reducedMotion,
+    backgroundColor: t.surface,
+    aria: { enabled: true, decal: { show: false } },
+    textStyle: { fontFamily: t.font, color: t.ink },
+    grid: { left: 66, right: 30, top: 34, bottom: 48 },
+    tooltip: { ...tooltipBase(t), trigger: 'axis', axisPointer: { type: 'shadow' }, formatter: params => {
+      const p = params[0];
+      if (!p) return '';
+      const row = rows[p.dataIndex], s = row.stats;
+      return `<strong>${esc(row.day)} · UTC+8</strong><br>实际下单时间 ${esc(fullTime(row.first.created))} — ${esc(time(row.last.created))}<br>真实成交 ${s.fills.length} / 尝试 ${row.orders.length} · 未成交 ${s.rejected.length}<br>实际买入 ${fmt(s.stake, 4)}u · ${s.wins.length} 胜 / ${s.losses.length} 负<br>净盈亏 <strong>${signed(s.pnl, 4)}u</strong>`;
+    } },
+    xAxis: { type: 'category', data: rows.map(r => shortDay(r.day)), axisLine: { lineStyle: { color: t.line } }, axisTick: { show: false }, axisLabel: { color: t.muted, fontSize: 11 }, splitLine: { show: false } },
+    yAxis: { type: 'value', scale: true, name: '净盈亏 · USDC', nameTextStyle: { color: t.muted, fontSize: 10 }, axisLabel: { color: t.muted, fontSize: 11, formatter: v => `${fmt(v, 0)}u` }, axisLine: { show: false }, axisTick: { show: false }, splitLine: { lineStyle: { color: t.grid, width: 1, type: 'solid' } } },
+    series: [{ name: '每日净盈亏', type: 'bar', barMaxWidth: 48, data: rows.map((row, i) => ({ value: row.stats.pnl, itemStyle: { color: row.stats.pnl >= 0 ? t.good : t.bad, borderRadius: row.stats.pnl >= 0 ? [4, 4, 0, 0] : [0, 0, 4, 4] }, label: i === rows.length - 1 ? { show: true, position: row.stats.pnl >= 0 ? 'top' : 'bottom', formatter: `${signed(row.stats.pnl, 2)}u`, color: t.ink, fontWeight: 700 } : { show: false } })), markLine: { silent: true, symbol: 'none', label: { show: false }, lineStyle: { color: t.line, width: 1, type: 'solid' }, data: [{ yAxis: 0 }] } }]
+  }, true);
+}
+
+function tooltipBase(t) {
+  return { backgroundColor: t.surface, borderColor: t.border, borderWidth: 1, textStyle: { color: t.ink, fontFamily: t.font, fontSize: 12 }, confine: true, extraCssText: 'box-shadow: var(--shadow); border-radius: 8px; max-width: min(430px, 80vw); white-space: normal;' };
+}
+
+function orderTooltip(o) {
+  const result = isExecuted(o) ? `${statusLabel(o)} · ${signed(o.pnl, 4)}u` : 'FAK 未成交 · 0u 已实现盈亏';
+  return `<div style="margin-top:9px;padding-top:8px;border-top:1px solid var(--border)"><strong>${esc(o.sym)} · ${esc(sideName(o.side))} · ${esc(statusLabel(o))}</strong><br>决策 ${esc(fullTime(o.decisionTs))}<br>请求 ${fmt(o.req)}u · 成交 ${fmt(o.fill)}u · 均价 ${cents(o.price)}<br>模型方向概率 ${pct(o.pSide)} · EV ${pct(o.ev, 2)}<br>${esc(result)}${o.settled ? `<br>结算 ${esc(fullTime(o.settled))}` : ''}</div>`;
+}
+
+function renderCumulative() {
+  if (!cumulativeChart) return;
+  const t = theme();
+  const fills = filteredOrders().filter(o => isExecuted(o)).sort((a, b) => a.created - b.created);
+  if (!fills.length) { cumulativeChart.clear(); return; }
+  let running = 0;
+  const points = fills.map(o => { running += o.pnl; return { value: [o.created, running], order: o }; });
+  const final = points.at(-1);
+  cumulativeChart.setOption({
+    animation: !reducedMotion,
+    backgroundColor: t.surface,
+    aria: { enabled: true, decal: { show: false } },
+    textStyle: { fontFamily: t.font, color: t.ink },
+    grid: { left: 66, right: 78, top: 34, bottom: 48 },
+    tooltip: { ...tooltipBase(t), trigger: 'axis', axisPointer: { type: 'cross', lineStyle: { color: t.line }, crossStyle: { color: t.line }, label: { backgroundColor: t.ink, color: t.surface } }, formatter: params => {
+      const p = params.find(x => x.seriesName === '累计净盈亏');
+      if (!p) return '';
+      return `<strong>累计 ${signed(p.value[1], 4)}u</strong><br>${esc(fullTime(p.value[0]))}${orderTooltip(p.data.order)}`;
+    } },
+    xAxis: { type: 'time', axisLine: { lineStyle: { color: t.line } }, axisTick: { show: false }, axisLabel: { color: t.muted, fontSize: 11, formatter: v => time(v), hideOverlap: true }, splitLine: { show: false } },
+    yAxis: { type: 'value', scale: true, name: 'USDC', nameTextStyle: { color: t.muted, fontSize: 11 }, axisLabel: { color: t.muted, fontSize: 11, formatter: v => `${fmt(v, 0)}u` }, axisLine: { show: false }, axisTick: { show: false }, splitLine: { lineStyle: { color: t.grid, width: 1, type: 'solid' } } },
+    series: [{ name: '累计净盈亏', type: 'line', data: points, showSymbol: true, symbol: 'circle', symbolSize: 7, lineStyle: { color: t.accent, width: 2 }, itemStyle: { color: t.accent, borderColor: t.surface, borderWidth: 2 }, areaStyle: { color: t.accent, opacity: 0.07 }, endLabel: { show: !!final, formatter: p => `${signed(p.value[1])}u`, color: t.ink, fontSize: 13, fontWeight: 700, distance: 10 }, markLine: { silent: true, symbol: 'none', label: { show: true, formatter: '0', color: t.muted }, lineStyle: { color: t.line, width: 1, type: 'solid' }, data: [{ yAxis: 0 }] } }]
+  }, true);
+}
+
+function renderPrice() {
+  if (!priceChart) return;
+  const t = theme();
+  const decisions = filteredDecisions();
+  if (!decisions.length) { priceChart.clear(); return; }
+  const orders = filteredOrders();
+  const symbols = state.symbol === 'ALL' ? ['ETH', 'BTC'] : [state.symbol];
+  const multi = symbols.length > 1;
+  $('price-chart').style.height = multi ? '560px' : '350px';
+  priceChart.resize();
+  const decisionMap = new Map(decisions.map(d => [d.id, d]));
+  const minTs = Math.min(...decisions.map(d => d.ts)) - 60000;
+  const maxTs = Math.max(...decisions.map(d => d.ts)) + 60000;
+  const grids = symbols.map((_, i) => multi ? { left: 72, right: 30, top: i === 0 ? 48 : 320, height: i === 0 ? 190 : 180 } : { left: 72, right: 30, top: 48, height: 240 });
+  const titles = symbols.map((sym, i) => ({ text: sym, subtext: `${sourceNames[state.source]} · ${decisions.filter(d => d.sym === sym).length} 个决策快照`, left: 72, top: multi ? (i === 0 ? 12 : 285) : 12, textStyle: { color: t.ink, fontSize: 14, fontWeight: 700, fontFamily: t.font }, subtextStyle: { color: t.muted, fontSize: 11, fontFamily: t.font }, itemGap: 3 }));
+  const xAxes = symbols.map((sym, i) => ({ type: 'time', gridIndex: i, min: minTs, max: maxTs, axisLine: { lineStyle: { color: t.line } }, axisTick: { show: false }, axisLabel: { show: i === symbols.length - 1, color: t.muted, fontSize: 11, formatter: v => time(v), hideOverlap: true }, splitLine: { show: false } }));
+  const yAxes = symbols.map((sym, i) => ({ type: 'value', gridIndex: i, scale: true, axisLabel: { color: t.muted, fontSize: 11, formatter: v => Math.round(v).toLocaleString('en-US') }, axisLine: { show: false }, axisTick: { show: false }, splitLine: { lineStyle: { color: t.grid, width: 1, type: 'solid' } } }));
+  const series = [];
+  symbols.forEach((sym, i) => {
+    const ds = decisions.filter(d => d.sym === sym && Number.isFinite(d[state.source]));
+    const selected = orders.find(o => o.id === state.selected && o.sym === sym);
+    series.push({ name: `${sym} 标的价格`, type: 'line', xAxisIndex: i, yAxisIndex: i, data: ds.map(d => ({ value: [d.ts, d[state.source]], decision: d })), showSymbol: true, symbol: 'circle', symbolSize: 4, lineStyle: { color: t.accent, width: 2 }, itemStyle: { color: t.accent }, emphasis: { focus: 'series', scale: 2 }, z: 2,
+      markArea: { silent: true, itemStyle: { color: t.accent, opacity: 0.07 }, label: { show: false }, data: selected ? [[{ xAxis: selected.start }, { xAxis: selected.end }]] : [] }
+    });
+    ['win', 'loss', 'rejected'].forEach(status => {
+      const statusOrders = orders.filter(o => o.sym === sym && statusOf(o) === status).map(o => {
+        const d = decisionMap.get(o.id);
+        return d && Number.isFinite(d[state.source]) ? { value: [o.decisionTs, d[state.source]], order: o, slug: o.id } : null;
+      }).filter(Boolean);
+      const colors = { win: t.good, loss: t.bad, rejected: t.warning };
+      series.push({ name: status === 'win' ? '✓ 盈利' : status === 'loss' ? '× 亏损' : '— FAK 未成交', type: 'scatter', xAxisIndex: i, yAxisIndex: i, data: statusOrders, symbol: status === 'win' ? 'circle' : status === 'loss' ? 'diamond' : 'rect', symbolSize: (_, p) => p.data.slug === state.selected ? 19 : 13, itemStyle: { color: status === 'rejected' ? t.surface : colors[status], borderColor: status === 'rejected' ? t.warning : t.surface, borderWidth: 2 }, emphasis: { scale: 1.35 }, z: 5 });
+    });
+  });
+  priceChart.setOption({
+    animation: !reducedMotion,
+    backgroundColor: t.surface,
+    aria: { enabled: true, decal: { show: false } },
+    textStyle: { fontFamily: t.font, color: t.ink },
+    title: titles,
+    grid: grids,
+    axisPointer: { link: [{ xAxisIndex: 'all' }] },
+    tooltip: { ...tooltipBase(t), trigger: 'axis', axisPointer: { type: 'cross', lineStyle: { color: t.line }, crossStyle: { color: t.line }, label: { backgroundColor: t.ink, color: t.surface } }, formatter: params => {
+      if (!params.length) return '';
+      let html = `<strong>${esc(fullTime(params[0].axisValue))}</strong>`;
+      const seenOrders = new Set();
+      params.forEach(p => {
+        if (p.seriesType === 'line' && p.data.decision) {
+          const d = p.data.decision;
+          html += `<br>${esc(d.sym)} ${esc(sourceNames[state.source])} <strong>${fmt(p.value[1])} USD</strong> · 模型 Up ${pct(d.pUp)}`;
+          if (!seenOrders.has(d.id) && !orders.some(o => o.id === d.id)) html += `<br><span style="color:var(--muted)">${esc(d.action)}${d.skip ? ` · ${esc(d.skip)}` : ''}</span>`;
+          seenOrders.add(d.id);
+        }
+      });
+      const shown = new Set();
+      params.forEach(p => { if (p.data.order && !shown.has(p.data.order.id)) { html += orderTooltip(p.data.order); shown.add(p.data.order.id); } });
+      return html;
+    } },
+    xAxis: xAxes,
+    yAxis: yAxes,
+    series
+  }, true);
+  priceChart.off('click');
+  priceChart.on('click', p => { if (p.data && p.data.order) selectOrder(p.data.order.id); });
+}
+
+function renderDetail() {
+  const o = DATA.orders.find(x => x.id === state.selected) || filteredOrders()[0];
+  if (!o) { $('detail-top').textContent = '当前范围无实盘订单'; $('detail-id').textContent = ''; $('detail-grid').innerHTML = ''; return; }
+  $('detail-top').innerHTML = `<strong>${esc(o.sym)} · ${esc(sideName(o.side))}</strong><span class="status-badge ${statusOf(o)}">${esc(statusLabel(o))}</span><span class="muted">点击图中标记或下方明细可切换</span>`;
+  $('detail-id').textContent = o.id;
+  const fields = [
+    ['决策时间', fullTime(o.decisionTs)], ['下单时间', fullTime(o.created)], ['实际买入', isExecuted(o) ? `${fmt(o.fill, 4)}u` : `未成交 · 请求 ${fmt(o.req)}u`],
+    ['成交均价 / 上限', `${cents(o.price)} / ${cents(o.max)}`], ['成交份额', Number.isFinite(o.shares) ? fmt(o.shares, 4) : '—'], ['模型方向概率', pct(o.pSide, 2)],
+    ['预期 EV', pct(o.ev, 3)], ['实现盈亏', isExecuted(o) ? `${signed(o.pnl, 4)}u` : '0u · 未成交'], ['结算时间', o.settled ? fullTime(o.settled) : '—'],
+    ['赎回状态', o.redeem === 'redeemed' ? '已赎回' : isExecuted(o) ? '无需赎回 / 未记录' : '—'], ['手续费率字段', pct(o.feeRate, 0)], ['策略版本', `${o.version} · model v${o.model}`], ['最终动作', o.action || '—']
+  ];
+  $('detail-grid').innerHTML = fields.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('');
+}
+
+function renderBreakdown() {
+  const orders = filteredOrders();
+  const rows = ['ETH', 'BTC'].map(sym => ({ sym, s: statsFor(orders.filter(o => o.sym === sym)) })).filter(r => r.s.fills.length);
+  const maxAbs = Math.max(1, ...rows.map(r => Math.abs(r.s.pnl)));
+  $('symbol-breakdown').innerHTML = rows.map(({ sym, s }) => `<div class="breakdown-row"><div class="breakdown-label"><strong>${sym}</strong><span>${s.wins.length}W / ${s.losses.length}L</span></div><div class="delta-track" role="img" aria-label="${sym} 净盈亏 ${signed(s.pnl)} USDC"><div class="delta-fill ${s.pnl >= 0 ? 'gain' : 'loss'}" style="width:${Math.abs(s.pnl) / maxAbs * 48}%"></div></div><div class="breakdown-value ${s.pnl >= 0 ? 'positive' : 'negative'}">${signed(s.pnl)}u</div></div><div class="muted" style="margin-top:-14px;margin-left:76px;font-size:11px">胜率 ${pct(s.winRate)} · 实际投入 ${fmt(s.stake)}u · 回报 ${signed(s.roi * 100)}%</div>`).join('');
+  const s = statsFor(orders);
+  const economics = [
+    ['平均盈利', `${signed(s.avgWin)}u`, 'positive'], ['平均亏损', `${signed(s.avgLoss)}u`, 'negative'], ['盈亏比', fmt(s.profitFactor), ''],
+    ['累计盈利', `${signed(s.grossWin)}u`, 'positive'], ['累计亏损', `${signed(s.grossLoss)}u`, 'negative'], ['结算费用', `${fmt(s.fees)}u`, ''], ['最长连亏', `${s.longestLoss} 笔`, '']
+  ];
+  $('economics-list').innerHTML = economics.map(([k, v, cls]) => `<div><dt>${esc(k)}</dt><dd class="${cls}">${esc(v)}</dd></div>`).join('');
+}
+
+function renderOrdersTable() {
+  const rows = [...filteredOrders()].sort((a, b) => a.created - b.created);
+  let running = 0;
+  $('orders-body').innerHTML = rows.map(o => {
+    if (isExecuted(o)) running += o.pnl;
+    return `<tr class="${o.id === state.selected ? 'selected' : ''}"><td><button class="row-button" type="button" data-order="${esc(o.id)}" aria-label="查看 ${esc(o.sym)} ${esc(fullTime(o.decisionTs))} 交易详情">${esc(fullTime(o.decisionTs))}</button></td><td><strong>${esc(o.sym)}</strong></td><td class="direction">${esc(sideName(o.side))}</td><td>${esc(o.version)} · v${esc(o.model)}</td><td><span class="status-badge ${statusOf(o)}">${esc(statusLabel(o))}</span></td><td class="numeric">${cents(o.price)} <span class="muted">/ ${cents(o.max)}</span></td><td class="numeric">${fmt(isExecuted(o) ? o.fill : o.req)}u${!isExecuted(o) ? ' <span class="muted">请求</span>' : ''}</td><td class="numeric">${pct(o.pSide)}</td><td class="numeric">${pct(o.ev, 2)}</td><td class="numeric ${isExecuted(o) ? (o.pnl >= 0 ? 'positive' : 'negative') : 'muted'}">${isExecuted(o) ? `${signed(o.pnl)}u` : '—'}</td><td class="numeric">${isExecuted(o) ? `${signed(running)}u` : '—'}</td></tr>`;
+  }).join('');
+}
+
+function renderPricesTable() {
+  $('price-column-name').textContent = sourceNames[state.source];
+  $('prices-body').innerHTML = [...filteredDecisions()].sort((a, b) => a.ts - b.ts).map(d => `<tr><td>${esc(fullTime(d.ts))}</td><td><strong>${esc(d.sym)}</strong></td><td class="numeric">${fmt(d[state.source])}</td><td class="numeric">${pct(d.pUp)}</td><td>${esc(d.action)}</td><td>${esc(sideName(d.side))}</td><td class="numeric">${cents(d.ask)}</td><td class="numeric">${pct(d.ev, 2)}</td><td class="wrap-cell muted">${esc(d.skip || '—')}</td></tr>`).join('');
+}
+
+function selectOrder(id) {
+  state.selected = id;
+  renderDetail();
+  renderPrice();
+  renderOrdersTable();
+}
+
+
+function chartColor(index, fallback) {
+  return getComputedStyle(document.documentElement).getPropertyValue(`--chart-${index}`).trim() || fallback;
+}
+function grouped(records, keyFn) {
+  return records.reduce((acc, record) => { const key = keyFn(record); (acc[key] ||= []).push(record); return acc; }, {});
+}
+function metricRow(config) {
+  const fills = config.records.filter(config.isFilled);
+  const wins = fills.filter(r => config.won(r) === 1);
+  const losses = fills.filter(r => config.won(r) === 0);
+  const stake = fills.reduce((sum, r) => sum + (config.stake(r) || 0), 0);
+  const pnl = fills.reduce((sum, r) => sum + (config.pnl(r) || 0), 0);
+  return { strategy: config.strategy, execution: config.execution, environment: config.environment, version: config.version, model: config.model,
+    attempts: config.records.length, fills: fills.length, wins: wins.length, losses: losses.length, stake, pnl,
+    winRate: fills.length ? wins.length / fills.length : NaN, roi: stake ? pnl / stake : NaN, records: config.records };
+}
+function buildVersionRows() {
+  const rows = [];
+  Object.entries(grouped(DATA.orders, o => o.version)).forEach(([version, records]) => rows.push(metricRow({ strategy: 'PreOpen', execution: 'Taker', environment: '实盘', version, model: `model v${records[0].model}`, records,
+    isFilled: o => isExecuted(o), won: o => o.won, stake: o => o.fill, pnl: o => o.pnl })));
+  Object.entries(grouped(DATA.shadows, o => o.version)).forEach(([version, records]) => rows.push(metricRow({ strategy: 'PreOpen', execution: 'Taker', environment: '影子', version, model: `model v${records[0].model}`, records,
+    isFilled: () => true, won: o => o.won, stake: o => o.stake_usdc, pnl: o => o.pnl_usdc })));
+  Object.entries(grouped(DATA.inplayTakers, o => o.profile)).forEach(([profile, records]) => rows.push(metricRow({ strategy: 'InPlay', execution: 'Taker', environment: '影子', version: profile, model: records[0].module, records,
+    isFilled: o => o.snipe_won !== null, won: o => o.snipe_won, stake: o => o.snipe_stake_usdc, pnl: o => o.snipe_pnl })));
+  Object.entries(grouped(DATA.makers, o => o.profile)).forEach(([profile, records]) => rows.push(metricRow({ strategy: 'InPlay', execution: 'Maker', environment: '影子', version: profile, model: 'd5c / d3c / mid', records,
+    isFilled: o => Number(o.strict_filled) === 1, won: o => o.won, stake: o => o.stake_usdc, pnl: o => o.pnl_strict_usdc })));
+  return rows;
+}
+function renderVersionTable() {
+  const rows = buildVersionRows();
+  $('versions-body').innerHTML = rows.map(r => `<tr><td><strong>${esc(r.strategy)}</strong></td><td>${esc(r.execution)}</td><td><span class="env-badge ${r.environment === '影子' ? 'shadow' : ''}">${esc(r.environment)}</span></td><td><div class="version-name"><strong>${esc(r.version)}</strong><span>${r.strategy === 'InPlay' ? 'Profile · 无语义版本号' : 'strategy_variant'}</span></div></td><td>${esc(r.model)}</td><td class="numeric">${r.fills} / ${r.attempts}</td><td class="numeric">${pct(r.winRate)}</td><td class="numeric">${fmt(r.stake)}u</td><td class="numeric ${r.pnl >= 0 ? 'positive' : 'negative'}">${signed(r.pnl, 4)}u</td><td class="numeric">${signed(r.roi * 100)}%</td></tr>`).join('');
+}
+function preopenVersionSeries() {
+  const configs = [];
+  Object.entries(grouped(DATA.orders.filter(isExecuted), o => o.version)).forEach(([version, records]) => {
+    configs.push({ version, environment: '实盘', records, ts: o => o.created, pnl: o => o.pnl });
+  });
+  Object.entries(grouped(DATA.shadows, o => o.version)).forEach(([version, records]) => {
+    configs.push({ version, environment: '影子', records, ts: o => Date.parse(o.evaluated_at), pnl: o => o.pnl_usdc });
+  });
+  configs.sort((a, b) => (a.environment === '实盘' ? -1 : 1) - (b.environment === '实盘' ? -1 : 1));
+  return configs.slice(0, 4).map(config => {
+    let running = 0;
+    const data = [...config.records].sort((a, b) => config.ts(a) - config.ts(b)).map(o => { running += config.pnl(o) || 0; return [config.ts(o), running]; });
+    return { ...config, data, final: running };
+  });
+}
+function renderVersionChart() {
+  if (!versionChart) return;
+  const t = theme();
+  const colors = [chartColor(1, '#257de0'), chartColor(2, '#f47230'), chartColor(3, '#00b894'), chartColor(4, '#f2a600')];
+  const configs = preopenVersionSeries();
+  const totalVersions = new Set([...DATA.orders.map(o => o.version), ...DATA.shadows.map(o => o.version)]).size;
+  $('version-legend').innerHTML = configs.map((c, i) => `<span class="legend-item"><i class="legend-line" style="background:${c.environment === '实盘' ? colors[i] : 'transparent'};border-top:${c.environment === '影子' ? `2px dashed ${colors[i]}` : '0'}"></i>${esc(c.version)} · ${c.environment}</span>`).join('') + '<span class="legend-item muted">颜色=版本 · 线型=环境' + (totalVersions > configs.length ? ` · 曲线显示前4组，完整 ${totalVersions} 组见总表` : '') + '</span>';
+  versionChart.setOption({
+    animation: !reducedMotion, backgroundColor: t.surface, aria: { enabled: true }, textStyle: { fontFamily: t.font, color: t.ink },
+    grid: { left: 66, right: 176, top: 34, bottom: 48 },
+    tooltip: { ...tooltipBase(t), trigger: 'axis', axisPointer: { type: 'cross', lineStyle: { color: t.line }, label: { backgroundColor: t.ink, color: t.surface } }, formatter: params => {
+      if (!params.length) return '';
+      return `<strong>${esc(fullTime(params[0].axisValue))}</strong><br>` + params.filter(p => p.seriesName).map(p => `${esc(p.seriesName)} <strong>${signed(p.value[1])}u</strong>`).join('<br>');
+    } },
+    xAxis: { type: 'time', axisLine: { lineStyle: { color: t.line } }, axisTick: { show: false }, axisLabel: { color: t.muted, fontSize: 11, formatter: v => dayTimeFormatter.format(new Date(v)), hideOverlap: true }, splitLine: { show: false } },
+    yAxis: { type: 'value', scale: true, name: 'USDC', nameTextStyle: { color: t.muted, fontSize: 11 }, axisLabel: { color: t.muted, formatter: v => `${fmt(v, 0)}u` }, splitLine: { lineStyle: { color: t.grid, type: 'solid', width: 1 } } },
+    series: configs.map((c, i) => ({ name: `${c.version} · ${c.environment}`, type: 'line', data: c.data, showSymbol: false, lineStyle: { color: colors[i], width: 2, type: c.environment === '实盘' ? 'solid' : 'dashed' }, itemStyle: { color: colors[i] }, endLabel: { show: true, formatter: p => `${c.version.replace('-Unified', '').replace('-PureFuture', '')} ${signed(p.value[1])}u`, color: t.ink, fontSize: 11, fontWeight: 650, distance: 8 }, markLine: i === 0 ? { silent: true, symbol: 'none', label: { show: false }, lineStyle: { color: t.line, type: 'solid', width: 1 }, data: [{ yAxis: 0 }] } : undefined }))
+  }, true);
+}
+function normalizedShadowTakers() {
+  const preopen = DATA.shadows.map(o => ({ ts: Date.parse(o.evaluated_at), strategy: 'PreOpen', version: o.version, sym: o.symbol, side: o.side,
+    price: o.avg_fill_price ?? o.ask_price, stake: o.stake_usdc, probability: o.side === 'YES' ? o.p_model : 1 - o.p_model, ev: o.expected_ev, won: o.won, pnl: o.pnl_usdc }));
+  const inplay = DATA.inplayTakers.map(o => ({ ts: Date.parse(o.triggered_at), strategy: 'InPlay', version: `${o.profile} · ${o.module}`, sym: o.symbol, side: o.snipe_side,
+    price: o.snipe_avg_price, stake: o.snipe_stake_usdc, probability: o.snipe_side === o.lead_side ? o.p_final : 1 - o.p_final, ev: o.expected_ev, won: o.snipe_won, pnl: o.snipe_pnl }));
+  return [...preopen, ...inplay].sort((a, b) => a.ts - b.ts);
+}
+function renderTakerTable() {
+  $('takers-body').innerHTML = normalizedShadowTakers().map(o => `<tr><td>${esc(fullTime(o.ts))}</td><td>${esc(o.strategy)}</td><td>${esc(o.version)}</td><td><strong>${esc(o.sym)}</strong></td><td>${esc(sideName(o.side))}</td><td class="numeric">${cents(o.price)}</td><td class="numeric">${fmt(o.stake)}u</td><td class="numeric">${pct(o.probability)}</td><td class="numeric">${pct(o.ev, 2)}</td><td><span class="status-badge ${o.won === 1 ? 'win' : 'loss'}">${o.won === 1 ? '✓ 影子盈利' : '× 影子亏损'}</span></td><td class="numeric ${o.pnl >= 0 ? 'positive' : 'negative'}">${signed(o.pnl, 4)}u</td></tr>`).join('');
+}
+function makerStatus(m) {
+  if (Number(m.cancelled) === 1) return 'cancelled';
+  if (Number(m.strict_filled) === 1) return m.won === 1 ? 'win' : 'loss';
+  if (Number(m.touched) === 1) return 'touched';
+  return 'unfilled';
+}
+function makerStatusText(m) {
+  const status = makerStatus(m);
+  return status === 'win' ? '✓ 严格成交 · 盈' : status === 'loss' ? '× 严格成交 · 亏' : status === 'touched' ? '△ 仅 Touch' : status === 'cancelled' ? '— 已撤单' : '○ 未成交';
+}
+function makerFiltered() {
+  return DATA.makers.filter(m => m.symbol === makerState.symbol && m.tier === makerState.tier).sort((a, b) => Date.parse(a.placed_at) - Date.parse(b.placed_at));
+}
+function renderMakerOverview() {
+  const all = buildVersionRows().find(r => r.execution === 'Maker');
+  const cancelled = DATA.makers.filter(m => Number(m.cancelled) === 1).length;
+  const touched = DATA.makers.filter(m => Number(m.touched) === 1 && Number(m.strict_filled) !== 1 && Number(m.cancelled) !== 1).length;
+  const cards = [['挂单记录', all.attempts, '7 币种 · 3 档位'], ['严格成交', all.fills, `成交率 ${pct(all.fills / all.attempts)}`], ['严格胜率', pct(all.winRate), `${all.wins} 胜 / ${all.losses} 负`], ['严格净盈亏', `${signed(all.pnl, 4)}u`, `名义投入 ${fmt(all.stake)}u`], ['撤单 / 仅Touch', `${cancelled} / ${touched}`, '均不计严格成交收益']];
+  $('maker-overall').innerHTML = cards.map(([label, value, detail], i) => `<div class="mini-kpi"><span>${esc(label)}</span><strong class="${i === 3 ? (all.pnl >= 0 ? 'positive' : 'negative') : ''}">${esc(value)}</strong><span>${esc(detail)}</span></div>`).join('');
+  $('maker-tiers-body').innerHTML = Object.entries(grouped(DATA.makers, m => m.tier)).sort().map(([tier, records]) => {
+    const r = metricRow({ strategy: 'InPlay', execution: 'Maker', environment: '影子', version: 'universal', model: tier, records, isFilled: m => Number(m.strict_filled) === 1, won: m => m.won, stake: m => m.stake_usdc, pnl: m => m.pnl_strict_usdc });
+    const touch = records.reduce((sum, m) => sum + (m.pnl_touch_usdc || 0), 0);
+    const cancelled = records.filter(m => Number(m.cancelled) === 1).length;
+    return `<tr><td><span class="tier-pill">${esc(tier)}</span></td><td class="numeric">${r.attempts}</td><td class="numeric">${r.fills}</td><td class="numeric">${pct(r.fills / r.attempts)}</td><td class="numeric">${r.wins} / ${r.losses}</td><td class="numeric ${r.pnl >= 0 ? 'positive' : 'negative'}">${signed(r.pnl, 4)}u</td><td class="numeric ${touch >= 0 ? 'positive' : 'negative'}">${signed(touch, 4)}u</td><td class="numeric">${cancelled}</td></tr>`;
+  }).join('');
+}
+function makerTooltip(m) {
+  return `<div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--edge)"><strong>${esc(m.symbol)} · ${esc(m.tier)} · ${esc(sideName(m.side))}</strong><br>${esc(makerStatusText(m))}<br>限价 ${cents(m.limit_price)} · 公平价 ${cents(m.p_fair)} · 注额 ${fmt(m.stake_usdc)}u<br>严格 PnL ${signed(m.pnl_strict_usdc, 4)}u · Touch PnL ${signed(m.pnl_touch_usdc, 4)}u<br>最低后续卖价 ${cents(m.min_seen_ask)} · 标的有效价 ${fmt(m.effectivePx)}${m.cancel_reason ? `<br>撤单原因 ${esc(m.cancel_reason)}` : ''}</div>`;
+}
+function renderMakerChart() {
+  if (!makerChart) return;
+  const t = theme();
+  const rows = makerFiltered();
+  const fairColor = chartColor(2, '#f47230');
+  $('fair-legend-line').style.background = fairColor;
+  const points = rows.map(m => ({ value: [Date.parse(m.placed_at), m.limit_price], maker: m }));
+  const fairPoints = rows.map(m => ({ value: [Date.parse(m.placed_at), m.p_fair], maker: m }));
+  const markerConfigs = [
+    { status: 'win', name: '严格成交 · 盈', symbol: 'circle', color: t.good, border: t.surface },
+    { status: 'loss', name: '严格成交 · 亏', symbol: 'diamond', color: t.bad, border: t.surface },
+    { status: 'touched', name: '仅 Touch', symbol: 'rect', color: t.surface, border: t.warning },
+    { status: 'cancelled', name: '已撤单', symbol: 'rect', color: t.surface, border: t.muted }
+  ];
+  const series = [
+    { name: '挂单价', type: 'line', data: points, showSymbol: true, symbol: 'circle', symbolSize: 5, lineStyle: { color: t.accent, width: 2 }, itemStyle: { color: t.accent }, endLabel: { show: rows.length > 0, formatter: '限价', color: t.ink, fontSize: 11, distance: 8 }, z: 2 },
+    { name: '公平价', type: 'line', data: fairPoints, showSymbol: false, lineStyle: { color: fairColor, width: 2 }, itemStyle: { color: fairColor }, endLabel: { show: rows.length > 0, formatter: '公平价', color: t.ink, fontSize: 11, distance: 8 }, z: 1 }
+  ];
+  markerConfigs.forEach(c => series.push({ name: c.name, type: 'scatter', data: rows.filter(m => makerStatus(m) === c.status).map(m => ({ value: [Date.parse(m.placed_at), m.limit_price], maker: m })), symbol: c.symbol, symbolSize: 13, itemStyle: { color: c.color, borderColor: c.border, borderWidth: 2 }, z: 5 }));
+  makerChart.setOption({
+    animation: !reducedMotion, backgroundColor: t.surface, aria: { enabled: true }, textStyle: { fontFamily: t.font, color: t.ink },
+    grid: { left: 62, right: 72, top: 36, bottom: 48 },
+    tooltip: { ...tooltipBase(t), trigger: 'axis', axisPointer: { type: 'cross', lineStyle: { color: t.line }, label: { backgroundColor: t.ink, color: t.surface } }, formatter: params => {
+      if (!params.length) return '';
+      const m = params.find(p => p.data.maker)?.data.maker;
+      let html = `<strong>${esc(fullTime(params[0].axisValue))}</strong>`;
+      params.filter(p => p.seriesName === '挂单价' || p.seriesName === '公平价').forEach(p => { html += `<br>${esc(p.seriesName)} <strong>${cents(p.value[1])}</strong>`; });
+      if (m) html += makerTooltip(m);
+      return html;
+    } },
+    xAxis: { type: 'time', axisLine: { lineStyle: { color: t.line } }, axisTick: { show: false }, axisLabel: { color: t.muted, fontSize: 11, formatter: v => dayTimeFormatter.format(new Date(v)), hideOverlap: true }, splitLine: { show: false } },
+    yAxis: { type: 'value', min: 0, max: 1, name: '合约价格 / 概率', nameTextStyle: { color: t.muted, fontSize: 10 }, axisLabel: { color: t.muted, formatter: v => `${fmt(v * 100, 0)}¢` }, splitLine: { lineStyle: { color: t.grid, type: 'solid', width: 1 } } },
+    series
+  }, true);
+}
+function renderMakerTable() {
+  const rows = makerFiltered();
+  $('maker-table-caption').textContent = `${makerState.symbol} · ${makerState.tier} · ${rows.length} 次挂单；全部金额为 universal Profile 下的影子模拟。`;
+  $('makers-body').innerHTML = rows.map(m => `<tr><td>${esc(fullTime(Date.parse(m.placed_at)))}</td><td><strong>${esc(m.symbol)}</strong> <span class="tier-pill">${esc(m.tier)}</span></td><td>${esc(sideName(m.side))}</td><td class="maker-status ${makerStatus(m) === 'win' ? 'positive' : makerStatus(m) === 'loss' ? 'negative' : 'muted'}">${esc(makerStatusText(m))}</td><td class="numeric">${cents(m.limit_price)}</td><td class="numeric">${cents(m.p_fair)}</td><td class="numeric">${fmt(m.stake_usdc)}u</td><td class="numeric">${cents(m.min_seen_ask)}</td><td class="numeric ${(m.pnl_strict_usdc || 0) >= 0 ? 'positive' : 'negative'}">${signed(m.pnl_strict_usdc || 0, 4)}u</td><td class="numeric">${signed(m.pnl_touch_usdc || 0, 4)}u</td><td class="muted">${esc(m.cancel_reason || '—')}</td></tr>`).join('');
+}
+function renderStrategyLab() {
+  renderVersionTable();
+  renderVersionChart();
+  renderTakerTable();
+  renderMakerOverview();
+  renderMakerTable();
+  if (makerChart) renderMakerChart();
+}
+function setLabTab(tab) {
+  const maker = tab === 'makers';
+  $('versions-view').hidden = tab !== 'versions';
+  $('takers-view').hidden = tab !== 'takers';
+  $('makers-view').hidden = !maker;
+  $('lab-tab-versions').setAttribute('aria-selected', String(tab === 'versions'));
+  $('lab-tab-takers').setAttribute('aria-selected', String(tab === 'takers'));
+  $('lab-tab-makers').setAttribute('aria-selected', String(maker));
+  if (maker && window.echarts && !makerChart) makerChart = echarts.init($('maker-chart'), null, { renderer: 'canvas', useDirtyRect: true });
+  if (maker) { renderMakerChart(); makerChart?.resize(); }
+  if (tab === 'versions') versionChart?.resize();
+}
+
+function renderAll() {
+  document.querySelectorAll('[data-symbol]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.symbol === state.symbol)));
+  renderSummary();
+  renderDaily();
+  renderCumulative();
+  renderPrice();
+  renderDetail();
+  renderBreakdown();
+  renderOrdersTable();
+  renderPricesTable();
+}
+
+if (window.echarts) {
+  cumulativeChart = echarts.init($('cumulative-chart'), null, { renderer: 'canvas', useDirtyRect: true });
+  dailyChart = echarts.init($('daily-chart'), null, { renderer: 'canvas', useDirtyRect: true });
+  priceChart = echarts.init($('price-chart'), null, { renderer: 'canvas', useDirtyRect: true });
+  versionChart = echarts.init($('version-chart'), null, { renderer: 'canvas', useDirtyRect: true });
+} else {
+  $('cumulative-chart').hidden = true;
+  $('daily-chart').hidden = true;
+  $('daily-fallback').hidden = false;
+  $('price-chart').hidden = true;
+  $('version-chart').hidden = true;
+  $('version-fallback').hidden = false;
+  $('cumulative-fallback').hidden = false;
+  $('price-fallback').hidden = false;
+}
+
+document.querySelectorAll('[data-symbol]').forEach(button => button.addEventListener('click', () => {
+  state.symbol = button.dataset.symbol;
+  if (!filteredOrders().some(o => o.id === state.selected)) state.selected = filteredOrders().find(o => isExecuted(o))?.id || filteredOrders()[0].id;
+  renderAll();
+}));
+$('price-source').addEventListener('change', event => { state.source = event.target.value; renderPrice(); renderPricesTable(); });
+[['lab-tab-versions', 'versions'], ['lab-tab-takers', 'takers'], ['lab-tab-makers', 'makers']].forEach(([id, tab]) => $(id).addEventListener('click', () => setLabTab(tab)));
+$('maker-symbol').addEventListener('change', event => { makerState.symbol = event.target.value; renderMakerChart(); renderMakerTable(); });
+$('maker-tier').addEventListener('change', event => { makerState.tier = event.target.value; renderMakerChart(); renderMakerTable(); });
+$('orders-body').addEventListener('click', event => { const button = event.target.closest('[data-order]'); if (button) selectOrder(button.dataset.order); });
+[['tab-orders', 'orders'], ['tab-prices', 'prices']].forEach(([id, tab]) => $(id).addEventListener('click', () => {
+  state.tab = tab;
+  $('tab-orders').setAttribute('aria-selected', String(tab === 'orders'));
+  $('tab-prices').setAttribute('aria-selected', String(tab === 'prices'));
+  $('orders-view').hidden = tab !== 'orders';
+  $('prices-view').hidden = tab !== 'prices';
+}));
+window.addEventListener('resize', () => { cumulativeChart?.resize(); dailyChart?.resize(); priceChart?.resize(); versionChart?.resize(); makerChart?.resize(); });
+const darkMedia = window.matchMedia('(prefers-color-scheme: dark)');
+darkMedia.addEventListener?.('change', () => { renderDaily(); renderCumulative(); renderPrice(); renderVersionChart(); renderMakerChart(); });
+new MutationObserver(() => { renderDaily(); renderCumulative(); renderPrice(); renderVersionChart(); renderMakerChart(); }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class', 'style'] });
+
+async function loadReport() {
+  $('report-loading').hidden = false;
+  $('report-loading').classList.remove('error');
+  $('report-loading').textContent = '正在读取当前账本…';
+  $('report-auth').hidden = true;
+  try {
+    const headers = apiToken ? { Authorization: `Bearer ${apiToken}` } : {};
+    const response = await fetch('/report/data?days=30', { headers, cache: 'no-store' });
+    if (response.status === 401) {
+      $('report-page').hidden = true;
+      $('report-loading').hidden = true;
+      $('report-auth').hidden = false;
+      $('api-token-input').focus();
+      return;
+    }
+    if (!response.ok) throw new Error(`账本接口返回 HTTP ${response.status}`);
+    DATA = await response.json();
+    state = { symbol: 'ALL', source: 'spot', selected: DATA.orders.filter(isExecuted).at(-1)?.id || null, tab: 'orders' };
+    $('snapshot-meta').textContent = `当前服务快照 · 导出 ${fullTime(DATA.meta.exportedAt)}`;
+    $('report-range-label').textContent = `最近 ${DATA.meta.days} 天`;
+    $('source-footer').textContent = `${DATA.meta.source} · ${DATA.orders.length} 实盘订单 / ${DATA.shadows.length + DATA.inplayTakers.length} 影子 Taker / ${DATA.makers.length} Maker 挂单`;
+    $('report-loading').hidden = true;
+    $('report-page').hidden = false;
+    cumulativeChart?.resize();
+    dailyChart?.resize();
+    priceChart?.resize();
+    versionChart?.resize();
+    renderAll();
+    renderStrategyLab();
+  } catch (error) {
+    $('report-loading').classList.add('error');
+    $('report-loading').textContent = `读取失败：${error.message}。请确认 FastAPI 服务与网络可用。`;
+  }
+}
+$('auth-form').addEventListener('submit', event => {
+  event.preventDefault();
+  apiToken = $('api-token-input').value.trim();
+  $('api-token-input').value = '';
+  loadReport();
+});
+$('report-refresh').addEventListener('click', loadReport);
+loadReport();
+</script>
+
+</body>
+</html>

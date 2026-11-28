@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import time
+from collections import deque
 from typing import Any
 
 import httpx
@@ -37,6 +38,10 @@ from .market import LiveBook, MarketMeta, books_are_consistent
 class InPlayLoopMixin:
     def _inplay_max_secs_left(self) -> float:
         max_s = 60.0
+        for eng in getattr(self, "inplay_engines", {}).values():
+            cfg = getattr(eng, "config", None)
+            if cfg is not None and float(cfg.max_secs_left) > max_s:
+                max_s = float(cfg.max_secs_left)
         if getattr(self, "enable_inplay_maker_shadow", False):
             by_sym = getattr(self, "inplay_maker_configs_by_sym", {})
             for cfgs in by_sym.values():
@@ -58,53 +63,88 @@ class InPlayLoopMixin:
         if min_wake <= secs_left <= max_wake:
             self._inplay_wakeup.set()
 
-    def _build_inplay_arrays(
-        self, sym: str, window_start_ts: int
-    ) -> tuple[BarWindowArrays, PerpWindowArrays] | None:
-        """Return cached O(1) 66-bar NumPy arrays ending at [T+180, T+240) for inplay scoring."""
-        cache_key = (sym, window_start_ts)
-        cached = self._inplay_bar_cache.get(cache_key)
-        if cached is not None and cached[2]:
-            return cached[0], cached[1]
+    @staticmethod
+    def _lookup_10s_prior(
+        dq: deque[tuple[float, float]], now: float, *, min_age: float = 7.0, max_age: float = 25.0
+    ) -> float | None:
+        """Find causal sample closest to now - 10s within [now - max_age, now - min_age]."""
+        target = now - 10.0
+        best_val: float | None = None
+        best_dist = float("inf")
+        for ts, val in dq:
+            age = now - ts
+            if min_age <= age <= max_age:
+                dist = abs(ts - target)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_val = val
+        return best_val
 
-        spot_df = self.bars.get(sym)
-        if spot_df is None or len(spot_df) < 60:
-            return None
-
-        target_ts = pd.to_datetime(window_start_ts + 180, unit="s", utc=True)
-        sub_s = spot_df.loc[spot_df["open_time"] <= target_ts].tail(66)
-        spot_closed = True
-        if sub_s.empty or pd.Timestamp(sub_s["open_time"].iloc[-1]) < target_ts:
-            partial = self.partial_bars.get(sym)
-            if partial is not None and pd.Timestamp(partial["open_time"]) == target_ts:
-                sub_s = pd.concat([sub_s.tail(65), pd.DataFrame([partial])], ignore_index=True)
-                spot_closed = False
-            else:
-                return None
-        if len(sub_s) < 61 or pd.Timestamp(sub_s["open_time"].iloc[-1]) != target_ts:
-            return None
-
-        spot_arr = BarWindowArrays(
-            open=sub_s["open"].to_numpy(dtype=np.float64, copy=True),
-            high=sub_s["high"].to_numpy(dtype=np.float64, copy=True),
-            low=sub_s["low"].to_numpy(dtype=np.float64, copy=True),
-            close=sub_s["close"].to_numpy(dtype=np.float64, copy=True),
-            quote_volume=sub_s["quote_volume"].to_numpy(dtype=np.float64, copy=True),
-            taker_buy_quote=sub_s["taker_buy_quote"].to_numpy(dtype=np.float64, copy=True),
-            trades=sub_s["trades"].to_numpy(dtype=np.float64, copy=True),
+    def _record_and_get_10s_spot_ret_bps(
+        self, sym: str, now: float, live_eff_px: float
+    ) -> float | None:
+        hist: dict[str, deque[tuple[float, float]]] | None = getattr(
+            self, "_inplay_spot_hist", None
         )
+        if hist is None:
+            hist = {}
+            self._inplay_spot_hist = hist
+        dq = hist.get(sym)
+        if dq is None:
+            dq = deque(maxlen=256)
+            hist[sym] = dq
+        dq.append((now, float(live_eff_px)))
+        while dq and (now - dq[0][0]) > 35.0:
+            dq.popleft()
+        prior = self._lookup_10s_prior(dq, now)
+        if prior is None or prior <= 0.0:
+            return None
+        return (float(live_eff_px) - prior) / prior * 10000.0
 
-        # Align Perp 1m bars to the exact same open_time index (graceful fallback if Perp absent)
+    def _record_and_get_10s_clob_mid_chg(
+        self, slug: str, now: float, up_mid: float
+    ) -> float | None:
+        hist: dict[str, deque[tuple[float, float]]] | None = getattr(
+            self, "_inplay_mid_hist", None
+        )
+        if hist is None:
+            hist = {}
+            self._inplay_mid_hist = hist
+        if slug not in hist and len(hist) >= 64:
+            hist.pop(next(iter(hist)))
+        dq = hist.get(slug)
+        if dq is None:
+            dq = deque(maxlen=256)
+            hist[slug] = dq
+        dq.append((now, float(up_mid)))
+        while dq and (now - dq[0][0]) > 35.0:
+            dq.popleft()
+        prior = self._lookup_10s_prior(dq, now)
+        if prior is None:
+            return None
+        return float(up_mid) - prior
+
+    def _align_perp_window(
+        self,
+        sym: str,
+        sub_s: pd.DataFrame,
+        spot_arr: BarWindowArrays,
+        *,
+        target_ts: pd.Timestamp | None,
+    ) -> tuple[PerpWindowArrays, bool]:
         perp_df = self.perp_bars.get(sym)
         perp_closed = True
         perp_arr: PerpWindowArrays | None = None
         if perp_df is not None and len(perp_df) >= 55:
-            sub_p = perp_df.loc[perp_df["open_time"] <= target_ts].tail(70)
-            if sub_p.empty or pd.Timestamp(sub_p["open_time"].iloc[-1]) < target_ts:
-                pp = self.partial_perp_bars.get(sym)
-                if pp is not None and pd.Timestamp(pp["open_time"]) == target_ts:
-                    sub_p = pd.concat([sub_p, pd.DataFrame([pp])], ignore_index=True)
-                    perp_closed = False
+            if target_ts is not None:
+                sub_p = perp_df.loc[perp_df["open_time"] <= target_ts].tail(70)
+                if sub_p.empty or pd.Timestamp(sub_p["open_time"].iloc[-1]) < target_ts:
+                    pp = self.partial_perp_bars.get(sym)
+                    if pp is not None and pd.Timestamp(pp["open_time"]) == target_ts:
+                        sub_p = pd.concat([sub_p, pd.DataFrame([pp])], ignore_index=True)
+                        perp_closed = False
+            else:
+                sub_p = perp_df.tail(70)
             if not sub_p.empty:
                 aligned_p = (
                     sub_p.drop_duplicates("open_time", keep="last")
@@ -130,6 +170,85 @@ class InPlayLoopMixin:
                 quote_volume=spot_arr.quote_volume.copy(),
                 taker_buy_quote=spot_arr.taker_buy_quote.copy(),
             )
+        return perp_arr, perp_closed
+
+    def _build_inplay_arrays(
+        self,
+        sym: str,
+        window_start_ts: int,
+        *,
+        secs_left: float | None = None,
+    ) -> tuple[BarWindowArrays, PerpWindowArrays] | None:
+        """Return cached O(1) 66-bar NumPy arrays for inplay scoring.
+
+        - Final 60s (and default ``secs_left=None``): strictly aligned to ``[T+180, T+240)``
+          so the t=60s LightGBM feature layout matches offline training 1-to-1.
+        - Mid-tail (``secs_left > 60s``): if ``T+180`` is not formed yet, returns the latest
+          66 strictly closed 1m bars (cached per closed-bar epoch) for causal EWMA volatility.
+        """
+        spot_df = self.bars.get(sym)
+        if spot_df is None or len(spot_df) < 61:
+            return None
+
+        target_ts = pd.to_datetime(window_start_ts + 180, unit="s", utc=True)
+
+        # Mid-tail path (> 60s left): T+180 bar does not exist yet when secs_left > 120s
+        if secs_left is not None and secs_left > 60.0:
+            last_closed_ts = pd.Timestamp(spot_df["open_time"].iloc[-1])
+            if last_closed_ts < target_ts:
+                last_ep = int(last_closed_ts.timestamp())
+                mid_cache: dict[str, tuple[int, BarWindowArrays, PerpWindowArrays]] | None = (
+                    getattr(self, "_inplay_mid_bar_cache", None)
+                )
+                if mid_cache is None:
+                    mid_cache = {}
+                    self._inplay_mid_bar_cache = mid_cache
+                cached_mid = mid_cache.get(sym)
+                if cached_mid is not None and cached_mid[0] == last_ep:
+                    return cached_mid[1], cached_mid[2]
+                sub_s = spot_df.tail(66)
+                if len(sub_s) < 61:
+                    return None
+                spot_arr = BarWindowArrays(
+                    open=sub_s["open"].to_numpy(dtype=np.float64, copy=True),
+                    high=sub_s["high"].to_numpy(dtype=np.float64, copy=True),
+                    low=sub_s["low"].to_numpy(dtype=np.float64, copy=True),
+                    close=sub_s["close"].to_numpy(dtype=np.float64, copy=True),
+                    quote_volume=sub_s["quote_volume"].to_numpy(dtype=np.float64, copy=True),
+                    taker_buy_quote=sub_s["taker_buy_quote"].to_numpy(dtype=np.float64, copy=True),
+                    trades=sub_s["trades"].to_numpy(dtype=np.float64, copy=True),
+                )
+                perp_arr, _ = self._align_perp_window(sym, sub_s, spot_arr, target_ts=None)
+                mid_cache[sym] = (last_ep, spot_arr, perp_arr)
+                return spot_arr, perp_arr
+
+        cache_key = (sym, window_start_ts)
+        cached = self._inplay_bar_cache.get(cache_key)
+        if cached is not None and cached[2]:
+            return cached[0], cached[1]
+
+        sub_s = spot_df.loc[spot_df["open_time"] <= target_ts].tail(66)
+        spot_closed = True
+        if sub_s.empty or pd.Timestamp(sub_s["open_time"].iloc[-1]) < target_ts:
+            partial = self.partial_bars.get(sym)
+            if partial is not None and pd.Timestamp(partial["open_time"]) == target_ts:
+                sub_s = pd.concat([sub_s.tail(65), pd.DataFrame([partial])], ignore_index=True)
+                spot_closed = False
+            else:
+                return None
+        if len(sub_s) < 61 or pd.Timestamp(sub_s["open_time"].iloc[-1]) != target_ts:
+            return None
+
+        spot_arr = BarWindowArrays(
+            open=sub_s["open"].to_numpy(dtype=np.float64, copy=True),
+            high=sub_s["high"].to_numpy(dtype=np.float64, copy=True),
+            low=sub_s["low"].to_numpy(dtype=np.float64, copy=True),
+            close=sub_s["close"].to_numpy(dtype=np.float64, copy=True),
+            quote_volume=sub_s["quote_volume"].to_numpy(dtype=np.float64, copy=True),
+            taker_buy_quote=sub_s["taker_buy_quote"].to_numpy(dtype=np.float64, copy=True),
+            trades=sub_s["trades"].to_numpy(dtype=np.float64, copy=True),
+        )
+        perp_arr, perp_closed = self._align_perp_window(sym, sub_s, spot_arr, target_ts=target_ts)
 
         self._inplay_bar_cache[cache_key] = (spot_arr, perp_arr, spot_closed and perp_closed)
         return spot_arr, perp_arr
@@ -943,7 +1062,21 @@ class InPlayLoopMixin:
                 if live_eff_px is None:
                     continue
 
-                arrs = self._build_inplay_arrays(sym, cur_epoch)
+                spot_ret_10s_bps = self._record_and_get_10s_spot_ret_bps(sym, now, live_eff_px)
+                up_best_bid = up_book.best_bid()
+                up_best_ask = up_book.best_ask()
+                clob_mid_chg_10s: float | None = None
+                if (
+                    up_best_bid is not None
+                    and up_best_ask is not None
+                    and up_best_bid > 0.0
+                    and up_best_ask < 1.0
+                ):
+                    clob_mid_chg_10s = self._record_and_get_10s_clob_mid_chg(
+                        slug, now, 0.5 * (up_best_bid + up_best_ask)
+                    )
+
+                arrs = self._build_inplay_arrays(sym, cur_epoch, secs_left=secs_left)
                 if arrs is None:
                     continue
                 spot_arr, perp_arr = arrs
@@ -978,6 +1111,14 @@ class InPlayLoopMixin:
                     if pp_ofi_snap is not None and int(pp_ofi_snap.get("age_ms", 9999)) <= 3000
                     else None
                 )
+                btc_ofi_10s: float | None = None
+                if sym != "BTC" and "BTC" in self.spot_ofi:
+                    btc_ofi_snap = self.spot_ofi["BTC"].snapshot(now_ms)
+                    if (
+                        btc_ofi_snap is not None
+                        and int(btc_ofi_snap.get("age_ms", 9999)) <= 3000
+                    ):
+                        btc_ofi_10s = float(btc_ofi_snap["ofi_10s_norm"])
 
                 active_window_syms = self._active_inplay_window_symbols(cur_epoch)
                 symbol_enabled = sym in self.enabled_symbols
@@ -1050,7 +1191,7 @@ class InPlayLoopMixin:
 
                 cross_sym = "ETH" if sym == "BTC" else "BTC"
                 cross_arrs = (
-                    self._build_inplay_arrays(cross_sym, cur_epoch)
+                    self._build_inplay_arrays(cross_sym, cur_epoch, secs_left=secs_left)
                     if cross_sym in self.bars
                     else None
                 )
@@ -1099,6 +1240,11 @@ class InPlayLoopMixin:
                         cross_open_ref=cross_open_ref,
                         cross_live_eff_px=cross_live_eff_px,
                         live_sig_1m=live_sig_1m,
+                        spot_ret_10s_bps=spot_ret_10s_bps,
+                        spot_ofi_10s=spot_ofi_10s,
+                        perp_ofi_10s=perp_ofi_10s,
+                        btc_ofi_10s=btc_ofi_10s,
+                        clob_mid_chg_10s=clob_mid_chg_10s,
                     )
                 except Exception as exc:
                     LOG.warning("[INPLAY ERR] %s 评估异常: %s", slug, exc)
@@ -1163,6 +1309,21 @@ class InPlayLoopMixin:
                         "reference_px": decision.reference_px,
                         "known_twap_secs": decision.known_twap_secs,
                         "spot_cl_basis_ema": round(self.spot_cl_basis_ema.get(sym, 0.0), 6),
+                        "spot_ret_10s_bps": (
+                            round(spot_ret_10s_bps, 3) if spot_ret_10s_bps is not None else None
+                        ),
+                        "spot_ofi_10s": (
+                            round(spot_ofi_10s, 4) if spot_ofi_10s is not None else None
+                        ),
+                        "perp_ofi_10s": (
+                            round(perp_ofi_10s, 4) if perp_ofi_10s is not None else None
+                        ),
+                        "btc_ofi_10s": (
+                            round(btc_ofi_10s, 4) if btc_ofi_10s is not None else None
+                        ),
+                        "clob_mid_chg_10s": (
+                            round(clob_mid_chg_10s, 4) if clob_mid_chg_10s is not None else None
+                        ),
                         "preopen_pos": (
                             {
                                 "side": preopen_pos.side,

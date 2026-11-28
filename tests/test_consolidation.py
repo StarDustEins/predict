@@ -116,7 +116,7 @@ class MixedRunnerTests(unittest.TestCase):
                         "sol-5min": {
                             "enabled": False,
                             "stake_usdc": 6.0,
-                            "min_ev": 0.04,
+                            "min_ev": 0.055,
                             "min_ask": 0.75,
                             "max_ask": 0.96,
                             "max_spread": 0.06,
@@ -129,7 +129,7 @@ class MixedRunnerTests(unittest.TestCase):
                 self.assertNotIn("SOL", runner.enabled_symbols)
                 self.assertEqual(sol.snipe_stake_usdc, 6.0)
                 self.assertEqual(sol.max_snipe_usdc, 15.0)
-                self.assertEqual(sol.min_ev, 0.04)
+                self.assertEqual(sol.min_ev, 0.055)
                 self.assertEqual(sol.max_ask, 0.96)
                 self.assertEqual(sol.max_spread, 0.06)
                 self.assertTrue(
@@ -144,7 +144,7 @@ class MixedRunnerTests(unittest.TestCase):
                 self.assertTrue(runner.maybe_reload_runtime_config(notify=False))
                 self.assertIn("SOL", runner.enabled_symbols)
                 self.assertEqual(runner.inplay_engines["SOL"].config.snipe_stake_usdc, 10.0)
-                self.assertEqual(runner.inplay_engines["SOL"].config.min_ev, 0.025)
+                self.assertEqual(runner.inplay_engines["SOL"].config.min_ev, 0.04)
             finally:
                 runner.store.close()
 

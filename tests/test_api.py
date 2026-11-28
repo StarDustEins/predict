@@ -192,6 +192,63 @@ class ServeCliGuardTests(unittest.TestCase):
         self.assertEqual(_resolve_api_token("explicit"), "explicit")
         self.assertIsNone(_resolve_api_token("  "))
 
+    def test_serve_live_forwards_execution_and_risk_parity(self) -> None:
+        from unittest.mock import patch
+
+        from typer.testing import CliRunner
+
+        from predict.cli.serve import app
+
+        args = [
+            "--execute", "--yes", "--duration-hours", "0", "--stake", "5",
+            "--sizing-mode", "fixed", "--min-stake-mult", "1", "--max-stake-mult", "1",
+            "--max-order-usdc", "10", "--max-equity-pct", "1", "--daily-loss-limit", "20",
+            "--min-cash-reserve", "2", "--order-type", "FAK", "--max-same-side-losses", "3",
+            "--trigger-secs", "15", "--early-cutoff-secs", "8", "--scan-interval", "1",
+            "--confirm-scans", "2", "--instant-ev", "0.045", "--no-auto-redeem",
+        ]
+        with patch("predict.strategies.preopen_alpha.live.report.serve_main") as serve_main:
+            result = CliRunner().invoke(app, args)
+        self.assertEqual(result.exit_code, 0, result.output)
+        argv = serve_main.call_args.args[0]
+        for flag, value in (
+            ("--stake", "5.0"), ("--daily-loss-limit", "20.0"),
+            ("--min-cash-reserve", "2.0"), ("--max-same-side-losses", "3"),
+            ("--duration-hours", "0.0"), ("--order-type", "FAK"),
+        ):
+            self.assertEqual(argv[argv.index(flag) + 1], value)
+        for flag in ("--execute", "--yes", "--no-auto-redeem"):
+            self.assertIn(flag, argv)
+        self.assertEqual(serve_main.call_args.kwargs["host"], "127.0.0.1")
+
+    def test_serve_probe_is_read_only_and_rejects_execute(self) -> None:
+        from unittest.mock import patch
+
+        from typer.testing import CliRunner
+
+        from predict.cli.serve import app
+
+        with patch("predict.strategies.preopen_alpha.live.report.serve_main") as serve_main:
+            result = CliRunner().invoke(app, ["--probe", "--probe-secs", "30"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        argv = serve_main.call_args.args[0]
+        self.assertIn("--probe", argv)
+        self.assertEqual(argv[argv.index("--probe-secs") + 1], "30.0")
+        self.assertNotIn("--execute", argv)
+        self.assertNotIn("--yes", argv)
+
+        result = CliRunner().invoke(app, ["--probe", "--execute", "--yes"])
+        self.assertNotEqual(result.exit_code, 0)
+
+    def test_live_service_api_import_targets_top_level_package(self) -> None:
+        import importlib
+
+        import predict.strategies.preopen_alpha.live.report as live_report
+
+        module = importlib.import_module("....api", live_report.__package__)
+        self.assertEqual(module.__name__, "predict.api")
+        self.assertTrue(callable(module.run_api_server))
+
 
 if __name__ == "__main__":
     unittest.main()

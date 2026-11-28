@@ -13,6 +13,8 @@ same event loop and exposes:
 - ``PATCH /strategies/{sid}``           per-strategy overrides: enabled/stake/params
 - ``DELETE /strategies/{sid}/overrides`` clear all per-strategy overrides
 - ``GET  /orders``                      recent live ledger orders (live mode only)
+- ``GET  /report``                      interactive Taker/Maker report shell
+- ``GET  /report/data``                 sanitized current-ledger report dataset
 
 Mutations validate via ``predict.core.runtime_config``, persist to
 ``runtime_config.json`` (audit history included), and hot-apply immediately.
@@ -29,7 +31,7 @@ import os
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from ..core.runtime_config import (
@@ -39,6 +41,7 @@ from ..core.runtime_config import (
     validate_overrides,
     validate_strategy_overrides,
 )
+from .report import build_report_payload, report_html
 
 LOG = logging.getLogger("predict.api")
 
@@ -264,6 +267,19 @@ def create_app(runner: Any, *, token: str | None = None, updated_by: str = "api"
             reason or f"api clear strategy overrides {sid}",
         )
         return {"ok": True, **_strategy_view(runner, sym)}
+
+    @app.get("/report", response_class=HTMLResponse, include_in_schema=False)
+    async def trade_report() -> HTMLResponse:
+        # The shell contains no ledger data. The browser authenticates /report/data
+        # with a Bearer header, keeping API tokens out of URLs and browser history.
+        return HTMLResponse(report_html(), headers={"Cache-Control": "no-store"})
+
+    @app.get("/report/data", dependencies=[Depends(auth)])
+    async def trade_report_data(
+        days: int = Query(default=30, ge=1, le=90),
+    ) -> JSONResponse:
+        payload = build_report_payload(runner, days=days)
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
     @app.get("/orders", dependencies=[Depends(auth)])
     async def orders(
