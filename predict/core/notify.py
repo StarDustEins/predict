@@ -321,13 +321,16 @@ def _side_badge(side: str | None) -> str:
     return "❔"
 
 
-def _mode_badge(mode_tag: str) -> str:
+def telegram_mode_label(mode_tag: str) -> str:
+    """Canonical environment prefix shared by push messages, cards, and command replies."""
     tag = str(mode_tag or "").upper()
     if tag == "LIVE":
-        return "🟢"
+        return "💰 实盘"
     if tag == "SHADOW":
-        return "👻"
-    return "🧪"
+        return "👻 影子"
+    if tag == "PROBE":
+        return "🔍 只读"
+    return "🧪 纸盘"
 
 
 def _fmt_amt(val: float) -> str:
@@ -354,14 +357,16 @@ def format_preopen_decision_msg(
         px = float(row.get("avg_fill_price") or row.get("ask_price") or 0.0)
         ev = float(row.get("expected_ev") or 0.0) * 100.0
         if action == "TRADE":
-            badge = _mode_badge(mode_tag)
-            return f"{badge} {sym} {side_ic} {_fmt_amt(stake)} @{px:.3f} ({ev:+.1f}%)"
+            return (
+                f"{telegram_mode_label(mode_tag)} · {sym} {side_ic} "
+                f"{_fmt_amt(stake)} @{px:.3f} ({ev:+.1f}%)"
+            )
         reason = _clip_reason(str(row.get("skip_reason") or "影子"), 18)
-        return f"👻 {sym} {side_ic} {_fmt_amt(stake)} @{px:.3f} · {reason}"
+        return f"👻 影子 · {sym} {side_ic} {_fmt_amt(stake)} @{px:.3f} · {reason}"
     reason = _clip_reason(str(row.get("skip_reason") or "SKIP"), 28)
     if str(row.get("skip_reason") or "").startswith("实盘未成交"):
-        return f"⚠️ {sym} 拒单 · {reason}"
-    return f"⚪ {sym} · {reason}"
+        return f"{telegram_mode_label(mode_tag)} · ⚠️ {sym} 拒单 · {reason}"
+    return f"{telegram_mode_label(mode_tag)} · ⚪ {sym} · {reason}"
 
 
 def format_preopen_settlement_msg(
@@ -383,10 +388,9 @@ def format_preopen_settlement_msg(
     side_ic = _side_badge(item.get("side"))
     icon = "✅" if is_win else "❌"
     if is_shadow:
-        return f"👻{icon} {sym} {side_ic} {pnl_usdc:+.2f}u"
-    prefix = icon if str(mode_tag).upper() == "LIVE" else f"🧪{icon}"
+        return f"👻 影子{icon} {sym} {side_ic} {pnl_usdc:+.2f}u"
     bal = f" · 💳 {collateral_usdc:.2f}u" if collateral_usdc is not None else ""
-    return f"{prefix} {sym} {side_ic} {pnl_usdc:+.2f}u{bal}"
+    return f"{icon} {telegram_mode_label(mode_tag)} · {sym} {side_ic} {pnl_usdc:+.2f}u{bal}"
 
 
 def format_live_redeem_msg(
@@ -398,12 +402,12 @@ def format_live_redeem_msg(
 ) -> str:
     _ = (slug, tx_hash)
     bal = f" · 💳 {collateral_usdc:.2f}u" if collateral_usdc is not None else ""
-    return f"💰 {symbol} 赎回{bal}"
+    return f"💰 实盘赎回 · {symbol}{bal}"
 
 
 def format_live_halt_msg(*, reason: str, collateral_usdc: float | None = None) -> str:
     bal = f" · 💳 {collateral_usdc:.2f}u" if collateral_usdc is not None else ""
-    return f"🚨 熔断 · {_clip_reason(reason, 28)}{bal}"
+    return f"💰🚨 实盘熔断 · {_clip_reason(reason, 28)}{bal} · 🧪 纸盘继续"
 
 
 def format_low_balance_notice_msg(
@@ -415,7 +419,7 @@ def format_low_balance_notice_msg(
 ) -> str:
     _ = (symbol, reason, mode_tag)
     bal = f" {collateral_usdc:.2f}u" if collateral_usdc is not None else ""
-    return f"💸 余额不足{bal} · 已切影子"
+    return f"{telegram_mode_label(mode_tag)} · 💸 余额不足{bal} · 纸盘继续运行"
 
 
 def format_inplay_trigger_msg(*, row: dict[str, Any]) -> str:
@@ -584,19 +588,19 @@ def _live_state(status: dict[str, Any]) -> tuple[str, str | None]:
     if not bool(status.get("risk_allowed", True)):
         return "⏸ 风控", _clip_reason(status.get("risk_block_reason") or "风控限制", 24)
     if not bool(status.get("cash_allowed", True)):
-        return "👻 待命", "余额不足"
+        return "⚪ 待命", "余额不足"
     if not bool(status.get("trade_allowed", True)):
         reasons = ";".join(status.get("trade_block_reasons") or ["不可交易"])
-        return "👻 待命", _clip_reason(reasons, 24)
+        return "⚪ 待命", _clip_reason(reasons, 24)
     bal = status.get("collateral_usdc")
     reserve = float(status.get("min_cash_reserve_usdc") or 2.0)
     eq_pct = status.get("max_equity_pct")
     if isinstance(bal, (int, float)):
         usable = max(0.0, float(bal) - reserve)
         if usable < 2.0:
-            return "👻 待命", "余额不足"
+            return "⚪ 待命", "余额不足"
         if isinstance(eq_pct, (int, float)) and usable * float(eq_pct) < 2.0:
-            return "👻 待命", "净值上限不足"
+            return "⚪ 待命", "净值上限不足"
     return "🟢 运行", None
 
 
@@ -629,9 +633,9 @@ def format_status_card(status: dict[str, Any]) -> str:
         open_exp = float(ls.get("open_exposure_usdc") or 0.0)
         pending_rd = int(ls.get("redeem_pending_count") or 0)
 
-        head = f"{state} · 💳 {bal_txt} · 📅 {day_pnl:+.2f}u"
+        head = f"💰 实盘 · {state} · 💳 {bal_txt} · 📅 {day_pnl:+.2f}u"
         if detail:
-            head = f"{state}({_esc(detail)}) · 💳 {bal_txt} · 📅 {day_pnl:+.2f}u"
+            head = f"💰 实盘 · {state}({_esc(detail)}) · 💳 {bal_txt} · 📅 {day_pnl:+.2f}u"
 
         ls_by_sym = ls.get("by_symbol") or {}
         sym_parts: list[str] = []
@@ -682,7 +686,7 @@ def format_status_card(status: dict[str, Any]) -> str:
         sym_parts.append(
             f"⚡ {int(mb.get('triggered') or 0)}笔 {float(mb.get('total_pnl') or 0.0):+.2f}u"
         )
-    lines = [f"🧪 PAPER · ⏱ {uptime}"]
+    lines = [f"🧪 纸盘 · ⏱ {uptime}"]
     if sym_parts:
         lines.append(" · ".join(sym_parts))
     if sh_settled > 0 or sh_wins > 0:
@@ -699,4 +703,4 @@ def format_runtime_config_msg(
     _ = reason
     parts = [f"{k}={v.get('new')}" for k, v in changes.items()]
     summary = " · ".join(parts) if parts else "无变更"
-    return f"⚙️ {mode_tag} · {summary}"
+    return f"⚙️ {telegram_mode_label(mode_tag)} · {summary}"

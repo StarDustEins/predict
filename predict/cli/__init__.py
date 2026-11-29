@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import typer
 
+from .almach import app as almach_app
 from .config import app as config_app
 from .deploy import app as deploy_app
 from .market import app as market_app
@@ -37,6 +38,11 @@ app.add_typer(
     price_action_app,
     name="price-action",
     help="纯K线插针 + 5m/15m/30m/1h 均线顶撞回踩的下一根5m策略",
+)
+app.add_typer(
+    almach_app,
+    name="almach",
+    help="Almach 复现策略（高概率强侧 Maker + 选择性动量 Taker + Buy-Only 反边 Merge）",
 )
 
 

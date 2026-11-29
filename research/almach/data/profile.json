@@ -1,0 +1,19 @@
+{
+  "createdAt": "2026-05-21T15:20:51.009878Z",
+  "proxyWallet": "0x3725d52f3c252e8374999cc8617292ea2608ad88",
+  "displayUsernamePublic": true,
+  "pseudonym": "Rural-Wharf-Parable",
+  "name": "almach",
+  "users": [
+    {
+      "id": "8244816",
+      "creator": false,
+      "mod": false,
+      "communityMod": false
+    }
+  ],
+  "verifiedBadge": false,
+  "takerTier": 0,
+  "takerTierName": "Tier 0",
+  "weightedVolume": 86050.008633
+}

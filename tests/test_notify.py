@@ -89,7 +89,7 @@ class TelegramNotifyTests(unittest.TestCase):
             "expected_ev": 0.041,
         }
         msg1 = format_preopen_decision_msg(row=preopen_row)
-        for kw in ("🧪 ETH 📈 10u @0.480", "(+4.1%)"):
+        for kw in ("🧪 纸盘 · ETH 📈 10u @0.480", "(+4.1%)"):
             self.assertIn(kw, msg1)
         self.assertNotIn("\n", msg1)
 
@@ -102,7 +102,7 @@ class TelegramNotifyTests(unittest.TestCase):
             cum_wins=1,
             cum_losses=0,
         )
-        self.assertEqual(msg2, "🧪✅ ETH 📈 +10.20u")
+        self.assertEqual(msg2, "✅ 🧪 纸盘 · ETH 📈 +10.20u")
 
         ip_row = {
             "module": "MODULE_A",
@@ -171,7 +171,7 @@ class TelegramNotifyTests(unittest.TestCase):
         }
         card = format_status_card(live_st)
         for kw in (
-            "🟢 运行",
+            "💰 实盘 · 🟢 运行",
             "💳 37.70u",
             "📅 +30.85u",
             "6/2 +30.85u",
@@ -205,7 +205,7 @@ class TelegramNotifyTests(unittest.TestCase):
             },
         }
         p_card = format_status_card(paper_st)
-        for kw in ("🧪 PAPER · ⏱ 30m", "ETH 3/1 +8.50u", "⚡ 2笔 +0.80u"):
+        for kw in ("🧪 纸盘 · ⏱ 30m", "ETH 3/1 +8.50u", "⚡ 2笔 +0.80u"):
             self.assertIn(kw, p_card)
         self.assertLessEqual(len(p_card.splitlines()), 3)
 
@@ -375,7 +375,7 @@ class TelegramNotifyTests(unittest.TestCase):
 
             # Query commands
             s_out = bot.handle_command("/s@mybot") or ""
-            self.assertIn("🟢 运行 LIVE", s_out)
+            self.assertIn("💰 🟢 运行 LIVE", s_out)
             self.assertIn("💳 42.50u", s_out)
             self.assertIn("👻 影子(3币)", s_out)
 

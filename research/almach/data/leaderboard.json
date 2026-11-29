@@ -1,0 +1,54 @@
+{
+  "ALL": {
+    "data": {
+      "user_id": "0x3725d52f3c252e8374999cc8617292ea2608ad88",
+      "pnl": 474409.16482,
+      "volume": 34220733.07723111,
+      "rank_pnl": 453,
+      "rank_volume": 828,
+      "user_name": "almach",
+      "profile_image": "",
+      "x_username": "",
+      "verified": false
+    }
+  },
+  "MONTH": {
+    "data": {
+      "user_id": "0x3725d52f3c252e8374999cc8617292ea2608ad88",
+      "pnl": 92938.26945669,
+      "volume": 7886006.880833989,
+      "rank_pnl": 292,
+      "rank_volume": 170,
+      "user_name": "almach",
+      "profile_image": "",
+      "x_username": "",
+      "verified": false
+    }
+  },
+  "WEEK": {
+    "data": {
+      "user_id": "0x3725d52f3c252e8374999cc8617292ea2608ad88",
+      "pnl": 19118.57015715502,
+      "volume": 1894321.4781789994,
+      "rank_pnl": 422,
+      "rank_volume": 176,
+      "user_name": "almach",
+      "profile_image": "",
+      "x_username": "",
+      "verified": false
+    }
+  },
+  "DAY": {
+    "data": {
+      "user_id": "0x3725d52f3c252e8374999cc8617292ea2608ad88",
+      "pnl": -1209.014807285,
+      "volume": 89780.17227500003,
+      "rank_pnl": 317342,
+      "rank_volume": 195,
+      "user_name": "almach",
+      "profile_image": "",
+      "x_username": "",
+      "verified": false
+    }
+  }
+}

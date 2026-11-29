@@ -171,12 +171,19 @@ def default_strategies(
             "ETH",
             5,
             taker=True,
+            stake_usd=stake_usd,
+            taker_min_ev=0.015,
             maker_min_ev=maker_5m_min_ev,
-            p_mm_min=0.56,
+            max_taker_entries=max_taker_entries,
+            max_maker_fills=max_maker_fills,
+            p_mm_min=0.0,
             v15_min_bps=0.0,
             alpha_gain=1.0,
+            min_entry_price=0.45,
+            max_entry_price=0.85,
+            entry_model=entry_model,
+            kind="bs-htf-5m",
             live=False,
-            **common,
         ),
         StrategySpec(
             "sol-15m",
@@ -308,6 +315,27 @@ def strategy_from_obj(raw: dict[str, Any]) -> StrategySpec:
     )
 
 
+def _is_portfolio_kind(kind: str) -> bool:
+    from scripts.reactive_portfolio_runtime import is_portfolio_kind
+
+    return is_portfolio_kind(kind)
+
+
+def _validate_strategy_set(specs: list[StrategySpec]) -> None:
+    names: set[str] = set()
+    primary_markets: set[tuple[str, int]] = set()
+    for spec in specs:
+        if spec.name in names:
+            raise ValueError(f"策略名重复: {spec.name}")
+        names.add(spec.name)
+        # 主单槽策略（v37/v38/bs-htf-5m 等）在同一市场限制 1 个，防止主仓位槽冲突；
+        # 通用多笔/做市 PortfolioStrategy 可与主策略在同一市场并行共用同一路行情与账本。
+        if not _is_portfolio_kind(spec.kind):
+            if spec.market in primary_markets:
+                raise ValueError(f"同一市场只能有一个策略: {spec.symbol} {spec.horizon_min}m")
+            primary_markets.add(spec.market)
+
+
 def load_strategies(path: Path) -> list[StrategySpec]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -317,15 +345,7 @@ def load_strategies(path: Path) -> list[StrategySpec]:
     if not isinstance(rows, list) or not rows:
         raise ValueError("策略文件需要非空的 strategies 数组")
     specs = [strategy_from_obj(row) for row in rows]
-    names: set[str] = set()
-    markets: set[tuple[str, int]] = set()
-    for spec in specs:
-        if spec.name in names:
-            raise ValueError(f"策略名重复: {spec.name}")
-        if spec.market in markets:
-            raise ValueError(f"同一市场只能有一个策略: {spec.symbol} {spec.horizon_min}m")
-        names.add(spec.name)
-        markets.add(spec.market)
+    _validate_strategy_set(specs)
     return specs
 
 
@@ -341,7 +361,7 @@ def describe(specs: list[StrategySpec]) -> str:
     for spec in specs:
         if not spec.enabled:
             state = "关"
-        elif spec.live and spec.taker:
+        elif spec.live and (spec.taker or (_is_portfolio_kind(spec.kind) and spec.maker)):
             state = "实盘"
         elif spec.taker and spec.maker:
             state = "吃+挂"
@@ -368,15 +388,46 @@ class StrategyCatalog:
         """``armed`` is the process master switch. A file ``live`` flag stays off until then."""
         self.armed = bool(armed)
         specs = with_live_arm(specs, armed=self.armed)
-        markets = [spec.market for spec in specs]
-        if len(markets) != len(set(markets)):
-            raise ValueError("同一市场只能有一个策略")
+        _validate_strategy_set(specs)
         self.specs = list(specs)
         self.path = path
         self._mtime = path.stat().st_mtime if path is not None and path.exists() else None
         self._last_error = ""
 
+    def primary_specs(self) -> list[StrategySpec]:
+        return [spec for spec in self.specs if not _is_portfolio_kind(spec.kind)]
+
+    def portfolio_specs(self) -> list[StrategySpec]:
+        return [spec for spec in self.specs if _is_portfolio_kind(spec.kind)]
+
+    def all_markets(self, *, enabled_only: bool = True) -> list[tuple[str, int]]:
+        seen: set[tuple[str, int]] = set()
+        out: list[tuple[str, int]] = []
+        for spec in self.specs:
+            if enabled_only and not spec.enabled:
+                continue
+            if spec.market not in seen:
+                seen.add(spec.market)
+                out.append(spec.market)
+        return out
+
+    def get_by_name(self, name: str) -> StrategySpec | None:
+        for spec in self.specs:
+            if spec.name == name:
+                return spec
+        return None
+
+    def for_market(self, symbol: str, horizon_min: int) -> list[StrategySpec]:
+        return [
+            spec
+            for spec in self.specs
+            if spec.symbol == symbol and spec.horizon_min == horizon_min
+        ]
+
     def get(self, symbol: str, horizon_min: int) -> StrategySpec | None:
+        for spec in self.primary_specs():
+            if spec.symbol == symbol and spec.horizon_min == horizon_min:
+                return spec
         for spec in self.specs:
             if spec.symbol == symbol and spec.horizon_min == horizon_min:
                 return spec

@@ -302,7 +302,7 @@ class SplitAndShadowTests(unittest.TestCase):
                         "feeds": {},
                     }
                 )
-                self.assertIn("👻 待命", card)
+                self.assertIn("💰 实盘 · ⚪ 待命", card)
                 self.assertIn("余额不足", card)
             finally:
                 ledger.close()
@@ -640,7 +640,7 @@ class SplitAndShadowTests(unittest.TestCase):
             },
             mode_tag="LIVE",
         )
-        for kw in ("👻 ETH 📈 6u @0.490", "余额不足"):
+        for kw in ("👻 影子 · ETH 📈 6u @0.490", "余额不足"):
             self.assertIn(kw, dec_msg)
 
         # 2) Settlement push for SHADOW distinguishes simulated PnL from real TRADE PnL
@@ -664,7 +664,7 @@ class SplitAndShadowTests(unittest.TestCase):
             collateral_usdc=1.90,
             is_shadow=True,
         )
-        for kw in ("👻✅ ETH 📈 +6.12u",):
+        for kw in ("👻 影子✅ ETH 📈 +6.12u",):
             self.assertIn(kw, sh_settle)
 
         # 3) PaperStore.unsettled_windows includes skip_reason for settlement notification
@@ -717,7 +717,7 @@ class SplitAndShadowTests(unittest.TestCase):
                 "telegram": {"sent": 1, "failed": 0},
             }
         )
-        self.assertIn("👻 待命(余额不足)", card)
+        self.assertIn("💰 实盘 · ⚪ 待命(余额不足)", card)
         self.assertIn("💳 1.90u", card)
 
     def test_walk_ask_depth_level1_no_phantom_tax_and_negative_ev_cap(self) -> None:
@@ -1246,7 +1246,7 @@ class SplitAndShadowTests(unittest.TestCase):
             collateral_usdc=1.90,
             mode_tag="LIVE",
         )
-        for kw in ("💸 余额不足", "1.90u", "已切影子"):
+        for kw in ("💰 实盘 · 💸 余额不足", "1.90u", "纸盘继续运行"):
             self.assertIn(kw, notice)
         self.assertNotIn("\n", notice)
 

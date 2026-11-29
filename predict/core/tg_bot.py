@@ -214,7 +214,8 @@ class TelegramCommandBot:
             "🤖 指令\n"
             "/s 总览 · /pnl 盈亏 · /sh 影子\n"
             "/pos 持仓 · /risk 风控 · /health 延迟\n"
-            "/cfg 参数 · /pause 暂停 · /resume 恢复"
+            "/cfg 参数 · /pause 暂停 · /resume 恢复\n"
+            "标识：💰 实盘 · 🧪 纸盘 · 👻 影子"
         )
 
     def _cmd_status(self) -> str:
@@ -234,7 +235,7 @@ class TelegramCommandBot:
                 ls = st.get("live_summary") or {}
                 day = float(ls.get("utc_daily_pnl_usdc") or 0.0)
                 det = f"({detail})" if detail else ""
-                lines.append(f"{state} {lbl}{det} · 💳 {bal} · 📅 {day:+.2f}u")
+                lines.append(f"💰 {state} {lbl}{det} · 💳 {bal} · 📅 {day:+.2f}u")
                 ip = st.get("inplay_shadow") or {}
                 if ip.get("enabled"):
                     summ = st.get("summary") or {}
@@ -277,7 +278,7 @@ class TelegramCommandBot:
                 ls = st.get("live_summary") or {}
                 day = float(ls.get("utc_daily_pnl_usdc") or 0.0)
                 tot = float(ls.get("realized_pnl_usdc") or 0.0)
-                lines.append(f"🟢 {lbl} · 今日 {day:+.2f}u · 累计 {tot:+.2f}u")
+                lines.append(f"💰 实盘 {lbl} · 今日 {day:+.2f}u · 累计 {tot:+.2f}u")
                 ls_by = ls.get("by_symbol") or {}
                 if ls_by:
                     parts = []
@@ -311,7 +312,8 @@ class TelegramCommandBot:
                 summ = st.get("summary") or {}
                 mb = (summ.get("inplay_shadow") or {}).get("module_b") or {}
                 by_tier = (summ.get("inplay_maker_shadow") or {}).get("by_tier") or {}
-                lines.append(f"👻 {lbl}")
+                is_shadow = bool((st.get("inplay_shadow") or {}).get("enabled"))
+                lines.append(f"{'👻 影子' if is_shadow else '🧪 纸盘'} {lbl}")
                 lines.append(
                     f"  ⚡ {mb.get('triggered', 0)}笔 "
                     f"{mb.get('snipe_wins', 0)}W/{mb.get('snipe_losses', 0)}L "
@@ -409,7 +411,7 @@ class TelegramCommandBot:
             bal = _fmt_u(st.get("collateral_usdc"))
             ls = st.get("live_summary") or {}
             day = float(ls.get("utc_daily_pnl_usdc") or 0.0)
-            lines.append(f"{state} {lbl} · 💳 {bal} · 📅 {day:+.2f}u")
+            lines.append(f"💰 {state} {lbl} · 💳 {bal} · 📅 {day:+.2f}u")
             if detail:
                 lines.append(f"  原因: {_clip_reason(detail, 36)}")
         return "\n".join(lines)

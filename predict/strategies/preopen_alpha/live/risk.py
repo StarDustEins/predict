@@ -25,11 +25,25 @@ _SAFE_REJECT_SUBSTRINGS = (
 
 
 class _SharedWalletRiskView:
-    """Read settled orders from colocated legacy/ETH/BTC ledgers without cross-process writes."""
+    """Read settled orders from colocated live and portfolio ledgers (read-only)."""
 
-    def __init__(self, ledger_path: Path) -> None:
+    def __init__(self, ledger_path: Path, *, portfolio_db_paths: tuple[Path, ...] = ()) -> None:
         parent = ledger_path.parent
         self.root = parent.parent if parent.name in {"eth", "btc"} else parent
+        self._portfolio_dbs: list[Path] = [Path(p) for p in portfolio_db_paths]
+
+    def register_portfolio_db(self, db_path: Path) -> None:
+        p = Path(db_path)
+        if p not in self._portfolio_dbs:
+            self._portfolio_dbs.append(p)
+
+    def _portfolio_db_candidates(self) -> set[Path]:
+        cands: set[Path] = set(self._portfolio_dbs)
+        # data/live/reactive/live.sqlite3 -> sibling data/reactive_paper/reactive_paper.sqlite3
+        sibling = self.root.parent.parent / "reactive_paper" / "reactive_paper.sqlite3"
+        if sibling.exists():
+            cands.add(sibling)
+        return cands
 
     def _settled_orders(self) -> list[dict[str, Any]]:
         paths = {self.root / "live.sqlite3", *self.root.glob("*/live.sqlite3")}
@@ -40,7 +54,7 @@ class _SharedWalletRiskView:
         if parent_book.exists():
             paths.add(parent_book)
             paths.update(self.root.parent.glob("*/live.sqlite3"))
-        by_slug: dict[str, dict[str, Any]] = {}
+        by_key: dict[str, dict[str, Any]] = {}
         for path in sorted(paths):
             if not path.exists():
                 continue
@@ -68,7 +82,7 @@ class _SharedWalletRiskView:
                     ).timestamp()
                 except (TypeError, ValueError):
                     continue
-                by_slug[str(slug)] = {
+                by_key[str(slug)] = {
                     "slug": str(slug),
                     "symbol": str(symbol),
                     "side": str(side),
@@ -77,7 +91,49 @@ class _SharedWalletRiskView:
                     "settled_ts": float(ts),
                     "settled_utc_day": str(settled_day or _utc_day(ts)),
                 }
-        return sorted(by_slug.values(), key=lambda row: (row["settled_ts"], row["slug"]))
+
+        for pdb in sorted(self._portfolio_db_candidates()):
+            if not pdb.exists():
+                continue
+            try:
+                conn = sqlite3.connect(f"file:{pdb}?mode=ro", uri=True, timeout=1.0)
+                try:
+                    has_tbl = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' "
+                        "AND name='strategy_live_settlements'"
+                    ).fetchone()
+                    if not has_tbl:
+                        continue
+                    prows = conn.execute(
+                        """
+                        SELECT strategy_name, slug, symbol, net_pnl_usdc, settled_ts
+                        FROM strategy_live_settlements
+                        WHERE fills_count > 0
+                          AND net_pnl_usdc IS NOT NULL
+                          AND settled_ts IS NOT NULL
+                        """
+                    ).fetchall()
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                continue
+            for strat_name, slug, symbol, pnl, settled_ts in prows:
+                try:
+                    ts = float(settled_ts)
+                    pnl_f = float(pnl)
+                except (TypeError, ValueError):
+                    continue
+                key = f"portfolio:{strat_name}:{slug}"
+                by_key[key] = {
+                    "slug": str(slug),
+                    "symbol": str(symbol),
+                    "side": "PORTFOLIO",
+                    "won": 1 if pnl_f > 0.0 else 0,
+                    "pnl": pnl_f,
+                    "settled_ts": ts,
+                    "settled_utc_day": _utc_day(ts),
+                }
+        return sorted(by_key.values(), key=lambda row: (row["settled_ts"], row["slug"]))
 
     @staticmethod
     def _drawdown(rows: list[dict[str, Any]], *, trail_secs: float, now_ts: float) -> float:
@@ -130,7 +186,9 @@ class _SharedWalletRiskView:
             "daily_pnl_usdc": round(sum(row["pnl"] for row in daily), 4),
             "session_drawdown_usdc": round(self._drawdown(daily, now_ts=now, trail_secs=1800.0), 4),
             "rolling_24h_pnl_usdc": round(sum(row["pnl"] for row in rolling), 4),
-            "rolling_24h_drawdown_usdc": round(self._drawdown(rolling, now_ts=now, trail_secs=86400.0), 4),
+            "rolling_24h_drawdown_usdc": round(
+                self._drawdown(rolling, now_ts=now, trail_secs=86400.0), 4
+            ),
             "consecutive_losses": consecutive,
             "last_settled_ts": rolling[-1]["settled_ts"] if rolling else None,
             "side_consecutive_losses": side_consecutive,

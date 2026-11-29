@@ -63,7 +63,7 @@ class PreOpenLiveRunner(PreOpenPaperRunner):
         )
         sym_lbl = "/".join(self.preopen_symbols)
         shadow_lbl = f" · 👻{len(self.inplay_symbols)}币" if self.enable_inplay_shadow else ""
-        return f"🚀 LIVE 启动 · {sym_lbl}{shadow_lbl} · 💳 {bal}"
+        return f"💰🚀 实盘启动 · {sym_lbl}{shadow_lbl} · 💳 {bal}"
 
     def _available_cash(self) -> float:
         if self.live_mode and self.executor is not None:

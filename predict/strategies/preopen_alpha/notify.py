@@ -20,6 +20,7 @@ from ...core.notify import (
     format_runtime_config_msg,
     format_status_card,
     resolve_telegram_credentials,
+    telegram_mode_label,
 )
 
 __all__ = [
@@ -42,4 +43,5 @@ __all__ = [
     "format_runtime_config_msg",
     "format_status_card",
     "resolve_telegram_credentials",
+    "telegram_mode_label",
 ]

@@ -44,6 +44,7 @@ from ..model import MIN_WARMUP_1M_BARS, load_model
 from ..notify import (
     AsyncTelegramNotifier,
     format_runtime_config_msg,
+    telegram_mode_label,
 )
 from ..profiles import (
     StrategyProfile,
@@ -1757,7 +1758,7 @@ class PreOpenPaperRunner(
     def _startup_telegram_text(self) -> str:
         if self.inplay_only:
             return f"👻🚀 影子启动 · {','.join(self.inplay_symbols)}"
-        return f"🧪🚀 {self._log_tag()} 启动 · {','.join(self.symbols)}"
+        return f"{telegram_mode_label(self._log_tag())}🚀 启动 · {','.join(self.symbols)}"
 
     def _extra_background_tasks(self, http: httpx.AsyncClient) -> list[asyncio.Task[Any]]:
         _ = http
@@ -1880,6 +1881,6 @@ class PreOpenPaperRunner(
                 )
                 await self.notifier.send_once(
                     http,
-                    f"🏁 {self._log_tag()} 停止 · {po_tr}笔 {po_pnl:+.2f}u",
+                    f"🏁 {telegram_mode_label(self._log_tag())}停止 · {po_tr}笔 {po_pnl:+.2f}u",
                 )
         return summary

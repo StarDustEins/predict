@@ -16,13 +16,22 @@ from scripts.reactive_framework import (
     build_strategy,
     format_digest,
     format_entry,
+    format_live_fill,
+    format_live_redeem,
+    format_live_settle,
+    format_live_startup,
     format_no_order,
     format_settle,
     format_startup,
     register,
     taker_entry_decision,
 )
-from scripts.reactive_paper_service import ActiveWindow, ReactivePaperService, _init_db, taker_entry_signal
+from scripts.reactive_paper_service import (
+    ActiveWindow,
+    ReactivePaperService,
+    _init_db,
+    taker_entry_signal,
+)
 from scripts.reactive_platform import (
     ProcessAlreadyRunning,
     ProcessLock,
@@ -326,17 +335,17 @@ class TelegramTextTests(unittest.TestCase):
     def test_messages_separate_the_last_half_hour_from_the_cumulative(self) -> None:
         specs = default_strategies()
         startup = format_startup("v3.7", specs)
-        self.assertIn("🚀 纸盘 v3.7 已启动", startup)
-        self.assertIn("🟢 BTC 15m 吃单 $10", startup)
-        self.assertIn("🟢 ETH 5m 吃单 $10", startup)
+        self.assertIn("🚀 🧪 纸盘持续运行 · v3.7", startup)
+        self.assertIn("🧪 BTC 15m 纸盘吃单 $10", startup)
+        self.assertIn("🧪 ETH 5m 纸盘吃单 $10", startup)
         self.assertNotIn("挂单", startup)
         live_start = format_startup("v3.9.1", default_strategies(arm_live=True))
-        self.assertIn("🚀 实盘 v3.9.1 已启动", live_start)
-        self.assertIn("💵 BTC 15m 实盘 $10", live_start)
-        self.assertIn("💵 ETH 15m 实盘 $10", live_start)
-        self.assertIn("🟢 ETH 5m 吃单 $10", live_start)
+        self.assertIn("🧪 纸盘持续运行 + 💰 实盘跟踪", live_start)
+        self.assertIn("🧪+💰 BTC 15m 纸盘$10 · 实盘跟踪", live_start)
+        self.assertIn("🧪+💰 ETH 15m 纸盘$10 · 实盘跟踪", live_start)
+        self.assertIn("🧪 ETH 5m 纸盘吃单 $10", live_start)
         missed = format_no_order("BTC 15m 17:45-18:00", "UP 模型 56.0% < 58%")
-        self.assertEqual(missed, "⚪ BTC 15m 17:45-18:00\n未下单 · UP 模型 56.0% < 58%")
+        self.assertEqual(missed, "🧪 纸盘 · ⚪ BTC 15m 17:45-18:00\n未下单 · UP 模型 56.0% < 58%")
         missed_fc = format_no_order(
             "BTC 15m 17:45-18:00",
             "UP 模型 56.0% < 60%",
@@ -347,8 +356,8 @@ class TelegramTextTests(unittest.TestCase):
         self.assertIn("倾斜 +0.8¢", missed_fc)
         self.assertIn("未下单 · UP 模型 56.0% < 60%", missed_fc)
         entry = format_entry("BTC 15m 17:45-18:00", "UP", 0.70, 10, 0.73, 1.2, 0, 90)
-        self.assertIn("🟢 BTC 15m 17:45-18:00", entry)
-        self.assertIn("吃 UP @70.0¢ · $10", entry)
+        self.assertIn("🧪 纸盘 · 🟢 BTC 15m 17:45-18:00", entry)
+        self.assertIn("模拟吃 UP @70.0¢ · $10", entry)
         self.assertIn("📊 模型 73%", entry)
         self.assertIn("⏱ 剩余 90s", entry)
         settle = format_settle(
@@ -370,7 +379,7 @@ class TelegramTextTests(unittest.TestCase):
         self.assertNotIn("挂单", settle)
         self.assertIn("📈 收涨", settle)
         self.assertIn("❌", settle)
-        self.assertIn("📊 累计 2胜3负 $-4.20", settle)
+        self.assertIn("🧪 纸盘累计 2胜3负 $-4.20", settle)
         quiet = format_digest(
             run_tag="v3.7",
             opened=0,
@@ -382,7 +391,73 @@ class TelegramTextTests(unittest.TestCase):
             cum_pnl=-4.2,
         )
         self.assertIn("💤 没有新开仓，也没有新结算", quiet)
-        self.assertIn("📊 累计 2胜3负 $-4.20", quiet)
+        self.assertIn("🧪 纸盘累计 2胜3负 $-4.20", quiet)
+
+    def test_live_feedback_stays_separate_from_continuous_paper(self) -> None:
+        specs = default_strategies(arm_live=True)
+        startup = format_live_startup(
+            specs=specs,
+            collateral_usdc=42.5,
+            available_usdc=40.5,
+            stake_usdc=5.0,
+        )
+        self.assertIn("💰 实盘通道已连接", startup)
+        self.assertIn("🧪 纸盘继续运行", startup)
+
+        filled = format_live_fill(
+            "BTC 15m 17:45-18:00",
+            "UP",
+            executed=True,
+            status="filled",
+            filled_usdc=5.0,
+            avg_px=0.55,
+        )
+        rejected = format_live_fill(
+            "BTC 15m 17:45-18:00",
+            "UP",
+            executed=False,
+            status="fak_no_fill",
+            reason="FAK 未成交",
+        )
+        self.assertTrue(filled.startswith("💰 实盘成交"))
+        self.assertIn("💰⚠️ 实盘未成交", rejected)
+        self.assertIn("🧪 纸盘继续运行", rejected)
+
+        summary = {
+            "wins": 2,
+            "losses": 1,
+            "realized_pnl_usdc": 3.2,
+            "utc_daily_pnl_usdc": 1.4,
+            "filled_open": 1,
+            "open_exposure_usdc": 5.0,
+            "collateral_usdc": 45.7,
+        }
+        settled = format_live_settle(
+            window="BTC 15m 17:45-18:00",
+            outcome="UP",
+            pnl=4.4,
+            summary=summary,
+        )
+        self.assertIn("💰 实盘结算", settled)
+        self.assertIn("真实本单 $+4.40", settled)
+        self.assertIn("实盘累计 2胜1负 $+3.20", settled)
+        self.assertIn("💰 实盘赎回成功 · BTC", format_live_redeem("BTC", 45.7))
+
+        digest = format_digest(
+            run_tag="v3.11",
+            opened=1,
+            period_w=1,
+            period_l=0,
+            period_pnl=2.0,
+            cum_w=8,
+            cum_l=4,
+            cum_pnl=9.0,
+            live_summary=summary,
+        )
+        self.assertIn("🧪 纸盘累计 8胜4负 $+9.00", digest)
+        self.assertIn("💰 实盘累计 2胜1负 $+3.20", digest)
+        self.assertIn("💰 实盘持仓 1笔/5.00u", digest)
+        self.assertNotIn("纸盘累计 2胜1负", digest)
 
 
 class TakerGateTests(unittest.TestCase):
@@ -693,3 +768,249 @@ class ProcessLockTests(unittest.TestCase):
             self.assertTrue(lock._held)
             lock.release()
             self.assertFalse(lock._held)
+
+
+class V312UntradedAlphaStrategyTests(unittest.TestCase):
+    def test_bs_htf_5m_fires_on_bs_edge_and_15m_alignment(self) -> None:
+        spec = StrategySpec(
+            "eth-5m",
+            "ETH",
+            5,
+            taker=True,
+            taker_min_ev=0.015,
+            p_mm_min=0.0,
+            min_entry_price=0.45,
+            max_entry_price=0.85,
+            kind="bs-htf-5m",
+            live=False,
+        )
+        strat = build_strategy(spec)
+
+        # Aligned UP: p_bs=0.66 vs ask=0.60 (fee~0.24c -> ev~+5.76c >= 1.5c), htf_mid=0.60 >= 0.55
+        # Notice p_model_raw is deliberately lower than taker_mm (negative alpha_tilt): ignored!
+        ok_up = strat.decide(
+            _input(
+                symbol="ETH",
+                horizon_min=5,
+                secs_left=50.0,  # allowed because bs-htf-5m min_secs_left=45s
+                p_model_raw=0.40,
+                taker_mm=0.50,
+                taker_p=0.40,
+                yes_ask=0.60,
+                no_ask=0.41,
+                fee_rate=0.01,
+                extra={"p_bs": 0.66, "htf_mid": 0.60},
+            )
+        )
+        self.assertIsNotNone(ok_up.taker)
+        assert ok_up.taker is not None
+        self.assertEqual(ok_up.taker.side, "UP")
+        self.assertAlmostEqual(ok_up.taker.p_model, 0.66, places=4)
+        self.assertEqual(ok_up.taker.extra["signal_kind"], "bs-htf-5m")
+
+        # Unaligned 15m (htf_mid=0.50 neutral) blocks UP
+        unaligned = strat.decide(
+            _input(
+                symbol="ETH",
+                horizon_min=5,
+                secs_left=120.0,
+                yes_ask=0.60,
+                no_ask=0.41,
+                fee_rate=0.01,
+                extra={"p_bs": 0.66, "htf_mid": 0.50},
+            )
+        )
+        self.assertIsNone(unaligned.taker)
+        self.assertIn("未共振", unaligned.skip_reason)
+
+        # Missing htf_mid blocks cleanly
+        missing = strat.decide(
+            _input(
+                symbol="ETH",
+                horizon_min=5,
+                secs_left=120.0,
+                yes_ask=0.60,
+                no_ask=0.41,
+                fee_rate=0.01,
+                extra={"p_bs": 0.66},
+            )
+        )
+        self.assertIsNone(missing.taker)
+        self.assertIn("15m", missing.skip_reason)
+
+        # Aligned DOWN: p_bs=0.32 (p_down=0.68) vs no_ask=0.62, htf_mid=0.40 <= 0.45
+        ok_dn = strat.decide(
+            _input(
+                symbol="ETH",
+                horizon_min=5,
+                secs_left=150.0,
+                yes_ask=0.39,
+                no_ask=0.62,
+                fee_rate=0.01,
+                extra={"p_bs": 0.32, "htf_mid": 0.40},
+            )
+        )
+        self.assertIsNotNone(ok_dn.taker)
+        assert ok_dn.taker is not None
+        self.assertEqual(ok_dn.taker.side, "DOWN")
+
+        # Blackout UTC 2-3 still halts
+        blackout = strat.decide(
+            _input(
+                symbol="ETH",
+                horizon_min=5,
+                secs_left=150.0,
+                hour_utc=2,
+                yes_ask=0.60,
+                no_ask=0.41,
+                fee_rate=0.01,
+                extra={"p_bs": 0.66, "htf_mid": 0.65},
+            )
+        )
+        self.assertTrue(blackout.halt)
+        self.assertIsNone(blackout.taker)
+
+    def test_hi_fav_15m_gates_price_time_and_cross_rel(self) -> None:
+        spec = StrategySpec(
+            "eth-15m-hifav",
+            "ETH",
+            15,
+            taker=True,
+            min_entry_price=0.75,
+            max_entry_price=0.85,
+            cross_rel_min=-0.05,
+            kind="hi-fav-15m",
+            live=False,
+            extra={"max_secs_left": 450.0},
+        )
+        strat = build_strategy(spec)
+
+        # Early window (secs_left=600 > 450) does not fire
+        early = strat.decide(
+            _input(
+                symbol="ETH",
+                horizon_min=15,
+                secs_left=600.0,
+                yes_ask=0.78,
+                no_ask=0.23,
+                extra={"p_bs": 0.80, "cross_rel_up": 0.01},
+            )
+        )
+        self.assertIsNone(early.taker)
+
+        # Mid-late [60-450s], ask=0.78, cross_rel=-0.02 >= -0.05 -> fires UP
+        ok = strat.decide(
+            _input(
+                symbol="ETH",
+                horizon_min=15,
+                secs_left=300.0,
+                yes_ask=0.78,
+                no_ask=0.23,
+                extra={"p_bs": 0.80, "cross_rel_up": -0.02},
+            )
+        )
+        self.assertIsNotNone(ok.taker)
+        assert ok.taker is not None
+        self.assertEqual(ok.taker.side, "UP")
+        self.assertEqual(ok.taker.extra["signal_kind"], "hi-fav-15m")
+
+        # Weak cross_rel (-0.08 < -0.05) blocks
+        weak = strat.decide(
+            _input(
+                symbol="ETH",
+                horizon_min=15,
+                secs_left=300.0,
+                yes_ask=0.78,
+                no_ask=0.23,
+                extra={"p_bs": 0.80, "cross_rel_up": -0.08},
+            )
+        )
+        self.assertIsNone(weak.taker)
+        self.assertIn("相对强弱", weak.skip_reason)
+
+        # Ask above 85c (0.87) blocks
+        too_high = strat.decide(
+            _input(
+                symbol="ETH",
+                horizon_min=15,
+                secs_left=300.0,
+                yes_ask=0.87,
+                no_ask=0.14,
+                extra={"p_bs": 0.90, "cross_rel_up": 0.02},
+            )
+        )
+        self.assertIsNone(too_high.taker)
+
+    def test_shadow_fallback_isolated_from_primary_and_mutex_enforced(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            con = _init_db(Path(tmp) / "paper.sqlite3")
+            try:
+                tables = {
+                    r[0]
+                    for r in con.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                self.assertIn("shadow_trades", tables)
+            finally:
+                con.close()
+
+            svc = ReactivePaperService.__new__(ReactivePaperService)
+            sh_spec = StrategySpec(
+                "eth-15m-hifav",
+                "ETH",
+                15,
+                taker=True,
+                min_entry_price=0.75,
+                max_entry_price=0.85,
+                cross_rel_min=-0.05,
+                kind="hi-fav-15m",
+                live=False,
+                extra={"max_secs_left": 450.0},
+            )
+            svc.shadow_strategies = {("ETH", 15): (sh_spec, build_strategy(sh_spec))}
+            now = int(time.time())
+            w_eth = ActiveWindow(
+                slug="eth-updown-15m-100",
+                symbol="ETH",
+                horizon_min=15,
+                start_epoch=now - 600,
+                end_epoch=now + 300,
+                yes_token_id="ey",
+                no_token_id="en",
+            )
+            w_btc = ActiveWindow(
+                slug="btc-updown-15m-100",
+                symbol="BTC",
+                horizon_min=15,
+                start_epoch=now - 600,
+                end_epoch=now + 300,
+                yes_token_id="by",
+                no_token_id="bn",
+                open_taker_side="UP",
+            )
+            svc.windows = {("ETH", 15): w_eth, ("BTC", 15): w_btc}
+
+            # Peer BTC already holds primary UP -> shadow ETH UP must see conflict
+            self.assertEqual(svc._shadow_peer_conflict(w_eth, "UP"), "BTC")
+            self.assertIsNone(svc._shadow_peer_conflict(w_eth, "DOWN"))
+
+            # If primary ETH already entered, _evaluate_shadow_fallback resets streak and skips
+            w_eth.taker_entries_count = 1
+            w_eth.shadow_sig_side = "UP"
+            w_eth.shadow_sig_streak = 1
+            svc._evaluate_shadow_fallback(
+                w_eth,
+                _input(
+                    symbol="ETH",
+                    horizon_min=15,
+                    secs_left=300.0,
+                    yes_ask=0.78,
+                    no_ask=0.23,
+                    extra={"p_bs": 0.80, "cross_rel_up": 0.01},
+                ),
+                float(now),
+                300.0,
+            )
+            self.assertIsNone(w_eth.shadow_sig_side)
+            self.assertEqual(w_eth.shadow_sig_streak, 0)

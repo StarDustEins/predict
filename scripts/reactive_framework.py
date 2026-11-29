@@ -794,6 +794,432 @@ class V38Strategy(V37Strategy):
         )
 
 
+@register
+class BsHtf5mStrategy(V37Strategy):
+    """v3.12: Model-free Black-Scholes dislocation + 15m HTF CLOB direction alignment for 5m."""
+
+    kind = "bs-htf-5m"
+
+    def _p_bs_up(self, data: Input) -> float:
+        raw = data.extra.get("p_bs")
+        if isinstance(raw, (int, float)) and math.isfinite(float(raw)):
+            return float(raw)
+        return float(data.taker_mm)
+
+    def _min_secs_left(self) -> float:
+        raw = self.spec.extra.get("min_secs_left", 45.0)
+        return float(raw) if isinstance(raw, (int, float)) else 45.0
+
+    def _htf_mid_min(self) -> float:
+        raw = self.spec.extra.get("htf_mid_min", 0.55)
+        return float(raw) if isinstance(raw, (int, float)) else 0.55
+
+    def _flat_entry_slot(self, data: Input) -> bool:
+        spec = self.spec
+        return (
+            spec.taker
+            and data.open_taker_side is None
+            and not data.pending_taker
+            and data.in_entry_window
+            and not data.taker_stopped
+            and data.taker_entries < self._entry_limit()
+            and data.secs_left >= self._min_secs_left()
+            and (data.taker_entries == 0 or data.secs_left >= 240.0)
+            and (data.last_close_ts == 0.0 or data.ts - data.last_close_ts >= 90.0)
+        )
+
+    def _forecast_from_data(
+        self, data: Input, *, preferred_side: str | None = None
+    ) -> Forecast | None:
+        p_bs = self._p_bs_up(data)
+        return _build_forecast(
+            p_up=p_bs,
+            p_mm_up=p_bs,
+            raw_alpha_up=None,
+            yes_ask=data.yes_ask,
+            no_ask=data.no_ask,
+            fee_rate=data.fee_rate,
+            preferred_side=preferred_side,
+        )
+
+    def _classify(self, data: Input) -> tuple[TakerIntent | None, str, int]:
+        if not self._flat_entry_slot(data):
+            return None, "", 0
+        if data.yes_ask is None or data.no_ask is None:
+            return None, "没有卖价", 0
+        htf_raw = data.extra.get("htf_mid")
+        if not isinstance(htf_raw, (int, float)) or not math.isfinite(float(htf_raw)):
+            return None, "缺少15m参考中价", 0
+        htf_mid = float(htf_raw)
+        htf_min = self._htf_mid_min()
+        p_bs_up = self._p_bs_up(data)
+        if not math.isfinite(p_bs_up):
+            return None, "缺少BS理论概率", 0
+        threshold = taker_threshold(data.symbol, data.last_close_ts > 0, self.spec.taker_min_ev)
+        lo_px, hi_px = self.spec.min_entry_price, self.spec.max_entry_price
+        max_ev = self.spec.max_ev
+
+        def _eval(
+            side: str, p_side: float, ask: float, htf_ok: bool, ret_ok: bool
+        ) -> tuple[int, str, float]:
+            ev = p_side - ask - float(polymarket_fee(ask, data.fee_rate))
+            checks = [
+                (
+                    lo_px <= ask <= hi_px,
+                    f"{side} 卖价 {ask * 100:.0f}¢，不在 {lo_px * 100:.0f}-{hi_px * 100:.0f}¢",
+                ),
+                (htf_ok, f"{side} 15m中价 {htf_mid * 100:.1f}¢ 未共振"),
+                (ev >= threshold, f"{side} BS边际 {ev * 100:+.1f}¢ < {threshold * 100:.1f}¢"),
+                (ev <= max_ev, f"{side} BS边际 {ev * 100:.1f}¢ 超过 {max_ev * 100:.0f}¢"),
+                (ret_ok, f"{side} 3秒 {data.ret3_bps:+.0f}bp，反向超过 8bp"),
+            ]
+            passed = 0
+            for ok, reason in checks:
+                if not ok:
+                    return passed, reason, ev
+                passed += 1
+            return passed, "", ev
+
+        up_p, up_r, up_ev = _eval(
+            "UP", p_bs_up, data.yes_ask, htf_mid >= htf_min, data.ret3_bps >= -8.0
+        )
+        dn_p, dn_r, dn_ev = _eval(
+            "DOWN", 1.0 - p_bs_up, data.no_ask, htf_mid <= (1.0 - htf_min), data.ret3_bps <= 8.0
+        )
+        chosen: tuple[str, float, float, float, int] | None = None
+        if up_r == "" and (dn_r != "" or up_ev >= dn_ev):
+            chosen = ("UP", data.yes_ask, up_ev, p_bs_up, up_p)
+        elif dn_r == "":
+            chosen = ("DOWN", data.no_ask, dn_ev, 1.0 - p_bs_up, dn_p)
+        if chosen is None:
+            if up_p > dn_p or (up_p == dn_p and up_ev >= dn_ev):
+                return None, up_r, up_p
+            return None, dn_r, dn_p
+        side, ask, ev, p_side, passed = chosen
+        return (
+            TakerIntent(
+                side,
+                ask,
+                ev,
+                p_side,
+                p_side,
+                extra={
+                    "signal_kind": self.kind,
+                    "p_bs": round(p_side, 5),
+                    "htf_mid": round(htf_mid, 4),
+                },
+            ),
+            "",
+            passed,
+        )
+
+
+@register
+class HiFav15mStrategy(V37Strategy):
+    """v3.12: High-confidence [75-85c] + cross-book strength fallback for untraded 15m windows."""
+
+    kind = "hi-fav-15m"
+
+    def _max_secs_left(self) -> float:
+        raw = self.spec.extra.get("max_secs_left", 450.0)
+        return float(raw) if isinstance(raw, (int, float)) else 450.0
+
+    def _p_bs_up(self, data: Input) -> float:
+        raw = data.extra.get("p_bs")
+        if isinstance(raw, (int, float)) and math.isfinite(float(raw)):
+            return float(raw)
+        return float(data.taker_mm)
+
+    def _flat_entry_slot(self, data: Input) -> bool:
+        return super()._flat_entry_slot(data) and data.secs_left <= self._max_secs_left()
+
+    def _classify(self, data: Input) -> tuple[TakerIntent | None, str, int]:
+        if not self._flat_entry_slot(data):
+            return None, "", 0
+        if data.yes_ask is None or data.no_ask is None:
+            return None, "没有卖价", 0
+        lo_px, hi_px = self.spec.min_entry_price, self.spec.max_entry_price
+        cr_raw = data.extra.get("cross_rel_up")
+        cr_up = (
+            float(cr_raw)
+            if isinstance(cr_raw, (int, float)) and math.isfinite(float(cr_raw))
+            else None
+        )
+        p_bs_up = self._p_bs_up(data)
+        floor_raw = self.spec.extra.get("p_bs_floor_gap")
+        p_bs_floor_gap = float(floor_raw) if isinstance(floor_raw, (int, float)) else None
+
+        def _eval(
+            side: str, ask: float, cr: float | None, p_bs_s: float, ret_ok: bool
+        ) -> tuple[int, str, float]:
+            ev = p_bs_s - ask - float(polymarket_fee(ask, data.fee_rate))
+            cr_min = self.spec.cross_rel_min
+            checks: list[tuple[bool, str]] = [
+                (
+                    lo_px <= ask <= hi_px,
+                    f"{side} 卖价 {ask * 100:.0f}¢，不在 {lo_px * 100:.0f}-{hi_px * 100:.0f}¢",
+                ),
+                (
+                    cr is None or cr >= cr_min,
+                    f"{side} 相对强弱 {(cr or 0.0) * 100:+.1f}¢ < {cr_min * 100:+.1f}¢",
+                ),
+                (ret_ok, f"{side} 3秒 {data.ret3_bps:+.0f}bp，反向超过 5bp"),
+            ]
+            if p_bs_floor_gap is not None:
+                gap = p_bs_s - ask
+                checks.append(
+                    (
+                        gap >= p_bs_floor_gap,
+                        f"{side} BS差 {gap * 100:+.1f}¢ < {p_bs_floor_gap * 100:+.1f}¢",
+                    )
+                )
+            passed = 0
+            for ok, reason in checks:
+                if not ok:
+                    return passed, reason, ev
+                passed += 1
+            return passed, "", ev
+
+        up_p, up_r, up_ev = _eval("UP", data.yes_ask, cr_up, p_bs_up, data.ret3_bps >= -5.0)
+        dn_cr = None if cr_up is None else -cr_up
+        dn_p, dn_r, dn_ev = _eval("DOWN", data.no_ask, dn_cr, 1.0 - p_bs_up, data.ret3_bps <= 5.0)
+        chosen: tuple[str, float, float, float, float | None, int] | None = None
+        if up_r == "" and (dn_r != "" or data.yes_ask >= data.no_ask):
+            chosen = ("UP", data.yes_ask, up_ev, p_bs_up, cr_up, up_p)
+        elif dn_r == "":
+            chosen = ("DOWN", data.no_ask, dn_ev, 1.0 - p_bs_up, dn_cr, dn_p)
+        if chosen is None:
+            if up_p > dn_p or (up_p == dn_p and up_ev >= dn_ev):
+                return None, up_r, up_p
+            return None, dn_r, dn_p
+        side, ask, ev, p_bs_s, side_cr, passed = chosen
+        return (
+            TakerIntent(
+                side,
+                ask,
+                ev,
+                p_bs_s,
+                p_bs_s,
+                extra={
+                    "signal_kind": self.kind,
+                    "cross_rel": round(side_cr, 5) if side_cr is not None else None,
+                    "p_bs_gap": round(p_bs_s - ask, 5),
+                },
+            ),
+            "",
+            passed,
+        )
+
+
+@register
+class AlmachStrategy(V37Strategy):
+    """Almach 复现策略适配器：高概率强侧 Maker（74-95c）+ 极少数高动量 Taker 狙击。
+
+    规避开盘前 30s/60s 逆向选择失血区，采用 0% 手续费被动强侧挂单吸收散户彩票偏好；
+    仅在现货 3s/5s 动量与公允价值边际同时共振时触发高确信度 Taker 单。
+    """
+
+    kind = "almach"
+
+    def _almach_cfg(self) -> Any:
+        from predict.strategies.almach.config import AlmachConfig
+
+        preset_name = self.spec.extra.get("preset", "enhanced")
+        base = (
+            AlmachConfig.preset(str(preset_name))
+            if isinstance(preset_name, str)
+            else AlmachConfig()
+        )
+        overrides: dict[str, Any] = {}
+        for key in (
+            "min_elapsed_5m",
+            "min_elapsed_15m",
+            "stop_new_entry_secs_left",
+            "fav_min_px",
+            "fav_max_px",
+            "fav_min_prob",
+            "fav_min_edge",
+            "flb_strength",
+            "flb_max_boost",
+            "cancel_ret3_bps",
+            "taker_min_ret3_bps",
+            "taker_min_slope_5s",
+            "forbid_same_side_knife",
+        ):
+            if key in self.spec.extra:
+                val = self.spec.extra[key]
+                overrides[key] = bool(val) if isinstance(getattr(base, key), bool) else float(val)
+        return replace(base, **overrides) if overrides else base
+
+    def _fair_up(self, data: Input, cfg: Any) -> float:
+        from predict.strategies.almach.engine import clamp_prob, estimate_flb_fair_prob
+
+        p_bs_raw = data.extra.get("p_bs")
+        p_bs = (
+            float(p_bs_raw)
+            if isinstance(p_bs_raw, (int, float)) and math.isfinite(float(p_bs_raw))
+            else float(data.taker_mm)
+        )
+        p_base = 0.5 * (clamp_prob(p_bs) + clamp_prob(data.p_entry))
+        mid_yes = None
+        if data.yes_bid is not None and data.yes_ask is not None:
+            mid_yes = 0.5 * (data.yes_bid + data.yes_ask)
+        dur = float(data.horizon_min) * 60.0
+        elapsed = max(0.0, dur - data.secs_left)
+        elapsed_ratio = min(1.0, elapsed / dur) if dur > 0 else 0.0
+        return estimate_flb_fair_prob(
+            p_base_up=p_base,
+            market_mid_up=mid_yes,
+            elapsed_ratio=elapsed_ratio,
+            cfg=cfg,
+        )
+
+    def _in_almach_window(self, data: Input, cfg: Any) -> bool:
+        dur = float(data.horizon_min) * 60.0
+        elapsed = max(0.0, dur - data.secs_left)
+        return (
+            elapsed >= cfg.min_elapsed_for(data.horizon_min)
+            and data.secs_left >= cfg.stop_new_entry_secs_left
+        )
+
+    def _forecast_from_data(
+        self, data: Input, *, preferred_side: str | None = None
+    ) -> Forecast | None:
+        cfg = self._almach_cfg()
+        p_up = self._fair_up(data, cfg)
+        return _build_forecast(
+            p_up=p_up,
+            p_mm_up=data.taker_mm,
+            raw_alpha_up=p_up - data.taker_mm,
+            yes_ask=data.yes_ask,
+            no_ask=data.no_ask,
+            fee_rate=data.fee_rate,
+            preferred_side=preferred_side,
+        )
+
+    def _exit_maker(self, data: Input) -> ExitIntent | None:
+        # Almach 遵循 100% Buy-Only 原则，不在 CLOB 主动砸盘卖出
+        return None
+
+    def _classify(self, data: Input) -> tuple[TakerIntent | None, str, int]:
+        if not self._flat_entry_slot(data):
+            return None, "", 0
+        cfg = self._almach_cfg()
+        if not self._in_almach_window(data, cfg):
+            return None, "Almach 开盘静默/尾盘保护期", 0
+        if data.yes_ask is None or data.no_ask is None:
+            return None, "没有卖价", 0
+
+        p_up = self._fair_up(data, cfg)
+        lo_px, hi_px = self.spec.min_entry_price, self.spec.max_entry_price
+        threshold = max(self.spec.taker_min_ev, cfg.taker_min_ev)
+
+        def _eval(
+            side: str, p_side: float, ask: float, ret3_s: float, slope_s: float
+        ) -> tuple[int, str, float]:
+            ev = p_side - ask - float(polymarket_fee(ask, data.fee_rate))
+            checks = [
+                (
+                    lo_px <= ask <= hi_px,
+                    f"{side} 卖价 {ask * 100:.0f}¢，不在 {lo_px * 100:.0f}-{hi_px * 100:.0f}¢",
+                ),
+                (
+                    p_side >= self.spec.p_model_min,
+                    f"{side} 公允 {p_side * 100:.1f}% < {self.spec.p_model_min * 100:.0f}%",
+                ),
+                (
+                    ret3_s >= cfg.taker_min_ret3_bps,
+                    f"{side} 3秒动量 {ret3_s:+.1f}bp < {cfg.taker_min_ret3_bps:.1f}bp",
+                ),
+                (
+                    slope_s >= cfg.taker_min_slope_5s,
+                    f"{side} 5秒斜率 {slope_s:+.2f} < {cfg.taker_min_slope_5s:.2f}",
+                ),
+                (ev >= threshold, f"{side} 净边际 {ev * 100:+.1f}¢ < {threshold * 100:.1f}¢"),
+                (
+                    ev <= self.spec.max_ev,
+                    f"{side} 净边际 {ev * 100:.1f}¢ > {self.spec.max_ev * 100:.0f}¢",
+                ),
+            ]
+            passed = 0
+            for ok, reason in checks:
+                if not ok:
+                    return passed, reason, ev
+                passed += 1
+            return passed, "", ev
+
+        up_p, up_r, up_ev = _eval("UP", p_up, data.yes_ask, data.ret3_bps, data.slope_5s)
+        dn_p, dn_r, dn_ev = _eval("DOWN", 1.0 - p_up, data.no_ask, -data.ret3_bps, -data.slope_5s)
+        chosen: tuple[str, float, float, float, int] | None = None
+        if up_r == "" and (dn_r != "" or up_ev >= dn_ev):
+            chosen = ("UP", data.yes_ask, up_ev, p_up, up_p)
+        elif dn_r == "":
+            chosen = ("DOWN", data.no_ask, dn_ev, 1.0 - p_up, dn_p)
+        if chosen is None:
+            if up_p > dn_p or (up_p == dn_p and up_ev >= dn_ev):
+                return None, up_r, up_p
+            return None, dn_r, dn_p
+        side, ask, ev, p_side, passed = chosen
+        return (
+            TakerIntent(
+                side,
+                ask,
+                ev,
+                data.taker_mm if side == "UP" else 1.0 - data.taker_mm,
+                p_side,
+                extra={"signal_kind": self.kind, "flb_fair": round(p_side, 5)},
+            ),
+            "",
+            passed,
+        )
+
+    def _maker(self, data: Input) -> MakerIntent | None:
+        spec = self.spec
+        cfg = self._almach_cfg()
+        if not (
+            spec.maker
+            and self._in_almach_window(data, cfg)
+            and not data.pending_maker
+            and data.open_maker_side is None
+            and data.maker_fills < spec.max_maker_fills
+            and data.ts - data.last_maker_ts >= data.maker_cooldown
+            and data.yes_bid is not None
+            and data.no_bid is not None
+        ):
+            return None
+
+        p_up = self._fair_up(data, cfg)
+        side = "UP" if p_up >= 0.5 else "DOWN"
+        p_side = p_up if side == "UP" else (1.0 - p_up)
+        bid = data.yes_bid if side == "UP" else data.no_bid
+        ret3_s = data.ret3_bps if side == "UP" else -data.ret3_bps
+        if bid is None:
+            return None
+        if not (cfg.fav_min_px <= bid <= cfg.fav_max_px):
+            return None
+        if p_side < cfg.fav_min_prob or ret3_s <= -cfg.cancel_ret3_bps:
+            return None
+        min_edge = max(spec.maker_min_ev, cfg.fav_min_edge)
+        ev = p_side - bid
+        if ev < min_edge:
+            return None
+        if (
+            cfg.forbid_same_side_knife
+            and data.maker_fills >= 1
+            and side == data.maker_last_side
+            and data.maker_last_px is not None
+            and bid < data.maker_last_px + 0.02
+        ):
+            return None
+        return MakerIntent(
+            side,
+            bid,
+            ev,
+            p_side,
+            extra={"signal_kind": self.kind, "flb_fair": round(p_side, 5)},
+        )
+
+
 def _side_mark(side: str | None) -> str:
     if side == "UP":
         return "🟢"
@@ -810,36 +1236,100 @@ def _pnl_mark(pnl: float) -> str:
     return "➖"
 
 
+def _strat_tag(strategy: str | None) -> str:
+    if strategy and strategy.strip():
+        return f" [{strategy.strip()}]"
+    return ""
+
+
 def _mode_line(spec: StrategySpec) -> str:
+    from scripts.reactive_portfolio_runtime import is_portfolio_kind
+
+    tag = f" · [{spec.name}/{spec.kind}]"
+    is_port = is_portfolio_kind(spec.kind)
     if not spec.enabled:
-        mark, mode = "⏸", "关闭"
-    elif spec.live and spec.taker:
-        mark, mode = "💵", "实盘"
+        return f"⏸ {spec.symbol} {spec.horizon_min}m 关闭{tag}"
+    if spec.live and is_port and spec.maker:
+        live_clip = float(spec.extra.get("live_clip_usd", float(spec.stake_usd)))
+        return (
+            f"🧪+💰 {spec.symbol} {spec.horizon_min}m "
+            f"纸盘${spec.stake_usd:.0f} · 实盘挂单${live_clip:.0f}+Merge{tag}"
+        )
+    if spec.live and spec.taker:
+        return (
+            f"🧪+💰 {spec.symbol} {spec.horizon_min}m "
+            f"纸盘${spec.stake_usd:.0f} · 实盘跟踪{tag}"
+        )
+    if is_port:
+        mode = "纸盘强侧挂单+Merge" if not spec.taker else "纸盘强侧挂单+动量吃单+Merge"
     elif spec.taker and spec.maker:
-        mark, mode = "🟢", "吃单+挂单"
+        mode = "纸盘吃单+挂单"
     elif spec.taker:
-        mark, mode = "🟢", "吃单"
+        mode = "纸盘吃单"
     elif spec.maker:
-        mark, mode = "🟡", "挂单"
+        mode = "纸盘挂单"
     else:
-        mark, mode = "👀", "只看"
-    stake = ""
-    if spec.enabled and (spec.taker or spec.maker):
-        stake = f" ${spec.stake_usd:.0f}"
-    return f"{mark} {spec.symbol} {spec.horizon_min}m {mode}{stake}"
+        mode = "只观察"
+    stake = f" ${spec.stake_usd:.0f}" if spec.taker or spec.maker else ""
+    return f"🧪 {spec.symbol} {spec.horizon_min}m {mode}{stake}{tag}"
 
 
-def format_startup(run_tag: str, specs: list[StrategySpec]) -> str:
-    """One process, one line per strategy. Live is a strategy switch, not a separate service."""
-    head = "实盘" if any(spec.live for spec in specs) else "纸盘"
-    lines = "\n".join(_mode_line(spec) for spec in specs)
-    return f"🚀 {head} {run_tag} 已启动\n{lines}"
+def format_startup(
+    run_tag: str,
+    specs: list[StrategySpec],
+    *,
+    collateral_usdc: float | None = None,
+    available_usdc: float | None = None,
+    live_stake_usdc: float | None = None,
+) -> str:
+    """Paper always keeps running; live is an additional real-money tracking channel."""
+    has_live = any(spec.enabled and spec.live for spec in specs)
+    head = "🧪 纸盘持续运行 + 💰 实盘跟踪" if has_live else "🧪 纸盘持续运行"
+    lines = [_mode_line(spec) for spec in specs]
+    if collateral_usdc is not None or available_usdc is not None or live_stake_usdc is not None:
+        bal = f"{collateral_usdc:.2f}u" if collateral_usdc is not None else "待刷新"
+        avail = f"{available_usdc:.2f}u" if available_usdc is not None else "待刷新"
+        stake_part = f" · 实盘定额 {live_stake_usdc:.0f}u" if live_stake_usdc is not None else ""
+        lines.append(f"💳 实盘余额 {bal} · 可用 {avail}{stake_part}")
+    return f"🚀 {head} · {run_tag}\n" + "\n".join(lines)
 
 
-def format_no_order(window: str, reason: str, forecast: Forecast | None = None) -> str:
+def format_live_startup(
+    *,
+    specs: list[StrategySpec],
+    collateral_usdc: float | None,
+    available_usdc: float | None,
+    stake_usdc: float,
+) -> str:
+    from scripts.reactive_portfolio_runtime import is_portfolio_kind
+
+    targets = ",".join(
+        f"[{spec.name}] {spec.symbol} {spec.horizon_min}m"
+        for spec in specs
+        if spec.enabled
+        and spec.live
+        and (spec.taker or (is_portfolio_kind(spec.kind) and spec.maker))
+    )
+    bal = f"{collateral_usdc:.2f}u" if collateral_usdc is not None else "待刷新"
+    available = f"{available_usdc:.2f}u" if available_usdc is not None else "待刷新"
+    return (
+        f"💰 实盘通道已连接 · {targets or '无已启用策略'}\n"
+        f"💳 余额 {bal} · 可用 {available} · 定额 {stake_usdc:.2f}u\n"
+        "🧪 纸盘继续运行，真实成交/拒单/结算/赎回单独推送"
+    )
+
+
+def format_no_order(
+    window: str,
+    reason: str,
+    forecast: Forecast | None = None,
+    *,
+    strategy: str | None = None,
+) -> str:
     """Summary card when a window ends without an order, including model forecast."""
+    head = f"🧪 纸盘{_strat_tag(strategy)} · ⚪ {window}"
     if forecast is None:
-        return f"⚪ {window}\n未下单 · {reason}"
+        return f"{head}\n未下单 · {reason}"
     parts = [f"预测 {_side_mark(forecast.side)} {forecast.side} {forecast.p_model * 100:.1f}%"]
     if forecast.ask is not None:
         parts.append(f"卖价 {forecast.ask * 100:.0f}¢")
@@ -847,7 +1337,7 @@ def format_no_order(window: str, reason: str, forecast: Forecast | None = None) 
         parts.append(f"倾斜 {forecast.alpha_tilt * 100:+.1f}¢")
     if forecast.ev is not None:
         parts.append(f"边际 {forecast.ev * 100:+.1f}¢")
-    return f"⚪ {window}\n{' · '.join(parts)}\n未下单 · {reason}"
+    return f"{head}\n{' · '.join(parts)}\n未下单 · {reason}"
 
 
 def format_live_fill(
@@ -859,12 +1349,74 @@ def format_live_fill(
     filled_usdc: float = 0.0,
     avg_px: float | None = None,
     reason: str = "",
+    strategy: str | None = None,
+    paper_px: float | None = None,
+    paper_spent: float | None = None,
+    p_model: float | None = None,
+    ev_c: float | None = None,
+    slip_c: float | None = None,
+    secs_left: float | None = None,
 ) -> str:
-    """Telegram line for a framework live order. The paper line is sent separately."""
+    """Telegram line for a framework live order, optionally merged with the paper entry."""
+    tag = _strat_tag(strategy)
+    meta_parts: list[str] = []
+    if p_model is not None:
+        meta_parts.append(f"模型 {p_model * 100:.0f}%")
+    if ev_c is not None:
+        meta_parts.append(f"边际 {ev_c:+.1f}¢")
+    if slip_c is not None:
+        meta_parts.append(f"滑点 {slip_c:+.1f}¢")
+    if secs_left is not None:
+        meta_parts.append(f"⏱ {secs_left:.0f}s")
+    meta_line = f"\n📊 {' · '.join(meta_parts)}" if meta_parts else ""
+    paper_part = (
+        f" · 🧪纸盘 ${paper_spent:.0f} @{paper_px * 100:.1f}¢"
+        if (paper_px is not None and paper_spent is not None)
+        else ""
+    )
     if executed:
         px = f"{float(avg_px):.3f}" if avg_px is not None else "?"
-        return f"💵 实盘 {window}\n{_side_mark(side)} {side} ${filled_usdc:.2f} @{px}"
-    return f"⚪ 实盘未成交 {window}\n{_side_mark(side)} {side} {status}: {reason[:80]}"
+        return (
+            f"💰 实盘成交{tag} · {window}\n"
+            f"{_side_mark(side)} {side} ${filled_usdc:.2f} @{px}{paper_part}{meta_line}"
+        )
+    if paper_part:
+        return (
+            f"💰⚠️ 实盘未成交{tag} · {window}\n"
+            f"{_side_mark(side)} {side} {status}: {reason[:80]}{paper_part}{meta_line}"
+        )
+    return (
+        f"💰⚠️ 实盘未成交{tag} · {window}\n"
+        f"{_side_mark(side)} {side} {status}: {reason[:80]}\n"
+        "🧪 纸盘继续运行"
+    )
+
+
+def format_live_settle(
+    *,
+    window: str,
+    outcome: str,
+    pnl: float,
+    summary: Mapping[str, Any],
+    strategy: str | None = None,
+    paper_pnl: float | None = None,
+) -> str:
+    result = "📈 收涨" if outcome == "UP" else "📉 收跌"
+    wins = int(summary.get("wins") or 0)
+    losses = int(summary.get("losses") or 0)
+    cumulative = float(summary.get("realized_pnl_usdc") or 0.0)
+    daily = float(summary.get("utc_daily_pnl_usdc") or 0.0)
+    paper_note = f" · 🧪 同窗纸盘 ${paper_pnl:+.2f}" if paper_pnl is not None else ""
+    return (
+        f"{_pnl_mark(pnl)} 💰 实盘结算{_strat_tag(strategy)} · {window} {result}\n"
+        f"真实本单 ${pnl:+.2f}{paper_note}\n"
+        f"💰 实盘累计 {wins}胜{losses}负 ${cumulative:+.2f} · 今日 ${daily:+.2f}"
+    )
+
+
+def format_live_redeem(symbol: str, collateral_usdc: float | None) -> str:
+    bal = f" · 💳 {collateral_usdc:.2f}u" if collateral_usdc is not None else ""
+    return f"💰 实盘赎回成功 · {symbol}{bal}"
 
 
 def format_entry(
@@ -876,10 +1428,12 @@ def format_entry(
     ev_c: float,
     slip_c: float,
     secs_left: float | None = None,
+    *,
+    strategy: str | None = None,
 ) -> str:
     lines = [
-        f"{_side_mark(side)} {window}",
-        f"吃 {side} @{px * 100:.1f}¢ · ${spent:.0f}",
+        f"🧪 纸盘{_strat_tag(strategy)} · {_side_mark(side)} {window}",
+        f"模拟吃 {side} @{px * 100:.1f}¢ · ${spent:.0f}",
         f"📊 模型 {p_model * 100:.0f}% · 边际 {ev_c:+.1f}¢ · 滑点 {slip_c:+.1f}¢",
     ]
     if secs_left is not None:
@@ -887,21 +1441,36 @@ def format_entry(
     return "\n".join(lines)
 
 
-def format_maker_fill(window: str, side: str, px: float, stake: float, ev_c: float) -> str:
+def format_maker_fill(
+    window: str,
+    side: str,
+    px: float,
+    stake: float,
+    ev_c: float,
+    *,
+    strategy: str | None = None,
+) -> str:
     return (
-        f"{_side_mark(side)} {window}\n"
-        f"挂 {side} @{px * 100:.1f}¢ · ${stake:.0f}\n"
+        f"🧪 纸盘{_strat_tag(strategy)} · {_side_mark(side)} {window}\n"
+        f"模拟挂 {side} @{px * 100:.1f}¢ · ${stake:.0f}\n"
         f"📊 边际 {ev_c:+.1f}¢"
     )
 
 
 def format_exit(
-    window: str, channel: str, side: str | None, reason: str, pnl: float, px: float
+    window: str,
+    channel: str,
+    side: str | None,
+    reason: str,
+    pnl: float,
+    px: float,
+    *,
+    strategy: str | None = None,
 ) -> str:
     side_txt = f" {_side_mark(side)} {side}" if side else ""
     return (
-        f"{_pnl_mark(pnl)} {window}\n"
-        f"{channel}{reason}{side_txt}\n"
+        f"🧪 纸盘{_strat_tag(strategy)} · {_pnl_mark(pnl)} {window}\n"
+        f"模拟{channel}{reason}{side_txt}\n"
         f"💰 ${pnl:+.2f} · 平 {px * 100:.1f}¢"
     )
 
@@ -922,20 +1491,114 @@ def format_settle(
     cum_w: int,
     cum_l: int,
     cum_pnl: float,
+    strategy: str | None = None,
 ) -> str:
     if outcome == "UP":
         result = "📈 收涨"
     else:
         result = "📉 收跌"
     lines = [
-        f"{_pnl_mark(round_pnl)} {window} {result}",
-        f"本局 💰 ${round_pnl:+.2f}",
+        f"🧪 纸盘{_strat_tag(strategy)} · {_pnl_mark(round_pnl)} {window} {result}",
+        f"纸盘本局 💰 ${round_pnl:+.2f}",
     ]
     if taker_n:
         lines.append(f"吃单 {taker_w}胜{taker_l}负 ${taker_pnl:+.2f}")
     if maker_n:
         lines.append(f"挂单 {maker_w}胜{maker_l}负 ${maker_pnl:+.2f}")
-    lines.append(f"📊 累计 {cum_w}胜{cum_l}负 ${cum_pnl:+.2f}")
+    lines.append(f"🧪 纸盘累计 {cum_w}胜{cum_l}负 ${cum_pnl:+.2f}")
+    return "\n".join(lines)
+
+
+def format_strategy_fill(
+    *,
+    strategy: str,
+    window: str,
+    side: str,
+    role: str,
+    tag: str,
+    px: float,
+    shares: float,
+    usdc: float,
+    ev_c: float,
+    live: bool = False,
+) -> str:
+    tag_cn = {
+        "fav_maker": "强侧挂买",
+        "mom_taker": "动量吃买",
+        "tp_opp_maker": "反边锁利挂买",
+        "flip_maker": "反手挂买",
+        "flip_taker": "反手吃买",
+    }.get(tag, tag)
+    head = f"💰 实盘成交 [{strategy}]" if live else f"🧪 纸盘 [{strategy}]"
+    sh_fmt = f"{shares:.2f}" if live else f"{shares:.1f}"
+    usdc_fmt = f"{usdc:.2f}" if live else f"{usdc:.1f}"
+    return (
+        f"{head} · {_side_mark(side)} {window}\n"
+        f"{role} {tag_cn} {side} {sh_fmt}股 @{px * 100:.1f}¢ · ${usdc_fmt}\n"
+        f"📊 边际 {ev_c:+.1f}¢"
+    )
+
+
+def format_strategy_merge(
+    *,
+    strategy: str,
+    window: str,
+    matched_shares: float,
+    pair_cost: float,
+    released_usdc: float,
+    pnl: float,
+    live: bool = False,
+    tx_hash: str | None = None,
+) -> str:
+    if live:
+        tx_note = f"\n🔗 tx={tx_hash[:14]}..." if tx_hash else ""
+        return (
+            f"💰🔄 实盘 MERGE [{strategy}] · {window}\n"
+            f"配对 {matched_shares:.2f}对 · 对价 {pair_cost:.3f} · 回收 ${released_usdc:.2f}\n"
+            f"💵 实盘已实现 ${pnl:+.2f}{tx_note}"
+        )
+    return (
+        f"🧪 纸盘 [{strategy}] · 🔄 盘中 MERGE · {window}\n"
+        f"配对 {matched_shares:.1f}对 · 对价 {pair_cost:.3f} · 回收 ${released_usdc:.1f}\n"
+        f"💰 已实现 ${pnl:+.2f}"
+    )
+
+
+def format_strategy_settle(
+    *,
+    strategy: str,
+    window: str,
+    outcome: str,
+    fills_n: int,
+    maker_n: int,
+    taker_n: int,
+    merges_n: int,
+    recycled_usdc: float,
+    round_pnl: float,
+    cum_w: int,
+    cum_l: int,
+    cum_pnl: float,
+    live: bool = False,
+    paper_pnl: float | None = None,
+) -> str:
+    result = "📈 收涨" if outcome == "UP" else "📉 收跌"
+    if live:
+        paper_note = f" · 🧪 同窗纸盘 ${paper_pnl:+.2f}" if paper_pnl is not None else ""
+        lines = [
+            f"{_pnl_mark(round_pnl)} 💰 实盘结算 [{strategy}] · {window} {result}",
+            f"真实本局 ${round_pnl:+.2f}{paper_note} · 成交 {fills_n}笔 (Maker {maker_n}/Taker {taker_n})",
+        ]
+        if merges_n:
+            lines.append(f"🔄 实盘 Merge {merges_n}次 · 回收 ${recycled_usdc:.2f}")
+        lines.append(f"💰 [{strategy}] 实盘累计 {cum_w}胜{cum_l}负 ${cum_pnl:+.2f}")
+        return "\n".join(lines)
+    lines = [
+        f"🧪 纸盘 [{strategy}] · {_pnl_mark(round_pnl)} {window} {result}",
+        f"本局 💰 ${round_pnl:+.2f} · 成交 {fills_n}笔 (Maker {maker_n}/Taker {taker_n})",
+    ]
+    if merges_n:
+        lines.append(f"🔄 盘中 Merge {merges_n}次 · 回收 ${recycled_usdc:.1f}")
+    lines.append(f"📊 [{strategy}] 累计 {cum_w}胜{cum_l}负 ${cum_pnl:+.2f}")
     return "\n".join(lines)
 
 
@@ -952,15 +1615,31 @@ def format_digest(
     maker_w: int = 0,
     maker_l: int = 0,
     maker_pnl: float = 0.0,
+    live_summary: Mapping[str, Any] | None = None,
+    strategy_lines: list[str] | None = None,
 ) -> str:
-    lines = [f"🕒 近30分钟 · {run_tag}"]
+    lines = [f"🕒 运行简报 · {run_tag}", "🧪 纸盘近30分钟"]
     parts: list[str] = []
     if opened:
         parts.append(f"🆕 新开 {opened} 笔")
     if period_w or period_l:
         parts.append(f"{_pnl_mark(period_pnl)} 结算 {period_w}胜{period_l}负 ${period_pnl:+.2f}")
     lines.append(" · ".join(parts) if parts else "💤 没有新开仓，也没有新结算")
-    lines.append(f"📊 累计 {cum_w}胜{cum_l}负 ${cum_pnl:+.2f}")
+    lines.append(f"🧪 纸盘累计 {cum_w}胜{cum_l}负 ${cum_pnl:+.2f}")
     if maker_w or maker_l:
-        lines.append(f"🟡 挂单累计 {maker_w}胜{maker_l}负 ${maker_pnl:+.2f}")
+        lines.append(f"🧪 挂单累计 {maker_w}胜{maker_l}负 ${maker_pnl:+.2f}")
+    if strategy_lines:
+        lines.append("📊 分策略战绩")
+        lines.extend(strategy_lines)
+    if live_summary is not None:
+        wins = int(live_summary.get("wins") or 0)
+        losses = int(live_summary.get("losses") or 0)
+        total = float(live_summary.get("realized_pnl_usdc") or 0.0)
+        daily = float(live_summary.get("utc_daily_pnl_usdc") or 0.0)
+        open_n = int(live_summary.get("filled_open") or 0)
+        open_usdc = float(live_summary.get("open_exposure_usdc") or 0.0)
+        lines.append(f"💰 实盘累计 {wins}胜{losses}负 ${total:+.2f} · 今日 ${daily:+.2f}")
+        bal = live_summary.get("collateral_usdc")
+        bal_txt = f"{float(bal):.2f}u" if isinstance(bal, (int, float)) else "待刷新"
+        lines.append(f"💰 实盘持仓 {open_n}笔/{open_usdc:.2f}u · 💳 {bal_txt}")
     return "\n".join(lines)

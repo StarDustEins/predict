@@ -365,6 +365,29 @@ class SharedRiskTests(unittest.TestCase):
                 child.close()
 
 
+class TelegramFeedbackTests(unittest.TestCase):
+    def test_redeem_due_returns_public_real_money_outcomes(self) -> None:
+        class Executor:
+            ledger = SimpleNamespace(
+                pending_redemptions=lambda _now: [
+                    {"slug": "btc-15m-1", "symbol": "BTC", "condition_id": "condition"}
+                ]
+            )
+
+            async def redeem_winning_position(self, *, slug: str, condition_id: str) -> bool:
+                self.last_redeem = (slug, condition_id)
+                return True
+
+        executor = Executor()
+        broker = ReactiveLiveBroker(executor, stake_usdc=5.0)  # type: ignore[arg-type]
+        outcomes = asyncio.run(broker.redeem_due())
+        self.assertEqual(
+            outcomes,
+            [{"slug": "btc-15m-1", "symbol": "BTC", "redeemed": True}],
+        )
+        self.assertEqual(executor.last_redeem, ("btc-15m-1", "condition"))
+
+
 class PaperHookTests(unittest.TestCase):
     def test_paper_row_records_live_result_and_skips_five_minute(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -425,7 +448,7 @@ class PaperHookTests(unittest.TestCase):
                 self.assertIn("oid-1", row[0])
                 self.assertIn("alpha_tilt", row[0])
                 self.assertEqual(len(trader.calls), 1)
-                self.assertTrue(sent[0].startswith("💵 实盘"))
+                self.assertTrue(sent[0].startswith("💰 实盘成交"))
                 self.assertIn("🟢 UP", sent[0])
 
                 asyncio.run(

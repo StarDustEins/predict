@@ -13,6 +13,7 @@ import logging
 import math
 import time
 from pathlib import Path
+from typing import Any
 
 from predict.strategies.preopen_alpha.execution import ceil_tick, polymarket_fee
 from predict.strategies.preopen_alpha.live.executor import LiveOrderExecutor
@@ -28,7 +29,7 @@ TICK = 0.01
 MIN_LIVE_STAKE = 2.0
 MAX_ORDER_USDC = 10.0
 MIN_CASH_RESERVE = 2.0
-MAX_DAILY_LOSS = 20.0
+MAX_DAILY_LOSS = 100.0
 LIVE_RETRY_SEC = 20.0
 LIVE_RETRY_MIN_LEFT = 60.0
 
@@ -82,7 +83,18 @@ def assert_live_config(
     armed = [spec for spec in specs if spec.live]
     if not armed:
         raise SystemExit("没有策略打开 live，拒绝带着 --execute 启动")
+    from scripts.reactive_portfolio_runtime import is_portfolio_kind
+
     for spec in armed:
+        if is_portfolio_kind(spec.kind):
+            if not spec.maker:
+                raise SystemExit(f"{spec.name} 打开了 live 但没有开启 Maker 挂单，拒绝启动")
+            live_clip = float(spec.extra.get("live_clip_usd", float(spec.stake_usd)))
+            if live_clip + 1e-9 < MIN_LIVE_STAKE:
+                raise SystemExit(
+                    f"{spec.name} 的实盘单笔 live_clip_usd 不能低于 {MIN_LIVE_STAKE:.0f} USDC"
+                )
+            continue
         if not spec.taker:
             raise SystemExit(f"{spec.name} 打开了 live 但没有吃单，拒绝启动")
         if spec.entry_policy != "first-hold":
@@ -228,13 +240,23 @@ class ReactiveLiveBroker:
         )
         return real_pnl
 
-    async def redeem_due(self) -> None:
+    async def redeem_due(self) -> list[dict[str, Any]]:
+        """Redeem due winners and return public outcomes for Telegram feedback."""
+        outcomes: list[dict[str, Any]] = []
         pending = self.executor.ledger.pending_redemptions(int(time.time()))
         for item in pending:
-            await self.executor.redeem_winning_position(
+            redeemed = await self.executor.redeem_winning_position(
                 slug=str(item["slug"]),
                 condition_id=str(item["condition_id"]),
             )
+            outcomes.append(
+                {
+                    "slug": str(item["slug"]),
+                    "symbol": str(item.get("symbol") or ""),
+                    "redeemed": bool(redeemed),
+                }
+            )
+        return outcomes
 
 
 def open_live_broker(
@@ -266,6 +288,7 @@ def open_live_broker(
             fixed_stake_usdc=float(stake_usdc),
             max_equity_pct=1.0,
             daily_loss_limit_usdc=float(daily_loss_limit_usdc),
+            rolling_24h_loss_limit_usdc=max(50.0, float(daily_loss_limit_usdc)),
             min_cash_reserve_usdc=float(min_cash_reserve_usdc),
             max_consecutive_errors=3,
             order_type="FAK",
@@ -295,7 +318,8 @@ def log_live_cash(broker: ReactiveLiveBroker) -> None:
     ex.collateral_updated_ms = int(time.time() * 1000)
     usable = ex.available_cash_for_sizing()
     LOG.info(
-        "实盘已接通 | wallet=%s | collateral=%.2f | usable=%.2f | stake=%.2f | reserve=%.2f | relayer=%s",
+        "实盘已接通 | wallet=%s | collateral=%.2f | usable=%.2f "
+        "| stake=%.2f | reserve=%.2f | relayer=%s",
         mask_address(ex.wallet_address),
         float(bal),
         usable,

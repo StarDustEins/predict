@@ -25,7 +25,7 @@ import os
 import signal
 import sqlite3
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -45,13 +45,14 @@ from predict.strategies.reactive_inplay import (
 from scripts.live_series import SeriesRecorder, book_levels, ensure_series_schema
 from scripts.reactive_framework import (
     BLACKOUT_HOURS_UTC,
-    REQUOTE_DRIFT_CAP_C,
     MAX_EV_THRESHOLD,
     P_MODEL_MIN,
+    REQUOTE_DRIFT_CAP_C,
     Forecast,
     Input,
     Output,
     Push,
+    amplify_alpha_prob,
     build_strategy,
     encode_extra,
     ensure_extra_columns,
@@ -59,12 +60,13 @@ from scripts.reactive_framework import (
     format_entry,
     format_exit,
     format_live_fill,
+    format_live_redeem,
+    format_live_settle,
     format_maker_fill,
     format_no_order,
     format_settle,
     format_startup,
     merge_extra,
-    amplify_alpha_prob,
     taker_entry_signal,
     taker_threshold,
 )
@@ -91,6 +93,12 @@ from scripts.reactive_platform import (
     load_strategies,
     with_live_arm,
 )
+from scripts.reactive_portfolio_runtime import (
+    LiveExecutionRuntime,
+    PaperExecutionRuntime,
+    PortfolioTick,
+    realtime_bs_prob,
+)
 
 __all__ = [
     "BLACKOUT_HOURS_UTC",
@@ -103,7 +111,7 @@ __all__ = [
 
 LOG = logging.getLogger("reactive_paper")
 
-RUN_TAG = "v3.11.0"
+RUN_TAG = "v3.12.0"
 BJT_TZ = timezone(timedelta(hours=8))
 LIVE_POISON_DROP_C = 2.5
 
@@ -453,6 +461,12 @@ class ActiveWindow:
     live_last_reason: str = ""
     live_stop_pushed: bool = False
     live_attempts: int = 0
+    shadow_pending: bool = False
+    shadow_pending_side: str | None = None
+    shadow_filled: bool = False
+    shadow_side: str | None = None
+    shadow_sig_side: str | None = None
+    shadow_sig_streak: int = 0
 
 
 class MarketFeedState:
@@ -1052,6 +1066,32 @@ def _init_db(db_path: Path) -> sqlite3.Connection:
             PRIMARY KEY (slug, run_tag)
         );
         CREATE INDEX IF NOT EXISTS idx_forecasts_settled ON window_forecasts(settled, slug);
+
+        CREATE TABLE IF NOT EXISTS shadow_trades (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            strategy_name TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            slug TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            horizon_min INTEGER NOT NULL,
+            side TEXT NOT NULL,
+            trigger_ts REAL NOT NULL,
+            secs_to_end_entry REAL NOT NULL,
+            p_bs_entry REAL,
+            ask_t0 REAL NOT NULL,
+            fill_ts REAL,
+            fill_px_1200ms REAL,
+            fill_shares REAL,
+            fill_cost_usd REAL,
+            slip_1200ms_c REAL,
+            hold_pnl_usd REAL,
+            up_won INTEGER,
+            settled INTEGER NOT NULL DEFAULT 0,
+            run_tag TEXT,
+            extra_json TEXT,
+            UNIQUE(strategy_name, slug)
+        );
+        CREATE INDEX IF NOT EXISTS idx_shadow_settled ON shadow_trades(settled, slug);
         """
     )
     cols_w = {r[1] for r in con.execute("PRAGMA table_info(windows)").fetchall()}
@@ -1062,9 +1102,13 @@ def _init_db(db_path: Path) -> sqlite3.Connection:
         con.execute("ALTER TABLE taker_trades ADD COLUMN run_tag TEXT")
     if "exit_reason" not in cols_t:
         con.execute("ALTER TABLE taker_trades ADD COLUMN exit_reason TEXT")
+    if "strategy_name" not in cols_t:
+        con.execute("ALTER TABLE taker_trades ADD COLUMN strategy_name TEXT")
     cols_m = {r[1] for r in con.execute("PRAGMA table_info(maker_orders)").fetchall()}
     if "run_tag" not in cols_m:
         con.execute("ALTER TABLE maker_orders ADD COLUMN run_tag TEXT")
+    if "strategy_name" not in cols_m:
+        con.execute("ALTER TABLE maker_orders ADD COLUMN strategy_name TEXT")
     if "exit_triggered" not in cols_m:
         con.execute(
             "ALTER TABLE maker_orders ADD COLUMN exit_triggered INTEGER NOT NULL DEFAULT 0"
@@ -1082,6 +1126,8 @@ def _init_db(db_path: Path) -> sqlite3.Connection:
     if "markout_10s_c" not in cols_m:
         con.execute("ALTER TABLE maker_orders ADD COLUMN markout_10s_c REAL")
     ensure_extra_columns(con)
+    PaperExecutionRuntime.ensure_schema(con)
+    LiveExecutionRuntime.ensure_schema(con)
     con.commit()
     ensure_series_schema(con)
     return con
@@ -1147,7 +1193,7 @@ class ReactivePaperService:
         self._bundle_miss: set[tuple[str, int]] = set()
         self.bundles: dict[tuple[str, int], ReactiveBundle] = {
             spec.market: load_reactive_bundle(model_dir, spec.symbol.lower(), spec.horizon_min)
-            for spec in specs
+            for spec in self.catalog.primary_specs()
         }
         LOG.info("策略 %s", describe(self.catalog.specs))
 
@@ -1170,9 +1216,41 @@ class ReactivePaperService:
             enable_status_card=False,
         )
         self.push = Push(self.tg.enqueue)
+        self.portfolio_paper = PaperExecutionRuntime(
+            con=self.con,
+            push=self.push,
+            run_tag=self.run_tag,
+        )
         self.live = live
+        self.portfolio_live: LiveExecutionRuntime | None = (
+            LiveExecutionRuntime(
+                executor=live.executor,
+                con=self.con,
+                push=self.push,
+                run_tag=self.run_tag,
+            )
+            if live is not None
+            else None
+        )
         self.live_retry_enabled = bool(live_retry_enabled)
         self._strategy_objs: dict[tuple[str, int], Any] = {}
+        self.shadow_strategies: dict[tuple[str, int], tuple[StrategySpec, Any]] = {}
+        for _sym in ("BTC", "ETH"):
+            _sh_spec = StrategySpec(
+                name=f"{_sym.lower()}-15m-hifav",
+                symbol=_sym,
+                horizon_min=15,
+                taker=True,
+                maker=False,
+                stake_usd=stake_usd,
+                min_entry_price=0.75,
+                max_entry_price=0.85,
+                cross_rel_min=-0.05,
+                kind="hi-fav-15m",
+                live=False,
+                extra={"max_secs_left": 450.0},
+            )
+            self.shadow_strategies[(_sym, 15)] = (_sh_spec, build_strategy(_sh_spec))
         if telegram and not self.tg.enabled:
             LOG.warning("Telegram enabled but TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID missing")
 
@@ -1223,8 +1301,15 @@ class ReactivePaperService:
             return None
         return bid_vwap - float(polymarket_fee(bid_vwap, fee_rate))
 
+    def _primary_strategy_name(self, symbol: str, horizon_min: int) -> str:
+        cat = getattr(self, "catalog", None)
+        spec = cat.get(symbol, horizon_min) if cat is not None else None
+        if spec is not None:
+            return spec.name
+        return f"{symbol.lower()}-{horizon_min}m"
+
     def _decision_specs(self) -> list[StrategySpec]:
-        specs = list(self.catalog.specs)
+        specs = list(self.catalog.primary_specs())
         known = {spec.market for spec in specs}
         for (sym, horizon), w in self.windows.items():
             if (sym, horizon) in known:
@@ -1639,11 +1724,11 @@ class ReactivePaperService:
         now = int(time.time())
         now_f = time.time()
         self._refresh_strategies()
-        for spec in self.catalog.specs:
-            if not spec.enabled:
-                continue
-            sym, h_min = spec.symbol, spec.horizon_min
-            if not self._ensure_bundle(sym, h_min):
+        portfolio_markets = {
+            spec.market for spec in self.catalog.portfolio_specs() if spec.enabled
+        }
+        for sym, h_min in self.catalog.all_markets(enabled_only=True):
+            if (sym, h_min) not in portfolio_markets and not self._ensure_bundle(sym, h_min):
                 continue
             period = h_min * 60
             start_ep = (now // period) * period
@@ -1852,6 +1937,14 @@ class ReactivePaperService:
             except Exception as exc:
                 LOG.debug("CLOB /books sync failed: %s", exc)
 
+    def _live_tg_summary(self) -> dict[str, Any] | None:
+        """Real ledger snapshot for Telegram; never combined with paper PnL."""
+        if self.live is None:
+            return None
+        summary = dict(self.live.executor.ledger.summary())
+        summary["collateral_usdc"] = self.live.executor.collateral_usdc
+        return summary
+
     def _v3_tg_stats(
         self, since_epoch: float | None = None
     ) -> tuple[tuple[int, int, float, float], tuple[int, int, float, dict[str, float]]]:
@@ -2025,19 +2118,79 @@ class ReactivePaperService:
                         "hypo_hold_pnl_usd=?, settled=1 WHERE slug=? AND run_tag=?",
                         (up_won, 1 if f_won else 0, hypo_pnl, slug, f_tag),
                     )
+
+                # Settle pure-paper shadow fallback trades (e.g. hi-fav-15m)
+                sh_rows = self.con.execute(
+                    "SELECT id, side, fill_shares, fill_cost_usd "
+                    "FROM shadow_trades WHERE slug=? AND settled=0",
+                    (slug,),
+                ).fetchall()
+                for sh_id, sh_side, sh_shares, sh_cost in sh_rows:
+                    if sh_shares is not None and sh_cost is not None:
+                        sh_won = (sh_side == "UP" and up_won == 1) or (
+                            sh_side == "DOWN" and up_won == 0
+                        )
+                        sh_pnl = float(sh_shares) * (1.0 if sh_won else 0.0) - float(sh_cost)
+                    else:
+                        sh_pnl = 0.0
+                    self.con.execute(
+                        "UPDATE shadow_trades SET up_won=?, hold_pnl_usd=?, settled=1 WHERE id=?",
+                        (up_won, sh_pnl, sh_id),
+                    )
                 self.con.commit()
+                outcome = "UP" if up_won == 1 else "DOWN"
+                win_lbl = _fmt_win_bjt(sym, h_min, start_ep)
+                strat_name = self._primary_strategy_name(sym, h_min)
+                live_port_names = (
+                    {s.name for s in self.catalog.portfolio_specs() if s.live}
+                    if getattr(self, "portfolio_live", None) is not None
+                    else set()
+                )
+                paper_port_pnls: dict[str, float] = {}
+                if getattr(self, "portfolio_paper", None) is not None:
+                    try:
+                        paper_port_pnls = self.portfolio_paper.on_window_settled(
+                            slug=slug,
+                            up_won=(up_won == 1),
+                            win_lbl=win_lbl,
+                            settled_ts=time.time(),
+                            suppress_strategies=live_port_names,
+                        )
+                    except Exception as exc:
+                        LOG.warning("[PORTFOLIO PAPER SETTLE] %s failed: %s", slug, exc)
+                if getattr(self, "portfolio_live", None) is not None:
+                    try:
+                        await self.portfolio_live.on_window_settled(
+                            slug=slug,
+                            up_won=(up_won == 1),
+                            win_lbl=win_lbl,
+                            settled_ts=time.time(),
+                            paper_pnls=paper_port_pnls,
+                        )
+                    except Exception as exc:
+                        LOG.warning("[PORTFOLIO LIVE SETTLE] %s failed: %s", slug, exc)
+                round_pnl = t_dyn_pnl + m_pnl_tot
+                live_settled_primary = False
                 if self.live is not None:
                     try:
                         live_pnl = self.live.settle(slug, int(up_won))
                         if live_pnl is not None:
+                            live_settled_primary = True
                             LOG.info("[LIVE SETTLE] %s pnl=%+.2f", slug, live_pnl)
+                            self.push.send(
+                                format_live_settle(
+                                    window=win_lbl,
+                                    outcome=outcome,
+                                    pnl=live_pnl,
+                                    summary=self._live_tg_summary() or {},
+                                    strategy=strat_name,
+                                    paper_pnl=round_pnl if (t_rows or m_fill_n) else None,
+                                )
+                            )
                     except Exception as exc:
                         LOG.warning("[LIVE SETTLE] %s failed: %s", slug, type(exc).__name__)
-                outcome = "UP" if up_won == 1 else "DOWN"
                 LOG.info("Settled %s -> %s", slug, outcome)
-                if t_rows or m_fill_n:
-                    win_lbl = _fmt_win_bjt(sym, h_min, start_ep)
-                    round_pnl = t_dyn_pnl + m_pnl_tot
+                if (t_rows or m_fill_n) and not live_settled_primary:
                     (tw, tl, t_cum, _), (mw, ml, m_cum, _) = self._v3_tg_stats()
                     self.push.send(
                         format_settle(
@@ -2055,6 +2208,7 @@ class ReactivePaperService:
                             cum_w=tw + mw,
                             cum_l=tl + ml,
                             cum_pnl=t_cum + m_cum,
+                            strategy=strat_name,
                         )
                     )
             except Exception as exc:
@@ -2079,10 +2233,17 @@ class ReactivePaperService:
         trig_ts = time.time()
         try:
             await asyncio.sleep(1.2)
+            spec_cur = (
+                self.catalog.get(w.symbol, w.horizon_min)
+                if getattr(self, "catalog", None) is not None
+                else None
+            )
+            lo_fill = max(0.05, spec_cur.min_entry_price - 0.03) if spec_cur is not None else 0.22
+            hi_fill = min(0.95, spec_cur.max_entry_price + 0.03) if spec_cur is not None else 0.78
             lad = self.books.get(token_id)
             vwap, _, spent = walk_asks_usd(lad.asks if lad else [], stake)
             min_fill = min(5.0, stake * 0.5)
-            if vwap is None or spent < min_fill or not (0.22 <= vwap <= 0.78):
+            if vwap is None or spent < min_fill or not (lo_fill <= vwap <= hi_fill):
                 LOG.info(
                     "[TAKER SKIP-1.2s] %s %s no depth/oob after 1.2s (vwap=%s spent=%.2f)",
                     w.slug,
@@ -2093,7 +2254,14 @@ class ReactivePaperService:
                 if vwap is None or spent < min_fill:
                     self._note_no_order(w, f"{side} 1.2秒后深度不够（成交 {spent:.2f}）", 50)
                 else:
-                    self._note_no_order(w, f"{side} 1.2秒后价格 {vwap * 100:.1f}¢，不在 22–78¢", 50)
+                    self._note_no_order(
+                        w,
+                        (
+                            f"{side} 1.2秒后价格 {vwap * 100:.1f}¢，"
+                            f"不在 {lo_fill * 100:.0f}–{hi_fill * 100:.0f}¢"
+                        ),
+                        50,
+                    )
                 return
             fee_u = float(polymarket_fee(vwap, w.taker_fee_rate))
             cost_px = vwap + fee_u
@@ -2144,14 +2312,15 @@ class ReactivePaperService:
                 self._note_no_order(w, f"{side} 同周期已有{peer}同向持仓", 50)
                 return
             shares = spent / cost_px
+            strat_name = self._primary_strategy_name(w.symbol, w.horizon_min)
             cur = self.con.execute(
                 """
                 INSERT INTO taker_trades(
                     slug, symbol, horizon_min, side, trigger_ts, secs_to_end_entry,
                     p_mm_entry, p_model_entry, ask_t0, ev_t0, fill_ts, fill_px_1200ms,
                     fill_shares, fill_cost_usd, slip_1200ms_c, eth_d_slope_5s, btc_tbi_15s,
-                    run_tag, extra_json
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    run_tag, strategy_name, extra_json
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     w.slug,
@@ -2172,6 +2341,7 @@ class ReactivePaperService:
                     d_s5,
                     b_tbi,
                     self.run_tag,
+                    strat_name,
                     encode_extra(extra),
                 ),
             )
@@ -2215,20 +2385,45 @@ class ReactivePaperService:
                 realized_ev * 100,
             )
             win_lbl = _fmt_win_bjt(w.symbol, w.horizon_min, w.start_epoch)
-            await self._maybe_live_buy(w, side, vwap, ask_t0, extra, win_lbl, notify=True)
-            self.push.send(
-                format_entry(
-                    win_lbl,
-                    side,
-                    vwap,
-                    spent,
-                    p_mod_now,
-                    realized_ev * 100.0,
-                    slip_c,
-                    secs_left,
-                ),
-                extra,
+            live_note = await self._maybe_live_buy(
+                w, side, vwap, ask_t0, extra, win_lbl, notify=False
             )
+            if live_note is not None:
+                avg_px = live_note.get("avg_fill_price")
+                self.push.send(
+                    format_live_fill(
+                        win_lbl,
+                        side,
+                        executed=bool(live_note.get("executed")),
+                        status=str(live_note.get("status") or ""),
+                        filled_usdc=float(live_note.get("filled_usdc") or 0.0),
+                        avg_px=float(avg_px) if avg_px is not None else None,
+                        reason=str(live_note.get("reason") or ""),
+                        strategy=strat_name,
+                        paper_px=vwap,
+                        paper_spent=spent,
+                        p_model=p_mod_now,
+                        ev_c=realized_ev * 100.0,
+                        slip_c=slip_c,
+                        secs_left=secs_left,
+                    ),
+                    extra,
+                )
+            else:
+                self.push.send(
+                    format_entry(
+                        win_lbl,
+                        side,
+                        vwap,
+                        spent,
+                        p_mod_now,
+                        realized_ev * 100.0,
+                        slip_c,
+                        secs_left,
+                        strategy=strat_name,
+                    ),
+                    extra,
+                )
         finally:
             w.pending_taker = False
             w.pending_taker_side = None
@@ -2243,13 +2438,13 @@ class ReactivePaperService:
         win_lbl: str,
         *,
         notify: bool,
-    ) -> None:
+    ) -> dict[str, Any] | None:
         """Place one real FAK buy after the gates. A miss keeps the window open for another try."""
         if self.live is None or w.open_taker_id is None:
-            return
+            return None
         spec = self.catalog.get(w.symbol, w.horizon_min)
         if spec is None or not live_entry_allowed(spec):
-            return
+            return None
         # Pre-submit poison-drop guard: if the CLOB ask just plunged by > 2.5c relative
         # to signal ask_t0 (e.g. flash dump into our stale limit price), abort live entry
         # instead of catching a falling knife.
@@ -2336,7 +2531,7 @@ class ReactivePaperService:
         else:
             w.live_retry = False
             w.live_last_reason = reason or status
-        if notify or note.get("executed"):
+        if notify:
             self.push.send(
                 format_live_fill(
                     win_lbl,
@@ -2346,8 +2541,10 @@ class ReactivePaperService:
                     filled_usdc=filled,
                     avg_px=float(avg_px) if avg_px is not None else None,
                     reason=reason,
+                    strategy=spec.name,
                 )
             )
+        return note
 
     async def _execute_delayed_taker_exit(
         self,
@@ -2396,7 +2593,12 @@ class ReactivePaperService:
                 exit_pnl,
             )
             win_lbl = _fmt_win_bjt(w.symbol, w.horizon_min, w.start_epoch)
-            self.push.send(format_exit(win_lbl, "吃单", side, reason_cn, exit_pnl, bid_vwap))
+            strat_name = self._primary_strategy_name(w.symbol, w.horizon_min)
+            self.push.send(
+                format_exit(
+                    win_lbl, "吃单", side, reason_cn, exit_pnl, bid_vwap, strategy=strat_name
+                )
+            )
         finally:
             w.pending_taker = False
             w.pending_taker_side = None
@@ -2445,8 +2647,17 @@ class ReactivePaperService:
                 exit_pnl,
             )
             win_lbl = _fmt_win_bjt(w.symbol, w.horizon_min, w.start_epoch)
+            strat_name = self._primary_strategy_name(w.symbol, w.horizon_min)
             self.push.send(
-                format_exit(win_lbl, "挂单", maker_side, reason_cn, exit_pnl, bid_vwap)
+                format_exit(
+                    win_lbl,
+                    "挂单",
+                    maker_side,
+                    reason_cn,
+                    exit_pnl,
+                    bid_vwap,
+                    strategy=strat_name,
+                )
             )
         finally:
             w.pending_maker_exit = False
@@ -2547,8 +2758,18 @@ class ReactivePaperService:
                     int(mo.get("max_fills", self.max_maker_fills)),
                 )
                 win_lbl = _fmt_win_bjt(w.symbol, w.horizon_min, w.start_epoch)
+                strat_name = str(
+                    mo.get("strategy_name") or self._primary_strategy_name(w.symbol, w.horizon_min)
+                )
                 self.push.send(
-                    format_maker_fill(win_lbl, str(mo["side"]), lim, stake, ev_fill * 100.0),
+                    format_maker_fill(
+                        win_lbl,
+                        str(mo["side"]),
+                        lim,
+                        stake,
+                        ev_fill * 100.0,
+                        strategy=strat_name,
+                    ),
                     mo.get("extra"),
                 )
                 to_close.append(mid)
@@ -2738,6 +2959,7 @@ class ReactivePaperService:
                     _fmt_win_bjt(w.symbol, w.horizon_min, w.start_epoch),
                     reason,
                     w.best_forecast,
+                    strategy=spec.name,
                 )
             )
         fc = w.best_forecast
@@ -2770,6 +2992,7 @@ class ReactivePaperService:
                 executed=False,
                 status="停止重试",
                 reason=f"{why} · {reason}",
+                strategy=self._primary_strategy_name(w.symbol, w.horizon_min),
             )
         )
         LOG.info("[LIVE STOP] %s | %s · %s", w.slug, why, reason)
@@ -2931,6 +3154,162 @@ class ReactivePaperService:
         finally:
             w.live_pending = False
 
+    def _shadow_peer_conflict(self, w: ActiveWindow, side: str) -> str | None:
+        """Keep BTC/ETH 15m shadow fallback mutually exclusive with same-epoch live & shadow."""
+        for other in getattr(self, "windows", {}).values():
+            if other.slug == w.slug:
+                continue
+            if other.horizon_min != w.horizon_min or other.start_epoch != w.start_epoch:
+                continue
+            if other.symbol not in ("BTC", "ETH"):
+                continue
+            if (
+                other.open_taker_side == side
+                or (other.pending_taker and other.pending_taker_side == side)
+                or other.shadow_side == side
+                or (other.shadow_pending and other.shadow_pending_side == side)
+            ):
+                return other.symbol
+        return None
+
+    def _evaluate_shadow_fallback(
+        self, w: ActiveWindow, data: Input, now_ts: float, secs_left: float
+    ) -> None:
+        """Run strictly paper-only hi-fav-15m fallback only when primary strategy has not traded."""
+        pair = getattr(self, "shadow_strategies", {}).get((w.symbol, w.horizon_min))
+        if pair is None:
+            return
+        if w.taker_entries_count > 0 or w.pending_taker or w.shadow_filled or w.shadow_pending:
+            w.shadow_sig_side = None
+            w.shadow_sig_streak = 0
+            return
+        sh_spec, sh_strat = pair
+        sh_input = replace(
+            data,
+            open_taker_side=None,
+            pending_taker=False,
+            taker_entries=0,
+            taker_stopped=False,
+            last_close_ts=0.0,
+        )
+        try:
+            out = sh_strat.decide(sh_input)
+        except Exception:
+            LOG.warning("shadow strategy %s failed", sh_spec.name, exc_info=True)
+            return
+        if out.halt or out.taker is None:
+            w.shadow_sig_side = None
+            w.shadow_sig_streak = 0
+            return
+        intent = out.taker
+        w.shadow_sig_side, w.shadow_sig_streak, fire = self._confirm(
+            w.shadow_sig_side, w.shadow_sig_streak, intent.side
+        )
+        if not fire:
+            return
+        w.shadow_sig_side = None
+        w.shadow_sig_streak = 0
+        if self._shadow_peer_conflict(w, intent.side) is not None:
+            return
+        w.shadow_pending = True
+        w.shadow_pending_side = intent.side
+        tok = w.yes_token_id if intent.side == "UP" else w.no_token_id
+        asyncio.create_task(
+            self._execute_delayed_shadow_entry(
+                sh_spec,
+                w,
+                intent.side,
+                tok,
+                intent.p_model,
+                intent.ask,
+                secs_left,
+                merge_extra(out.extra, intent.extra),
+            )
+        )
+
+    async def _execute_delayed_shadow_entry(
+        self,
+        sh_spec: StrategySpec,
+        w: ActiveWindow,
+        side: str,
+        token_id: str,
+        p_bs_side: float,
+        ask_t0: float,
+        secs_left: float,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        """Pure-paper 1.2s real-depth fill for shadow fallback. Never touches live orders."""
+        trig_ts = time.time()
+        try:
+            await asyncio.sleep(1.2)
+            if w.taker_entries_count > 0 or w.pending_taker or w.shadow_filled:
+                return
+            if self._shadow_peer_conflict(w, side) is not None:
+                return
+            lad = self.books.get(token_id)
+            stake = sh_spec.stake_usd
+            vwap, _, spent = walk_asks_usd(lad.asks if lad else [], stake)
+            min_fill = min(5.0, stake * 0.5)
+            lo_fill = max(0.05, sh_spec.min_entry_price - 0.03)
+            hi_fill = min(0.95, sh_spec.max_entry_price + 0.03)
+            if vwap is None or spent < min_fill or not (lo_fill <= vwap <= hi_fill):
+                return
+            slip_c = (vwap - ask_t0) * 100.0
+            if slip_c > 1.50:
+                return
+            fee_u = float(polymarket_fee(vwap, w.taker_fee_rate))
+            cost_px = vwap + fee_u
+            if cost_px >= 0.999:
+                return
+            shares = spent / cost_px
+            self.con.execute(
+                """
+                INSERT OR IGNORE INTO shadow_trades(
+                    strategy_name, kind, slug, symbol, horizon_min, side,
+                    trigger_ts, secs_to_end_entry, p_bs_entry, ask_t0,
+                    fill_ts, fill_px_1200ms, fill_shares, fill_cost_usd,
+                    slip_1200ms_c, run_tag, extra_json
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    sh_spec.name,
+                    sh_spec.kind,
+                    w.slug,
+                    w.symbol,
+                    w.horizon_min,
+                    side,
+                    trig_ts,
+                    secs_left,
+                    p_bs_side,
+                    ask_t0,
+                    time.time(),
+                    vwap,
+                    shares,
+                    spent,
+                    slip_c,
+                    self.run_tag,
+                    encode_extra(extra),
+                ),
+            )
+            self.con.commit()
+            w.shadow_filled = True
+            w.shadow_side = side
+            LOG.info(
+                "[SHADOW FILL 1.2s] %s %s %s | ask=%.1fc->fill=%.2fc (slip=%+.2fc) t=%.0fs",
+                sh_spec.name,
+                w.slug,
+                side,
+                ask_t0 * 100.0,
+                vwap * 100.0,
+                slip_c,
+                secs_left,
+            )
+        except Exception:
+            LOG.warning("[SHADOW FILL] %s failed", w.slug, exc_info=True)
+        finally:
+            w.shadow_pending = False
+            w.shadow_pending_side = None
+
     def _apply_output(
         self,
         spec: StrategySpec,
@@ -2946,7 +3325,8 @@ class ReactivePaperService:
     ) -> bool:
         """Turn a strategy output into confirmed orders. The strategy does not touch I/O."""
         fc = getattr(out, "forecast", None)
-        if fc is not None and 60.0 <= secs_left <= (w.horizon_min * 60 - 30.0):
+        min_fc_secs = 45.0 if spec.kind == "bs-htf-5m" else 60.0
+        if fc is not None and min_fc_secs <= secs_left <= (w.horizon_min * 60 - 30.0):
             if out.taker is not None:
                 f_rank = 48
             elif out.halt:
@@ -3072,8 +3452,9 @@ class ReactivePaperService:
                     """
                     INSERT INTO maker_orders(
                         slug, symbol, horizon_min, side, post_ts, secs_to_end_post,
-                        limit_px, p_model_post, ev_post, notional_usd, run_tag, extra_json
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                        limit_px, p_model_post, ev_post, notional_usd, run_tag,
+                        strategy_name, extra_json
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         w.slug,
@@ -3087,6 +3468,7 @@ class ReactivePaperService:
                         posted.ev,
                         spec.stake_usd,
                         self.run_tag,
+                        spec.name,
                         encode_extra(extra),
                     ),
                 )
@@ -3104,6 +3486,7 @@ class ReactivePaperService:
                     "post_ts": now_ts,
                     "stake_usd": spec.stake_usd,
                     "max_fills": spec.max_maker_fills,
+                    "strategy_name": spec.name,
                     "extra": extra,
                 }
         else:
@@ -3204,12 +3587,21 @@ class ReactivePaperService:
                             )
                         else:
                             taker_p = math.nan
-                    taker_p_eff = (
-                        amplify_alpha_prob(taker_mm, p_mod_raw, h_min, spec.alpha_gain)
-                        if spec.kind == "v38" and spec.alpha_gain != 1.0 and math.isfinite(taker_p)
-                        else taker_p
-                    )
-                    self.latest_taker[(sym, h_min)] = (w.slug, taker_mm, taker_p_eff)
+                    if spec.kind == "bs-htf-5m":
+                        taker_p_eff = p_bs
+                        self.latest_taker[(sym, h_min)] = (w.slug, p_bs, p_bs)
+                    else:
+                        use_amp = (
+                            spec.kind == "v38"
+                            and spec.alpha_gain != 1.0
+                            and math.isfinite(taker_p)
+                        )
+                        taker_p_eff = (
+                            amplify_alpha_prob(taker_mm, p_mod_raw, h_min, spec.alpha_gain)
+                            if use_amp
+                            else taker_p
+                        )
+                        self.latest_taker[(sym, h_min)] = (w.slug, taker_mm, taker_p_eff)
                     spr_c = (y_lad.best_ask - y_lad.best_bid) * 100.0
                     denom = p_entry - p_mm
                     lam_mm = ((mid_y - p_mm) / denom) if abs(denom) > 0.008 else None
@@ -3262,6 +3654,17 @@ class ReactivePaperService:
                         ):
                             peer_mid_y = 0.5 * (p_lad.best_bid + p_lad.best_ask)
                     cross_rel_up = (mid_y - peer_mid_y) if peer_mid_y is not None else None
+                    htf_mid_y: float | None = None
+                    if h_min == 5:
+                        htf_w = self.windows.get((sym, 15))
+                        if htf_w is not None:
+                            h_lad = self.books.get(htf_w.yes_token_id)
+                            if (
+                                h_lad is not None
+                                and h_lad.best_bid is not None
+                                and h_lad.best_ask is not None
+                            ):
+                                htf_mid_y = 0.5 * (h_lad.best_bid + h_lad.best_ask)
                     cb_px, cb_prem_bps, cb_lead_5s_bps = self.feed.get_coinbase_telemetry(
                         sym, now_sec
                     )
@@ -3325,6 +3728,8 @@ class ReactivePaperService:
                             "alpha_tilt_up": p_mod_raw - taker_mm,
                             "peer_mid": peer_mid_y,
                             "cross_rel_up": cross_rel_up,
+                            "p_bs": p_bs,
+                            "htf_mid": htf_mid_y,
                             "cb_px": cb_px,
                             "cb_premium_bps": cb_prem_bps,
                             "cb_lead_5s_bps": cb_lead_5s_bps,
@@ -3408,6 +3813,7 @@ class ReactivePaperService:
                                     for k, v in (
                                         ("peer_mid", peer_mid_y),
                                         ("cross_rel_up", cross_rel_up),
+                                        ("htf_mid", htf_mid_y),
                                         ("cb_prem_bps", cb_prem_bps),
                                         ("cb_lead_5s_bps", cb_lead_5s_bps),
                                         ("v15_bps", v15_bps),
@@ -3430,15 +3836,17 @@ class ReactivePaperService:
                         b_tbi=b_tbi,
                     ):
                         continue
+                    self._evaluate_shadow_fallback(w, data, now_ts, secs_left)
 
                 if ticks_written:
                     self.con.commit()
+                await self._run_portfolio_strategies(frames, preds, sym_slopes, now_ts, now_sec)
                 self._update_open_makers(preds, sym_slopes, now_sec)
 
             if now_ts - self.last_digest_ts >= 1800.0:
                 self.last_digest_ts = now_ts
                 self._log_digest()
-            for spec in self.catalog.specs:
+            for spec in self.catalog.primary_specs():
                 closed = self.windows.get(spec.market)
                 if closed is not None:
                     self._maybe_push_no_order(spec, closed)
@@ -3447,6 +3855,154 @@ class ReactivePaperService:
             self.series.flush_quiet(self.con)
             elapsed = time.perf_counter() - t_start
             await asyncio.sleep(max(0.15, 1.0 - elapsed))
+
+    def _rolling_sigma_1s(self, frames: dict[str, pd.DataFrame], sym: str) -> float:
+        df = frames.get(sym)
+        if df is not None and len(df) >= 10:
+            closes = df["close"].tail(31).to_numpy(dtype=float)
+            valid = closes[closes > 0]
+            if len(valid) >= 10:
+                rets = np.diff(np.log(valid))
+                std_1m = float(np.std(rets, ddof=1))
+                if math.isfinite(std_1m) and std_1m > 1e-6:
+                    return max(1e-5, std_1m / math.sqrt(60.0))
+        return 0.00008
+
+    async def _run_portfolio_strategies(
+        self,
+        frames: dict[str, pd.DataFrame],
+        preds: dict[tuple[str, int], tuple[float, float, float, float]],
+        sym_slopes: dict[str, float],
+        now_ts: float,
+        now_sec: int,
+    ) -> None:
+        """在框架层共享基础设施上并行推进所有已启用的多笔/做市/Merge 策略（纸盘 + 实盘）。"""
+        portfolio_specs = [s for s in self.catalog.portfolio_specs() if s.enabled]
+        if not portfolio_specs or getattr(self, "portfolio_paper", None) is None:
+            return
+        recorded_tape: set[tuple[str, int]] = set(preds.keys())
+        for spec in portfolio_specs:
+            sym, h_min = spec.symbol, spec.horizon_min
+            w = self.windows.get((sym, h_min))
+            if w is None or w.spot_open is None:
+                continue
+            secs_left = w.end_epoch - now_ts
+            if secs_left < 5.0 or secs_left > (h_min * 60):
+                continue
+            y_lad = self.books.get(w.yes_token_id)
+            n_lad = self.books.get(w.no_token_id)
+            if (
+                not y_lad
+                or not n_lad
+                or (y_lad.best_bid is None and y_lad.best_ask is None)
+                or (n_lad.best_bid is None and n_lad.best_ask is None)
+            ):
+                continue
+            spot_now = self.feed.get_live_oracle_spot(sym, now_ts)
+            if spot_now is None or spot_now <= 0:
+                continue
+            spot_eval, secs_eval = self.feed.get_twap_eval_state(
+                sym, w.end_epoch, now_ts, spot_now
+            )
+            if (sym, h_min) in preds:
+                p_bs, _p_mm, _p_raw, p_entry = preds[(sym, h_min)]
+            else:
+                sig_1s = self._rolling_sigma_1s(frames, sym)
+                p_bs = realtime_bs_prob(
+                    spot_now=spot_eval,
+                    spot_open=w.spot_open,
+                    secs_left=secs_eval,
+                    sigma_1s=sig_1s,
+                )
+                p_entry = p_bs
+            ret3_sym = self.feed.get_recent_return_bps(sym, now_sec, 3)
+            slope_sym = sym_slopes.get(sym, 0.0)
+            y_asks = tuple((float(p), float(s)) for p, s in y_lad.asks[:12])
+            n_asks = tuple((float(p), float(s)) for p, s in n_lad.asks[:12])
+            tick = PortfolioTick(
+                ts=now_ts,
+                slug=w.slug,
+                symbol=sym,
+                horizon_min=h_min,
+                secs_left=secs_left,
+                spot_now=spot_eval,
+                spot_open=w.spot_open,
+                p_bs_up=p_bs,
+                p_model_up=p_entry,
+                yes_bid=y_lad.best_bid,
+                yes_ask=y_lad.best_ask,
+                no_bid=n_lad.best_bid,
+                no_ask=n_lad.best_ask,
+                ret3_bps=ret3_sym,
+                slope_5s=slope_sym,
+                fee_rate=w.taker_fee_rate,
+                yes_asks=y_asks,
+                no_asks=n_asks,
+            )
+            win_lbl = _fmt_win_bjt(sym, h_min, w.start_epoch)
+            is_live_port = getattr(self, "portfolio_live", None) is not None and spec.live
+            try:
+                self.portfolio_paper.on_market_tick(
+                    spec=spec,
+                    tick=tick,
+                    win_lbl=win_lbl,
+                    notify=not is_live_port,
+                )
+            except Exception:
+                LOG.warning("portfolio paper strategy %s tick failed", spec.name, exc_info=True)
+            if is_live_port and self.portfolio_live is not None:
+                try:
+                    await self.portfolio_live.on_market_tick(
+                        spec=spec,
+                        tick=tick,
+                        yes_token_id=w.yes_token_id,
+                        no_token_id=w.no_token_id,
+                        condition_id=w.condition_id,
+                        end_epoch=w.end_epoch,
+                        min_shares=w.min_shares,
+                        tick_size=w.tick_size,
+                        win_lbl=win_lbl,
+                    )
+                except Exception:
+                    LOG.warning("portfolio live strategy %s tick failed", spec.name, exc_info=True)
+            # 对无主策略的市场（如 BTC 5m）补录 decision_tape，沉淀因果盘口录像供后续回放
+            if (sym, h_min) not in recorded_tape:
+                recorded_tape.add((sym, h_min))
+                try:
+                    self.series.record_decision(
+                        ts=now_ts,
+                        slug=w.slug,
+                        symbol=sym,
+                        horizon_min=h_min,
+                        secs_to_end=secs_left,
+                        spot_now=spot_now,
+                        spot_open=w.spot_open,
+                        open_source=w.open_source,
+                        spot_eval=spot_eval,
+                        secs_eval=secs_eval,
+                        p_bs=p_bs,
+                        p_mm=p_bs,
+                        p_model=p_entry,
+                        p_entry=p_entry,
+                        taker_mm=p_bs,
+                        taker_p=p_entry,
+                        yes_bid=y_lad.best_bid,
+                        yes_ask=y_lad.best_ask,
+                        no_bid=n_lad.best_bid,
+                        no_ask=n_lad.best_ask,
+                        yes_bids=book_levels(y_lad.bids),
+                        yes_asks=book_levels(y_lad.asks),
+                        no_bids=book_levels(n_lad.bids),
+                        no_asks=book_levels(n_lad.asks),
+                        ret3_bps=ret3_sym,
+                        d_slope_5s=slope_sym,
+                        eth_d_slope_5s=sym_slopes.get("ETH", 0.0),
+                        btc_tbi_15s=0.0,
+                        fee_rate=w.taker_fee_rate,
+                        extra={"source": "portfolio_shared_feed"},
+                    )
+                except Exception:
+                    LOG.debug("portfolio tape record failed %s", w.slug)
 
     def _log_digest(self) -> None:
         (tw, tl, t_dyn, t_hold), (mw, ml, m_pnl, _) = self._v3_tg_stats()
@@ -3486,10 +4042,25 @@ class ReactivePaperService:
             acc = (100.0 * (f_ok or 0) / f_n) if f_n else 0.0
             fc_parts.append(f"{h_m}m={int(f_ok or 0)}/{int(f_n)}({acc:.0f}%,pass={int(nt_ok or 0)}/{int(nt_n or 0)})")
         fc_str = " ".join(fc_parts) if fc_parts else "n/a"
+        sh_row = self.con.execute(
+            """
+            SELECT COUNT(*),
+                   SUM(CASE WHEN settled=1 AND hold_pnl_usd>0 THEN 1 ELSE 0 END),
+                   SUM(CASE WHEN settled=1 AND hold_pnl_usd<=0 THEN 1 ELSE 0 END),
+                   COALESCE(SUM(CASE WHEN settled=1 THEN hold_pnl_usd ELSE 0 END), 0.0)
+            FROM shadow_trades
+            WHERE run_tag=?
+            """,
+            (self.run_tag,),
+        ).fetchone()
+        sh_str = (
+            f"n={int(sh_row[0] or 0)} w/l={int(sh_row[1] or 0)}/{int(sh_row[2] or 0)} "
+            f"pnl=${float(sh_row[3] or 0.0):+.2f}"
+        )
         LOG.info(
             "[HEARTBEAT %s] ws=(sp=%d pp=%d clob=%d rtds=%d cb=%d) basis=(%s) lam_mm=%s | "
             "TAKER n=%d w/l=%d/%d dyn=$%+.2f hold=$%+.2f avg_slip=%+.2fc | "
-            "MAKER post=%d fill=%d w/l=%d/%d pnl=$%+.2f | FCST %s",
+            "MAKER post=%d fill=%d w/l=%d/%d pnl=$%+.2f | SHADOW(hi-fav) %s | FCST %s",
             self.run_tag,
             self.feed.spot_msg_count,
             self.feed.perp_msg_count,
@@ -3509,6 +4080,7 @@ class ReactivePaperService:
             mw,
             ml,
             m_pnl,
+            sh_str,
             fc_str,
         )
         since = time.time() - 1800.0
@@ -3520,6 +4092,49 @@ class ReactivePaperService:
             ).fetchone()[0]
             or 0
         )
+        strategy_lines: list[str] = []
+        for s_name, s_w, s_l, s_pnl in self.con.execute(
+            """
+            SELECT
+                COALESCE(strategy_name, LOWER(symbol) || '-' || horizon_min || 'm') AS sname,
+                SUM(CASE WHEN COALESCE(exit_pnl_usd, hold_pnl_usd) > 0 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN COALESCE(exit_pnl_usd, hold_pnl_usd) <= 0 THEN 1 ELSE 0 END),
+                COALESCE(SUM(COALESCE(exit_pnl_usd, hold_pnl_usd)), 0.0)
+            FROM taker_trades
+            WHERE run_tag=? AND settled=1
+            GROUP BY sname
+            ORDER BY sname
+            """,
+            (self.run_tag,),
+        ).fetchall():
+            strategy_lines.append(
+                f"• [{s_name}] {int(s_w or 0)}胜{int(s_l or 0)}负 ${float(s_pnl or 0.0):+.2f}"
+            )
+        paper_map = (
+            self.portfolio_paper.digest_map()
+            if getattr(self, "portfolio_paper", None) is not None
+            else {}
+        )
+        live_map = (
+            self.portfolio_live.digest_map()
+            if getattr(self, "portfolio_live", None) is not None
+            else {}
+        )
+        for name in sorted(set(paper_map) | set(live_map)):
+            if name in live_map:
+                lw, ll, lpnl, lm = live_map[name]
+                paper_suffix = ""
+                if name in paper_map:
+                    pw2, pl2, ppnl2, _pm2, _pr2 = paper_map[name]
+                    paper_suffix = f" · 纸盘 {pw2}胜{pl2}负 ${ppnl2:+.2f}"
+                strategy_lines.append(
+                    f"• 💰[{name}] 实盘 {lw}胜{ll}负 ${lpnl:+.2f} (Merge {lm}次){paper_suffix}"
+                )
+            else:
+                pw2, pl2, ppnl2, pm2, pr2 = paper_map[name]
+                strategy_lines.append(
+                    f"• [{name}] {pw2}胜{pl2}负 ${ppnl2:+.2f} (Merge {pm2}次/${pr2:.0f})"
+                )
         self.push.send(
             format_digest(
                 run_tag=self.run_tag,
@@ -3533,6 +4148,8 @@ class ReactivePaperService:
                 maker_w=mw,
                 maker_l=ml,
                 maker_pnl=m_pnl,
+                live_summary=self._live_tg_summary(),
+                strategy_lines=strategy_lines or None,
             )
         )
 
@@ -3551,7 +4168,19 @@ class ReactivePaperService:
         if not self.tg.enabled:
             return
         async with self._http() as cli:
-            self.push.send(format_startup(self.run_tag, self.catalog.specs))
+            if self.live is not None:
+                ex = self.live.executor
+                self.push.send(
+                    format_startup(
+                        self.run_tag,
+                        self.catalog.specs,
+                        collateral_usdc=ex.collateral_usdc,
+                        available_usdc=ex.available_cash_for_sizing(),
+                        live_stake_usdc=self.live.stake_usdc,
+                    )
+                )
+            else:
+                self.push.send(format_startup(self.run_tag, self.catalog.specs))
             await self.tg.worker_loop(cli, self.stop_event)
 
     async def run(self) -> None:
@@ -3572,6 +4201,9 @@ class ReactivePaperService:
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if getattr(self, "portfolio_live", None) is not None:
+            await self.portfolio_live.wait_inflight_merges()
+            self.portfolio_live.cancel_all_open_sync()
         if self.live is not None:
             self.live.close()
         self.con.close()
@@ -3585,9 +4217,22 @@ class ReactivePaperService:
             except Exception as exc:
                 LOG.warning("实盘余额刷新失败: %s", type(exc).__name__)
             try:
-                await self.live.redeem_due()
+                redemptions = await self.live.redeem_due()
+                for item in redemptions:
+                    if item.get("redeemed"):
+                        self.push.send(
+                            format_live_redeem(
+                                str(item.get("symbol") or ""),
+                                self.live.executor.collateral_usdc,
+                            )
+                        )
             except Exception as exc:
                 LOG.warning("实盘赎回失败: %s", type(exc).__name__)
+            if getattr(self, "portfolio_live", None) is not None:
+                try:
+                    await self.portfolio_live.redeem_due()
+                except Exception as exc:
+                    LOG.warning("Portfolio 实盘赎回失败: %s", type(exc).__name__)
             try:
                 await asyncio.wait_for(self.stop_event.wait(), timeout=20.0)
             except TimeoutError:

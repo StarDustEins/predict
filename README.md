@@ -278,6 +278,14 @@ uv run predict serve live --probe --host 127.0.0.1 --port 8000 --data-dir data/l
 - 在浏览器打开 `/report` 即可查看报告；若配置了 token，页面会要求输入一次，并通过 `Authorization: Bearer` 请求 `/report/data`，不会把 token 写入 URL 或本地存储。价格与版本来自 `paper_windows`，Maker 使用严格成交 PnL，真实与影子盈亏不合并。
 - API token 解析顺序：`--api-token` > `PREDICT_API_TOKEN` 环境变量 > `.env`（避免明文出现在进程列表/launchd plist）；设置后除 `/health` 外均需 `Authorization: Bearer <token>`。**绑定非本机地址（如 `0.0.0.0`）且无 token 时拒绝启动**；不设置 token 时仅限本机使用。
 
+## Telegram 消息标识与实盘反馈
+
+- **💰 实盘**：真实成交、未成交/拒单原因、真实结算、赎回、余额与持仓；PnL 只读取实盘账本。
+- **🧪 纸盘**：模拟开仓、未下单、退出、结算与周期统计；纸盘 PnL 不与实盘合并。
+- **👻 影子**：PreOpen / InPlay Shadow 与 Maker 影子信号，保持独立标识。
+- Reactive 使用 `--execute --yes` 且策略开启 `live` 时，启动消息会明确显示“🧪 纸盘持续运行 + 💰 实盘跟踪”。纸盘不会因启用实盘而停止；启动时会另行推送实盘通道、余额、可用额度与定额。
+- Reactive 每 30 分钟简报分别展示纸盘近 30 分钟动态、纸盘累计，以及实盘累计、UTC 当日 PnL、持仓和余额。真实订单从成交/拒单到结算、赎回均有独立的 💰 消息；`/help` 可查看指令，`/s`、`/pnl` 可主动查询。
+
 ## 安全与风控约定
 
 - 所有命令行默认只读；实盘必须显式传入 `--execute --yes`，并受 `--max-order-usdc`、共享钱包日净亏损、UTC 日峰值回撤、滚动 24h 亏损、全局及同向连续亏损冷却（`--max-same-side-losses`）、`--min-cash-reserve`、价格上限保护（FAK）约束。
