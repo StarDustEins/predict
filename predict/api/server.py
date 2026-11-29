@@ -28,11 +28,14 @@ import asyncio
 import hmac
 import logging
 import os
+from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ..core.runtime_config import (
     PARAM_SPECS,
@@ -44,6 +47,28 @@ from ..core.runtime_config import (
 from .report import build_report_payload, report_html
 
 LOG = logging.getLogger("predict.api")
+
+
+class ConsoleStaticFiles(StaticFiles):
+    """Serve the built console and only fall back to its shell for HTML navigation."""
+
+    async def get_response(self, path: str, scope: dict[str, Any]) -> Any:
+        try:
+            response = await super().get_response(path, scope)
+        except StarletteHTTPException as exc:
+            headers = dict(scope.get("headers") or [])
+            accept = headers.get(b"accept", b"").decode("latin1")
+            accepts_html = "text/html" in accept
+            if (
+                exc.status_code != 404
+                or scope.get("method") not in {"GET", "HEAD"}
+                or not accepts_html
+            ):
+                raise
+            response = await super().get_response("index.html", scope)
+        if getattr(response, "media_type", None) == "text/html":
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
 
 class ParamsPatch(BaseModel):
@@ -129,7 +154,13 @@ def _strategy_stats(status: dict[str, Any], sym: str) -> dict[str, Any]:
     }
 
 
-def create_app(runner: Any, *, token: str | None = None, updated_by: str = "api") -> FastAPI:
+def create_app(
+    runner: Any,
+    *,
+    token: str | None = None,
+    updated_by: str = "api",
+    console_dir: str | Path | None = None,
+) -> FastAPI:
     """Build the FastAPI control app around an already-constructed runner."""
     app = FastAPI(title="predict control", version="1.0")
     app.state.runner = runner
@@ -291,6 +322,20 @@ def create_app(runner: Any, *, token: str | None = None, updated_by: str = "api"
         if ledger is None:
             raise HTTPException(status_code=400, detail="当前为模拟盘模式，无实盘账本")
         return {"orders": ledger.recent_orders(limit=limit, symbol=symbol)}
+
+    # The shell is public like /report; ledger data remains behind Bearer auth.
+    # A missing production build does not prevent the API from starting.
+    static_dir = (
+        Path(console_dir)
+        if console_dir is not None
+        else Path(__file__).resolve().parents[2] / "web" / "dist"
+    )
+    if static_dir.joinpath("index.html").is_file():
+        app.mount(
+            "/console",
+            ConsoleStaticFiles(directory=static_dir, html=True),
+            name="predict-console",
+        )
 
     return app
 

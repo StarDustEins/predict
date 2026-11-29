@@ -15,7 +15,11 @@ def _load_pair(data_dir: Path, sym: str) -> pd.DataFrame:
     sp = pd.read_parquet(data_dir / f"{sym}_1m.parquet")
     pp = pd.read_parquet(data_dir / f"{sym}_perp_1m.parquet")
     for df in (sp, pp):
-        df["ts"] = pd.to_datetime(df["open_time"], unit="ms", utc=True)
+        ot = df["open_time"]
+        if pd.api.types.is_datetime64_any_dtype(ot):
+            df["ts"] = pd.to_datetime(ot, utc=True)
+        else:
+            df["ts"] = pd.to_datetime(ot, unit="ms", utc=True)
         df.set_index("ts", inplace=True)
         df.sort_index(inplace=True)
     sp = sp[~sp.index.duplicated(keep="last")].asfreq("1min")
@@ -35,22 +39,34 @@ def main() -> None:
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
     parser.add_argument("--out-dir", type=Path, default=Path("data/reactive_models"))
     parser.add_argument("--train-days", type=int, default=540)
+    parser.add_argument(
+        "--targets",
+        type=str,
+        default="btc:15,eth:15,eth:5",
+        help="Comma-separated sym:horizon_min list (e.g. sol:15 or btc:15,eth:15,eth:5,sol:15)",
+    )
     args = parser.parse_args()
 
-    btc = _load_pair(args.data_dir, "btc")
-    eth = _load_pair(args.data_dir, "eth")
-    idx = btc.index.intersection(eth.index)
-    btc, eth = btc.loc[idx], eth.loc[idx]
+    wanted = []
+    for item in args.targets.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        sym_s, h_s = item.split(":")
+        wanted.append((sym_s.strip().lower(), int(h_s)))
 
-    targets = [
-        ("btc", btc, eth, 15),
-        ("eth", eth, btc, 15),
-        ("eth", eth, btc, 5),
-    ]
-    for sym, df, other_df, horizon in targets:
+    needed_syms = {s for s, _ in wanted} | {"btc"}
+    if "btc" in {s for s, _ in wanted}:
+        needed_syms.add("eth")
+    pairs = {s: _load_pair(args.data_dir, s) for s in sorted(needed_syms)}
+
+    for sym, horizon in wanted:
+        other_sym = "eth" if sym == "btc" else "btc"
+        df_a, df_b = pairs[sym], pairs[other_sym]
+        idx = df_a.index.intersection(df_b.index)
         bundle = fit_reactive_bundle(
-            df,
-            other_df,
+            df_a.loc[idx],
+            df_b.loc[idx],
             symbol=sym,
             horizon_min=horizon,
             train_days=args.train_days,

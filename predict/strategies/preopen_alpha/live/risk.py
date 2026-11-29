@@ -33,6 +33,13 @@ class _SharedWalletRiskView:
 
     def _settled_orders(self) -> list[dict[str, Any]]:
         paths = {self.root / "live.sqlite3", *self.root.glob("*/live.sqlite3")}
+        # A nested book such as data/live/reactive/live.sqlite3 must see the
+        # colocated wallet ledger one directory up. The parent scan stays off
+        # unless that parent file exists, so the flat data/live book is unchanged.
+        parent_book = self.root.parent / "live.sqlite3"
+        if parent_book.exists():
+            paths.add(parent_book)
+            paths.update(self.root.parent.glob("*/live.sqlite3"))
         by_slug: dict[str, dict[str, Any]] = {}
         for path in sorted(paths):
             if not path.exists():
@@ -73,15 +80,26 @@ class _SharedWalletRiskView:
         return sorted(by_slug.values(), key=lambda row: (row["settled_ts"], row["slug"]))
 
     @staticmethod
-    def _drawdown(rows: list[dict[str, Any]]) -> float:
+    def _drawdown(rows: list[dict[str, Any]], *, trail_secs: float, now_ts: float) -> float:
+        """How far the trailing window sits below its own peak, in USDC.
+
+        A day-long *max* drawdown only ever grows, so one losing cluster latches the
+        breaker until UTC midnight: at $10 tickets a 25u peak-to-trough fall is about three
+        net losses, which this book throws in its sleep, and a blocked trade can never heal
+        the number that blocked it. A trailing window that forgets lets the brake heal.
+        """
         cumulative = 0.0
         peak = 0.0
-        max_drawdown = 0.0
+        deepest = 0.0
         for row in rows:
+            if row["settled_ts"] < now_ts - trail_secs:
+                cumulative = 0.0
+                peak = 0.0
+                continue
             cumulative += row["pnl"]
             peak = max(peak, cumulative)
-            max_drawdown = max(max_drawdown, peak - cumulative)
-        return max_drawdown
+            deepest = max(deepest, peak - cumulative)
+        return deepest
 
     def metrics(self, now_ts: float | None = None) -> dict[str, Any]:
         now = time.time() if now_ts is None else float(now_ts)
@@ -90,14 +108,14 @@ class _SharedWalletRiskView:
         daily = [row for row in orders if row["settled_utc_day"] == today]
         rolling = [row for row in orders if now - 86400.0 <= row["settled_ts"] <= now]
         consecutive = 0
-        for row in reversed(orders):
+        for row in reversed(rolling):
             if row["won"]:
                 break
             consecutive += 1
         side_consecutive: dict[str, int] = {"YES": 0, "NO": 0}
         side_last_ts: dict[str, float | None] = {"YES": None, "NO": None}
         for s in ("YES", "NO"):
-            side_rows = [row for row in orders if row["side"] == s]
+            side_rows = [row for row in rolling if row["side"] == s]
             if side_rows:
                 side_last_ts[s] = side_rows[-1]["settled_ts"]
                 cnt = 0
@@ -110,11 +128,11 @@ class _SharedWalletRiskView:
             "source": "shared_wallet_ledgers",
             "orders_total": len(orders),
             "daily_pnl_usdc": round(sum(row["pnl"] for row in daily), 4),
-            "session_drawdown_usdc": round(self._drawdown(daily), 4),
+            "session_drawdown_usdc": round(self._drawdown(daily, now_ts=now, trail_secs=1800.0), 4),
             "rolling_24h_pnl_usdc": round(sum(row["pnl"] for row in rolling), 4),
-            "rolling_24h_drawdown_usdc": round(self._drawdown(rolling), 4),
+            "rolling_24h_drawdown_usdc": round(self._drawdown(rolling, now_ts=now, trail_secs=86400.0), 4),
             "consecutive_losses": consecutive,
-            "last_settled_ts": orders[-1]["settled_ts"] if orders else None,
+            "last_settled_ts": rolling[-1]["settled_ts"] if rolling else None,
             "side_consecutive_losses": side_consecutive,
             "side_last_settled_ts": side_last_ts,
         }

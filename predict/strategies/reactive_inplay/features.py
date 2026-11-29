@@ -95,7 +95,8 @@ def compute_asset_feature_frame(
     low = df["low"].astype(float)
     o = df["open"].astype(float)
     v = df["volume"].astype(float).clip(lower=1e-9)
-    pv = df["p_volume"].astype(float).clip(lower=1e-9)
+    pv_raw = df["p_volume"].astype(float).clip(lower=0.0)
+    pv = pv_raw.clip(lower=1e-9)
     ptb = df["p_taker_buy_base"].astype(float).clip(lower=0.0)
     r1 = np.log(c / c.shift(1))
 
@@ -148,15 +149,26 @@ def compute_asset_feature_frame(
     wick_imb_5m = ((h5 - np.maximum(o5, c)) - (np.minimum(o5, c) - l5)) / rng5
     clv_5m = (c - l5) / rng5 - 0.5
     vol_fade_1m = np.log((v / v.shift(1).clip(lower=1e-9)).clip(0.05, 20.0))
-    perp_tbi_1m = (2.0 * ptb / pv - 1.0).clip(-1.0, 1.0)
-    perp_tbi_5m = (2.0 * ptb.rolling(5).sum() / pv.rolling(5).sum() - 1.0).clip(-1.0, 1.0)
-    perp_tbi_60m = (2.0 * ptb.rolling(60).sum() / pv.rolling(60).sum() - 1.0).clip(-1.0, 1.0)
+    perp_tbi_1m = np.where(pv_raw > 1e-8, (2.0 * ptb / pv - 1.0).clip(-1.0, 1.0), 0.0)
+    pv5 = pv_raw.rolling(5).sum()
+    perp_tbi_5m = np.where(
+        pv5 > 1e-8,
+        (2.0 * ptb.rolling(5).sum() / pv5.clip(lower=1e-9) - 1.0).clip(-1.0, 1.0),
+        0.0,
+    )
+    pv60 = pv_raw.rolling(60).sum()
+    perp_tbi_60m = np.where(
+        pv60 > 1e-8,
+        (2.0 * ptb.rolling(60).sum() / pv60.clip(lower=1e-9) - 1.0).clip(-1.0, 1.0),
+        0.0,
+    )
     ret_15m_z = (np.log(c / c.shift(15)) / (v60 * math.sqrt(15.0))).clip(-6.0, 6.0)
     ret_60m_z = (np.log(c / c.shift(60)) / (v60 * math.sqrt(60.0))).clip(-6.0, 6.0)
 
     # Cross-asset BTC<->ETH lead-lag & divergence
     oc = other_df["close"].astype(float)
-    opv = other_df["p_volume"].astype(float).clip(lower=1e-9)
+    opv_raw = other_df["p_volume"].astype(float).clip(lower=0.0)
+    opv = opv_raw.clip(lower=1e-9)
     optb = other_df["p_taker_buy_base"].astype(float).clip(lower=0.0)
     or1 = np.log(oc / oc.shift(1))
     ov15 = np.sqrt((or1**2).rolling(15).mean()).clip(lower=1e-5)
@@ -168,7 +180,7 @@ def compute_asset_feature_frame(
     x_div_5m = (x_ret5_z - (np.log(c / c.shift(5)) / (v15 * math.sqrt(5.0))).clip(-6.0, 6.0)).clip(
         -6.0, 6.0
     )
-    x_tbi_1m = (2.0 * optb / opv - 1.0).clip(-1.0, 1.0)
+    x_tbi_1m = np.where(opv_raw > 1e-8, (2.0 * optb / opv - 1.0).clip(-1.0, 1.0), 0.0)
 
     alpha_df = pd.DataFrame(
         {

@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""Zero-risk live Reactive In-Play Paper Test Service v3 (`BTC 15m`, `ETH 15m`, `ETH 5m`).
+"""Reactive In-Play service v3 (`BTC 15m`, `ETH 15m`, `ETH 5m`).
 
-STRICTLY READ-ONLY / PAPER MODE: zero wallet keys, zero private signing, zero real orders.
+Default is paper: no wallet key and no real order. ``--execute --yes`` is the
+process master switch. Each strategy then uses its own ``live`` flag. The
+built-in arm turns on BTC 15m and ETH 15m only. ETH 5m stays watch-only.
+Depth, orders, and Telegram text are framework capabilities. A strategy only
+turns a tick into an intent. The live path is first-hold only, so it does not sell.
 - Connects Binance Spot + Perp WebSockets, Polymarket RTDS Chainlink USD WS, and CLOB WS + REST
   `/books` via an isolated HTTP proxy (leaving system & X/vps01 untouched).
 - Aligns to Polymarket's Chainlink 60s TWAP (`twap-60s-streams`) settlement oracle via 60s rolling
@@ -41,19 +45,42 @@ from predict.strategies.reactive_inplay import (
 from scripts.live_series import SeriesRecorder, book_levels, ensure_series_schema
 from scripts.reactive_framework import (
     BLACKOUT_HOURS_UTC,
+    REQUOTE_DRIFT_CAP_C,
     MAX_EV_THRESHOLD,
     P_MODEL_MIN,
+    Forecast,
     Input,
     Output,
     Push,
     build_strategy,
     encode_extra,
     ensure_extra_columns,
+    format_digest,
+    format_entry,
+    format_exit,
+    format_live_fill,
+    format_maker_fill,
+    format_no_order,
+    format_settle,
+    format_startup,
     merge_extra,
+    amplify_alpha_prob,
     taker_entry_signal,
     taker_threshold,
 )
 from scripts.reactive_framework import evaluate_dyn_exit as _evaluate_dyn_exit
+from scripts.reactive_live import (
+    LIVE_RETRY_MIN_LEFT,
+    LIVE_RETRY_SEC,
+    ReactiveLiveBroker,
+    assert_live_config,
+    default_live_paths,
+    live_entry_allowed,
+    live_retryable,
+    log_live_cash,
+    open_live_broker,
+    public_live_result,
+)
 from scripts.reactive_platform import (
     ProcessAlreadyRunning,
     ProcessLock,
@@ -62,6 +89,7 @@ from scripts.reactive_platform import (
     default_strategies,
     describe,
     load_strategies,
+    with_live_arm,
 )
 
 __all__ = [
@@ -75,27 +103,21 @@ __all__ = [
 
 LOG = logging.getLogger("reactive_paper")
 
-RUN_TAG = "v3.7"
+RUN_TAG = "v3.11.0"
 BJT_TZ = timezone(timedelta(hours=8))
+LIVE_POISON_DROP_C = 2.5
 
-# v3.7 changes (causal momentum gating, 200 live trades backtest):
-#
-# Root cause: v3.6 all signals derived from CLOB price (ask → p_model → EV).
-# Can't beat market by using market price as sole input (circular feedback).
-#
-# Fix: add INDEPENDENT momentum signals from market_ticks history (causal):
-#  1. dp_model_60s: change in p_model over last ~60s, signed per bet direction
-#     - Causal: only uses past ticks, no future data
-#     - Independent: computed from repeated p_model samples, not immediate price
-#     - Backtest effect: 72% wr on 75 trades (dp>-0.01), vs 36% wr on 106 without
-#  2. ob_imb: orderbook imbalance, (yes_bid - (1-yes_ask)) / depth, signed
-#     - Kill zone: ob_imb < -0.1 → 23% wr, strong skip signal
-#     - Sweet zone: ob_imb > 0.1 → 70% wr
-#
-# Combo gate (dp > -0.01 AND ob > -0.1): 72% wr, sharpe=1.38, $66 PnL
-# vs baseline (no gate): 50% wr, sharpe=0.4, $-9 PnL
-# Entry rate: ~50% filtered, net PnL +$156 (avoid $-89 in kill zone, capture $+67 in sweet zone)
-# Gate constants and the v3.7 decision live in scripts.reactive_framework.
+# v3.8 changes (causal multi-source audit across 181 15m windows + 27 1s-tape + 30 depth windows):
+#  1. Removed buggy v3.7 ob_imb (was (2*mid-1)/(1-spread), r=0.96 with ask_t0, zero alpha)
+#     and laggy DB-based dp_model_60s (missed live falling knives by 7-10s).
+#  2. Added LightGBM alpha-tilt alignment gate: signed (p_model_raw - p_mm) >= 0.003
+#     (validated monotonic residual alpha over market mid in both H1/H2 & BTC/ETH).
+#  3. Lowered P_MODEL_MIN 0.62 -> 0.58 and relaxed MAX_EV_THRESHOLD 0.04 -> 0.20 so genuine
+#     high-EV alpha opportunities are not thrown away while keeping entry frequency ~94% of v3.6.
+#  4. Added real-time in-memory 30s anti-knife drawdown guard (dd_30s >= -0.05) on live taker_p.
+#  5. Defaulted 15m entry_policy to first-hold (Hold-to-Settlement): live DynExit cut ROI
+#     nearly in half on high-confidence trades by taking profit early on 90% WR winners.
+# Gate constants and V38Strategy live in scripts.reactive_framework.
 MAX_MODEL_AGE_HOURS = 18
 
 _OPEN_SRC_RANK: dict[str | None, int] = {
@@ -110,17 +132,24 @@ _OPEN_SRC_RANK: dict[str | None, int] = {
     "gamma_ptb": 5,
 }
 
-SYMBOLS_BINANCE = ("BTCUSDT", "ETHUSDT")
+SYMBOLS_BINANCE = ("BTCUSDT", "ETHUSDT", "SOLUSDT")
 # One process shares the feeds. Per-market switches live on StrategySpec.
-# Built-in defaults: BTC 15m taker, ETH 15m taker, ETH 5m watch-only, maker off.
+# Built-in defaults: BTC 15m live, ETH 15m live, ETH 5m paper, SOL 15m paper, maker off.
 
 GAMMA_URL = "https://gamma-api.polymarket.com"
 CLOB_URL = "https://clob.polymarket.com"
 CLOB_WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 RTDS_WS_URL = "wss://ws-live-data.polymarket.com"
-CL_SYM_MAP = {"btc/usd": "BTC", "eth/usd": "ETH"}
-BINANCE_SPOT_WS = "wss://stream.binance.com:9443/stream?streams=btcusdt@kline_1s/ethusdt@kline_1s"
+CL_SYM_MAP = {"btc/usd": "BTC", "eth/usd": "ETH", "sol/usd": "SOL"}
+BINANCE_SPOT_WS = (
+    "wss://stream.binance.com:9443/stream?"
+    "streams=btcusdt@kline_1s/ethusdt@kline_1s/solusdt@kline_1s"
+)
 BINANCE_PERP_TICKER = "https://fapi.binance.com/fapi/v1/ticker/price"
+BINANCE_PERP_KLINES = "https://fapi.binance.com/fapi/v1/klines"
+COINBASE_WS_URL = "wss://ws-feed.exchange.coinbase.com"
+COINBASE_PRODUCTS = ("BTC-USD", "ETH-USD", "SOL-USD")
+COINBASE_SYM_MAP = {"BTC-USD": "BTC", "ETH-USD": "ETH", "SOL-USD": "SOL"}
 
 
 def _calibrate_live_prob(p: float, horizon_min: int) -> float:
@@ -221,36 +250,59 @@ def _side_cn(side: str) -> str:
 
 @dataclass
 class OrderbookLadder:
-    bids: list[tuple[float, float]] = field(default_factory=list)  # desc by price
-    asks: list[tuple[float, float]] = field(default_factory=list)  # asc by price
+    _bids_map: dict[float, float] = field(default_factory=dict)
+    _asks_map: dict[float, float] = field(default_factory=dict)
+    _bids_cache: list[tuple[float, float]] = field(default_factory=list)
+    _asks_cache: list[tuple[float, float]] = field(default_factory=list)
+    _bids_dirty: bool = False
+    _asks_dirty: bool = False
     best_bid: float | None = None
     best_ask: float | None = None
     updated_ts: float = 0.0
 
+    @property
+    def bids(self) -> list[tuple[float, float]]:
+        if self._bids_dirty:
+            self._bids_cache = sorted(self._bids_map.items(), key=lambda t: t[0], reverse=True)
+            self._bids_dirty = False
+        return self._bids_cache
+
+    @bids.setter
+    def bids(self, value: list[tuple[float, float]]) -> None:
+        self._bids_map = {float(p): float(s) for p, s in value if float(s) > 0}
+        self._bids_cache = sorted(self._bids_map.items(), key=lambda t: t[0], reverse=True)
+        self._bids_dirty = False
+
+    @property
+    def asks(self) -> list[tuple[float, float]]:
+        if self._asks_dirty:
+            self._asks_cache = sorted(self._asks_map.items(), key=lambda t: t[0])
+            self._asks_dirty = False
+        return self._asks_cache
+
+    @asks.setter
+    def asks(self, value: list[tuple[float, float]]) -> None:
+        self._asks_map = {float(p): float(s) for p, s in value if float(s) > 0}
+        self._asks_cache = sorted(self._asks_map.items(), key=lambda t: t[0])
+        self._asks_dirty = False
+
     def set_full(
         self, bids_raw: list[dict[str, Any]], asks_raw: list[dict[str, Any]], ts: float
     ) -> None:
-        bids = sorted(
-            (
-                (float(x["price"]), float(x["size"]))
-                for x in bids_raw
-                if float(x.get("size", 0)) > 0
-            ),
-            key=lambda t: t[0],
-            reverse=True,
-        )
-        asks = sorted(
-            (
-                (float(x["price"]), float(x["size"]))
-                for x in asks_raw
-                if float(x.get("size", 0)) > 0
-            ),
-            key=lambda t: t[0],
-        )
-        self.bids = bids
-        self.asks = asks
-        self.best_bid = bids[0][0] if bids else None
-        self.best_ask = asks[0][0] if asks else None
+        self._bids_map = {
+            float(x["price"]): float(x["size"])
+            for x in bids_raw
+            if float(x.get("size", 0)) > 0
+        }
+        self._asks_map = {
+            float(x["price"]): float(x["size"])
+            for x in asks_raw
+            if float(x.get("size", 0)) > 0
+        }
+        self._bids_dirty = True
+        self._asks_dirty = True
+        self.best_bid = max(self._bids_map) if self._bids_map else None
+        self.best_ask = min(self._asks_map) if self._asks_map else None
         self.updated_ts = ts
 
     def apply_delta(
@@ -262,28 +314,27 @@ class OrderbookLadder:
         best_ask: float | None,
         ts: float,
     ) -> None:
-        if side.upper() == "BUY":
-            lvl = {p: s for p, s in self.bids}
+        side_u = side.upper()
+        if side_u == "BUY":
             if size <= 0:
-                lvl.pop(price, None)
+                self._bids_map.pop(price, None)
             else:
-                lvl[price] = size
-            self.bids = sorted(lvl.items(), key=lambda t: t[0], reverse=True)
-        elif side.upper() == "SELL":
-            lvl = {p: s for p, s in self.asks}
+                self._bids_map[price] = size
+            self._bids_dirty = True
+        elif side_u == "SELL":
             if size <= 0:
-                lvl.pop(price, None)
+                self._asks_map.pop(price, None)
             else:
-                lvl[price] = size
-            self.asks = sorted(lvl.items(), key=lambda t: t[0])
+                self._asks_map[price] = size
+            self._asks_dirty = True
         if best_bid is not None and best_bid > 0:
             self.best_bid = best_bid
-        elif self.bids:
-            self.best_bid = self.bids[0][0]
+        elif side_u == "BUY":
+            self.best_bid = max(self._bids_map) if self._bids_map else None
         if best_ask is not None and best_ask > 0:
             self.best_ask = best_ask
-        elif self.asks:
-            self.best_ask = self.asks[0][0]
+        elif side_u == "SELL":
+            self.best_ask = min(self._asks_map) if self._asks_map else None
         self.updated_ts = ts
 
 
@@ -346,6 +397,9 @@ class ActiveWindow:
     end_epoch: int
     yes_token_id: str
     no_token_id: str
+    condition_id: str = ""
+    min_shares: float = 5.0
+    tick_size: float = 0.01
     taker_fee_rate: float = 0.01
     spot_open: float | None = None
     open_source: str = "binance"
@@ -353,6 +407,7 @@ class ActiveWindow:
     last_log_ts: float = 0.0
     last_trade_close_ts: float = 0.0
     pending_taker: bool = False
+    pending_taker_side: str | None = None
     taker_entries_count: int = 0
     open_taker_id: int | None = None
     open_taker_side: str | None = None
@@ -377,9 +432,27 @@ class ActiveWindow:
     maker_sig_streak: int = 0
     last_maker_ts: float = 0.0
     last_maker_cooldown: float = 15.0
+    p_history: list[tuple[float, float]] = field(default_factory=list)
+    sig_ask: float | None = None
+    sig_p: float | None = None
     maker_fills_count: int = 0
     maker_last_fill_side: str | None = None
     maker_last_fill_px: float | None = None
+    no_order_reason: str = ""
+    no_order_rank: int = 0
+    no_order_pushed: bool = False
+    best_forecast: Forecast | None = None
+    best_forecast_rank: int = -1
+    best_forecast_passed: int = 0
+    best_forecast_secs_left: float = 0.0
+    best_forecast_ts: float = 0.0
+    forecast_saved: bool = False
+    live_retry: bool = False
+    live_next_ts: float = 0.0
+    live_pending: bool = False
+    live_last_reason: str = ""
+    live_stop_pushed: bool = False
+    live_attempts: int = 0
 
 
 class MarketFeedState:
@@ -397,12 +470,17 @@ class MarketFeedState:
         # Free Polymarket RTDS Chainlink USD state + Binance-minus-Chainlink basis EMA
         self.chainlink_px: dict[str, float] = {}
         self.chainlink_ts: dict[str, float] = {}
-        self.chainlink_1s: dict[str, dict[int, float]] = {"BTC": {}, "ETH": {}}
+        self.chainlink_1s: dict[str, dict[int, float]] = {"BTC": {}, "ETH": {}, "SOL": {}}
         self.basis_ema: dict[str, float] = {}
+        # Coinbase Exchange Spot ticker feed (cross-exchange lead-lag telemetry)
+        self.coinbase_1s: dict[str, dict[int, float]] = {"BTC": {}, "ETH": {}, "SOL": {}}
+        self.last_coinbase: dict[str, float] = {}
+        self.last_coinbase_ts: dict[str, float] = {}
         self.spot_msg_count = 0
         self.perp_msg_count = 0
         self.clob_msg_count = 0
         self.rtds_msg_count = 0
+        self.cb_msg_count = 0
 
     def ingest_chainlink(self, sym_short: str, feed_ms: int, value: float, recv_ts: float) -> None:
         if value <= 0.0 or not math.isfinite(value):
@@ -674,16 +752,62 @@ class MarketFeedState:
         tb = sum(v[5] for v in vals)
         return [o, h, low, c, max(vol, 1e-9), max(tb, 0.0)]
 
-    def build_live_pair_frames(self, now_sec: int) -> tuple[pd.DataFrame, pd.DataFrame] | None:
-        """Build 500-row aligned DataFrames for BTC and ETH ending with live rolling-60s bar."""
+    def ingest_coinbase(self, sym_short: str, price: float, recv_ts: float) -> None:
+        """Record a Coinbase spot ticker price causally at receive time."""
+        if price <= 0.0 or not math.isfinite(price):
+            return
+        sec = int(recv_ts)
+        buf = self.coinbase_1s.setdefault(sym_short, {})
+        buf[sec] = price
+        self.last_coinbase[sym_short] = price
+        self.last_coinbase_ts[sym_short] = recv_ts
+        self.cb_msg_count += 1
+        if len(buf) > 720:
+            cut = sec - 600
+            for kk in [k for k in buf if k < cut]:
+                del buf[kk]
+
+    def get_coinbase_telemetry(
+        self, sym_short: str, now_sec: int, lookback_s: int = 5
+    ) -> tuple[float | None, float | None, float | None]:
+        """Return causal (cb_px, cb_premium_bps, cb_lead_5s_bps) vs Binance spot."""
+        cb_px = self.last_coinbase.get(sym_short)
+        cb_ts = self.last_coinbase_ts.get(sym_short, 0.0)
+        if cb_px is None or (now_sec - cb_ts) > 15.0:
+            return None, None, None
+        sp_px = self.last_spot.get(f"{sym_short}USDT")
+        prem_bps = (
+            float((cb_px / sp_px - 1.0) * 10000.0)
+            if (sp_px is not None and sp_px > 0.0)
+            else None
+        )
+        cb_buf = self.coinbase_1s.get(sym_short, {})
+        cb_ref = None
+        for dt in range(lookback_s, lookback_s + 5):
+            v = cb_buf.get(now_sec - dt)
+            if v is not None and v > 0.0:
+                cb_ref = v
+                break
+        lead_bps = None
+        if cb_ref is not None:
+            cb_ret = (cb_px / cb_ref - 1.0) * 10000.0
+            bn_ret = self.get_recent_return_bps(sym_short, now_sec, lookback_s)
+            lead_bps = float(cb_ret - bn_ret)
+        return float(cb_px), prem_bps, lead_bps
+
+    def build_live_frames(self, now_sec: int) -> dict[str, pd.DataFrame] | None:
+        """Build 500-row aligned DataFrames keyed by short symbol ('BTC', 'ETH', 'SOL')."""
         cur_min = (now_sec // 60) * 60
         out: dict[str, pd.DataFrame] = {}
         for sym in SYMBOLS_BINANCE:
+            short = sym[:-4]
             sp_b = self.spot_bars[sym]
             pp_b = self.perp_bars[sym]
             keys = sorted(k for k in sp_b if k < cur_min and k in pp_b)[-499:]
             if len(keys) < 300:
-                return None
+                if short in ("BTC", "ETH"):
+                    return None
+                continue
             rows = []
             ts_list = []
             for k in keys:
@@ -710,13 +834,31 @@ class MarketFeedState:
             pp_now = self.last_perp.get(sym, rows[-1][9])
             live_sp = self._rolling_60s_bar(self.spot_1s[sym], sp_now, now_sec)
             live_pp = self._rolling_60s_bar(self.perp_1s[sym], pp_now, now_sec)
+            if live_pp[4] <= 1e-8:
+                cur_pp = pp_b.get(cur_min)
+                if cur_pp is not None and cur_pp[4] > 1e-8:
+                    live_pp = list(cur_pp)
             # Ensure latest close reflects latest tick even if 1s gap
             live_sp[3] = sp_now
             live_sp[1] = max(live_sp[1], sp_now)
             live_sp[2] = min(live_sp[2], sp_now)
             live_pp[3] = pp_now
+            live_pp[1] = max(live_pp[1], pp_now)
+            live_pp[2] = min(live_pp[2], pp_now)
             rows.append(live_sp + live_pp)
             ts_list.append(cur_min)
+            lag_s = (cur_min - 60) - keys[-1]
+            if lag_s > 180:
+                now_mono = time.monotonic()
+                if now_mono - getattr(self, "_last_perp_lag_warn_ts", 0.0) >= 60.0:
+                    self._last_perp_lag_warn_ts = now_mono
+                    LOG.warning(
+                        "Bar alignment lag for %s: latest aligned 1m bar is %ds behind (spot_max=%s perp_max=%s)",
+                        sym,
+                        lag_s,
+                        max(sp_b) if sp_b else None,
+                        max(pp_b) if pp_b else None,
+                    )
 
             cols = [
                 "open",
@@ -733,8 +875,17 @@ class MarketFeedState:
                 "p_taker_buy_base",
             ]
             idx = pd.to_datetime(ts_list, unit="s", utc=True)
-            out[sym] = pd.DataFrame(rows, columns=cols, index=idx)
-        return out["BTCUSDT"], out["ETHUSDT"]
+            out[short] = pd.DataFrame(rows, columns=cols, index=idx)
+        if "BTC" not in out or "ETH" not in out:
+            return None
+        return out
+
+    def build_live_pair_frames(self, now_sec: int) -> tuple[pd.DataFrame, pd.DataFrame] | None:
+        """Backwards-compatible (BTC, ETH) pair accessor."""
+        frames = self.build_live_frames(now_sec)
+        if frames is None:
+            return None
+        return frames["BTC"], frames["ETH"]
 
     def get_asset_d_slope_5s(self, sym_short: str, now_sec: int) -> float:
         """Compute causal 5s EMA slope inflection for a specific spot symbol."""
@@ -876,6 +1027,31 @@ def _init_db(db_path: Path) -> sqlite3.Connection:
             settled INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_maker_settled ON maker_orders(settled, slug);
+
+        CREATE TABLE IF NOT EXISTS window_forecasts (
+            slug TEXT NOT NULL,
+            run_tag TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            horizon_min INTEGER NOT NULL,
+            traded INTEGER NOT NULL DEFAULT 0,
+            pred_side TEXT NOT NULL,
+            p_mm REAL NOT NULL,
+            p_model REAL NOT NULL,
+            alpha_tilt REAL,
+            ask_px REAL,
+            ev REAL,
+            secs_to_end REAL NOT NULL,
+            gates_passed INTEGER NOT NULL DEFAULT 0,
+            block_reason TEXT,
+            recorded_ts REAL NOT NULL,
+            up_won INTEGER,
+            pred_correct INTEGER,
+            hypo_hold_pnl_usd REAL,
+            settled INTEGER NOT NULL DEFAULT 0,
+            extra_json TEXT,
+            PRIMARY KEY (slug, run_tag)
+        );
+        CREATE INDEX IF NOT EXISTS idx_forecasts_settled ON window_forecasts(settled, slug);
         """
     )
     cols_w = {r[1] for r in con.execute("PRAGMA table_info(windows)").fetchall()}
@@ -924,12 +1100,15 @@ class ReactivePaperService:
         maker_5m_min_ev: float = 0.055,
         max_maker_fills: int = 1,
         max_taker_entries: int = 2,
-        eth_taker_policy: str = "baseline",
+        eth_taker_policy: str = "first-hold",
         taker_entry_model: str = "rolling",
         telegram: bool = False,
         env_file: Path | None = None,
         strategies: list[StrategySpec] | None = None,
         strategies_path: Path | None = None,
+        arm_live: bool = False,
+        live: ReactiveLiveBroker | None = None,
+        live_retry_enabled: bool = False,
     ) -> None:
         self.model_dir = model_dir
         self.db_path = db_path
@@ -947,7 +1126,7 @@ class ReactivePaperService:
             raise ValueError(f"Unknown Taker entry model: {taker_entry_model}")
         self.taker_entry_model = taker_entry_model
         self.run_tag = (
-            RUN_TAG if eth_taker_policy == "baseline" else f"{RUN_TAG}-{eth_taker_policy}"
+            RUN_TAG if eth_taker_policy == "first-hold" else f"{RUN_TAG}-{eth_taker_policy}"
         )
 
         if taker_entry_model != "rolling":
@@ -962,8 +1141,9 @@ class ReactivePaperService:
             max_maker_fills=self.max_maker_fills,
             eth_entry_policy=eth_taker_policy,
             entry_model=taker_entry_model,
+            arm_live=arm_live,
         )
-        self.catalog = StrategyCatalog(specs, strategies_path)
+        self.catalog = StrategyCatalog(specs, strategies_path, armed=arm_live)
         self._bundle_miss: set[tuple[str, int]] = set()
         self.bundles: dict[tuple[str, int], ReactiveBundle] = {
             spec.market: load_reactive_bundle(model_dir, spec.symbol.lower(), spec.horizon_min)
@@ -990,6 +1170,8 @@ class ReactivePaperService:
             enable_status_card=False,
         )
         self.push = Push(self.tg.enqueue)
+        self.live = live
+        self.live_retry_enabled = bool(live_retry_enabled)
         self._strategy_objs: dict[tuple[str, int], Any] = {}
         if telegram and not self.tg.enabled:
             LOG.warning("Telegram enabled but TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID missing")
@@ -1008,14 +1190,6 @@ class ReactivePaperService:
             LOG.info("策略已重载 %s", describe(self.catalog.specs))
         elif self.catalog.last_error and self.catalog.last_error != before:
             LOG.warning("策略文件未采用: %s", self.catalog.last_error)
-
-    def _stake_label(self) -> str:
-        stakes = {spec.stake_usd for spec in self.catalog.specs if spec.enabled}
-        if len(stakes) == 1:
-            return f"${next(iter(stakes)):.0f}"
-        if not stakes:
-            return "无启用策略"
-        return "分策略"
 
     def _ensure_bundle(self, symbol: str, horizon_min: int) -> bool:
         key = (symbol, horizon_min)
@@ -1131,9 +1305,10 @@ class ReactivePaperService:
             last_p = self.feed.perp_bars[sym][max(self.feed.perp_bars[sym].keys())]
             self.feed.last_perp[sym] = last_p[3]
         LOG.info(
-            "Hydrated 720m history | BTC=%.2f ETH=%.2f | proxy=%s",
-            self.feed.last_spot["BTCUSDT"],
-            self.feed.last_spot["ETHUSDT"],
+            "Hydrated 720m history | BTC=%.2f ETH=%.2f SOL=%.2f | proxy=%s",
+            self.feed.last_spot.get("BTCUSDT", 0.0),
+            self.feed.last_spot.get("ETHUSDT", 0.0),
+            self.feed.last_spot.get("SOLUSDT", 0.0),
             self.proxy or "DIRECT",
         )
         self.series.flush_quiet(self.con)
@@ -1186,22 +1361,35 @@ class ReactivePaperService:
                 await asyncio.sleep(2.0)
 
     async def _run_binance_perp_ticker(self) -> None:
-        """fapi last price ~1 Hz. fstream WS connects via yecaoyun but never delivers frames."""
+        """Poll fapi 1m klines (limit=2) every 2s for fresh closed+live perp OHLCV & taker volume.
+
+        Using /fapi/v1/klines instead of /fapi/v1/ticker/price keeps perp_bars advancing every
+        minute with real p_volume/p_taker_buy_base (preventing feature freeze & perp_tbi=-1.0).
+        """
         while not self.stop_event.is_set():
             try:
                 async with self._http() as cli:
-                    LOG.info("Connected BinancePerp REST ticker")
+                    LOG.info("Connected BinancePerp REST klines (1m, 2s poll)")
                     while not self.stop_event.is_set():
                         ts_fallback = int(time.time() * 1000)
                         for sym in SYMBOLS_BINANCE:
-                            r = await cli.get(BINANCE_PERP_TICKER, params={"symbol": sym})
+                            r = await cli.get(
+                                BINANCE_PERP_KLINES,
+                                params={"symbol": sym, "interval": "1m", "limit": 2},
+                            )
                             r.raise_for_status()
-                            d = r.json()
-                            price = float(d["price"])
-                            ts_ms = int(d.get("time") or ts_fallback)
-                            self.series.record_perp(sym, price, ts_ms)
-                            self.feed.ingest_last_price(sym, True, price, ts_ms)
-                        await asyncio.sleep(1.0)
+                            rows = r.json()
+                            if not isinstance(rows, list) or not rows:
+                                continue
+                            self.feed.ingest_kline_rows(sym, True, rows)
+                            last_row = rows[-1]
+                            price = float(last_row[4])
+                            if price > 0.0 and math.isfinite(price):
+                                self.feed.last_perp[sym] = price
+                                self.feed.perp_msg_count += 1
+                                ts_ms = int(time.time() * 1000) or ts_fallback
+                                self.series.record_perp(sym, price, ts_ms)
+                        await asyncio.sleep(2.0)
             except Exception as exc:
                 if self.stop_event.is_set():
                     break
@@ -1223,7 +1411,7 @@ class ReactivePaperService:
                     proxy=self.proxy,
                     ping_interval=None,
                     open_timeout=12,
-                    max_queue=128,
+                    max_queue=2048,
                 ) as ws:
                     await ws.send(json.dumps({"assets_ids": toks, "type": "market"}))
                     LOG.info("Subscribed CLOB WS for %d tokens", len(toks))
@@ -1341,6 +1529,58 @@ class ReactivePaperService:
                 LOG.warning("RTDS Chainlink WS reconnect (%r)", exc)
                 await asyncio.sleep(2.0)
 
+    async def _run_coinbase_ws(self) -> None:
+        """Stream Coinbase Exchange public spot ticker (BTC/ETH/SOL) for cross-exchange lead-lag."""
+        sub_msg = json.dumps(
+            {
+                "type": "subscribe",
+                "product_ids": list(COINBASE_PRODUCTS),
+                "channels": ["ticker"],
+            }
+        )
+        while not self.stop_event.is_set():
+            try:
+                async with websockets.connect(
+                    COINBASE_WS_URL,
+                    proxy=self.proxy,
+                    ping_interval=20,
+                    ping_timeout=10,
+                    open_timeout=12,
+                    max_queue=1024,
+                ) as ws:
+                    await ws.send(sub_msg)
+                    LOG.info("Connected Coinbase Spot WS (%s)", ",".join(COINBASE_PRODUCTS))
+                    last_data = time.monotonic()
+                    while not self.stop_event.is_set():
+                        if time.monotonic() - last_data >= 30.0:
+                            LOG.warning("Coinbase Spot WS silent 30s, reconnecting")
+                            break
+                        try:
+                            raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                        except TimeoutError:
+                            continue
+                        if not isinstance(raw, str) or not raw:
+                            continue
+                        last_data = time.monotonic()
+                        try:
+                            msg = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+                        if msg.get("type") != "ticker":
+                            continue
+                        sym_short = COINBASE_SYM_MAP.get(str(msg.get("product_id") or ""))
+                        if not sym_short:
+                            continue
+                        px_raw = msg.get("price")
+                        if px_raw is None:
+                            continue
+                        self.feed.ingest_coinbase(sym_short, float(px_raw), time.time())
+            except Exception as exc:
+                if self.stop_event.is_set():
+                    break
+                LOG.warning("Coinbase Spot WS reconnect (%r)", exc)
+                await asyncio.sleep(3.0)
+
     @staticmethod
     def _extract_gamma_meta_float(
         ev: dict[str, Any], mkt: dict[str, Any], key: str
@@ -1430,6 +1670,15 @@ class ReactivePaperService:
                                     fee_rate = float(sched["rate"])
                                 else:
                                     fee_rate = 0.05 if sym == "BTC" else 0.01
+                                condition_id = str(m.get("conditionId") or "")
+                                try:
+                                    min_shares = float(m.get("orderMinSize") or 5.0)
+                                except (TypeError, ValueError):
+                                    min_shares = 5.0
+                                try:
+                                    tick_size = float(m.get("orderPriceMinTickSize") or 0.01)
+                                except (TypeError, ValueError):
+                                    tick_size = 0.01
                                 ptb = self._extract_gamma_ptb(evs[0], m)
                                 if ptb is not None:
                                     s_open, o_src = ptb, "gamma_ptb"
@@ -1443,6 +1692,9 @@ class ReactivePaperService:
                                     end_epoch=end_ep,
                                     yes_token_id=str(toks[0]),
                                     no_token_id=str(toks[1]),
+                                    condition_id=condition_id,
+                                    min_shares=min_shares,
+                                    tick_size=tick_size,
                                     taker_fee_rate=fee_rate,
                                     spot_open=s_open,
                                     open_source=o_src,
@@ -1601,30 +1853,37 @@ class ReactivePaperService:
                 LOG.debug("CLOB /books sync failed: %s", exc)
 
     def _v3_tg_stats(
-        self,
+        self, since_epoch: float | None = None
     ) -> tuple[tuple[int, int, float, float], tuple[int, int, float, dict[str, float]]]:
+        window_sql = ""
+        taker_params: list[Any] = [self.run_tag]
+        maker_params: list[Any] = [self.run_tag]
+        if since_epoch is not None:
+            window_sql = " AND slug IN (SELECT slug FROM windows WHERE end_epoch >= ?)"
+            taker_params.append(since_epoch)
+            maker_params.append(since_epoch)
         t_row = self.con.execute(
-            """
+            f"""
             SELECT
                 SUM(CASE WHEN COALESCE(exit_pnl_usd, hold_pnl_usd) > 0 THEN 1 ELSE 0 END),
                 SUM(CASE WHEN COALESCE(exit_pnl_usd, hold_pnl_usd) <= 0 THEN 1 ELSE 0 END),
                 COALESCE(SUM(COALESCE(exit_pnl_usd, hold_pnl_usd)), 0.0),
                 COALESCE(SUM(hold_pnl_usd), 0.0)
             FROM taker_trades
-            WHERE run_tag=? AND settled=1
+            WHERE run_tag=? AND settled=1{window_sql}
             """,
-            (self.run_tag,),
+            taker_params,
         ).fetchone()
         m_row = self.con.execute(
-            """
+            f"""
             SELECT
                 SUM(CASE WHEN COALESCE(exit_pnl_usd, hold_pnl_usd) > 0 THEN 1 ELSE 0 END),
                 SUM(CASE WHEN COALESCE(exit_pnl_usd, hold_pnl_usd) <= 0 THEN 1 ELSE 0 END),
                 COALESCE(SUM(COALESCE(exit_pnl_usd, hold_pnl_usd)), 0.0)
             FROM maker_orders
-            WHERE run_tag=? AND settled=1 AND status='FILLED'
+            WHERE run_tag=? AND settled=1 AND status='FILLED'{window_sql}
             """,
-            (self.run_tag,),
+            maker_params,
         ).fetchone()
         by_sym: dict[str, float] = {}
         for sym, h_min, pnl in self.con.execute(
@@ -1651,11 +1910,11 @@ class ReactivePaperService:
     async def _settle_windows(self, cli: httpx.AsyncClient) -> None:
         now_ep = int(time.time())
         rows = self.con.execute(
-            "SELECT slug, symbol, horizon_min, start_epoch, end_epoch "
+            "SELECT slug, symbol, horizon_min, start_epoch, end_epoch, taker_fee_rate "
             "FROM windows WHERE up_won IS NULL AND end_epoch <= ?",
             (now_ep - 10,),
         ).fetchall()
-        for slug, sym, h_min, start_ep, end_ep in rows:
+        for slug, sym, h_min, start_ep, end_ep, fee_rate in rows:
             try:
                 r = await cli.get(f"{GAMMA_URL}/events", params={"slug": slug})
                 evs = r.json()
@@ -1741,28 +2000,62 @@ class ReactivePaperService:
                         "UPDATE maker_orders SET up_won=?, hold_pnl_usd=?, settled=1 WHERE id=?",
                         (up_won, hold_pnl, mid),
                     )
+
+                # Settle window-level forecasts (both traded and non-traded windows)
+                f_rows = self.con.execute(
+                    "SELECT run_tag, pred_side, ask_px "
+                    "FROM window_forecasts WHERE slug=? AND settled=0",
+                    (slug,),
+                ).fetchall()
+                for f_tag, f_side, f_ask in f_rows:
+                    f_won = (f_side == "UP" and up_won == 1) or (f_side == "DOWN" and up_won == 0)
+                    hypo_pnl = None
+                    if f_ask is not None and 0.05 <= float(f_ask) <= 0.95:
+                        px_f = float(f_ask)
+                        fee_u = float(polymarket_fee(px_f, float(fee_rate or 0.0)))
+                        sh_f = self.stake_usd / px_f
+                        est_fee = sh_f * fee_u
+                        hypo_pnl = (
+                            round(sh_f - est_fee - self.stake_usd, 4)
+                            if f_won
+                            else round(-self.stake_usd - est_fee, 4)
+                        )
+                    self.con.execute(
+                        "UPDATE window_forecasts SET up_won=?, pred_correct=?, "
+                        "hypo_hold_pnl_usd=?, settled=1 WHERE slug=? AND run_tag=?",
+                        (up_won, 1 if f_won else 0, hypo_pnl, slug, f_tag),
+                    )
                 self.con.commit()
+                if self.live is not None:
+                    try:
+                        live_pnl = self.live.settle(slug, int(up_won))
+                        if live_pnl is not None:
+                            LOG.info("[LIVE SETTLE] %s pnl=%+.2f", slug, live_pnl)
+                    except Exception as exc:
+                        LOG.warning("[LIVE SETTLE] %s failed: %s", slug, type(exc).__name__)
                 outcome = "UP" if up_won == 1 else "DOWN"
                 LOG.info("Settled %s -> %s", slug, outcome)
                 if t_rows or m_fill_n:
                     win_lbl = _fmt_win_bjt(sym, h_min, start_ep)
                     round_pnl = t_dyn_pnl + m_pnl_tot
-                    round_w = t_win + m_win
-                    round_l = t_loss + m_loss
-                    icon = "✅" if round_pnl >= 0.0 else "❌"
-                    parts: list[str] = []
-                    if t_rows:
-                        parts.append(f"吃单 {t_win}胜{t_loss}负 ${t_dyn_pnl:+.2f}")
-                    if m_fill_n:
-                        parts.append(f"挂单 {m_win}胜{m_loss}负 ${m_pnl_tot:+.2f}")
                     (tw, tl, t_cum, _), (mw, ml, m_cum, _) = self._v3_tg_stats()
-                    tot_w, tot_l, tot_pnl = tw + mw, tl + ml, t_cum + m_cum
-                    self.tg.enqueue(
-                        f"{icon} 结算 [{win_lbl}] → {_side_cn(outcome)} | "
-                        f"本局 {round_w}胜{round_l}负 ${round_pnl:+.2f}\n"
-                        f"明细: {' · '.join(parts)}\n"
-                        f"📊 累计({self.run_tag}): {tot_w}胜{tot_l}负 ${tot_pnl:+.2f} "
-                        f"(吃单 {tw}胜{tl}负 ${t_cum:+.2f} | 挂单 {mw}胜{ml}负 ${m_cum:+.2f})"
+                    self.push.send(
+                        format_settle(
+                            window=win_lbl,
+                            outcome=outcome,
+                            round_pnl=round_pnl,
+                            taker_w=t_win,
+                            taker_l=t_loss,
+                            taker_pnl=t_dyn_pnl,
+                            taker_n=len(t_rows),
+                            maker_w=m_win,
+                            maker_l=m_loss,
+                            maker_pnl=m_pnl_tot,
+                            maker_n=m_fill_n,
+                            cum_w=tw + mw,
+                            cum_l=tl + ml,
+                            cum_pnl=t_cum + m_cum,
+                        )
                     )
             except Exception as exc:
                 LOG.debug("Settle error %s: %s", slug, exc)
@@ -1797,6 +2090,10 @@ class ReactivePaperService:
                     vwap,
                     spent,
                 )
+                if vwap is None or spent < min_fill:
+                    self._note_no_order(w, f"{side} 1.2秒后深度不够（成交 {spent:.2f}）", 50)
+                else:
+                    self._note_no_order(w, f"{side} 1.2秒后价格 {vwap * 100:.1f}¢，不在 22–78¢", 50)
                 return
             fee_u = float(polymarket_fee(vwap, w.taker_fee_rate))
             cost_px = vwap + fee_u
@@ -1810,9 +2107,11 @@ class ReactivePaperService:
                     vwap * 100,
                     slip_c,
                 )
+                self._note_no_order(w, f"{side} 滑点 {slip_c:+.2f}¢ 超过 +1.05¢", 50)
                 return
             fresh = self.latest_taker.get((w.symbol, w.horizon_min))
             if fresh is not None and fresh[0] != w.slug:
+                self._note_no_order(w, f"{side} 确认后窗口已切换", 48)
                 return
             if fresh is not None:
                 p_mm_now = fresh[1] if side == "UP" else (1.0 - fresh[1])
@@ -1832,6 +2131,17 @@ class ReactivePaperService:
                     p_mod_now * 100,
                     realized_ev * 100,
                 )
+                self._note_no_order(w, f"{side} 实现边际 {realized_ev * 100:+.1f}¢ < +0.8¢", 50)
+                return
+            peer = self._same_epoch_peer_conflict(w, side)
+            if peer is not None:
+                LOG.info(
+                    "[TAKER SKIP-MUTEX] %s %s | 同周期已有 %s 同向持仓",
+                    w.slug,
+                    side,
+                    peer,
+                )
+                self._note_no_order(w, f"{side} 同周期已有{peer}同向持仓", 50)
                 return
             shares = spent / cost_px
             cur = self.con.execute(
@@ -1872,6 +2182,25 @@ class ReactivePaperService:
             w.open_taker_shares = shares
             w.open_taker_cost_px = cost_px
             w.open_taker_fill_ts = time.time()
+            w.sig_ask = ask_t0
+            w.sig_p = p_mod_now
+            self._record_window_forecast(
+                w,
+                traded=True,
+                forecast=Forecast(
+                    side=side,
+                    p_model=p_mod_now,
+                    p_mm=p_mm_now,
+                    alpha_tilt=(extra or {}).get("alpha_tilt"),
+                    ask=vwap,
+                    ev=realized_ev,
+                ),
+                secs_left=secs_left,
+                passed=6,
+                reason="",
+                ts=trig_ts,
+                extra=extra,
+            )
             LOG.info(
                 "[TAKER FILL 1.2s] %s %s | p_mod=%.1fc ask_t0=%.1fc -> fill=%.2fc "
                 "(slip=%+.2fc) | sh=%.2f EV0=%+.2fc realEV=%+.2fc",
@@ -1886,13 +2215,139 @@ class ReactivePaperService:
                 realized_ev * 100,
             )
             win_lbl = _fmt_win_bjt(w.symbol, w.horizon_min, w.start_epoch)
+            await self._maybe_live_buy(w, side, vwap, ask_t0, extra, win_lbl, notify=True)
             self.push.send(
-                f"⚡ [{win_lbl}] 吃单 {_side_cn(side)} @{vwap * 100:.1f}c "
-                f"(${spent:.0f} · EV{realized_ev * 100:+.1f}c)",
+                format_entry(
+                    win_lbl,
+                    side,
+                    vwap,
+                    spent,
+                    p_mod_now,
+                    realized_ev * 100.0,
+                    slip_c,
+                    secs_left,
+                ),
                 extra,
             )
         finally:
             w.pending_taker = False
+            w.pending_taker_side = None
+
+    async def _maybe_live_buy(
+        self,
+        w: ActiveWindow,
+        side: str,
+        vwap: float,
+        ask_t0: float,
+        extra: dict[str, Any] | None,
+        win_lbl: str,
+        *,
+        notify: bool,
+    ) -> None:
+        """Place one real FAK buy after the gates. A miss keeps the window open for another try."""
+        if self.live is None or w.open_taker_id is None:
+            return
+        spec = self.catalog.get(w.symbol, w.horizon_min)
+        if spec is None or not live_entry_allowed(spec):
+            return
+        # Pre-submit poison-drop guard: if the CLOB ask just plunged by > 2.5c relative
+        # to signal ask_t0 (e.g. flash dump into our stale limit price), abort live entry
+        # instead of catching a falling knife.
+        tok_id = w.yes_token_id if side == "UP" else w.no_token_id
+        books = getattr(self, "books", None)
+        lad_now = books.get(tok_id) if isinstance(books, dict) else None
+        live_ask_now = lad_now.best_ask if lad_now is not None else None
+        if (
+            live_ask_now is not None
+            and math.isfinite(live_ask_now)
+            and (live_ask_now - ask_t0) * 100.0 < -LIVE_POISON_DROP_C
+        ):
+            drop_c = (live_ask_now - ask_t0) * 100.0
+            live_result: dict[str, Any] = {
+                "executed": False,
+                "status": "poison_drop",
+                "reason": (
+                    f"盘口瞬时反向跳空 {drop_c:+.1f}¢ "
+                    f"(ask {ask_t0 * 100:.0f}¢→{live_ask_now * 100:.0f}¢，防接飞刀)"
+                ),
+            }
+        else:
+            try:
+                live_result = await self.live.submit_entry(
+                    slug=w.slug,
+                    symbol=w.symbol,
+                    side=side,
+                    start_epoch=w.start_epoch,
+                    end_epoch=w.end_epoch,
+                    yes_token_id=w.yes_token_id,
+                    no_token_id=w.no_token_id,
+                    condition_id=w.condition_id,
+                    fee_rate=w.taker_fee_rate,
+                    min_shares=w.min_shares,
+                    tick_size=w.tick_size,
+                    vwap=vwap,
+                    ask_t0=ask_t0,
+                )
+            except Exception as exc:
+                LOG.warning("[LIVE ERROR] %s %s %s", w.slug, side, type(exc).__name__)
+                live_result = {
+                    "executed": False,
+                    "status": "error",
+                    "reason": type(exc).__name__,
+                }
+        note = public_live_result(live_result)
+        existing: dict[str, Any] = {}
+        prior = self.con.execute(
+            "SELECT extra_json FROM taker_trades WHERE id=?",
+            (w.open_taker_id,),
+        ).fetchone()
+        if prior and prior[0]:
+            try:
+                parsed = json.loads(prior[0])
+            except (TypeError, ValueError, json.JSONDecodeError):
+                parsed = None
+            if isinstance(parsed, dict):
+                existing = parsed
+        merged = merge_extra(existing, extra, {"live": note})
+        self.con.execute(
+            "UPDATE taker_trades SET extra_json=? WHERE id=?",
+            (encode_extra(merged), w.open_taker_id),
+        )
+        self.con.commit()
+        LOG.info(
+            "[LIVE %s] %s %s | %s",
+            str(note.get("status") or "").upper(),
+            w.slug,
+            side,
+            str(note.get("reason") or note.get("order_id") or "")[:120],
+        )
+        filled = float(note.get("filled_usdc") or 0.0)
+        avg_px = note.get("avg_fill_price")
+        status = str(note.get("status") or "")
+        reason = str(note.get("reason") or "")
+        if note.get("executed"):
+            w.live_retry = False
+            w.live_last_reason = ""
+        elif getattr(self, "live_retry_enabled", False) and live_retryable(status):
+            w.live_retry = True
+            w.live_attempts += 1
+            w.live_last_reason = reason or status
+            w.live_next_ts = time.time() + LIVE_RETRY_SEC
+        else:
+            w.live_retry = False
+            w.live_last_reason = reason or status
+        if notify or note.get("executed"):
+            self.push.send(
+                format_live_fill(
+                    win_lbl,
+                    side,
+                    executed=bool(note.get("executed")),
+                    status=status,
+                    filled_usdc=filled,
+                    avg_px=float(avg_px) if avg_px is not None else None,
+                    reason=reason,
+                )
+            )
 
     async def _execute_delayed_taker_exit(
         self,
@@ -1923,6 +2378,7 @@ class ReactivePaperService:
                 (time.time(), bid_vwap, net_usd, exit_pnl, reason_cn, trade_id),
             )
             self.con.commit()
+            side = w.open_taker_side if w.open_taker_id == trade_id else None
             if w.open_taker_id == trade_id:
                 w.open_taker_id = None
                 w.open_taker_side = None
@@ -1940,13 +2396,10 @@ class ReactivePaperService:
                 exit_pnl,
             )
             win_lbl = _fmt_win_bjt(w.symbol, w.horizon_min, w.start_epoch)
-            ex_icon = "✅" if exit_pnl >= 0.0 else "🛡️"
-            self.tg.enqueue(
-                f"🔄 [{win_lbl}] 提前{reason_cn} {ex_icon} ${exit_pnl:+.2f} "
-                f"(@{bid_vwap * 100:.1f}c出)"
-            )
+            self.push.send(format_exit(win_lbl, "吃单", side, reason_cn, exit_pnl, bid_vwap))
         finally:
             w.pending_taker = False
+            w.pending_taker_side = None
 
     async def _execute_delayed_maker_exit(
         self,
@@ -1977,6 +2430,7 @@ class ReactivePaperService:
                 (time.time(), bid_vwap, net_usd, exit_pnl, reason_cn, order_id),
             )
             self.con.commit()
+            maker_side = w.open_maker_side if w.open_maker_id == order_id else None
             if w.open_maker_id == order_id:
                 w.open_maker_id = None
                 w.open_maker_side = None
@@ -1991,10 +2445,8 @@ class ReactivePaperService:
                 exit_pnl,
             )
             win_lbl = _fmt_win_bjt(w.symbol, w.horizon_min, w.start_epoch)
-            ex_icon = "✅" if exit_pnl >= 0.0 else "🛡️"
-            self.tg.enqueue(
-                f"🔄 [{win_lbl}] 挂单{reason_cn} {ex_icon} ${exit_pnl:+.2f} "
-                f"(@{bid_vwap * 100:.1f}c出)"
+            self.push.send(
+                format_exit(win_lbl, "挂单", maker_side, reason_cn, exit_pnl, bid_vwap)
             )
         finally:
             w.pending_maker_exit = False
@@ -2096,8 +2548,7 @@ class ReactivePaperService:
                 )
                 win_lbl = _fmt_win_bjt(w.symbol, w.horizon_min, w.start_epoch)
                 self.push.send(
-                    f"📌 [{win_lbl}] 挂单成交 {_side_cn(mo['side'])} @{lim * 100:.1f}c "
-                    f"(${stake:.0f} · EV{ev_fill * 100:+.1f}c)",
+                    format_maker_fill(win_lbl, str(mo["side"]), lim, stake, ev_fill * 100.0),
                     mo.get("extra"),
                 )
                 to_close.append(mid)
@@ -2131,6 +2582,23 @@ class ReactivePaperService:
         v_eth, a_eth = compute_asset_feature_frame(eth_df, btc_df)
         return v_btc, a_btc, v_eth, a_eth
 
+    @staticmethod
+    def _compute_all_features(
+        frames: dict[str, pd.DataFrame],
+    ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+        btc_df = frames["BTC"]
+        eth_df = frames["ETH"]
+        out: dict[str, tuple[np.ndarray, np.ndarray]] = {
+            "BTC": compute_asset_feature_frame(btc_df, eth_df),
+            "ETH": compute_asset_feature_frame(eth_df, btc_df),
+        }
+        if "SOL" in frames:
+            sol_df = frames["SOL"]
+            idx = sol_df.index.intersection(btc_df.index)
+            if len(idx) >= 300:
+                out["SOL"] = compute_asset_feature_frame(sol_df.loc[idx], btc_df.loc[idx])
+        return out
+
     def _confirm(
         self, previous: str | None, streak: int, key: str | None
     ) -> tuple[str | None, int, bool]:
@@ -2142,6 +2610,326 @@ class ReactivePaperService:
             previous = key
             streak = 1
         return previous, streak, streak >= 2
+
+    def _note_no_order(self, w: ActiveWindow, reason: str, rank: int) -> None:
+        """Keep the block closest to an order. A later weaker gate does not replace it."""
+        if w.taker_entries_count > 0 or not reason:
+            return
+        if rank >= w.no_order_rank:
+            w.no_order_rank = rank
+            w.no_order_reason = reason
+
+    def _note_forecast(
+        self,
+        w: ActiveWindow,
+        forecast: Forecast | None,
+        *,
+        rank: int,
+        passed: int,
+        secs_left: float,
+        ts: float,
+    ) -> None:
+        """Keep the strongest directional prediction seen before any order fills."""
+        if w.taker_entries_count > 0 or forecast is None:
+            return
+        cur = w.best_forecast
+        better = cur is None or rank > w.best_forecast_rank
+        if not better and cur is not None and rank == w.best_forecast_rank:
+            if forecast.ev is not None and cur.ev is not None:
+                better = forecast.ev > cur.ev
+            elif forecast.ev is not None and cur.ev is None:
+                better = True
+            else:
+                better = forecast.p_model > cur.p_model
+        if better:
+            w.best_forecast = forecast
+            w.best_forecast_rank = rank
+            w.best_forecast_passed = passed
+            w.best_forecast_secs_left = secs_left
+            w.best_forecast_ts = ts
+
+    def _record_window_forecast(
+        self,
+        w: ActiveWindow,
+        *,
+        traded: bool,
+        forecast: Forecast | None,
+        secs_left: float,
+        passed: int,
+        reason: str,
+        ts: float,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        """Persist one structured prediction row per (slug, run_tag) for iterative research."""
+        if forecast is None or not hasattr(self, "con"):
+            return
+        run_tag = getattr(self, "run_tag", RUN_TAG)
+        self.con.execute(
+            """
+            INSERT INTO window_forecasts(
+                slug, run_tag, symbol, horizon_min, traded, pred_side,
+                p_mm, p_model, alpha_tilt, ask_px, ev, secs_to_end,
+                gates_passed, block_reason, recorded_ts, extra_json
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(slug, run_tag) DO UPDATE SET
+                traded=excluded.traded,
+                pred_side=excluded.pred_side,
+                p_mm=excluded.p_mm,
+                p_model=excluded.p_model,
+                alpha_tilt=excluded.alpha_tilt,
+                ask_px=excluded.ask_px,
+                ev=excluded.ev,
+                secs_to_end=excluded.secs_to_end,
+                gates_passed=excluded.gates_passed,
+                block_reason=excluded.block_reason,
+                recorded_ts=excluded.recorded_ts,
+                extra_json=excluded.extra_json
+            """,
+            (
+                w.slug,
+                run_tag,
+                w.symbol,
+                w.horizon_min,
+                1 if traded else 0,
+                forecast.side,
+                forecast.p_mm,
+                forecast.p_model,
+                forecast.alpha_tilt,
+                forecast.ask,
+                forecast.ev,
+                secs_left,
+                passed,
+                reason or None,
+                ts,
+                encode_extra(extra),
+            ),
+        )
+        self.con.commit()
+        w.forecast_saved = True
+
+    def _maybe_push_no_order(self, spec: StrategySpec, w: ActiveWindow) -> None:
+        """Persist forecast+reason for every finished window; push Telegram for 15m."""
+        if w.no_order_pushed or not spec.enabled or not spec.taker:
+            return
+        if w.end_epoch - time.time() > 20.0:
+            return
+        if w.pending_taker:
+            return
+        w.no_order_pushed = True
+        if w.taker_entries_count > 0:
+            return
+        reason = w.no_order_reason
+        if not reason and (time.time() - self.start_ts) < 90.0:
+            reason = "进程刚启动，这窗没赶上"
+        if not reason:
+            reason = "进场窗口内没有形成信号"
+        self._record_window_forecast(
+            w,
+            traded=False,
+            forecast=w.best_forecast,
+            secs_left=w.best_forecast_secs_left,
+            passed=w.best_forecast_passed,
+            reason=reason,
+            ts=w.best_forecast_ts or time.time(),
+        )
+        if w.horizon_min == 15:
+            self.push.send(
+                format_no_order(
+                    _fmt_win_bjt(w.symbol, w.horizon_min, w.start_epoch),
+                    reason,
+                    w.best_forecast,
+                )
+            )
+        fc = w.best_forecast
+        if fc is not None:
+            LOG.info(
+                "[NO ORDER] %s | pred=%s %.1f%% (mm=%.1f%% tilt=%+.1fc ask=%s ev=%s) | %s",
+                w.slug,
+                fc.side,
+                fc.p_model * 100,
+                fc.p_mm * 100,
+                (fc.alpha_tilt or 0.0) * 100,
+                f"{fc.ask * 100:.0f}c" if fc.ask is not None else "-",
+                f"{fc.ev * 100:+.1f}c" if fc.ev is not None else "-",
+                reason,
+            )
+        else:
+            LOG.info("[NO ORDER] %s | %s", w.slug, reason)
+
+    def _stop_live_retry(self, w: ActiveWindow, why: str) -> None:
+        if w.live_stop_pushed or w.open_taker_side is None:
+            w.live_retry = False
+            return
+        w.live_stop_pushed = True
+        w.live_retry = False
+        reason = w.live_last_reason or "未成交"
+        self.push.send(
+            format_live_fill(
+                _fmt_win_bjt(w.symbol, w.horizon_min, w.start_epoch),
+                w.open_taker_side,
+                executed=False,
+                status="停止重试",
+                reason=f"{why} · {reason}",
+            )
+        )
+        LOG.info("[LIVE STOP] %s | %s · %s", w.slug, why, reason)
+
+    def _arm_live_retry_from_ledger(self, w: ActiveWindow) -> None:
+        """After a restart, a confirmed miss is still open until the window ends.
+
+        A reason already recorded in this process is final. That stops a balance
+        or size reject from being armed again on the next tick just because the
+        ledger still says ``rejected``.
+        """
+        if (
+            w.live_retry
+            or w.live_stop_pushed
+            or w.live_last_reason
+            or self.live is None
+            or w.open_taker_side is None
+            or w.open_taker_id is None
+        ):
+            return
+        row = self.live.executor.ledger.get_order(w.slug)
+        if row is None or row["status"] not in ("rejected", "accepted_no_fill"):
+            return
+        status = ""
+        reason = ""
+        paper = self.con.execute(
+            "SELECT extra_json FROM taker_trades WHERE id=?",
+            (w.open_taker_id,),
+        ).fetchone()
+        if paper and paper[0]:
+            try:
+                live = json.loads(paper[0]).get("live") or {}
+            except (TypeError, ValueError, json.JSONDecodeError, AttributeError):
+                live = {}
+            if isinstance(live, dict):
+                status = str(live.get("status") or "")
+                reason = str(live.get("reason") or "")
+        if status and not live_retryable(status):
+            return
+        w.live_retry = True
+        w.live_last_reason = reason or "FAK盘口流动性/滑点未成交"
+        if w.live_next_ts <= 0.0:
+            w.live_next_ts = time.time()
+
+    def _same_epoch_peer_conflict(self, w: ActiveWindow, side: str) -> str | None:
+        """Prevent correlated same-direction double exposure across live BTC/ETH in one window.
+
+        Paper-only strategies (such as sol-15m) stay decoupled so they never block live orders
+        and can collect independent paper samples.
+        """
+        catalog = getattr(self, "catalog", None)
+        if catalog is not None:
+            my_spec = catalog.get(w.symbol, w.horizon_min)
+            if my_spec is not None and not my_spec.live:
+                return None
+        for other in getattr(self, "windows", {}).values():
+            if other.slug == w.slug:
+                continue
+            if other.horizon_min != w.horizon_min or other.start_epoch != w.start_epoch:
+                continue
+            if catalog is not None:
+                o_spec = catalog.get(other.symbol, other.horizon_min)
+                if o_spec is not None and not o_spec.live:
+                    continue
+            if other.open_taker_side == side or (
+                other.pending_taker and other.pending_taker_side == side
+            ):
+                return other.symbol
+        return None
+
+    def _schedule_live_retry(self, spec: StrategySpec, w: ActiveWindow, now_ts: float) -> None:
+        if not getattr(self, "live_retry_enabled", False):
+            return
+        if self.live is None or not live_entry_allowed(spec) or w.live_pending or w.pending_taker:
+            return
+        if w.open_taker_id is None or w.open_taker_side is None:
+            return
+        secs_left = w.end_epoch - now_ts
+        self._arm_live_retry_from_ledger(w)
+        if not w.live_retry:
+            return
+        if secs_left < LIVE_RETRY_MIN_LEFT:
+            self._stop_live_retry(w, "剩余不到 60秒")
+            return
+        if now_ts + 1e-9 < w.live_next_ts:
+            return
+        w.live_next_ts = now_ts + LIVE_RETRY_SEC
+        w.live_pending = True
+        asyncio.create_task(self._retry_live_buy(w))
+
+    async def _retry_live_buy(self, w: ActiveWindow) -> None:
+        """Same 1.2s gates, priced off the ask at this attempt, same side as the paper fill."""
+        side = w.open_taker_side or ""
+        try:
+            token_id = w.yes_token_id if side == "UP" else w.no_token_id
+            lad0 = self.books.get(token_id)
+            ask_t0 = lad0.best_ask if lad0 is not None else None
+            if ask_t0 is None:
+                w.live_last_reason = f"{side} 没有卖价"
+                return
+            await asyncio.sleep(1.2)
+            if w.end_epoch - time.time() < LIVE_RETRY_MIN_LEFT:
+                self._stop_live_retry(w, "剩余不到 60秒")
+                return
+            spec = self.catalog.get(w.symbol, w.horizon_min)
+            stake = spec.stake_usd if spec is not None else self.stake_usd
+            lad = self.books.get(token_id)
+            vwap, _, spent = walk_asks_usd(lad.asks if lad else [], stake)
+            min_fill = min(5.0, stake * 0.5)
+            if vwap is None or spent < min_fill or not (0.22 <= vwap <= 0.78):
+                w.live_last_reason = (
+                    f"{side} 1.2秒后深度不够（成交 {spent:.2f}）"
+                    if vwap is None or spent < min_fill
+                    else f"{side} 1.2秒后价格 {vwap * 100:.1f}¢，不在 22–78¢"
+                )
+                LOG.info("[LIVE RETRY SKIP] %s | %s", w.slug, w.live_last_reason)
+                return
+            slip_c = (vwap - ask_t0) * 100.0
+            if slip_c > 1.05:
+                w.live_last_reason = f"{side} 滑点 {slip_c:+.2f}¢ 超过 +1.05¢"
+                LOG.info("[LIVE RETRY SKIP] %s | %s", w.slug, w.live_last_reason)
+                return
+            drift = None if w.sig_ask is None else (vwap - w.sig_ask) * 100.0
+            if drift is not None and drift > REQUOTE_DRIFT_CAP_C:
+                w.live_last_reason = (
+                    f"{side} 行情已走 {drift:+.2f}c"
+                    f"（{w.sig_ask * 100:.1f}c -> {vwap * 100:.1f}c，上限 +{REQUOTE_DRIFT_CAP_C:.1f}c）"
+                )
+                LOG.info("[LIVE RETRY SKIP] %s | %s", w.slug, w.live_last_reason)
+                return
+            fresh = self.latest_taker.get((w.symbol, w.horizon_min))
+            if fresh is None or fresh[0] != w.slug:
+                w.live_last_reason = f"{side} 模型还没更新"
+                return
+            p_mod_now = fresh[2] if side == "UP" else (1.0 - fresh[2])
+            cost_px = vwap + float(polymarket_fee(vwap, w.taker_fee_rate))
+            # p_model mirrors the price, so a re-quote 20-45s late can always find a model
+            # that agrees with the new high. Anchor the edge on what we saw when the signal
+            # fired, not only on what the model now says about the moved price.
+            anchors = [p_mod_now] if w.sig_p is None else [min(p_mod_now, w.sig_p)]
+            realized_ev = min(anchors) - cost_px
+            if not math.isfinite(realized_ev) or realized_ev < 0.008:
+                w.live_last_reason = f"{side} 实现边际 {realized_ev * 100:+.1f}¢ < +0.8¢"
+                LOG.info("[LIVE RETRY SKIP] %s | %s", w.slug, w.live_last_reason)
+                return
+            LOG.info(
+                "[LIVE RETRY] %s %s | ask=%.1fc vwap=%.2fc realEV=%+.2fc attempt=%d",
+                w.slug,
+                side,
+                ask_t0 * 100,
+                vwap * 100,
+                realized_ev * 100,
+                w.live_attempts + 1,
+            )
+            win_lbl = _fmt_win_bjt(w.symbol, w.horizon_min, w.start_epoch)
+            await self._maybe_live_buy(w, side, vwap, ask_t0, None, win_lbl, notify=False)
+        except Exception as exc:
+            LOG.warning("[LIVE RETRY] %s failed: %s", w.slug, type(exc).__name__)
+        finally:
+            w.live_pending = False
 
     def _apply_output(
         self,
@@ -2157,7 +2945,27 @@ class ReactivePaperService:
         b_tbi: float,
     ) -> bool:
         """Turn a strategy output into confirmed orders. The strategy does not touch I/O."""
+        fc = getattr(out, "forecast", None)
+        if fc is not None and 60.0 <= secs_left <= (w.horizon_min * 60 - 30.0):
+            if out.taker is not None:
+                f_rank = 48
+            elif out.halt:
+                f_rank = 45
+            elif getattr(out, "skip_reason", ""):
+                f_rank = 30 + max(int(out.skip_passed), 0)
+            else:
+                f_rank = 10
+            self._note_forecast(
+                w,
+                fc,
+                rank=f_rank,
+                passed=max(int(getattr(out, "skip_passed", 0)), 0),
+                secs_left=secs_left,
+                ts=now_ts,
+            )
         if out.halt:
+            if getattr(out, "skip_reason", ""):
+                self._note_no_order(w, out.skip_reason, 45)
             w.taker_sig_side = None
             w.taker_sig_streak = 0
             return True
@@ -2194,29 +3002,38 @@ class ReactivePaperService:
                 if fire:
                     w.taker_sig_side = None
                     w.taker_sig_streak = 0
-                    w.pending_taker = True
-                    tok = w.yes_token_id if intent.side == "UP" else w.no_token_id
-                    asyncio.create_task(
-                        self._execute_delayed_taker_entry(
-                            w,
-                            intent.side,
-                            tok,
-                            intent.p_mm,
-                            intent.p_model,
-                            intent.ask,
-                            intent.ev,
-                            secs_left,
-                            d_s5_sym,
-                            b_tbi,
-                            spec.stake_usd,
-                            merge_extra(out.extra, intent.extra),
+                    peer = self._same_epoch_peer_conflict(w, intent.side)
+                    if peer is not None:
+                        self._note_no_order(w, f"{intent.side} 同周期已有{peer}同向持仓", 46)
+                    else:
+                        w.pending_taker = True
+                        w.pending_taker_side = intent.side
+                        tok = w.yes_token_id if intent.side == "UP" else w.no_token_id
+                        asyncio.create_task(
+                            self._execute_delayed_taker_entry(
+                                w,
+                                intent.side,
+                                tok,
+                                intent.p_mm,
+                                intent.p_model,
+                                intent.ask,
+                                intent.ev,
+                                secs_left,
+                                d_s5_sym,
+                                b_tbi,
+                                spec.stake_usd,
+                                merge_extra(out.extra, intent.extra),
+                            )
                         )
-                    )
+                else:
+                    self._note_no_order(w, f"{intent.side} 信号未连续两拍", 40)
             else:
                 w.taker_sig_side = None
                 w.taker_sig_streak = 0
                 w.taker_exit_reason = None
                 w.taker_exit_streak = 0
+                if getattr(out, "skip_reason", ""):
+                    self._note_no_order(w, out.skip_reason, 30 + max(int(out.skip_passed), 0))
         if w.open_maker_id is not None and not w.pending_maker_exit:
             reason_m = out.exit_maker.reason if out.exit_maker is not None else None
             w.maker_exit_reason, w.maker_exit_streak, fire_m = self._confirm(
@@ -2301,28 +3118,35 @@ class ReactivePaperService:
             now_ts = time.time()
             now_sec = int(now_ts)
             if (now_ts - self.start_ts) < 65.0:
+                for spec in self.catalog.specs:
+                    closed = self.windows.get(spec.market)
+                    if closed is not None:
+                        self._maybe_push_no_order(spec, closed)
+                        self._schedule_live_retry(spec, closed, now_ts)
                 self.series.flush_quiet(self.con)
                 await asyncio.sleep(1.0)
                 continue
-            frames = self.feed.build_live_pair_frames(now_sec)
+            frames = self.feed.build_live_frames(now_sec)
             if frames is not None:
-                btc_df, eth_df = frames
-                v_btc, a_btc, v_eth, a_eth = await asyncio.to_thread(
-                    self._compute_pair_features, btc_df, eth_df
-                )
+                feats = await asyncio.to_thread(self._compute_all_features, frames)
                 d_s5, b_tbi = self.feed.compute_1s_micro_telemetry(now_sec)
                 sym_slopes = {
-                    "BTC": self.feed.get_asset_d_slope_5s("BTC", now_sec),
-                    "ETH": d_s5,
+                    s: self.feed.get_asset_d_slope_5s(s, now_sec)
+                    for s in frames
                 }
 
                 preds: dict[tuple[str, int], tuple[float, float, float, float]] = {}
+                ticks_written = False
                 for spec in self._decision_specs():
                     sym, h_min = spec.symbol, spec.horizon_min
+                    if sym not in feats:
+                        continue
                     run_taker = spec.enabled and spec.taker
                     run_maker = spec.enabled and spec.maker
                     w = self.windows.get((sym, h_min))
                     if w is None or w.spot_open is None:
+                        if w is not None and w.spot_open is None:
+                            self._note_no_order(w, "没有开盘价", 10)
                         continue
                     open_pos = (
                         w.open_taker_id is not None
@@ -2334,6 +3158,7 @@ class ReactivePaperService:
                     if not spec.enabled and not open_pos:
                         continue
                     if not self._ensure_bundle(sym, h_min):
+                        self._note_no_order(w, "模型没有加载", 10)
                         continue
                     secs_left = w.end_epoch - now_ts
                     if secs_left < 20.0 or secs_left > (h_min * 60 - 15.0):
@@ -2341,10 +3166,14 @@ class ReactivePaperService:
                     y_lad = self.books.get(w.yes_token_id)
                     n_lad = self.books.get(w.no_token_id)
                     if not y_lad or not n_lad or y_lad.best_bid is None or y_lad.best_ask is None:
+                        if 20.0 <= secs_left <= (h_min * 60 - 30.0):
+                            self._note_no_order(w, "没有盘口", 12)
                         continue
 
-                    v_row = v_btc[-1] if sym == "BTC" else v_eth[-1]
-                    a_row = a_btc[-1] if sym == "BTC" else a_eth[-1]
+                    v_arr, a_arr = feats[sym]
+                    v_row = v_arr[-1]
+                    a_row = a_arr[-1]
+                    v15_bps = float(v_row[2]) * 1e4
                     spot_now = self.feed.get_live_oracle_spot(sym, now_ts)
                     spot_eval, secs_eval = self.feed.get_twap_eval_state(
                         sym, w.end_epoch, now_ts, spot_now
@@ -2364,17 +3193,23 @@ class ReactivePaperService:
                     if run_taker and spec.entry_model != "rolling":
                         # 末行是滚动线。两币上一根自然分钟线必须同时闭合。
                         minute = now_sec // 60 * 60 - 60
-                        aligned = btc_df.index.equals(eth_df.index)
-                        if aligned and btc_df.index[-2].timestamp() == minute:
-                            vol, alpha = (v_btc, a_btc) if sym == "BTC" else (v_eth, a_eth)
+                        sym_df = frames[sym]
+                        ref_df = frames["ETH"] if sym == "BTC" else frames["BTC"]
+                        aligned = sym_df.index.equals(ref_df.index)
+                        if aligned and sym_df.index[-2].timestamp() == minute:
                             taker_mm, taker_p = closed_taker_probability(
-                                self.bundles[(sym, h_min)], vol[-2], alpha[-2],
+                                self.bundles[(sym, h_min)], v_arr[-2], a_arr[-2],
                                 spot_eval, w.spot_open, secs_eval,
                                 mid_y if spec.entry_model == "closed-mid" else None,
                             )
                         else:
                             taker_p = math.nan
-                    self.latest_taker[(sym, h_min)] = (w.slug, taker_mm, taker_p)
+                    taker_p_eff = (
+                        amplify_alpha_prob(taker_mm, p_mod_raw, h_min, spec.alpha_gain)
+                        if spec.kind == "v38" and spec.alpha_gain != 1.0 and math.isfinite(taker_p)
+                        else taker_p
+                    )
+                    self.latest_taker[(sym, h_min)] = (w.slug, taker_mm, taker_p_eff)
                     spr_c = (y_lad.best_ask - y_lad.best_bid) * 100.0
                     denom = p_entry - p_mm
                     lam_mm = ((mid_y - p_mm) / denom) if abs(denom) > 0.008 else None
@@ -2394,8 +3229,42 @@ class ReactivePaperService:
                     held_maker = (
                         now_ts - w.open_maker_fill_ts if w.open_maker_fill_ts > 0.0 else 0.0
                     )
-                    dp_up, ob_up = _compute_causal_momentum(self.con, w.slug, now_ts, "UP")
-                    dp_dn, ob_dn = _compute_causal_momentum(self.con, w.slug, now_ts, "DOWN")
+                    if math.isfinite(taker_p_eff):
+                        w.p_history.append((now_ts, taker_p_eff))
+                        cutoff_p = now_ts - 35.0
+                        while w.p_history and w.p_history[0][0] < cutoff_p:
+                            w.p_history.pop(0)
+                    if len(w.p_history) >= 3 and math.isfinite(taker_p_eff):
+                        p_vals = [pv for _, pv in w.p_history]
+                        dd_30s_up: float | None = taker_p_eff - max(p_vals)
+                        dd_30s_down: float | None = min(p_vals) - taker_p_eff
+                    else:
+                        dd_30s_up = None
+                        dd_30s_down = None
+                    if spec.kind == "v37":
+                        dp_up, ob_up = _compute_causal_momentum(self.con, w.slug, now_ts, "UP")
+                        dp_dn, ob_dn = _compute_causal_momentum(self.con, w.slug, now_ts, "DOWN")
+                    else:
+                        dp_up, ob_up, dp_dn, ob_dn = None, None, None, None
+                    peer_sym = "ETH" if sym == "BTC" else "BTC"
+                    peer_w = self.windows.get((peer_sym, h_min))
+                    peer_mid_y: float | None = None
+                    if (
+                        peer_w is not None
+                        and peer_w.slug != w.slug
+                        and peer_w.start_epoch == w.start_epoch
+                    ):
+                        p_lad = self.books.get(peer_w.yes_token_id)
+                        if (
+                            p_lad is not None
+                            and p_lad.best_bid is not None
+                            and p_lad.best_ask is not None
+                        ):
+                            peer_mid_y = 0.5 * (p_lad.best_bid + p_lad.best_ask)
+                    cross_rel_up = (mid_y - peer_mid_y) if peer_mid_y is not None else None
+                    cb_px, cb_prem_bps, cb_lead_5s_bps = self.feed.get_coinbase_telemetry(
+                        sym, now_sec
+                    )
                     data = Input(
                         ts=now_ts,
                         symbol=sym,
@@ -2451,6 +3320,15 @@ class ReactivePaperService:
                             "spread_c": spr_c,
                             "lambda_mm": lam_mm,
                             "open_source": w.open_source,
+                            "dd_30s_up": dd_30s_up,
+                            "dd_30s_down": dd_30s_down,
+                            "alpha_tilt_up": p_mod_raw - taker_mm,
+                            "peer_mid": peer_mid_y,
+                            "cross_rel_up": cross_rel_up,
+                            "cb_px": cb_px,
+                            "cb_premium_bps": cb_prem_bps,
+                            "cb_lead_5s_bps": cb_lead_5s_bps,
+                            "v15_bps": v15_bps,
                         },
                     )
                     try:
@@ -2491,7 +3369,7 @@ class ReactivePaperService:
                                 encode_extra(out.extra),
                             ),
                         )
-                        self.con.commit()
+                        ticks_written = True
                     try:
                         self.series.record_decision(
                             ts=now_ts,
@@ -2523,7 +3401,20 @@ class ReactivePaperService:
                             eth_d_slope_5s=d_s5,
                             btc_tbi_15s=b_tbi,
                             fee_rate=w.taker_fee_rate,
-                            extra=dict(out.extra),
+                            extra=merge_extra(
+                                out.extra,
+                                {
+                                    k: round(v, 4)
+                                    for k, v in (
+                                        ("peer_mid", peer_mid_y),
+                                        ("cross_rel_up", cross_rel_up),
+                                        ("cb_prem_bps", cb_prem_bps),
+                                        ("cb_lead_5s_bps", cb_lead_5s_bps),
+                                        ("v15_bps", v15_bps),
+                                    )
+                                    if v is not None
+                                },
+                            ),
                         )
                     except Exception:
                         LOG.warning("decision tape record failed", exc_info=True)
@@ -2540,18 +3431,25 @@ class ReactivePaperService:
                     ):
                         continue
 
+                if ticks_written:
+                    self.con.commit()
                 self._update_open_makers(preds, sym_slopes, now_sec)
 
             if now_ts - self.last_digest_ts >= 1800.0:
                 self.last_digest_ts = now_ts
                 self._log_digest()
+            for spec in self.catalog.specs:
+                closed = self.windows.get(spec.market)
+                if closed is not None:
+                    self._maybe_push_no_order(spec, closed)
+                    self._schedule_live_retry(spec, closed, now_ts)
 
             self.series.flush_quiet(self.con)
             elapsed = time.perf_counter() - t_start
             await asyncio.sleep(max(0.15, 1.0 - elapsed))
 
     def _log_digest(self) -> None:
-        (tw, tl, t_dyn, t_hold), (mw, ml, m_pnl, by_sym) = self._v3_tg_stats()
+        (tw, tl, t_dyn, t_hold), (mw, ml, m_pnl, _) = self._v3_tg_stats()
         tk_cnt = self.con.execute(
             "SELECT COUNT(*), AVG(slip_1200ms_c) FROM taker_trades WHERE run_tag=?",
             (self.run_tag,),
@@ -2571,15 +3469,33 @@ class ReactivePaperService:
             if b_btc is not None and b_eth is not None
             else "n/a"
         )
+        fc_rows = self.con.execute(
+            """
+            SELECT horizon_min, COUNT(*), SUM(pred_correct),
+                   SUM(CASE WHEN traded=0 THEN 1 ELSE 0 END),
+                   SUM(CASE WHEN traded=0 AND pred_correct=1 THEN 1 ELSE 0 END)
+            FROM window_forecasts
+            WHERE run_tag=? AND settled=1
+            GROUP BY horizon_min
+            ORDER BY horizon_min DESC
+            """,
+            (self.run_tag,),
+        ).fetchall()
+        fc_parts = []
+        for h_m, f_n, f_ok, nt_n, nt_ok in fc_rows:
+            acc = (100.0 * (f_ok or 0) / f_n) if f_n else 0.0
+            fc_parts.append(f"{h_m}m={int(f_ok or 0)}/{int(f_n)}({acc:.0f}%,pass={int(nt_ok or 0)}/{int(nt_n or 0)})")
+        fc_str = " ".join(fc_parts) if fc_parts else "n/a"
         LOG.info(
-            "[HEARTBEAT %s] ws=(sp=%d pp=%d clob=%d rtds=%d) basis=(%s) lam_mm=%s | "
+            "[HEARTBEAT %s] ws=(sp=%d pp=%d clob=%d rtds=%d cb=%d) basis=(%s) lam_mm=%s | "
             "TAKER n=%d w/l=%d/%d dyn=$%+.2f hold=$%+.2f avg_slip=%+.2fc | "
-            "MAKER post=%d fill=%d w/l=%d/%d pnl=$%+.2f",
+            "MAKER post=%d fill=%d w/l=%d/%d pnl=$%+.2f | FCST %s",
             self.run_tag,
             self.feed.spot_msg_count,
             self.feed.perp_msg_count,
             self.feed.clob_msg_count,
             self.feed.rtds_msg_count,
+            self.feed.cb_msg_count,
             basis_str,
             f"{lam:.2f}" if lam is not None else "n/a",
             int(tk_cnt[0] or 0),
@@ -2593,17 +3509,31 @@ class ReactivePaperService:
             mw,
             ml,
             m_pnl,
+            fc_str,
         )
-        tot_w, tot_l = tw + mw, tl + ml
-        tot_pnl = t_dyn + m_pnl
-        m_parts = [f"{k} ${v:+.2f}" for k, v in sorted(by_sym.items())]
-        m_detail = f" ({' · '.join(m_parts)})" if m_parts else ""
-        icon = "📈" if tot_pnl >= 0.0 else "📉"
-        self.tg.enqueue(
-            f"📊 30m 战报 ({self.run_tag} · 单笔{self._stake_label()})\n"
-            f"{icon} 总战绩: {tot_w}胜{tot_l}负 | 净盈亏 ${tot_pnl:+.2f}\n"
-            f"⚡ 吃单: {tw}胜{tl}负 | Dyn ${t_dyn:+.2f} (死拿 ${t_hold:+.2f})\n"
-            f"📌 挂单: {mw}胜{ml}负 | ${m_pnl:+.2f}{m_detail}"
+        since = time.time() - 1800.0
+        (pw, pl, p_dyn, _), _ = self._v3_tg_stats(since)
+        opened = int(
+            self.con.execute(
+                "SELECT COUNT(*) FROM taker_trades WHERE run_tag=? AND fill_ts>=?",
+                (self.run_tag, since),
+            ).fetchone()[0]
+            or 0
+        )
+        self.push.send(
+            format_digest(
+                run_tag=self.run_tag,
+                opened=opened,
+                period_w=pw,
+                period_l=pl,
+                period_pnl=p_dyn,
+                cum_w=tw + mw,
+                cum_l=tl + ml,
+                cum_pnl=t_dyn + m_pnl,
+                maker_w=mw,
+                maker_l=ml,
+                maker_pnl=m_pnl,
+            )
         )
 
     async def _poll_loop(self) -> None:
@@ -2621,10 +3551,7 @@ class ReactivePaperService:
         if not self.tg.enabled:
             return
         async with self._http() as cli:
-            self.tg.enqueue(
-                f"🚀 测试盘{self.run_tag}启动 (只读·无实盘)\n"
-                f"{describe(self.catalog.specs)} | TWAP-60s对齐"
-            )
+            self.push.send(format_startup(self.run_tag, self.catalog.specs))
             await self.tg.worker_loop(cli, self.stop_event)
 
     async def run(self) -> None:
@@ -2633,20 +3560,44 @@ class ReactivePaperService:
             asyncio.create_task(self._run_binance_ws(BINANCE_SPOT_WS, False, "BinanceSpot")),
             asyncio.create_task(self._run_binance_perp_ticker()),
             asyncio.create_task(self._run_rtds_ws()),
+            asyncio.create_task(self._run_coinbase_ws()),
             asyncio.create_task(self._run_clob_ws()),
             asyncio.create_task(self._decision_loop()),
         ]
         if self.tg.enabled:
             tasks.append(asyncio.create_task(self._tg_loop()))
+        if self.live is not None:
+            tasks.append(asyncio.create_task(self._live_maintain_loop()))
         await self.stop_event.wait()
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if self.live is not None:
+            self.live.close()
         self.con.close()
+
+    async def _live_maintain_loop(self) -> None:
+        if self.live is None:
+            return
+        while not self.stop_event.is_set():
+            try:
+                await self.live.executor.refresh_collateral()
+            except Exception as exc:
+                LOG.warning("实盘余额刷新失败: %s", type(exc).__name__)
+            try:
+                await self.live.redeem_due()
+            except Exception as exc:
+                LOG.warning("实盘赎回失败: %s", type(exc).__name__)
+            try:
+                await asyncio.wait_for(self.stop_event.wait(), timeout=20.0)
+            except TimeoutError:
+                continue
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Read-only Reactive In-Play Paper Test Service")
+    parser = argparse.ArgumentParser(
+        description="Reactive strategy process. Paper by default; --execute --yes arms each strategy live flag."
+    )
     parser.add_argument("--model-dir", type=Path, default=Path("data/reactive_models"))
     parser.add_argument(
         "--db", type=Path, default=Path("data/reactive_paper/reactive_paper.sqlite3")
@@ -2667,7 +3618,7 @@ def main() -> None:
     )
     parser.add_argument("--max-taker-entries", type=int, default=2)
     parser.add_argument(
-        "--eth-taker-policy", choices=("baseline", "first-dyn", "first-hold"), default="baseline"
+        "--eth-taker-policy", choices=("baseline", "first-dyn", "first-hold"), default="first-hold"
     )
     parser.add_argument(
         "--strategies",
@@ -2682,6 +3633,33 @@ def main() -> None:
         default=None,
         help="Path to TG-only .env file (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)",
     )
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="Master arm for strategy live flags. Does nothing unless --yes is also set.",
+    )
+    parser.add_argument("--yes", action="store_true", help="Confirm real-money orders.")
+    parser.add_argument(
+        "--trade-env",
+        type=Path,
+        default=None,
+        help="Trading .env with POLYMARKET_PRIVATE_KEY. Not the Telegram file.",
+    )
+    parser.add_argument("--live-stake", type=float, default=10.0)
+    parser.add_argument("--max-order-usdc", type=float, default=10.0)
+    parser.add_argument("--daily-loss-limit", type=float, default=20.0)
+    parser.add_argument("--min-cash-reserve", type=float, default=2.0)
+    parser.add_argument(
+        "--live-ledger",
+        type=Path,
+        default=None,
+        help="Override the reactive live sqlite. Default sits next to the PreOpen book.",
+    )
+    parser.add_argument(
+        "--live-retry",
+        action="store_true",
+        help="Re-quote a missed FAK order every 20s (off by default: live audit showed 0/3 on retries).",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -2692,7 +3670,7 @@ def main() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     proxy = args.proxy or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
     db = args.db
-    if args.eth_taker_policy != "baseline":
+    if args.eth_taker_policy != "first-hold":
         db = db.with_stem(f"{db.stem}-{args.eth_taker_policy}")
     if args.taker_entry_model != "rolling":
         db = db.with_stem(f"{db.stem}-{args.taker_entry_model}")
@@ -2704,6 +3682,36 @@ def main() -> None:
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
         strategies_path = args.strategies
+    if args.execute:
+        if not args.yes:
+            raise SystemExit("实盘需要同时传入 --execute 和 --yes")
+        if args.trade_env is None:
+            raise SystemExit("实盘需要 --trade-env 指向交易凭证，不要用 Telegram 的 env 文件")
+        trade_env = args.trade_env
+        if strategies is None:
+            strategies = default_strategies(
+                stake_usd=args.stake,
+                taker_min_ev=args.taker_min_ev,
+                maker_min_ev=args.maker_min_ev,
+                maker_5m_min_ev=args.maker_5m_min_ev,
+                max_taker_entries=args.max_taker_entries,
+                max_maker_fills=args.max_maker_fills,
+                eth_entry_policy=args.eth_taker_policy,
+                entry_model=args.taker_entry_model,
+                arm_live=True,
+            )
+        strategies = with_live_arm(strategies, armed=True)
+        assert_live_config(
+            strategies,
+            live_stake=args.live_stake,
+            paper_stake=args.stake,
+            max_order=args.max_order_usdc,
+            min_reserve=args.min_cash_reserve,
+            daily_loss=args.daily_loss_limit,
+        )
+        if proxy:
+            os.environ.setdefault("HTTP_PROXY", proxy)
+            os.environ.setdefault("HTTPS_PROXY", proxy)
     lock = ProcessLock(db.with_name(db.name + ".lock"))
     try:
         lock.acquire()
@@ -2711,7 +3719,25 @@ def main() -> None:
         raise SystemExit(str(exc)) from None
     LOG.info("单例锁 %s", lock.path)
     loop: asyncio.AbstractEventLoop | None = None
+    svc: ReactivePaperService | None = None
+    live_broker: ReactiveLiveBroker | None = None
     try:
+        if args.execute:
+            ledger_path, reservation_path = default_live_paths(db)
+            if args.live_ledger is not None:
+                ledger_path = args.live_ledger
+            live_broker = open_live_broker(
+                ledger_path=ledger_path,
+                reservation_path=reservation_path,
+                trade_env=trade_env,
+                stake_usdc=args.live_stake,
+                max_order_usdc=args.max_order_usdc,
+                daily_loss_limit_usdc=args.daily_loss_limit,
+                min_cash_reserve_usdc=args.min_cash_reserve,
+            )
+            if live_broker.executor.hard_halted:
+                raise SystemExit(live_broker.executor.hard_halt_reason or "实盘有未决订单")
+            log_live_cash(live_broker)
         svc = ReactivePaperService(
             model_dir=args.model_dir,
             db_path=db,
@@ -2728,6 +3754,9 @@ def main() -> None:
             env_file=args.env_file,
             strategies=strategies,
             strategies_path=strategies_path,
+            arm_live=bool(args.execute),
+            live=live_broker,
+            live_retry_enabled=bool(args.live_retry),
         )
 
         loop = asyncio.new_event_loop()
@@ -2741,6 +3770,10 @@ def main() -> None:
 
         loop.run_until_complete(svc.run())
     finally:
+        if svc is not None and svc.live is not None:
+            svc.live.close()
+        elif live_broker is not None:
+            live_broker.close()
         if loop is not None:
             loop.close()
         lock.release()

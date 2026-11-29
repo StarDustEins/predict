@@ -233,6 +233,21 @@ uv run predict market session-key-browser
 
 将统一多策略实盘服务与 HTTP 控制面跑在同一进程/事件循环，支持不停机动态管理：
 
+#### 一键启动控制台与 API（推荐）
+
+```bash
+# 自动安装锁定前端依赖、构建 web/dist，并由 FastAPI 同时提供 API 和 /console/
+# 以下为只读模式：不加载钱包、不创建交易执行器
+./scripts/start_console.sh --probe --port 8000 --data-dir data/live
+
+# 已构建过前端时快速重启
+./scripts/start_console.sh --skip-build --probe --port 8000 --data-dir data/live
+```
+
+启动后访问 `http://127.0.0.1:8000/console/`。脚本会检查 `uv`、`npm` 和构建产物，使用 `exec` 将信号直接交给 FastAPI；`Ctrl+C` 即可停止。除 `--skip-build` 外，其余参数原样透传给 `predict serve live`，例如 `--host`、`--port`、`--inplay-shadow`。脚本不会默认开启实盘，真实下单仍需显式传入 `--execute --yes`；查看完整说明运行 `./scripts/start_console.sh --help`。
+
+#### 手动分步启动
+
 ```bash
 # 启动（实盘需 --execute --yes；建议设置 --api-token）
 # 与生产部署相同，可在同一进程启用七币种 InPlay/Maker Shadow
@@ -253,9 +268,11 @@ uv run predict serve live --probe --host 127.0.0.1 --port 8000 --data-dir data/l
 | `DELETE /strategies/{id}/overrides` | 清除该策略全部覆盖，恢复 profile 默认 |
 | `GET /params` / `PATCH /params` / `DELETE /params/{name}` | 全局动态参数（含风控阈值）查看/合并/移除 |
 | `GET /orders?limit=&symbol=` | 最近实盘成交账本（实盘模式） |
+| `GET /console` | shadcn/ui 控制台：收益可视化、策略配置、订单明细与汇总统计（一键脚本自动构建并挂载） |
 | `GET /report` | 交互式成交复盘：版本对比、实盘/影子 Taker、Maker 限价与结果图；页面本身不含账本数据 |
 | `GET /report/data?days=30` | 报告脱敏数据（1–90 天），沿用 Bearer 鉴权且 `Cache-Control: no-store` |
 
+- 新控制台开发：另开终端执行 `cd web && npm install && npm run dev`，访问 `http://127.0.0.1:5173/console/`；Vite 自动代理 FastAPI。生产推荐执行 `./scripts/start_console.sh`，或手动执行 `cd web && npm ci && npm run build` 后启动服务并访问 `/console/`，详见 `web/README.md`。
 - 所有修改经 `runtime_config.json` 校验（边界+跨字段约束）后原子落盘、立即热加载，并写入审计历史 `runtime_config_history.jsonl`；Telegram 推送变更摘要。
 - 策略级覆盖优先级：策略覆盖 > 全局覆盖 > profile 默认。七个币种均可独立设置 `enabled`、`stake_usdc`、`min_ev`、买卖价区间等；ETH/BTC 的同一组覆盖同时作用于其 PreOpen/InPlay，纯影子币种只作用于 InPlay/Maker。`enabled=false` 会停止该币新的 PreOpen 真实订单和 InPlay/Maker 信号，PreOpen 只读影子采集、已有仓位管理、结算与赎回继续；清除覆盖后恢复原始默认值。
 - 在浏览器打开 `/report` 即可查看报告；若配置了 token，页面会要求输入一次，并通过 `Authorization: Bearer` 请求 `/report/data`，不会把 token 写入 URL 或本地存储。价格与版本来自 `paper_windows`，Maker 使用严格成交 PnL，真实与影子盈亏不合并。

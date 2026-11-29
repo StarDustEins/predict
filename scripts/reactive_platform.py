@@ -10,11 +10,11 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-_SYMBOLS = {"BTC", "ETH"}
+_SYMBOLS = {"BTC", "ETH", "SOL"}
 _HORIZONS = {5, 15}
 _POLICIES = {"baseline", "first-dyn", "first-hold"}
 _MODELS = {"rolling", "closed", "closed-mid"}
@@ -31,10 +31,19 @@ _KNOWN_FIELDS = {
     "max_taker_entries",
     "max_maker_fills",
     "p_model_min",
+    "p_mm_min",
+    "v15_min_bps",
     "max_ev",
+    "alpha_tilt_min",
+    "alpha_gain",
+    "max_drawdown_30s",
+    "cross_rel_min",
+    "min_entry_price",
+    "max_entry_price",
     "entry_policy",
     "entry_model",
     "kind",
+    "live",
 }
 
 
@@ -91,11 +100,20 @@ class StrategySpec:
     maker_min_ev: float = 0.035
     max_taker_entries: int = 2
     max_maker_fills: int = 1
-    p_model_min: float = 0.62
-    max_ev: float = 0.04
-    entry_policy: str = "baseline"
+    p_model_min: float = 0.58
+    p_mm_min: float = 0.56
+    v15_min_bps: float = 0.0
+    max_ev: float = 0.20
+    alpha_tilt_min: float = 0.003
+    alpha_gain: float = 1.5
+    max_drawdown_30s: float = 0.05
+    cross_rel_min: float = -0.07
+    min_entry_price: float = 0.25
+    max_entry_price: float = 0.75
+    entry_policy: str = "first-hold"
     entry_model: str = "rolling"
-    kind: str = "v37"
+    kind: str = "v38"
+    live: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -111,10 +129,11 @@ def default_strategies(
     maker_5m_min_ev: float = 0.055,
     max_taker_entries: int = 2,
     max_maker_fills: int = 1,
-    eth_entry_policy: str = "baseline",
+    eth_entry_policy: str = "first-hold",
     entry_model: str = "rolling",
+    arm_live: bool = False,
 ) -> list[StrategySpec]:
-    """The three markets the paper service already runs, with the current switches."""
+    """The three markets this process runs. ``arm_live`` turns on the 15m takers only."""
     common = dict(
         stake_usd=stake_usd,
         taker_min_ev=taker_min_ev,
@@ -123,21 +142,52 @@ def default_strategies(
         entry_model=entry_model,
     )
     return [
-        StrategySpec("btc-15m", "BTC", 15, maker_min_ev=maker_min_ev, **common),
+        StrategySpec(
+            "btc-15m",
+            "BTC",
+            15,
+            maker_min_ev=maker_min_ev,
+            p_model_min=0.60,
+            p_mm_min=0.56,
+            v15_min_bps=2.5,
+            alpha_gain=1.0,
+            live=arm_live,
+            **common,
+        ),
         StrategySpec(
             "eth-15m",
             "ETH",
             15,
             maker_min_ev=maker_min_ev,
+            p_mm_min=0.56,
+            v15_min_bps=2.0,
+            alpha_gain=1.5,
             entry_policy=eth_entry_policy,
+            live=arm_live,
             **common,
         ),
         StrategySpec(
             "eth-5m",
             "ETH",
             5,
-            taker=False,
+            taker=True,
             maker_min_ev=maker_5m_min_ev,
+            p_mm_min=0.56,
+            v15_min_bps=0.0,
+            alpha_gain=1.0,
+            live=False,
+            **common,
+        ),
+        StrategySpec(
+            "sol-15m",
+            "SOL",
+            15,
+            taker=True,
+            maker_min_ev=maker_min_ev,
+            p_mm_min=0.56,
+            v15_min_bps=2.0,
+            alpha_gain=1.5,
+            live=False,
             **common,
         ),
     ]
@@ -189,17 +239,17 @@ def strategy_from_obj(raw: dict[str, Any]) -> StrategySpec:
     name = _req_str(raw, "name")
     symbol = _req_str(raw, "symbol").upper()
     if symbol not in _SYMBOLS:
-        raise ValueError(f"策略 {name} 的 symbol 只能是 BTC 或 ETH")
+        raise ValueError(f"策略 {name} 的 symbol 只能是 BTC、ETH 或 SOL")
     horizon = _bounded_int(raw, "horizon_min", 0, 5, 15)
     if horizon not in _HORIZONS:
         raise ValueError(f"策略 {name} 的 horizon_min 只能是 5 或 15")
-    policy = str(raw.get("entry_policy", "baseline"))
+    policy = str(raw.get("entry_policy", "first-hold"))
     model = str(raw.get("entry_model", "rolling"))
     if policy not in _POLICIES:
         raise ValueError(f"策略 {name} 的 entry_policy 未知: {policy}")
     if model not in _MODELS:
         raise ValueError(f"策略 {name} 的 entry_model 未知: {model}")
-    kind = raw.get("kind", "v37")
+    kind = raw.get("kind", "v38")
     if not isinstance(kind, str) or not kind.strip():
         raise ValueError(f"策略 {name} 的 kind 需要字符串")
     kind = kind.strip()
@@ -228,11 +278,32 @@ def strategy_from_obj(raw: dict[str, Any]) -> StrategySpec:
         maker_min_ev=_bounded(raw, "maker_min_ev", 0.035, 0.0, 0.2),
         max_taker_entries=_bounded_int(raw, "max_taker_entries", 2, 1, 5),
         max_maker_fills=_bounded_int(raw, "max_maker_fills", 1, 1, 5),
-        p_model_min=_bounded(raw, "p_model_min", 0.62, 0.50, 0.95),
-        max_ev=_bounded(raw, "max_ev", 0.04, 0.0, 0.20),
+        p_model_min=_bounded(raw, "p_model_min", 0.58, 0.50, 0.95),
+        p_mm_min=_bounded(raw, "p_mm_min", 0.56, 0.0, 0.90),
+        v15_min_bps=_bounded(
+            raw,
+            "v15_min_bps",
+            2.5 if (symbol == "BTC" and horizon == 15) else (2.0 if horizon == 15 else 0.0),
+            0.0,
+            20.0,
+        ),
+        max_ev=_bounded(raw, "max_ev", 0.20, 0.0, 0.50),
+        alpha_tilt_min=_bounded(raw, "alpha_tilt_min", 0.003, -0.50, 0.20),
+        alpha_gain=_bounded(
+            raw,
+            "alpha_gain",
+            1.0 if symbol == "BTC" else (1.5 if horizon == 15 else 1.0),
+            0.5,
+            4.0,
+        ),
+        max_drawdown_30s=_bounded(raw, "max_drawdown_30s", 0.05, 0.0, 1.0),
+        cross_rel_min=_bounded(raw, "cross_rel_min", -0.07, -1.0, 0.5),
+        min_entry_price=_bounded(raw, "min_entry_price", 0.25, 0.0, 1.0),
+        max_entry_price=_bounded(raw, "max_entry_price", 0.75, 0.0, 1.0),
         entry_policy=policy,
         entry_model=model,
         kind=kind,
+        live=_flag(raw, "live", False),
         extra=extra,
     )
 
@@ -258,11 +329,20 @@ def load_strategies(path: Path) -> list[StrategySpec]:
     return specs
 
 
+def with_live_arm(specs: list[StrategySpec], *, armed: bool) -> list[StrategySpec]:
+    """The process master switch. A strategy ``live`` flag does nothing until armed."""
+    if armed:
+        return list(specs)
+    return [replace(spec, live=False) for spec in specs]
+
+
 def describe(specs: list[StrategySpec]) -> str:
     parts = []
     for spec in specs:
         if not spec.enabled:
             state = "关"
+        elif spec.live and spec.taker:
+            state = "实盘"
         elif spec.taker and spec.maker:
             state = "吃+挂"
         elif spec.taker:
@@ -278,7 +358,16 @@ def describe(specs: list[StrategySpec]) -> str:
 class StrategyCatalog:
     """Strategy list. A configured file is reread when its mtime changes."""
 
-    def __init__(self, specs: list[StrategySpec], path: Path | None = None) -> None:
+    def __init__(
+        self,
+        specs: list[StrategySpec],
+        path: Path | None = None,
+        *,
+        armed: bool = False,
+    ) -> None:
+        """``armed`` is the process master switch. A file ``live`` flag stays off until then."""
+        self.armed = bool(armed)
+        specs = with_live_arm(specs, armed=self.armed)
         markets = [spec.market for spec in specs]
         if len(markets) != len(set(markets)):
             raise ValueError("同一市场只能有一个策略")
@@ -307,7 +396,7 @@ class StrategyCatalog:
                 self._last_error = message
             self._mtime = mtime
             return False
-        self.specs = specs
+        self.specs = with_live_arm(specs, armed=self.armed)
         self._mtime = mtime
         self._last_error = ""
         return True

@@ -121,8 +121,13 @@ class LiveOrderStore:
         requested_usdc: float,
         max_price: float,
         fee_rate: float,
+        replace_no_fill: bool = False,
     ) -> None:
-        """Atomically reserve ``slug`` as ``submitting`` BEFORE sending any HTTP order."""
+        """Atomically reserve ``slug`` as ``submitting`` BEFORE sending any HTTP order.
+
+        ``replace_no_fill`` archives a confirmed miss so a 15-minute strategy can
+        try again. A fill, a partial, or an uncertain row stays put.
+        """
         now = _utc_iso()
         self.conn.execute("BEGIN IMMEDIATE")
         try:
@@ -132,11 +137,21 @@ class LiveOrderStore:
             ).fetchone()[0]
             if uncertain > 0:
                 raise RuntimeError(f"存在 {uncertain} 笔未决/异常订单，禁止继续下单")
-            exists = self.conn.execute(
-                "SELECT 1 FROM live_orders WHERE slug = ?", (slug,)
+            existing = self.conn.execute(
+                "SELECT status FROM live_orders WHERE slug = ?", (slug,)
             ).fetchone()
-            if exists is not None:
-                raise RuntimeError(f"市场 {slug} 已有实盘订单记录（幂等保护）")
+            if existing is not None:
+                if not replace_no_fill or existing[0] not in ("rejected", "accepted_no_fill"):
+                    raise RuntimeError(f"市场 {slug} 已有实盘订单记录（幂等保护）")
+                literal = slug.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                taken = self.conn.execute(
+                    "SELECT COUNT(*) FROM live_orders WHERE slug LIKE ? ESCAPE '\\'",
+                    (f"{literal}#miss-%",),
+                ).fetchone()[0]
+                self.conn.execute(
+                    "UPDATE live_orders SET slug = ? WHERE slug = ?",
+                    (f"{slug}#miss-{int(taken) + 1}", slug),
+                )
             self.conn.execute(
                 """
                 INSERT INTO live_orders (

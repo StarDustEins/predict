@@ -46,6 +46,7 @@ class LiveOrderExecutor:
         max_consecutive_errors: int = 3,
         order_type: str = "FAK",
         reservation_path: Path | None = None,
+        collateral_cache_ttl_secs: float = 35.0,
     ) -> None:
         if max_order_usdc <= 0.0:
             raise ValueError("max_order_usdc 必须 > 0")
@@ -80,6 +81,7 @@ class LiveOrderExecutor:
         self.min_cash_reserve_usdc = float(min_cash_reserve_usdc)
         self.max_consecutive_errors = max(int(max_consecutive_errors), 1)
         self.order_type = order_type
+        self.collateral_cache_ttl_secs = max(float(collateral_cache_ttl_secs), 0.0)
         res_p = reservation_path or (ledger.path.parent.parent / ".wallet_reservations.json")
         self._reservations = _SharedWalletReservations(res_p)
         self._risk_view = _SharedWalletRiskView(ledger.path)
@@ -150,7 +152,7 @@ class LiveOrderExecutor:
         ):
             return (
                 False,
-                f"UTC日峰值回撤熔断(回撤={drawdown:.2f}u >= "
+                f"30分钟峰值回撤熔断(回撤={drawdown:.2f}u >= "
                 f"{self.session_drawdown_limit_usdc:.2f}u)",
             )
         losses = int(m["consecutive_losses"])
@@ -262,14 +264,37 @@ class LiveOrderExecutor:
         decision: PreOpenDecision,
     ) -> dict[str, Any]:
         """Submit a real limit-protected FAK buy order for a confirmed ``PreOpenDecision``."""
-        ok, block_reason = self.risk_check(side=decision.side)
+        return await self.submit_buy(
+            meta=meta,
+            side=str(decision.side),
+            amount_usdc=float(decision.fill.amount_usdc),
+            limit_price=float(decision.fill.limit_price),
+            ask=float(decision.ask),
+        )
+
+    async def submit_buy(
+        self,
+        *,
+        meta: MarketMeta,
+        side: str,
+        amount_usdc: float,
+        limit_price: float,
+        ask: float,
+        replace_no_fill: bool = False,
+    ) -> dict[str, Any]:
+        """Submit one limit-protected FAK buy. ``side`` is ``YES`` or ``NO``.
+
+        PreOpen calls this through :meth:`submit_decision`. Other strategies must
+        pass the same side vocabulary so the shared-wallet breakers stay aligned.
+        """
+        ok, block_reason = self.risk_check(side=side)
         if not ok:
             return {"executed": False, "status": "blocked", "reason": block_reason}
 
-        if self.ledger.has_order(meta.slug):
+        if self.ledger.has_order(meta.slug) and not replace_no_fill:
             return {"executed": False, "status": "duplicate", "reason": "该市场已下单(幂等保护)"}
 
-        req_stake_f = float(decision.fill.amount_usdc)
+        req_stake_f = float(amount_usdc)
         req_stake_f = math.floor((req_stake_f + 1e-12) * 100.0) / 100.0
         if req_stake_f < 1.0:
             return {
@@ -278,38 +303,80 @@ class LiveOrderExecutor:
                 "reason": f"下单金额过小({req_stake_f:.2f}u)",
             }
 
-        max_px_f = min(max(round(float(decision.fill.limit_price), 2), 0.01), 0.99)
-        token_id = meta.up_token if decision.side == "YES" else meta.down_token
+        max_px_f = min(max(round(float(limit_price), 2), 0.01), 0.99)
+        token_id = meta.up_token if side == "YES" else meta.down_token
         max_px_dec = Decimal(f"{max_px_f:.2f}")
 
         async with self._lock:
             # Re-verify risk + fresh USDC collateral inside serialized lock
-            ok, block_reason = self.risk_check(side=decision.side)
+            ok, block_reason = self.risk_check(side=side)
             if not ok:
                 return {"executed": False, "status": "blocked", "reason": block_reason}
 
-            try:
-                bal = await asyncio.to_thread(self._read_collateral_sync)
-                self.collateral_usdc = round(bal, 4)
-                self.collateral_updated_ms = int(time.time() * 1000)
-            except Exception as exc:
-                self.consecutive_errors += 1
-                if self.consecutive_errors >= self.max_consecutive_errors:
-                    self.hard_halted = True
-                    self.hard_halt_reason = f"连续{self.consecutive_errors}次余额查询失败: {exc}"
-                return {
-                    "executed": False,
-                    "status": "balance_error",
-                    "reason": f"余额读取失败:{type(exc).__name__}",
-                }
+            # Use recently refreshed collateral on the hot path to avoid a 1.5-2.5s
+            # blocking RPC round-trip before FAK submission (which caused winning fills
+            # to miss and falling knives to fill). Fall back to a live read when stale
+            # or when cached balance looks too low.
+            now_ms = int(time.time() * 1000)
+            cache_fresh = (
+                self.collateral_usdc is not None
+                and self.collateral_cache_ttl_secs > 0.0
+                and (now_ms - self.collateral_updated_ms)
+                <= int(self.collateral_cache_ttl_secs * 1000.0)
+            )
+            used_cache = False
+            if cache_fresh:
+                bal = float(self.collateral_usdc)  # type: ignore[arg-type]
+                used_cache = True
+            else:
+                try:
+                    bal = await asyncio.to_thread(self._read_collateral_sync)
+                    self.collateral_usdc = round(bal, 4)
+                    self.collateral_updated_ms = int(time.time() * 1000)
+                except Exception as exc:
+                    self.consecutive_errors += 1
+                    if self.consecutive_errors >= self.max_consecutive_errors:
+                        self.hard_halted = True
+                        self.hard_halt_reason = (
+                            f"连续{self.consecutive_errors}次余额查询失败: {exc}"
+                        )
+                    return {
+                        "executed": False,
+                        "status": "balance_error",
+                        "reason": f"余额读取失败:{type(exc).__name__}",
+                    }
 
             stake_f, cash_err = self.compute_effective_stake(
                 requested_usdc=req_stake_f,
-                ask_price=float(decision.ask),
+                ask_price=float(ask),
                 min_shares=float(meta.min_shares),
                 fee_rate=float(meta.fee_rate),
                 balance_usdc=bal,
             )
+            if used_cache and (stake_f is None or stake_f + 1e-9 < req_stake_f):
+                try:
+                    bal = await asyncio.to_thread(self._read_collateral_sync)
+                    self.collateral_usdc = round(bal, 4)
+                    self.collateral_updated_ms = int(time.time() * 1000)
+                except Exception as exc:
+                    self.consecutive_errors += 1
+                    if self.consecutive_errors >= self.max_consecutive_errors:
+                        self.hard_halted = True
+                        self.hard_halt_reason = (
+                            f"连续{self.consecutive_errors}次余额查询失败: {exc}"
+                        )
+                    return {
+                        "executed": False,
+                        "status": "balance_error",
+                        "reason": f"余额读取失败:{type(exc).__name__}",
+                    }
+                stake_f, cash_err = self.compute_effective_stake(
+                    requested_usdc=req_stake_f,
+                    ask_price=float(ask),
+                    min_shares=float(meta.min_shares),
+                    fee_rate=float(meta.fee_rate),
+                    balance_usdc=bal,
+                )
             if stake_f is None:
                 return {
                     "executed": False,
@@ -323,7 +390,7 @@ class LiveOrderExecutor:
                     "reason": f"定额下单要求{req_stake_f:.2f}u，可用额度仅支持{stake_f:.2f}u",
                 }
             stake_dec = Decimal(f"{stake_f:.2f}")
-            fee_ratio = _fee_headroom_ratio(float(decision.ask), float(meta.fee_rate))
+            fee_ratio = _fee_headroom_ratio(float(ask), float(meta.fee_rate))
             reserve_amt = round(stake_f * (1.0 + fee_ratio), 4)
 
             # Durable pre-insert BEFORE HTTP placement
@@ -333,12 +400,13 @@ class LiveOrderExecutor:
                     symbol=meta.symbol,
                     condition_id=meta.condition_id,
                     token_id=token_id,
-                    side=decision.side,
+                    side=side,
                     start_epoch=meta.start_epoch,
                     end_epoch=meta.end_epoch,
                     requested_usdc=stake_f,
                     max_price=max_px_f,
                     fee_rate=meta.fee_rate,
+                    replace_no_fill=replace_no_fill,
                 )
             except Exception as exc:
                 return {"executed": False, "status": "ledger_blocked", "reason": str(exc)}
