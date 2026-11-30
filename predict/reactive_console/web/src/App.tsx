@@ -8,6 +8,7 @@ import { Button } from "./components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "./components/ui/card"
 import { Input } from "./components/ui/input"
 import { Label } from "./components/ui/label"
+import { Popover, PopoverContent, PopoverTrigger } from "./components/ui/popover"
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "./components/ui/select"
@@ -36,9 +37,9 @@ function statusLabel(strategy: Strategy) {
 
 function Kpi({ label, value, tone }: { label: string; value: string; tone?: string }) {
   return (
-    <div className="px-3 py-3 sm:px-4">
+    <div className="px-3 py-2.5 sm:px-4">
       <div className="text-xs text-muted-foreground">{label}</div>
-      <div className={`numeric mt-1 text-xl font-semibold tracking-tight ${tone ?? ""}`}>{value}</div>
+      <div className={`numeric mt-0.5 text-lg font-semibold tracking-tight sm:text-xl ${tone ?? ""}`}>{value}</div>
     </div>
   )
 }
@@ -56,11 +57,20 @@ function StatsGrid({ stats }: { stats: Stats }) {
   )
 }
 
+function MiniStat({ label, value, tone }: { label: string; value: string; tone?: string }) {
+  return (
+    <div className="rounded-md border bg-secondary/30 px-2.5 py-1.5">
+      <div className="text-[11px] text-muted-foreground">{label}</div>
+      <div className={`numeric text-sm font-semibold ${tone ?? ""}`}>{value}</div>
+    </div>
+  )
+}
+
 function ToggleField({ id, label, checked, onChange }: {
   id: string; label: string; checked: boolean; onChange: (value: boolean) => void
 }) {
   return (
-    <div className="flex min-h-11 items-center justify-between gap-3 rounded-md border bg-secondary/40 px-3 py-2">
+    <div className="flex min-h-10 items-center justify-between gap-3 rounded-md border bg-secondary/40 px-3 py-1.5">
       <Label htmlFor={id} className="cursor-pointer text-sm">{label}</Label>
       <Switch id={id} checked={checked} onCheckedChange={onChange} />
     </div>
@@ -160,74 +170,89 @@ export default function App() {
   }
 
   return (
-    <div className="mx-auto max-w-[1600px] px-3 py-4 sm:px-5 lg:px-7">
+    <div className="mx-auto max-w-[1600px] px-3 pb-4 sm:px-5 lg:px-7">
       <Toaster theme="dark" position="bottom-right" />
-      <header className="mb-4 flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-3">
-            <span className="text-xl font-bold tracking-tight">REACTIVE</span>
-            <span className="text-sm text-muted-foreground">策略运营台</span>
+      <header className="sticky top-0 z-40 -mx-3 border-b bg-background/95 px-3 py-2.5 backdrop-blur sm:-mx-5 sm:px-5 lg:-mx-7 lg:px-7">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+          <div className="flex items-center gap-2.5">
+            <span className={`size-2 rounded-full ${overview?.service.running ? "bg-primary" : "bg-destructive"}`} />
+            <span className="text-lg font-bold tracking-tight">REACTIVE</span>
+            <span className="hidden text-xs text-muted-foreground sm:inline">
+              {overview?.service.running ? `交易服务运行中 · PID ${overview.service.pid}` : "交易服务未连接"}
+            </span>
           </div>
-          <div className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
-            <span className={`size-1.5 rounded-full ${overview?.service.running ? "bg-primary" : "bg-destructive"}`} />
-            {overview?.service.running ? `交易服务运行中 · PID ${overview.service.pid}` : "交易服务未连接"}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex rounded-md border bg-card p-0.5" aria-label="账本">
+              {(["paper", "live"] as Mode[]).map((value) => (
+                <Button key={value} size="sm" variant={mode === value ? "secondary" : "ghost"}
+                  className={`h-7 px-2.5 ${mode === value ? "bg-accent text-primary" : "text-muted-foreground"}`}
+                  aria-pressed={mode === value} onClick={() => setMode(value)}>
+                  {value === "paper" ? "模拟盘" : "实盘"}
+                </Button>
+              ))}
+            </div>
+            <Select value={String(days)} onValueChange={(value) => setDays(Number(value))}>
+              <SelectTrigger className="h-8 w-[104px]" aria-label="统计范围"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="7">近 7 天</SelectItem><SelectItem value="30">近 30 天</SelectItem>
+                <SelectItem value="90">近 90 天</SelectItem>
+              </SelectContent>
+            </Select>
+            <Button variant="outline" size="icon" className="size-8" onClick={refresh} disabled={refreshing} aria-label="刷新数据">
+              <RefreshCw className={refreshing ? "animate-spin" : ""} />
+            </Button>
+            <Popover>
+              <PopoverTrigger asChild>
+                <Button variant="outline" size="icon" className="relative size-8" aria-label="推送设置">
+                  <Bell />
+                  <span className={`absolute right-1 top-1 size-1.5 rounded-full ${notifications.enabled ? "bg-primary" : "bg-muted-foreground/50"}`} />
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent align="end" className="w-72 space-y-3 p-4">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2 text-sm font-medium"><Bell className="size-4 text-primary" />Telegram 推送</div>
+                  <Badge variant={notifications.enabled ? "secondary" : "outline"}>{notifications.enabled ? "已启用" : "已停用"}</Badge>
+                </div>
+                <div className="flex min-h-9 items-center justify-between gap-3">
+                  <Label htmlFor="push-enabled" className="cursor-pointer text-sm">启用推送</Label>
+                  <Switch id="push-enabled" checked={notifications.enabled} onCheckedChange={(enabled) => setNotifications((value) => ({ ...value, enabled }))} />
+                </div>
+                <div className="flex min-h-9 items-center justify-between gap-3">
+                  <Label htmlFor="no-order" className="cursor-pointer text-sm">未下单通知</Label>
+                  <Switch id="no-order" checked={notifications.no_order} onCheckedChange={(no_order) => setNotifications((value) => ({ ...value, no_order }))} />
+                </div>
+                <div>
+                  <div className="mb-1.5 text-sm text-muted-foreground">摘要频率</div>
+                  <div className="flex rounded-md border bg-card p-0.5" role="group" aria-label="摘要频率">
+                    {[15, 30, 60].map((minutes) => (
+                      <Button key={minutes} size="sm" variant={notifications.digest_minutes === minutes ? "secondary" : "ghost"}
+                        className={`h-7 flex-1 px-2 ${notifications.digest_minutes === minutes ? "bg-accent text-primary" : "text-muted-foreground"}`}
+                        aria-pressed={notifications.digest_minutes === minutes}
+                        onClick={() => setNotifications((value) => ({ ...value, digest_minutes: minutes }))}>
+                        {minutes} 分钟
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+                <Button className="w-full" onClick={saveNotifications} disabled={!overview || savingPush}>
+                  <Save />{savingPush ? "保存中" : "保存推送配置"}
+                </Button>
+              </PopoverContent>
+            </Popover>
           </div>
-        </div>
-        <div className="flex flex-wrap items-end gap-2">
-          <div className="flex rounded-md border bg-card p-1" aria-label="账本">
-            {(["paper", "live"] as Mode[]).map((value) => (
-              <Button key={value} size="sm" variant={mode === value ? "secondary" : "ghost"}
-                className={mode === value ? "bg-accent text-primary" : "text-muted-foreground"}
-                aria-pressed={mode === value} onClick={() => setMode(value)}>
-                {value === "paper" ? "模拟盘" : "实盘"}
-              </Button>
-            ))}
-          </div>
-          <Select value={String(days)} onValueChange={(value) => setDays(Number(value))}>
-            <SelectTrigger className="w-[112px]" aria-label="统计范围"><SelectValue /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="7">近 7 天</SelectItem><SelectItem value="30">近 30 天</SelectItem>
-              <SelectItem value="90">近 90 天</SelectItem>
-            </SelectContent>
-          </Select>
-          <Button variant="outline" size="icon" onClick={refresh} disabled={refreshing} aria-label="刷新数据">
-            <RefreshCw className={refreshing ? "animate-spin" : ""} />
-          </Button>
         </div>
       </header>
 
-      {overview?.warnings.map((warning) => <div key={warning} className="mb-3 rounded-md border border-amber-700/50 bg-amber-950/30 px-3 py-2 text-sm text-amber-200">{warning}</div>)}
-      {loading && !overview ? <Skeleton className="h-[84px] w-full" /> : overview && <StatsGrid stats={overview.stats} />}
+      {overview?.warnings.map((warning) => <div key={warning} className="mt-3 rounded-md border border-amber-700/50 bg-amber-950/30 px-3 py-2 text-sm text-amber-200">{warning}</div>)}
+      <div className="mt-3">
+        {loading && !overview ? <Skeleton className="h-[76px] w-full" /> : overview && <StatsGrid stats={overview.stats} />}
+      </div>
 
-      <Card className="mt-3 gap-0 py-3">
-        <CardContent className="grid gap-3 px-3 sm:px-4 lg:grid-cols-[1fr_1fr_1fr_1fr_auto] lg:items-end">
-          <div className="flex items-center gap-2 text-sm font-medium lg:min-h-9"><Bell className="size-4 text-primary" />Telegram 推送</div>
-          <div className="flex min-h-9 items-center justify-between gap-3 lg:justify-start">
-            <Label htmlFor="push-enabled">启用推送</Label>
-            <Switch id="push-enabled" checked={notifications.enabled} onCheckedChange={(enabled) => setNotifications((value) => ({ ...value, enabled }))} />
-          </div>
-          <div className="flex items-center gap-2">
-            <Label htmlFor="digest" className="shrink-0 text-muted-foreground">摘要</Label>
-            <Select value={String(notifications.digest_minutes)} onValueChange={(value) => setNotifications((current) => ({ ...current, digest_minutes: Number(value) }))}>
-              <SelectTrigger id="digest" className="w-full"><SelectValue /></SelectTrigger>
-              <SelectContent><SelectItem value="15">15 分钟</SelectItem><SelectItem value="30">30 分钟</SelectItem><SelectItem value="60">60 分钟</SelectItem></SelectContent>
-            </Select>
-          </div>
-          <div className="flex min-h-9 items-center justify-between gap-3 lg:justify-start">
-            <Label htmlFor="no-order">未下单通知</Label>
-            <Switch id="no-order" checked={notifications.no_order} onCheckedChange={(no_order) => setNotifications((value) => ({ ...value, no_order }))} />
-          </div>
-          <Button onClick={saveNotifications} disabled={!overview || savingPush}>
-            <Save />{savingPush ? "保存中" : "保存推送"}
-          </Button>
-        </CardContent>
-      </Card>
-
-      <main className="mt-3 grid items-start gap-3 lg:grid-cols-[300px_minmax(0,1fr)]">
-        <Card className="gap-0 overflow-hidden py-0">
-          <CardHeader className="px-4 pb-2 pt-4">
+      <main className="mt-3 grid items-start gap-3 lg:grid-cols-[340px_minmax(0,1fr)]">
+        <Card className="gap-0 overflow-hidden py-0 lg:sticky lg:top-[72px]">
+          <CardHeader className="flex-row items-baseline justify-between px-4 pb-2 pt-3.5">
             <CardTitle className="panel-title">Strategies</CardTitle>
-            <p className="text-xs text-muted-foreground">{overview?.strategies.length ?? 0} 条策略 · 点击切换</p>
+            <span className="text-xs text-muted-foreground">{overview?.strategies.length ?? 0} 条</span>
           </CardHeader>
           <CardContent className="px-2 pb-2">
             <Table>
@@ -240,10 +265,10 @@ export default function App() {
                       data-clickable tabIndex={0} aria-label={`选择 ${strategy.name}`}
                       onClick={() => setSelectedName(strategy.name)}
                       onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setSelectedName(strategy.name) } }}
-                      className="cursor-pointer focus-visible:outline-primary data-[state=selected]:bg-accent">
-                      <TableCell className="max-w-[105px] truncate font-medium" title={strategy.name}>{strategy.name}</TableCell>
-                      <TableCell className="whitespace-nowrap text-xs">{statusLabel(strategy)}</TableCell>
-                      <TableCell className={`numeric text-right text-xs ${pnl >= 0 ? "text-primary" : "text-destructive"}`}>{money(pnl)}</TableCell>
+                      className="cursor-pointer transition-colors hover:bg-accent/50 focus-visible:outline-primary data-[state=selected]:bg-accent data-[state=selected]:shadow-[inset_2px_0_0_var(--primary)]">
+                      <TableCell className="max-w-[150px] truncate py-2 font-medium" title={strategy.name}>{strategy.name}</TableCell>
+                      <TableCell className="whitespace-nowrap py-2 text-xs">{statusLabel(strategy)}</TableCell>
+                      <TableCell className={`numeric py-2 text-right text-xs ${pnl >= 0 ? "text-primary" : "text-destructive"}`}>{money(pnl)}</TableCell>
                     </TableRow>
                   )
                 })}
@@ -253,22 +278,20 @@ export default function App() {
         </Card>
 
         <Card className="gap-0 py-0">
-          <CardContent className="p-4 sm:p-5">
+          <CardContent className="p-4">
             {draft ? <>
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <div className="panel-title mb-1">Selected strategy</div>
-                  <div className="flex items-center gap-2"><h1 className="text-lg font-semibold">{draft.name}</h1><Badge variant="outline">{draft.symbol} {draft.horizon_min}m</Badge></div>
-                </div>
-                <Badge variant="secondary">{statusLabel(draft)}</Badge>
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-lg font-semibold">{draft.name}</h1>
+                <Badge variant="outline">{draft.symbol} {draft.horizon_min}m</Badge>
+                <Badge variant="secondary" className="ml-auto">{statusLabel(draft)}</Badge>
               </div>
-              <div className="my-4 grid grid-cols-2 gap-3 border-b pb-4 sm:grid-cols-4">
-                <Kpi label="区间净 PnL" value={money(selectedStats?.pnl_usd ?? 0)} />
-                <Kpi label="结算" value={String(selectedStats?.records ?? 0)} />
-                <Kpi label="胜率" value={selectedStats?.records ? `${(selectedStats.win_rate * 100).toFixed(1)}%` : "—"} />
-                <Kpi label="ROI" value={selectedStats?.spent_usd ? percent(selectedStats.roi) : "—"} />
+              <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                <MiniStat label="区间净 PnL" value={money(selectedStats?.pnl_usd ?? 0)} tone={(selectedStats?.pnl_usd ?? 0) >= 0 ? "text-primary" : "text-destructive"} />
+                <MiniStat label="结算" value={String(selectedStats?.records ?? 0)} />
+                <MiniStat label="胜率" value={selectedStats?.records ? `${(selectedStats.win_rate * 100).toFixed(1)}%` : "—"} />
+                <MiniStat label="ROI" value={selectedStats?.spent_usd ? percent(selectedStats.roi) : "—"} tone={(selectedStats?.roi ?? 0) >= 0 ? "text-primary" : "text-destructive"} />
               </div>
-              <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
+              <div className="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
                 <ToggleField id="strategy-enabled" label="启用策略" checked={draft.enabled} onChange={(enabled) => setDraft({ ...draft, enabled })} />
                 <ToggleField id="strategy-live" label="允许实盘" checked={draft.live} onChange={(live) => setDraft({ ...draft, live })} />
                 <ToggleField id="strategy-taker" label="Taker" checked={draft.taker} onChange={(taker) => setDraft({ ...draft, taker })} />
@@ -279,15 +302,15 @@ export default function App() {
                 {(draft.kind === "almach" || draft.live_clip_usd !== null) && <div><Label htmlFor="live-stake">实盘额度 USDC</Label><Input id="live-stake" className="numeric mt-1.5 text-base md:text-sm" type="number" min={1} max={100} step={1} value={draft.live_clip_usd ?? draft.stake_usd} onChange={(event) => setDraft({ ...draft, live_clip_usd: Number(event.target.value) })} /></div>}
                 <Button className="sm:col-span-2 lg:col-span-1" onClick={saveStrategy} disabled={saving}><Save />{saving ? "保存中" : "保存策略"}</Button>
               </div>
-            </> : <Skeleton className="h-[240px]" />}
+            </> : <Skeleton className="h-[220px]" />}
           </CardContent>
         </Card>
       </main>
 
       <Card className="mt-3 gap-0 py-0">
-        <CardHeader className="grid-cols-[minmax(0,1fr)] gap-3 px-4 pb-3 pt-4">
+        <CardHeader className="grid-cols-[minmax(0,1fr)] gap-2.5 px-4 pb-3 pt-3.5">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div><CardTitle className="flex items-center gap-2 text-base"><Activity className="size-4 text-primary" />市场复盘</CardTitle><p className="mt-1 text-xs text-muted-foreground">UTC · 拖拽与滚轮缩放 · 行情与决策分账读取</p></div>
+            <div><CardTitle className="flex items-center gap-2 text-base"><Activity className="size-4 text-primary" />市场复盘</CardTitle><p className="mt-0.5 text-xs text-muted-foreground">UTC · 拖拽与滚轮缩放 · 行情与决策分账读取</p></div>
             {market?.latest && <div className="numeric text-sm"><span className="text-muted-foreground">{selected?.symbol} 现货 </span><strong>{market.latest.spot_now.toLocaleString()}</strong>{market.latest.p_model !== null && <span className="ml-2 text-muted-foreground">模型 {(market.latest.p_model * 100).toFixed(1)}%</span>}</div>}
           </div>
           <div className="flex min-w-0 flex-wrap gap-2">
@@ -304,19 +327,19 @@ export default function App() {
         <CardContent className="grid gap-3 border-t px-3 pb-3 pt-3 xl:grid-cols-[minmax(0,2.4fr)_minmax(300px,1fr)]">
           <div>
             <div className="mb-2 flex flex-wrap gap-4 text-xs text-muted-foreground"><span><i className="mr-1 inline-block size-2 bg-[#34d399]" />上涨</span><span><i className="mr-1 inline-block size-2 bg-[#f87171]" />下跌</span><span><i className="mr-1 inline-block size-2 rounded-full bg-[#60a5fa]" />Taker</span><span><i className="mr-1 inline-block size-2 rounded-full bg-[#34d399]" />Maker</span><span><i className="mr-1 inline-block size-2 rounded-full bg-[#f59e0b]" />跳过</span></div>
-            {marketLoading && !market ? <Skeleton className="h-[320px]" /> : market?.candles.length ? <CandleChart candles={market.candles} decisions={market.decisions} /> : <div className="flex h-[320px] items-center justify-center rounded-md border border-dashed text-sm text-muted-foreground">当前市场没有可用行情</div>}
+            {marketLoading && !market ? <Skeleton className="h-[340px]" /> : market?.candles.length ? <CandleChart candles={market.candles} decisions={market.decisions} /> : <div className="flex h-[340px] items-center justify-center rounded-md border border-dashed text-sm text-muted-foreground">当前市场没有可用行情</div>}
           </div>
           <div className="overflow-hidden rounded-md border">
             <div className="border-b bg-secondary/30 px-3 py-2 text-sm font-medium">决策流 <span className="ml-1 text-xs text-muted-foreground">{market?.decisions.length ?? 0} 条 · 最新在前</span></div>
-            <div className="max-h-[320px] overflow-auto">
+            <div className="max-h-[340px] overflow-auto">
               <Table><TableHeader><TableRow><TableHead>时间</TableHead><TableHead>事件</TableHead><TableHead>详情</TableHead></TableRow></TableHeader>
-                <TableBody>{market?.decisions.length ? [...market.decisions].reverse().map((decision, index) => <TableRow key={`${decision.time}-${index}`}><TableCell className="numeric whitespace-nowrap text-xs">{utcTime(decision.time)}</TableCell><TableCell className="whitespace-nowrap text-xs">{decision.event}<div className="text-muted-foreground">{decision.side}</div></TableCell><TableCell className="min-w-[160px] text-xs text-muted-foreground">{decision.detail}</TableCell></TableRow>) : <TableRow><TableCell colSpan={3} className="h-24 text-center text-muted-foreground">此窗口没有决策事件</TableCell></TableRow>}</TableBody>
+                <TableBody>{market?.decisions.length ? [...market.decisions].reverse().map((decision, index) => <TableRow key={`${decision.time}-${index}`}><TableCell className="numeric whitespace-nowrap py-2 text-xs">{utcTime(decision.time)}</TableCell><TableCell className="whitespace-nowrap py-2 text-xs">{decision.event}<div className="text-muted-foreground">{decision.side}</div></TableCell><TableCell className="min-w-[160px] py-2 text-xs text-muted-foreground">{decision.detail}</TableCell></TableRow>) : <TableRow><TableCell colSpan={3} className="h-24 text-center text-muted-foreground">此窗口没有决策事件</TableCell></TableRow>}</TableBody>
               </Table>
             </div>
           </div>
         </CardContent>
       </Card>
-      <footer className="py-4 text-center text-xs text-muted-foreground">FastAPI · shadcn/ui · 静态本地渲染</footer>
+      <footer className="py-3 text-center text-xs text-muted-foreground">FastAPI · shadcn/ui · 静态本地渲染</footer>
     </div>
   )
 }
