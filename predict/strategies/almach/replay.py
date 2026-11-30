@@ -366,21 +366,26 @@ def replay_live_series(
             p_model_expr = (
                 "COALESCE(p_entry, p_model) AS p_model" if "p_entry" in tape_cols else "p_model"
             )
+            tbi_expr = "btc_tbi_15s" if "btc_tbi_15s" in tape_cols else "0.0 AS btc_tbi_15s"
             tape_rows = con.execute(
                 f"""
                 SELECT ts, slug, symbol, horizon_min, secs_to_end, spot_now, spot_open,
                        p_bs, {p_model_expr}, yes_bid, yes_ask, no_bid, no_ask,
-                       yes_asks, no_asks, ret3_bps, d_slope_5s, fee_rate
+                       yes_asks, no_asks, ret3_bps, d_slope_5s, {tbi_expr}, fee_rate
                 FROM decision_tape
                 ORDER BY ts ASC, id ASC
                 """
             ).fetchall()
         else:
+            mt_cols = {
+                row[1] for row in con.execute("PRAGMA table_info(market_ticks)").fetchall()
+            }
+            tbi_expr = "btc_tbi_15s" if "btc_tbi_15s" in mt_cols else "0.0 AS btc_tbi_15s"
             tape_rows = con.execute(
-                """
+                f"""
                 SELECT ts, slug, symbol, horizon_min, secs_to_end, spot_now,
                        p_bs_rt, p_model, yes_bid, yes_ask, no_bid, no_ask,
-                       eth_d_slope_5s
+                       eth_d_slope_5s, {tbi_expr}
                 FROM market_ticks
                 ORDER BY ts ASC, id ASC
                 """
@@ -391,6 +396,7 @@ def replay_live_series(
     engines: dict[str, AlmachWindowEngine] = {}
     pending_takers: dict[str, _PendingTaker | None] = {}
     spot_hist: dict[str, deque[tuple[float, float]]] = defaultdict(deque)
+    last_nonzero_tbi: tuple[float, float] = (0.0, 0.0)
     delta_cap_blocks = 0
 
     for r in tape_rows:
@@ -404,6 +410,48 @@ def replay_live_series(
         spot_now = float(r["spot_now"])
         if slug not in win_end_epoch:
             win_end_epoch[slug] = ts_val + secs_left
+
+        # 严格因果滚动计算 3s/5s/60s 现货收益率与 120s 实时波动率 sigma_1s (bps/sqrt(s))
+        hist = spot_hist[sym]
+        while hist and (ts_val - hist[0][0]) > 125.0:
+            hist.popleft()
+        ref3 = ref5 = ref60 = None
+        sq_sum = 0.0
+        sq_cnt = 0
+        prev_h: tuple[float, float] | None = None
+        for h_ts, h_px in hist:
+            dt = ts_val - h_ts
+            if dt >= 2.5:
+                ref3 = h_px
+            if dt >= 4.5:
+                ref5 = h_px
+            if dt >= 52.0:
+                ref60 = h_px
+            if prev_h is not None and h_px > 0.0 and prev_h[1] > 0.0:
+                step_dt = h_ts - prev_h[0]
+                if 0.5 <= step_dt <= 15.0:
+                    r_bps = math.log(h_px / prev_h[1]) * 10_000.0
+                    sq_sum += (r_bps * r_bps) / step_dt
+                    sq_cnt += 1
+            prev_h = (h_ts, h_px)
+        spot_sigma_1s_bps = math.sqrt(sq_sum / sq_cnt) if sq_cnt >= 10 else None
+        ret5_bps = (
+            math.log(spot_now / ref5) * 10_000.0 if ref5 and ref5 > 0 and spot_now > 0 else 0.0
+        )
+        ret60_bps = (
+            math.log(spot_now / ref60) * 10_000.0 if ref60 and ref60 > 0 and spot_now > 0 else 0.0
+        )
+        if not hist or ts_val > hist[-1][0] + 0.25:
+            hist.append((ts_val, spot_now))
+
+        raw_tbi = float(r["btc_tbi_15s"] or 0.0)
+        if abs(raw_tbi) > 1e-9:
+            btc_tbi_15s = raw_tbi
+            last_nonzero_tbi = (ts_val, raw_tbi)
+        elif ts_val - last_nonzero_tbi[0] <= 5.0:
+            btc_tbi_15s = last_nonzero_tbi[1]
+        else:
+            btc_tbi_15s = 0.0
 
         if use_source == "decision_tape":
             spot_open = float(r["spot_open"])
@@ -424,16 +472,7 @@ def replay_live_series(
                 continue
             p_bs = float(p_bs_raw)
             p_model = float(p_mod_raw)
-            # 严格因果计算 3s 现货收益率与 5s 动量
-            hist = spot_hist[sym]
-            while hist and (ts_val - hist[0][0]) > 10.0:
-                hist.popleft()
-            ref_px = None
-            for h_ts, h_px in hist:
-                if ts_val - h_ts >= 2.5:
-                    ref_px = h_px
-            ret3_bps = math.log(spot_now / ref_px) * 10_000.0 if ref_px and ref_px > 0 else 0.0
-            hist.append((ts_val, spot_now))
+            ret3_bps = math.log(spot_now / ref3) * 10_000.0 if ref3 and ref3 > 0 else 0.0
             slope_5s = float(r["eth_d_slope_5s"] or 0.0) if sym == "ETH" else 0.0
             fee_rate = win_fee_rate.get(slug, 0.05)
             yes_asks = ()
@@ -464,6 +503,10 @@ def replay_live_series(
             fee_rate=fee_rate,
             yes_asks=yes_asks,
             no_asks=no_asks,
+            ret5_bps=ret5_bps,
+            ret60_bps=ret60_bps,
+            btc_tbi_15s=btc_tbi_15s,
+            spot_sigma_1s_bps=spot_sigma_1s_bps,
         )
 
         # A) 先检查延迟中的 Taker 单是否到达撮合时间点
@@ -477,7 +520,7 @@ def replay_live_series(
                     ladder,
                     fallback_ask,
                     pt.shares,
-                    min(0.99, pt.ask_t0 + taker_slip_cap),
+                    min(cfg.taker_max_px, pt.ask_t0 + taker_slip_cap),
                 )
                 if walk is not None:
                     fill_px, fill_sh = walk

@@ -336,11 +336,8 @@ def _validate_strategy_set(specs: list[StrategySpec]) -> None:
             primary_markets.add(spec.market)
 
 
-def load_strategies(path: Path) -> list[StrategySpec]:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"策略文件不是合法 JSON: {path}") from exc
+def strategies_from_payload(payload: Any) -> list[StrategySpec]:
+    """Validate an already-parsed strategy file without performing file I/O."""
     rows = payload.get("strategies") if isinstance(payload, dict) else None
     if not isinstance(rows, list) or not rows:
         raise ValueError("策略文件需要非空的 strategies 数组")
@@ -349,11 +346,50 @@ def load_strategies(path: Path) -> list[StrategySpec]:
     return specs
 
 
+def load_strategies(path: Path) -> list[StrategySpec]:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"策略文件不是合法 JSON: {path}") from exc
+    return strategies_from_payload(payload)
+
+
 def with_live_arm(specs: list[StrategySpec], *, armed: bool) -> list[StrategySpec]:
     """The process master switch. A strategy ``live`` flag does nothing until armed."""
     if armed:
         return list(specs)
     return [replace(spec, live=False) for spec in specs]
+
+
+def star_tier(spec: StrategySpec) -> int:
+    """Return focus tier: 2 = 🌟🌟 (next-round priority), 1 = ⭐ (watchlist), 0 = normal."""
+    ex = getattr(spec, "extra", None) or {}
+    raw_tier = ex.get("star_tier")
+    if isinstance(raw_tier, (int, float)) and not isinstance(raw_tier, bool):
+        return max(0, min(2, int(raw_tier)))
+    if ex.get("starred"):
+        return 1
+    return 0
+
+
+def star_badge(spec: StrategySpec) -> str:
+    tier = star_tier(spec)
+    if tier >= 2:
+        return "🌟🌟"
+    if tier == 1:
+        return "⭐"
+    return ""
+
+
+def is_starred(spec: StrategySpec) -> bool:
+    """Return True when a strategy is flagged as a focus (⭐ or 🌟🌟) profitable channel."""
+    return star_tier(spec) > 0
+
+
+def strategy_label(spec: StrategySpec) -> str:
+    """Display label for logs/Telegram while keeping DB ``spec.name`` clean ASCII."""
+    badge = star_badge(spec)
+    return f"{badge}{spec.name}" if badge else spec.name
 
 
 def describe(specs: list[StrategySpec]) -> str:
@@ -371,7 +407,7 @@ def describe(specs: list[StrategySpec]) -> str:
             state = "挂"
         else:
             state = "只看"
-        parts.append(f"{spec.name}:{state}/${spec.stake_usd:.0f}")
+        parts.append(f"{strategy_label(spec)}:{state}/${spec.stake_usd:.0f}")
     return " ".join(parts)
 
 

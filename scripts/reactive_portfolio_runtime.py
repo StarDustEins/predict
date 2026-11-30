@@ -25,13 +25,17 @@ import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from dataclasses import replace as dataclass_replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from polymarket import AcceptedOrder, RejectedOrder
 
+from predict.core.capital_router import StrategyCapitalRouter
 from predict.strategies.preopen_alpha.live.executor import LiveOrderExecutor
+from predict.strategies.preopen_alpha.live.risk import _SAFE_REJECT_SUBSTRINGS
+from predict.strategies.reactive_inplay import polymarket_fee
 from scripts.reactive_framework import (
     Push,
     format_live_redeem,
@@ -39,7 +43,7 @@ from scripts.reactive_framework import (
     format_strategy_merge,
     format_strategy_settle,
 )
-from scripts.reactive_platform import StrategySpec
+from scripts.reactive_platform import StrategySpec, strategy_label
 
 LOG = logging.getLogger("portfolio_runtime")
 
@@ -96,6 +100,12 @@ class PortfolioTick:
     fee_rate: float = 0.05
     yes_asks: tuple[tuple[float, float], ...] = ()
     no_asks: tuple[tuple[float, float], ...] = ()
+    ret5_bps: float = 0.0
+    ret60_bps: float = 0.0
+    btc_tbi_15s: float = 0.0
+    model_age_hours: float = 0.0
+    spot_sigma_1s_bps: float | None = None
+    cur_1m_ret_bps: float | None = None
 
     @property
     def duration_sec(self) -> float:
@@ -311,15 +321,25 @@ class PaperExecutionRuntime:
         run_tag: str,
         push_fills: bool = True,
         push_merges: bool = True,
+        capital_router: StrategyCapitalRouter | None = None,
+        ignore_toxic_hours: bool = True,
     ) -> None:
         self.con = con
         self.push = push
         self.run_tag = run_tag
         self.push_fills = push_fills
         self.push_merges = push_merges
+        self.capital_router = capital_router
+        self.ignore_toxic_hours = bool(ignore_toxic_hours)
         self._engines: dict[tuple[str, str], tuple[str, PortfolioEngine]] = {}
         self._pending_takers: dict[tuple[str, str], _PendingPaperTaker | None] = {}
+        self._cur1m_shadow_marked: dict[tuple[str, str, str], set[str]] = {}
+        self._deferred_settle_msgs: dict[tuple[str, str], str] = {}
+        self._strategy_labels: dict[str, str] = {}
         self.ensure_schema(con)
+
+    def _label(self, strategy_name: str) -> str:
+        return self._strategy_labels.get(strategy_name, strategy_name)
 
     @staticmethod
     def ensure_schema(con: sqlite3.Connection) -> None:
@@ -367,6 +387,19 @@ class PaperExecutionRuntime:
             );
             CREATE INDEX IF NOT EXISTS idx_strat_merges_name_slug
                 ON strategy_merges(strategy_name, slug);
+
+            CREATE TABLE IF NOT EXISTS strategy_shadow_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                strategy_name TEXT NOT NULL,
+                slug TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                side TEXT,
+                value REAL,
+                detail TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_strat_shadow_ts
+                ON strategy_shadow_events(strategy_name, ts);
 
             CREATE TABLE IF NOT EXISTS strategy_settlements (
                 strategy_name TEXT NOT NULL,
@@ -453,6 +486,16 @@ class PaperExecutionRuntime:
         pair = self._engines.get(key)
         if pair is None:
             eng = build_portfolio_engine(spec, slug, live=False)
+            if (
+                self.ignore_toxic_hours
+                and hasattr(eng, "cfg")
+                and getattr(eng.cfg, "toxic_utc_hours", ())
+            ):
+                eng.cfg = dataclass_replace(
+                    eng.cfg,
+                    toxic_utc_hours=(),
+                    toxic_hour_scale=1.0,
+                )
             self._hydrate_paper_engine(spec.name, slug, eng)
             self._engines[key] = (spec.kind, eng)
             self._pending_takers[key] = None
@@ -539,9 +582,12 @@ class PaperExecutionRuntime:
         tick: Any,
         win_lbl: str,
         notify: bool = True,
-    ) -> None:
+    ) -> list[str]:
+        """推进纸盘一步；``notify=False`` 时返回被静默的推送文案，供实盘未下单时回退。"""
         if not spec.enabled:
-            return
+            return []
+        self._strategy_labels[spec.name] = strategy_label(spec)
+        deferred_msgs: list[str] = []
         key = (spec.name, tick.slug)
         eng = self._get_engine(spec, tick.slug)
 
@@ -578,21 +624,56 @@ class PaperExecutionRuntime:
                         fe.price,
                         fe.usdc_cost,
                     )
-                    if notify and self.push_fills:
-                        self.push.send(
-                            format_strategy_fill(
-                                strategy=spec.name,
-                                window=win_lbl,
-                                side=fe.side,
-                                role="TAKER",
-                                tag=fe.tag,
-                                px=fe.price,
-                                shares=fe.shares,
-                                usdc=fe.usdc_cost,
-                                ev_c=fe.ev * 100.0,
-                                live=False,
-                            )
+                    if self.push_fills:
+                        msg = format_strategy_fill(
+                            strategy=self._label(spec.name),
+                            window=win_lbl,
+                            side=fe.side,
+                            role="TAKER",
+                            tag=fe.tag,
+                            px=fe.price,
+                            shares=fe.shares,
+                            usdc=fe.usdc_cost,
+                            ev_c=fe.ev * 100.0,
+                            live=False,
                         )
+                        if notify:
+                            self.push.send(msg)
+                        else:
+                            deferred_msgs.append(msg)
+
+        # 1b) v4.4 cur_1m 反转影子遥测（仅记录 -1.0bp / -1.5bp 潜在急撤，不改变 v4.3 行为）
+        cur1m = getattr(tick, "cur_1m_ret_bps", None)
+        if cur1m is not None:
+            for side, q in eng.active_quotes.items():
+                if q.tag != "fav_maker":
+                    continue
+                al_c1 = float(cur1m) if side == "UP" else -float(cur1m)
+                mkey = (spec.name, tick.slug, q.quote_id)
+                marked = self._cur1m_shadow_marked.setdefault(mkey, set())
+                for th, tag_ev in ((-1.0, "cur1m_cancel_10"), (-1.5, "cur1m_cancel_15")):
+                    if al_c1 < th and tag_ev not in marked:
+                        marked.add(tag_ev)
+                        detail = f"px={q.limit_px:.2f} el={tick.elapsed_sec:.0f}s"
+                        LOG.info(
+                            "[SHADOW CUR1M-CANCEL] %s %s %s %s cur1m=%+.2fbp %s",
+                            spec.name,
+                            tick.slug,
+                            side,
+                            tag_ev,
+                            al_c1,
+                            detail,
+                        )
+                        try:
+                            self.con.execute(
+                                "INSERT INTO strategy_shadow_events("
+                                "ts, strategy_name, slug, event_type, side, value, detail"
+                                ") VALUES (?,?,?,?,?,?,?)",
+                                (tick.ts, spec.name, tick.slug, tag_ev, side, al_c1, detail),
+                            )
+                            self.con.commit()
+                        except sqlite3.Error:
+                            pass
 
         # 2) 检查被动挂单是否被盘口严格穿透成交
         for side in list(eng.active_quotes.keys()):
@@ -621,21 +702,23 @@ class PaperExecutionRuntime:
                     fe.price,
                     fe.usdc_cost,
                 )
-                if notify and self.push_fills:
-                    self.push.send(
-                        format_strategy_fill(
-                            strategy=spec.name,
-                            window=win_lbl,
-                            side=fe.side,
-                            role="MAKER",
-                            tag=fe.tag,
-                            px=fe.price,
-                            shares=fe.shares,
-                            usdc=fe.usdc_cost,
-                            ev_c=fe.ev * 100.0,
-                            live=False,
-                        )
+                if self.push_fills:
+                    msg = format_strategy_fill(
+                        strategy=self._label(spec.name),
+                        window=win_lbl,
+                        side=fe.side,
+                        role="MAKER",
+                        tag=fe.tag,
+                        px=fe.price,
+                        shares=fe.shares,
+                        usdc=fe.usdc_cost,
+                        ev_c=fe.ev * 100.0,
+                        live=False,
                     )
+                    if notify:
+                        self.push.send(msg)
+                    else:
+                        deferred_msgs.append(msg)
 
         # 3) 推进策略决策
         for act in eng.on_tick(tick):
@@ -652,18 +735,20 @@ class PaperExecutionRuntime:
                         me.released_usdc,
                         me.realized_pnl_usdc,
                     )
-                    if notify and self.push_merges:
-                        self.push.send(
-                            format_strategy_merge(
-                                strategy=spec.name,
-                                window=win_lbl,
-                                matched_shares=me.matched_shares,
-                                pair_cost=me.pair_cost,
-                                released_usdc=me.released_usdc,
-                                pnl=me.realized_pnl_usdc,
-                                live=False,
-                            )
+                    if self.push_merges:
+                        msg = format_strategy_merge(
+                            strategy=self._label(spec.name),
+                            window=win_lbl,
+                            matched_shares=me.matched_shares,
+                            pair_cost=me.pair_cost,
+                            released_usdc=me.released_usdc,
+                            pnl=me.realized_pnl_usdc,
+                            live=False,
                         )
+                        if notify:
+                            self.push.send(msg)
+                        else:
+                            deferred_msgs.append(msg)
             elif act.kind == "TAKER_BUY" and act.side is not None and act.tag is not None:
                 if self._pending_takers.get(key) is None:
                     lat = float(getattr(eng.cfg, "taker_latency_sec", 1.2))
@@ -677,6 +762,7 @@ class PaperExecutionRuntime:
                         fair_prob=act.fair_prob,
                         ev=act.ev,
                     )
+        return deferred_msgs
 
     def on_window_settled(
         self,
@@ -764,6 +850,49 @@ class PaperExecutionRuntime:
                 ),
             )
             self.con.commit()
+            for mk in [k for k in self._cur1m_shadow_marked if k[0] == strat_name and k[1] == slug]:
+                self._cur1m_shadow_marked.pop(mk, None)
+            if self.capital_router is not None and eng.fills:
+                tot_sh = sum(f.shares for f in eng.fills)
+                if tot_sh > 1e-6:
+                    vwap = sum(f.usdc_cost for f in eng.fills) / tot_sh
+                    fee_ps = sum(f.fee_usdc for f in eng.fills) / tot_sh
+                    prev_t, new_t, cusum_v = self.capital_router.on_paper_settled(
+                        strategy_name=strat_name,
+                        entry_px=vwap,
+                        fee_per_share=fee_ps,
+                        won=s.net_pnl_usdc > 0.0,
+                        settled_ts=settled_ts,
+                        slug=slug,
+                    )
+                    if new_t != prev_t:
+                        mode_lbl = "LIVE" if self.capital_router.enabled else "SHADOW"
+                        det = f"{prev_t}->{new_t} cusum={cusum_v:.2f} pnl={s.net_pnl_usdc:+.2f}"
+                        LOG.info(
+                            "[ROUTER %s] %s %s | %s",
+                            mode_lbl,
+                            strat_name,
+                            slug,
+                            det,
+                        )
+                        try:
+                            self.con.execute(
+                                "INSERT INTO strategy_shadow_events("
+                                "ts, strategy_name, slug, event_type, side, value, detail"
+                                ") VALUES (?,?,?,?,?,?,?)",
+                                (
+                                    settled_ts,
+                                    strat_name,
+                                    slug,
+                                    "router_tier_change",
+                                    new_t,
+                                    cusum_v,
+                                    det,
+                                ),
+                            )
+                            self.con.commit()
+                        except sqlite3.Error:
+                            pass
             cum_w, cum_l, cum_pnl = self._stats(strat_name)
             LOG.info(
                 "[PAPER %s SETTLE] %s -> %s | fills=%d merges=%d pnl=$%+.2f | cum=%dW/%dL $%+.2f",
@@ -777,25 +906,41 @@ class PaperExecutionRuntime:
                 cum_l,
                 cum_pnl,
             )
+            settle_msg = format_strategy_settle(
+                strategy=self._label(strat_name),
+                window=win_lbl,
+                outcome=outcome,
+                fills_n=s.fills_count,
+                maker_n=s.maker_fills,
+                taker_n=s.taker_fills,
+                merges_n=s.merges_count,
+                recycled_usdc=s.recycled_usdc,
+                round_pnl=s.net_pnl_usdc,
+                cum_w=cum_w,
+                cum_l=cum_l,
+                cum_pnl=cum_pnl,
+                live=False,
+            )
             if strat_name not in suppress_strategies:
-                self.push.send(
-                    format_strategy_settle(
-                        strategy=strat_name,
-                        window=win_lbl,
-                        outcome=outcome,
-                        fills_n=s.fills_count,
-                        maker_n=s.maker_fills,
-                        taker_n=s.taker_fills,
-                        merges_n=s.merges_count,
-                        recycled_usdc=s.recycled_usdc,
-                        round_pnl=s.net_pnl_usdc,
-                        cum_w=cum_w,
-                        cum_l=cum_l,
-                        cum_pnl=cum_pnl,
-                        live=False,
-                    )
-                )
+                self.push.send(settle_msg)
+            else:
+                self._deferred_settle_msgs[(strat_name, slug)] = settle_msg
         return settled_pnls
+
+    def pop_deferred_settle_msgs(
+        self,
+        slug: str,
+        *,
+        exclude_strategies: set[str] | frozenset[str] = frozenset(),
+    ) -> list[tuple[str, str]]:
+        """取出该窗口因实盘开启而暂缓的纸盘结算文案（排除已实际成交并推送的实盘策略）。"""
+        out: list[tuple[str, str]] = []
+        keys = [k for k in list(self._deferred_settle_msgs) if k[1] == slug]
+        for key in keys:
+            msg = self._deferred_settle_msgs.pop(key)
+            if key[0] not in exclude_strategies:
+                out.append((key[0], msg))
+        return out
 
     def digest_map(self) -> dict[str, tuple[int, int, float, int, float]]:
         rows = self.con.execute(
@@ -878,6 +1023,7 @@ class LiveExecutionRuntime:
         run_tag: str,
         poll_interval_sec: float = 1.5,
         max_consecutive_errors: int = 4,
+        capital_router: StrategyCapitalRouter | None = None,
     ) -> None:
         self.executor = executor
         self.con = con
@@ -885,15 +1031,28 @@ class LiveExecutionRuntime:
         self.run_tag = run_tag
         self.poll_interval_sec = float(poll_interval_sec)
         self.max_consecutive_errors = max(1, int(max_consecutive_errors))
+        self.capital_router = capital_router
         self._lock = asyncio.Lock()
         self._engines: dict[tuple[str, str], tuple[str, PortfolioEngine]] = {}
         self._open_orders: dict[tuple[str, str, Side], _LiveOrderState] = {}
+        self._taker_cooldown_ts: dict[tuple[str, str], float] = {}
         self._win_meta: dict[str, dict[str, Any]] = {}
         self._merge_inflight: set[tuple[str, str]] = set()
         self._merge_tasks: set[asyncio.Task[Any]] = set()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._post_fill_res_keys: dict[str, float] = {}
+        self._redeem_next_try: dict[tuple[str, str], float] = {}
+        self._emergency_canceling: set[str] = set()
+        self._cur1m_shadow_marked: dict[str, set[str]] = {}
+        self._last_skip_reason: dict[tuple[str, str], str] = {}
         self._consecutive_errors: int = 0
         self._halted_reason: str | None = None
+        self._strategy_labels: dict[str, str] = {}
+        self._router_shadow_logged: dict[tuple[str, str, str], tuple[str, float]] = {}
         self.ensure_schema(con)
+
+    def _label(self, strategy_name: str) -> str:
+        return self._strategy_labels.get(strategy_name, strategy_name)
         db_file = _sqlite_file_path(con)
         risk_view = getattr(executor, "_risk_view", None)
         if (
@@ -1066,7 +1225,7 @@ class LiveExecutionRuntime:
             """
             SELECT order_id, side, tag, price, orig_shares, matched_shares, status, posted_ts
             FROM strategy_live_orders
-            WHERE strategy_name=? AND slug=?
+            WHERE strategy_name=? AND slug=? AND role='MAKER'
             ORDER BY posted_ts DESC
             """,
             (strategy_name, slug),
@@ -1155,6 +1314,51 @@ class LiveExecutionRuntime:
         if reservations is not None:
             reservations.release(st.reservation_key)
         st.reservation_key = ""
+
+    def _reserve_post_fill(self, order_id: str, usdc_cost: float) -> None:
+        """成交后保留 35s 结算期资金占用，并在余额 RPC 刷新完成后立即释放防重复扣除。"""
+        reservations = getattr(self.executor, "_reservations", None)
+        if reservations is None or usdc_cost <= 0.0:
+            return
+        rkey = f"port-settle:{order_id}"
+        reservations.reserve(
+            getattr(self.executor, "wallet_address", None),
+            rkey,
+            round(float(usdc_cost), 4),
+            ttl_secs=35.0,
+        )
+        self._post_fill_res_keys[rkey] = time.time()
+
+    def _schedule_collateral_refresh(self) -> None:
+        """把余额 RPC 刷新放到锁外后台任务，刷新成功后释放之前的成交期临时预占。"""
+
+        async def _refresh() -> None:
+            started_ts = time.time()
+            try:
+                await self.executor.refresh_collateral()
+            except Exception:
+                return
+            reservations = getattr(self.executor, "_reservations", None)
+            stale_keys = [
+                k for k, ts0 in list(self._post_fill_res_keys.items()) if ts0 <= started_ts
+            ]
+            for k in stale_keys:
+                self._post_fill_res_keys.pop(k, None)
+                if reservations is not None:
+                    reservations.release(k)
+
+        try:
+            task = asyncio.create_task(_refresh())
+        except RuntimeError:
+            return
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    @staticmethod
+    def _reset_quote_cooldown(eng: PortfolioEngine, side: Side) -> None:
+        lqt = getattr(eng, "last_quote_ts", None)
+        if isinstance(lqt, dict):
+            lqt[side] = 0.0
 
     @staticmethod
     def _pop_matching_quote(eng: PortfolioEngine, side: Side, *quote_ids: str) -> None:
@@ -1360,7 +1564,7 @@ class LiveExecutionRuntime:
             )
             self.push.send(
                 format_strategy_fill(
-                    strategy=st.strategy_name,
+                    strategy=self._label(st.strategy_name),
                     window=win_lbl,
                     side=fe.side,
                     role="MAKER",
@@ -1372,10 +1576,8 @@ class LiveExecutionRuntime:
                     live=True,
                 )
             )
-            try:
-                await self.executor.refresh_collateral()
-            except Exception:
-                pass
+            self._reserve_post_fill(st.order_id, float(fe.usdc_cost))
+            self._schedule_collateral_refresh()
 
         is_terminal = status in _TERMINAL_STATUSES or st.remaining_shares < 0.05
         final_status = (
@@ -1453,6 +1655,17 @@ class LiveExecutionRuntime:
             if st.remaining_shares < 0.05 and st.matched_shares >= 0.01
             else "CANCELED"
         )
+        LOG.info(
+            "[LIVE CANCEL] %s %s %s %.2f@%.2f (%s) status=%s oid=%s",
+            st.strategy_name,
+            st.slug,
+            st.side,
+            st.remaining_shares,
+            st.price,
+            reason,
+            final_status,
+            st.order_id[:12],
+        )
         self._record_order(
             order_id=st.order_id,
             strategy_name=st.strategy_name,
@@ -1470,6 +1683,25 @@ class LiveExecutionRuntime:
             posted_ts=st.posted_ts,
             reason=reason,
         )
+
+    def _set_skip_reason(self, strategy_name: str, slug: str, reason: str) -> None:
+        if len(self._last_skip_reason) > 256:
+            oldest = next(iter(self._last_skip_reason))
+            self._last_skip_reason.pop(oldest, None)
+        self._last_skip_reason[(strategy_name, slug)] = reason
+
+    def has_window_order_or_fill(self, strategy_name: str, slug: str) -> bool:
+        """返回该策略在本窗口是否已有活跃实盘挂单或已成交记录。"""
+        eng_pair = self._engines.get((strategy_name, slug))
+        if eng_pair is not None and eng_pair[1].fills:
+            return True
+        return any((strategy_name, slug, s) in self._open_orders for s in ("UP", "DOWN"))
+
+    def last_skip_reason(self, strategy_name: str, slug: str) -> str | None:
+        return self._last_skip_reason.get((strategy_name, slug))
+
+    def pop_skip_reason(self, strategy_name: str, slug: str) -> str | None:
+        return self._last_skip_reason.pop((strategy_name, slug), None)
 
     async def _submit_live_maker_buy(
         self,
@@ -1517,6 +1749,8 @@ class LiveExecutionRuntime:
         ok_risk, risk_reason = self.executor.risk_check()
         if not ok_risk:
             self._pop_matching_quote(eng, side, engine_quote_id)
+            self._reset_quote_cooldown(eng, side)
+            self._set_skip_reason(spec.name, eng.slug, f"风控拦截:{risk_reason}")
             LOG.info("[LIVE SKIP-RISK] %s %s: %s", spec.name, eng.slug, risk_reason)
             return
 
@@ -1540,16 +1774,36 @@ class LiveExecutionRuntime:
             return
         avail = self._available_cash()
         if avail < notional * 1.02:
-            self._pop_matching_quote(eng, side, engine_quote_id)
-            LOG.info(
-                "[LIVE SKIP-CASH] %s %s %s need=$%.2f avail=$%.2f",
-                spec.name,
-                eng.slug,
-                side,
-                notional,
-                avail,
-            )
-            return
+            if tag != "tp_opp_maker":
+                max_sh = math.floor(((avail / 1.02) / max(px, tick_size)) * 100.0) / 100.0
+                if max_sh + 1e-6 >= min_sh:
+                    sh = round(max_sh, 2)
+                    notional = sh * px
+                    LOG.info(
+                        "[LIVE SIZE-ADAPT] %s %s %s avail=$%.2f -> downsize %.2f@%.2f ($%.2f)",
+                        spec.name,
+                        eng.slug,
+                        side,
+                        avail,
+                        sh,
+                        px,
+                        notional,
+                    )
+            if avail < notional * 1.02:
+                self._pop_matching_quote(eng, side, engine_quote_id)
+                self._reset_quote_cooldown(eng, side)
+                self._set_skip_reason(
+                    spec.name, eng.slug, f"余额不足(${avail:.2f}<${notional:.2f})"
+                )
+                LOG.info(
+                    "[LIVE SKIP-CASH] %s %s %s need=$%.2f avail=$%.2f",
+                    spec.name,
+                    eng.slug,
+                    side,
+                    notional,
+                    avail,
+                )
+                return
 
         try:
             res = await asyncio.to_thread(
@@ -1561,34 +1815,108 @@ class LiveExecutionRuntime:
                 post_only=True,
             )
         except Exception as exc:
-            self._pop_matching_quote(eng, side, engine_quote_id)
             if _is_post_only_cross_error(exc):
-                LOG.info(
-                    "[LIVE REJECT-CROSS] %s %s %s %.2f@%.2f: %s",
+                retry_px = round(
+                    math.floor(((px - tick_size) + 1e-12) / tick_size) * tick_size, 4
+                )
+                min_px = (
+                    float(eng.cfg.fav_min_px_for(eng.horizon_min))
+                    if tag == "fav_maker" and hasattr(eng.cfg, "fav_min_px_for")
+                    else tick_size
+                )
+                min_edge = (
+                    float(getattr(eng.cfg, "fav_min_edge", 0.005))
+                    if tag == "fav_maker"
+                    else 0.0
+                )
+                can_retry = (
+                    retry_px >= min_px - 1e-9
+                    and (fair_prob - retry_px) >= min_edge - 1e-9
+                )
+                if can_retry:
+                    try:
+                        res = await asyncio.to_thread(
+                            self.executor.trader.place_limit,
+                            asset_id=token_id,
+                            price=Decimal(f"{retry_px:.2f}"),
+                            size=Decimal(f"{sh:.2f}"),
+                            side="BUY",
+                            post_only=True,
+                        )
+                        px = retry_px
+                        notional = sh * px
+                        ev = fair_prob - px
+                        LOG.info(
+                            "[LIVE RETRY-CROSS] %s %s %s retried %.2f@%.2f",
+                            spec.name,
+                            eng.slug,
+                            side,
+                            sh,
+                            px,
+                        )
+                    except Exception as retry_exc:
+                        self._pop_matching_quote(eng, side, engine_quote_id)
+                        self._reset_quote_cooldown(eng, side)
+                        self._set_skip_reason(spec.name, eng.slug, "实盘post-only拒单")
+                        LOG.info(
+                            "[LIVE REJECT-CROSS] %s %s %s %.2f@%.2f (retry@%.2f): %s",
+                            spec.name,
+                            eng.slug,
+                            side,
+                            sh,
+                            px,
+                            retry_px,
+                            str(retry_exc)[:100],
+                        )
+                        return
+                else:
+                    self._pop_matching_quote(eng, side, engine_quote_id)
+                    self._reset_quote_cooldown(eng, side)
+                    self._set_skip_reason(spec.name, eng.slug, "实盘post-only拒单")
+                    LOG.info(
+                        "[LIVE REJECT-CROSS] %s %s %s %.2f@%.2f: %s",
+                        spec.name,
+                        eng.slug,
+                        side,
+                        sh,
+                        px,
+                        str(exc)[:100],
+                    )
+                    return
+            else:
+                self._pop_matching_quote(eng, side, engine_quote_id)
+                self._reset_quote_cooldown(eng, side)
+                self._set_skip_reason(spec.name, eng.slug, "实盘下单拒单/异常")
+                err_low = str(exc).lower()
+                if any(tok in err_low for tok in _SAFE_REJECT_SUBSTRINGS):
+                    LOG.info(
+                        "[LIVE REJECT-SAFE] %s %s %s %.2f@%.2f: %s",
+                        spec.name,
+                        eng.slug,
+                        side,
+                        sh,
+                        px,
+                        str(exc)[:100],
+                    )
+                    self._schedule_collateral_refresh()
+                    return
+                self._consecutive_errors += 1
+                LOG.warning(
+                    "[LIVE POST ERR] %s %s %s (%d/%d): %s",
                     spec.name,
                     eng.slug,
                     side,
-                    sh,
-                    px,
-                    str(exc)[:100],
+                    self._consecutive_errors,
+                    self.max_consecutive_errors,
+                    exc,
                 )
+                if self._consecutive_errors >= self.max_consecutive_errors:
+                    self._halted_reason = f"实盘连续异常 {self._consecutive_errors} 次: {exc}"
                 return
-            self._consecutive_errors += 1
-            LOG.warning(
-                "[LIVE POST ERR] %s %s %s (%d/%d): %s",
-                spec.name,
-                eng.slug,
-                side,
-                self._consecutive_errors,
-                self.max_consecutive_errors,
-                exc,
-            )
-            if self._consecutive_errors >= self.max_consecutive_errors:
-                self._halted_reason = f"实盘连续异常 {self._consecutive_errors} 次: {exc}"
-            return
 
         if isinstance(res, RejectedOrder) or not getattr(res, "ok", False):
             self._pop_matching_quote(eng, side, engine_quote_id)
+            self._reset_quote_cooldown(eng, side)
             msg = getattr(res, "message", "") or getattr(res, "code", "rejected")
             LOG.info(
                 "[LIVE REJECT] %s %s %s %.2f@%.2f: %s",
@@ -1665,6 +1993,271 @@ class LiveExecutionRuntime:
             oid[:12],
         )
 
+    async def _submit_live_taker_buy(
+        self,
+        *,
+        spec: StrategySpec,
+        eng: PortfolioEngine,
+        side: Side,
+        token_id: str,
+        price: float,
+        shares: float,
+        tag: str,
+        fair_prob: float,
+        ev: float,
+        fee_rate: float,
+        elapsed_sec: float,
+        min_shares: float,
+        tick_size: float,
+        tick_ts: float,
+        win_lbl: str,
+        slip_cap: float = 0.02,
+    ) -> None:
+        """执行实盘 FAK 吃单（严格遵守 max_order_usdc / 滑点上限 / 共享钱包风控）。"""
+        tkey = (spec.name, eng.slug)
+        now = time.time()
+        if now - self._taker_cooldown_ts.get(tkey, 0.0) < 5.0:
+            return
+        max_takers = int(getattr(eng.cfg, "max_taker_entries", 1))
+        if int(getattr(eng, "taker_entry_count", 0)) >= max_takers and tag == "mom_taker":
+            return
+        max_total = getattr(eng.cfg, "max_total_entries", None)
+        if (
+            max_total is not None
+            and tag == "mom_taker"
+            and (
+                int(getattr(eng, "maker_fill_count", 0))
+                + int(getattr(eng, "taker_entry_count", 0))
+            )
+            >= int(max_total)
+        ):
+            return
+
+        risk_side = "YES" if side == "UP" else "NO"
+        ok_risk, risk_reason = self.executor.risk_check(side=risk_side)
+        if not ok_risk:
+            self._set_skip_reason(spec.name, eng.slug, f"风控拦截:{risk_reason}")
+            LOG.info("[LIVE TAKER SKIP-RISK] %s %s: %s", spec.name, eng.slug, risk_reason)
+            return
+
+        taker_ceil = min(0.99, float(getattr(eng.cfg, "taker_max_px", 0.92)))
+        max_px = min(
+            taker_ceil,
+            round(math.ceil((price + slip_cap - 1e-12) / tick_size) * tick_size, 4),
+        )
+        max_order = float(getattr(self.executor, "max_order_usdc", 10.0))
+        req_usdc = round(min(shares * price, eng.remaining_usdc_budget, max_order), 2)
+        min_notional = max(float(min_shares) * max_px * 1.02, 2.0)
+        if req_usdc + 1e-6 < min_notional or max_px <= tick_size:
+            LOG.info(
+                "[LIVE TAKER SKIP-SIZE] %s %s %s req=$%.2f < min=$%.2f",
+                spec.name,
+                eng.slug,
+                side,
+                req_usdc,
+                min_notional,
+            )
+            return
+
+        # 防御性撤掉该策略同一窗口的在途 Maker 挂单，先释放资金与敞口再执行 Taker
+        for oside in ("UP", "DOWN"):
+            oside_lit: Side = oside
+            ost = self._open_orders.get((spec.name, eng.slug, oside_lit))
+            if ost is not None:
+                await self._cancel_live_order(
+                    st=ost,
+                    eng=eng,
+                    elapsed_sec=elapsed_sec,
+                    fee_rate=fee_rate,
+                    win_lbl=win_lbl,
+                    reason="Taker吃单前撤旧挂单",
+                )
+
+        fee_ratio = float(polymarket_fee(max_px, fee_rate)) / max(max_px, 0.05) + 0.01
+        avail = self._available_cash()
+        if avail < req_usdc * (1.0 + fee_ratio):
+            max_req = math.floor((avail / (1.0 + fee_ratio)) * 100.0) / 100.0
+            if max_req + 1e-6 >= min_notional:
+                req_usdc = round(max_req, 2)
+                LOG.info(
+                    "[LIVE TAKER SIZE-ADAPT] %s %s %s avail=$%.2f -> downsize $%.2f@<=%.2f",
+                    spec.name,
+                    eng.slug,
+                    side,
+                    avail,
+                    req_usdc,
+                    max_px,
+                )
+        if avail < req_usdc * (1.0 + fee_ratio):
+            self._set_skip_reason(
+                spec.name,
+                eng.slug,
+                f"余额不足(${avail:.2f}<${req_usdc * (1.0 + fee_ratio):.2f})",
+            )
+            LOG.info(
+                "[LIVE TAKER SKIP-CASH] %s %s %s need=$%.2f avail=$%.2f",
+                spec.name,
+                eng.slug,
+                side,
+                req_usdc * (1.0 + fee_ratio),
+                avail,
+            )
+            return
+
+        self._taker_cooldown_ts[tkey] = now
+        rkey = f"port-tkr:{spec.name}:{eng.slug}:{int(now)}"
+        reservations = getattr(self.executor, "_reservations", None)
+        if reservations is not None:
+            reservations.reserve(
+                getattr(self.executor, "wallet_address", None),
+                rkey,
+                round(req_usdc * (1.0 + fee_ratio), 4),
+                ttl_secs=35.0,
+            )
+
+        try:
+            res = await asyncio.to_thread(
+                self.executor.trader.place_market,
+                asset_id=token_id,
+                side="BUY",
+                amount=Decimal(f"{req_usdc:.2f}"),
+                order_type="FAK",
+                max_price=Decimal(f"{max_px:.2f}"),
+            )
+        except Exception as exc:
+            if reservations is not None:
+                reservations.release(rkey)
+            err_low = str(exc).lower()
+            if any(tok in err_low for tok in _SAFE_REJECT_SUBSTRINGS):
+                LOG.info(
+                    "[LIVE TAKER REJECT] %s %s %s $%.2f@<=%.2f: %s",
+                    spec.name,
+                    eng.slug,
+                    side,
+                    req_usdc,
+                    max_px,
+                    str(exc)[:100],
+                )
+                self._schedule_collateral_refresh()
+                return
+            self._consecutive_errors += 1
+            LOG.warning(
+                "[LIVE TAKER ERR] %s %s %s (%d/%d): %s",
+                spec.name,
+                eng.slug,
+                side,
+                self._consecutive_errors,
+                self.max_consecutive_errors,
+                exc,
+            )
+            if self._consecutive_errors >= self.max_consecutive_errors:
+                self._halted_reason = f"实盘 Taker 连续异常 {self._consecutive_errors} 次: {exc}"
+            return
+
+        accepted = bool(getattr(res, "ok", False))
+        making = float(getattr(res, "making_amount", Decimal("0")) or 0.0)
+        taking = float(getattr(res, "taking_amount", Decimal("0")) or 0.0)
+        oid = str(getattr(res, "order_id", "") or f"tkr-{spec.name}-{int(now * 1000)}")
+        status_raw = str(getattr(res, "status", "") or "").upper()
+        msg = str(getattr(res, "message", "") or getattr(res, "code", "") or "")
+        filled = accepted and making > 0.0 and taking > 0.0
+
+        if not filled:
+            if reservations is not None:
+                reservations.release(rkey)
+            self._record_order(
+                order_id=oid,
+                strategy_name=spec.name,
+                strategy_kind=spec.kind,
+                slug=eng.slug,
+                symbol=eng.symbol,
+                horizon_min=eng.horizon_min,
+                side=side,
+                role="TAKER",
+                tag=tag,
+                price=max_px,
+                orig_shares=round(req_usdc / max(price, 0.05), 4),
+                matched_shares=0.0,
+                status="EXPIRED" if accepted else "REJECTED",
+                posted_ts=now,
+                reason=msg or status_raw or "FAK未成交",
+            )
+            LOG.info(
+                "[LIVE TAKER NO-FILL] %s %s %s $%.2f@<=%.2f status=%s msg=%s",
+                spec.name,
+                eng.slug,
+                side,
+                req_usdc,
+                max_px,
+                status_raw or "REJECT",
+                msg[:80],
+            )
+            return
+
+        self._consecutive_errors = 0
+        avg_px = round(making / taking, 5)
+        fe = eng.apply_fill(
+            ts=tick_ts,
+            elapsed_sec=elapsed_sec,
+            side=side,
+            role="TAKER",
+            tag=tag,
+            price=avg_px,
+            shares=taking,
+            fee_rate=fee_rate,
+            fair_prob=fair_prob,
+            ev=ev,
+            count_fill=True,
+        )
+        self._record_order(
+            order_id=oid,
+            strategy_name=spec.name,
+            strategy_kind=spec.kind,
+            slug=eng.slug,
+            symbol=eng.symbol,
+            horizon_min=eng.horizon_min,
+            side=side,
+            role="TAKER",
+            tag=tag,
+            price=avg_px,
+            orig_shares=taking,
+            matched_shares=taking,
+            status="MATCHED",
+            posted_ts=now,
+            reason=f"FAK filled ${making:.2f}",
+        )
+        self._persist_fill(oid, spec.name, spec.kind, fe)
+        LOG.info(
+            "[LIVE TAKER FILL] %s %s %s %s %.2f@%.3f ($%.2f, fee=$%.3f) oid=%s",
+            spec.name,
+            eng.slug,
+            fe.side,
+            fe.tag,
+            fe.shares,
+            fe.price,
+            fe.usdc_cost,
+            fe.fee_usdc,
+            oid[:12],
+        )
+        self.push.send(
+            format_strategy_fill(
+                strategy=self._label(spec.name),
+                window=win_lbl,
+                side=fe.side,
+                role="TAKER",
+                tag=fe.tag,
+                px=fe.price,
+                shares=fe.shares,
+                usdc=fe.usdc_cost,
+                ev_c=fe.ev * 100.0,
+                live=True,
+            )
+        )
+        if reservations is not None:
+            reservations.release(rkey)
+        self._reserve_post_fill(oid, float(fe.usdc_cost) + float(fe.fee_usdc))
+        self._schedule_collateral_refresh()
+
     async def _run_merge_task(
         self,
         *,
@@ -1711,7 +2304,7 @@ class LiveExecutionRuntime:
                     )
                     self.push.send(
                         format_strategy_merge(
-                            strategy=spec.name,
+                            strategy=self._label(spec.name),
                             window=win_lbl,
                             matched_shares=me.matched_shares,
                             pair_cost=me.pair_cost,
@@ -1770,10 +2363,10 @@ class LiveExecutionRuntime:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     def _symbol_net_delta_usd(self, symbol: str, now_ts: float) -> float:
-        """汇总同一标的下所有未到期活跃实盘窗口的净方向敞口（USDC）。"""
+        """汇总同一标的下所有未到期活跃实盘窗口的净方向敞口（含在途挂单，USDC）。"""
         sym = symbol.upper()
         total = 0.0
-        for (_sname, slug), eng in self._engines.items():
+        for (_sname, slug), (_kind, eng) in self._engines.items():
             if str(getattr(eng, "symbol", "")).upper() != sym:
                 continue
             meta = self._win_meta.get(slug) or {}
@@ -1781,7 +2374,114 @@ class LiveExecutionRuntime:
             if end_ep is not None and now_ts >= float(end_ep):
                 continue
             total += float(getattr(eng, "net_delta_usd", 0.0))
+        for (sname, slug, _side), st in self._open_orders.items():
+            pair = self._engines.get((sname, slug))
+            eng_sym = str(getattr(pair[1], "symbol", "")).upper() if pair is not None else ""
+            if eng_sym != sym:
+                continue
+            meta = self._win_meta.get(slug) or {}
+            end_ep = meta.get("end_epoch")
+            if end_ep is not None and now_ts >= float(end_ep):
+                continue
+            total += st.remaining_notional * (1.0 if st.side == "UP" else -1.0)
         return total
+
+    def _portfolio_net_delta_usd(self, now_ts: float) -> float:
+        """汇总全组合（跨 BTC/ETH）所有未到期活跃实盘窗口的净方向敞口（含在途挂单）。"""
+        total = 0.0
+        for (_sname, slug), (_kind, eng) in self._engines.items():
+            meta = self._win_meta.get(slug) or {}
+            end_ep = meta.get("end_epoch")
+            if end_ep is not None and now_ts >= float(end_ep):
+                continue
+            total += float(getattr(eng, "net_delta_usd", 0.0))
+        for (_sname, slug, _side), st in self._open_orders.items():
+            meta = self._win_meta.get(slug) or {}
+            end_ep = meta.get("end_epoch")
+            if end_ep is not None and now_ts >= float(end_ep):
+                continue
+            total += st.remaining_notional * (1.0 if st.side == "UP" else -1.0)
+        return total
+
+    def _has_peer_symbol_same_direction(self, symbol: str, side: Side, now_ts: float) -> bool:
+        """Check whether another symbol (e.g. BTC<->ETH) holds an active same-direction live bet."""
+        sym = symbol.upper()
+        for (_sname, slug), (_kind, eng) in self._engines.items():
+            other_sym = str(getattr(eng, "symbol", "")).upper()
+            if not other_sym or other_sym == sym:
+                continue
+            meta = self._win_meta.get(slug) or {}
+            end_ep = meta.get("end_epoch")
+            if end_ep is not None and now_ts >= float(end_ep):
+                continue
+            nd = float(getattr(eng, "net_delta_usd", 0.0))
+            if (side == "UP" and nd > 0.5) or (side == "DOWN" and nd < -0.5):
+                return True
+        for (sname, slug, oside), st in self._open_orders.items():
+            if oside != side or st.remaining_notional <= 0.5:
+                continue
+            pair = self._engines.get((sname, slug))
+            other_sym = str(getattr(pair[1], "symbol", "")).upper() if pair is not None else ""
+            if not other_sym or other_sym == sym:
+                continue
+            meta = self._win_meta.get(slug) or {}
+            end_ep = meta.get("end_epoch")
+            if end_ep is not None and now_ts >= float(end_ep):
+                continue
+            return True
+        return False
+
+    async def _emergency_cancel_order(
+        self, st: _LiveOrderState, eng: PortfolioEngine, reason: str
+    ) -> None:
+        okey = (st.strategy_name, st.slug, st.side)
+        try:
+            async with self._lock:
+                if self._open_orders.get(okey) is not st:
+                    return
+                meta = self._win_meta.get(st.slug) or {}
+                end_ep = float(meta.get("end_epoch") or 0.0)
+                dur = float(eng.horizon_min * 60)
+                elap = max(0.0, dur - max(0.0, end_ep - time.time())) if end_ep > 0 else 0.0
+                fee_rate = float(meta.get("fee_rate") or 0.05)
+                win_lbl = f"{eng.symbol} {eng.horizon_min}m"
+                await self._cancel_live_order(
+                    st=st,
+                    eng=eng,
+                    elapsed_sec=elap,
+                    fee_rate=fee_rate,
+                    win_lbl=win_lbl,
+                    reason=reason,
+                )
+        finally:
+            self._emergency_canceling.discard(st.order_id)
+
+    def on_spot_ws_tick(self, symbol: str, ret3_bps: float, now_ts: float) -> None:
+        """Binance 现货 WS 驱动的亚秒级急撤：现货急跌时不等 1s 主循环立即异步撤单。"""
+        if not self._open_orders or self._halted_reason is not None:
+            return
+        sym_u = symbol.upper()
+        for st in list(self._open_orders.values()):
+            if st.tag == "tp_opp_maker" or st.order_id in self._emergency_canceling:
+                continue
+            pair = self._engines.get((st.strategy_name, st.slug))
+            if pair is None:
+                continue
+            eng = pair[1]
+            if str(getattr(eng, "symbol", "")).upper() != sym_u:
+                continue
+            aligned_ret3 = ret3_bps if st.side == "UP" else -ret3_bps
+            ws_thresh = max(2.5, float(getattr(eng.cfg, "cancel_ret3_bps", 4.0)) - 0.5)
+            if aligned_ret3 <= -ws_thresh:
+                self._emergency_canceling.add(st.order_id)
+                reason = f"WS亚秒急撤 3s反向 {aligned_ret3:+.1f}bp"
+                try:
+                    task = asyncio.create_task(self._emergency_cancel_order(st, eng, reason))
+                except RuntimeError:
+                    self._emergency_canceling.discard(st.order_id)
+                    continue
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._bg_tasks.discard)
 
     async def on_market_tick(
         self,
@@ -1796,7 +2496,11 @@ class LiveExecutionRuntime:
         tick_size: float,
         win_lbl: str,
     ) -> None:
-        if not (spec.enabled and spec.live) or self._halted_reason is not None:
+        if not (spec.enabled and spec.live):
+            return
+        self._strategy_labels[spec.name] = strategy_label(spec)
+        if self._halted_reason is not None:
+            self._set_skip_reason(spec.name, tick.slug, f"实盘熔断:{self._halted_reason}")
             return
         async with self._lock:
             self._win_meta[tick.slug] = {
@@ -1807,10 +2511,34 @@ class LiveExecutionRuntime:
                 "no_token_id": no_token_id,
             }
             eng = self._get_engine(spec, tick.slug)
+            if (
+                hasattr(eng, "cfg")
+                and hasattr(eng.cfg, "utc_size_scale")
+                and eng.cfg.utc_size_scale(tick.ts) <= 0.0
+            ):
+                self._set_skip_reason(spec.name, tick.slug, "毒时段实盘暂停")
+            cur1m = getattr(tick, "cur_1m_ret_bps", None)
             for side in ("UP", "DOWN"):
                 side_lit: Side = side
                 st = self._open_orders.get((spec.name, tick.slug, side_lit))
                 if st is not None:
+                    if cur1m is not None and st.tag == "fav_maker":
+                        al_c1 = float(cur1m) if side_lit == "UP" else -float(cur1m)
+                        marked = self._cur1m_shadow_marked.setdefault(st.order_id, set())
+                        for th, tag_ev in ((-1.0, "live_cur1m_10"), (-1.5, "live_cur1m_15")):
+                            if al_c1 < th and tag_ev not in marked:
+                                marked.add(tag_ev)
+                                LOG.info(
+                                    "[LIVE SHADOW CUR1M-CANCEL] %s %s %s %s cur1m=%+.2fbp "
+                                    "px=%.2f oid=%s",
+                                    spec.name,
+                                    tick.slug,
+                                    side_lit,
+                                    tag_ev,
+                                    al_c1,
+                                    st.price,
+                                    st.order_id[:12],
+                                )
                     await self._poll_single_order(
                         st=st,
                         eng=eng,
@@ -1833,29 +2561,127 @@ class LiveExecutionRuntime:
                         )
                 elif act.kind == "POST_MAKER_BUY" and act.side is not None and act.tag is not None:
                     delta_cap = getattr(eng.cfg, "max_symbol_net_delta_usd", None)
-                    if delta_cap is not None and str(act.tag) == "fav_maker":
-                        cur_delta = self._symbol_net_delta_usd(tick.symbol, tick.ts)
+                    port_cap = getattr(eng.cfg, "max_portfolio_net_delta_usd", None)
+                    if str(act.tag) == "fav_maker" and (
+                        delta_cap is not None or port_cap is not None
+                    ):
                         signed_add = (act.price * act.shares) * (
                             1.0 if act.side == "UP" else -1.0
                         )
-                        next_delta = cur_delta + signed_add
-                        if (
-                            abs(next_delta) > float(delta_cap)
-                            and abs(next_delta) > abs(cur_delta)
-                        ):
-                            eng.active_quotes.pop(act.side, None)
-                            LOG.info(
-                                "[LIVE SKIP-DELTA] %s %s %s: 跨周期净敞口 %.1f->%.1f 超上限 %.1f",
-                                spec.name,
-                                tick.slug,
-                                act.side,
-                                cur_delta,
-                                next_delta,
-                                float(delta_cap),
-                            )
-                            continue
+                        if delta_cap is not None:
+                            cur_delta = self._symbol_net_delta_usd(tick.symbol, tick.ts)
+                            next_delta = cur_delta + signed_add
+                            if (
+                                abs(next_delta) > float(delta_cap)
+                                and abs(next_delta) > abs(cur_delta)
+                            ):
+                                eng.active_quotes.pop(act.side, None)
+                                self._reset_quote_cooldown(eng, act.side)
+                                self._set_skip_reason(spec.name, tick.slug, "单标的净敞口上限")
+                                LOG.info(
+                                    "[LIVE SKIP-DELTA] %s %s %s: "
+                                    "跨周期净敞口 %.1f->%.1f 超上限 %.1f",
+                                    spec.name,
+                                    tick.slug,
+                                    act.side,
+                                    cur_delta,
+                                    next_delta,
+                                    float(delta_cap),
+                                )
+                                continue
+                        if port_cap is not None:
+                            cur_pdelta = self._portfolio_net_delta_usd(tick.ts)
+                            next_pdelta = cur_pdelta + signed_add
+                            if (
+                                abs(next_pdelta) > float(port_cap)
+                                and abs(next_pdelta) > abs(cur_pdelta)
+                            ):
+                                eng.active_quotes.pop(act.side, None)
+                                self._reset_quote_cooldown(eng, act.side)
+                                self._set_skip_reason(spec.name, tick.slug, "组合净敞口上限")
+                                LOG.info(
+                                    "[LIVE SKIP-PORT-DELTA] %s %s %s: "
+                                    "跨标的组合净敞口 %.1f->%.1f 超上限 %.1f",
+                                    spec.name,
+                                    tick.slug,
+                                    act.side,
+                                    cur_pdelta,
+                                    next_pdelta,
+                                    float(port_cap),
+                                )
+                                continue
                     tok = yes_token_id if act.side == "UP" else no_token_id
                     best_ask = tick.yes_ask if act.side == "UP" else tick.no_ask
+                    submit_shares = float(act.shares)
+                    if str(act.tag) == "fav_maker" and self.capital_router is not None:
+                        sh_mult = self.capital_router.shadow_multiplier(spec.name)
+                        lv_mult = self.capital_router.live_multiplier(spec.name)
+                        if not self.capital_router.enabled and sh_mult < 1.0:
+                            rst = self.capital_router.get_state(spec.name)
+                            rlog_key = (spec.name, tick.slug, act.side)
+                            rlog_val = (str(rst.tier), round(float(sh_mult), 2))
+                            if self._router_shadow_logged.get(rlog_key) != rlog_val:
+                                self._router_shadow_logged[rlog_key] = rlog_val
+                                LOG.info(
+                                    "[LIVE ROUTER SHADOW] %s %s %s would_scale=%.1fx "
+                                    "(tier=%s cusum=%.2f)",
+                                    spec.name,
+                                    tick.slug,
+                                    act.side,
+                                    sh_mult,
+                                    rst.tier,
+                                    rst.cusum,
+                                )
+                        elif self.capital_router.enabled:
+                            if lv_mult <= 0.0:
+                                eng.active_quotes.pop(act.side, None)
+                                self._reset_quote_cooldown(eng, act.side)
+                                self._set_skip_reason(spec.name, tick.slug, "路由切纸盘")
+                                LOG.info(
+                                    "[LIVE ROUTER PAPER_ONLY] %s %s %s skipped (mult=0.0x)",
+                                    spec.name,
+                                    tick.slug,
+                                    act.side,
+                                )
+                                continue
+                            if lv_mult < 1.0:
+                                scaled = round(submit_shares * lv_mult, 2)
+                                min_sh_eff = max(5.0, float(min_shares))
+                                if scaled + 1e-6 < min_sh_eff and (
+                                    min_sh_eff * act.price > spec.stake_usd * 0.85
+                                ):
+                                    eng.active_quotes.pop(act.side, None)
+                                    self._reset_quote_cooldown(eng, act.side)
+                                    self._set_skip_reason(
+                                        spec.name, tick.slug, "半仓不足最小股数"
+                                    )
+                                    LOG.info(
+                                        "[LIVE ROUTER SKIP-MINSH] %s %s %s "
+                                        "half_sh=%.2f < min_sh=%.1f",
+                                        spec.name,
+                                        tick.slug,
+                                        act.side,
+                                        scaled,
+                                        min_sh_eff,
+                                    )
+                                    continue
+                                submit_shares = max(scaled, min_sh_eff)
+                    peer_scale = float(spec.extra.get("cross_symbol_same_dir_scale", 1.0))
+                    if (
+                        str(act.tag) == "fav_maker"
+                        and 0.0 < peer_scale < 1.0
+                        and self._has_peer_symbol_same_direction(tick.symbol, act.side, tick.ts)
+                    ):
+                        min_sh_eff = max(5.0, float(min_shares))
+                        submit_shares = max(round(submit_shares * peer_scale, 2), min_sh_eff)
+                        LOG.info(
+                            "[LIVE PEER-DISCOUNT] %s %s %s scaled %.2fx -> %.2fsh (same-dir peer active)",
+                            spec.name,
+                            tick.slug,
+                            act.side,
+                            peer_scale,
+                            submit_shares,
+                        )
                     await self._submit_live_maker_buy(
                         spec=spec,
                         eng=eng,
@@ -1863,7 +2689,7 @@ class LiveExecutionRuntime:
                         token_id=tok,
                         condition_id=condition_id,
                         price=act.price,
-                        shares=act.shares,
+                        shares=submit_shares,
                         tag=str(act.tag),
                         fair_prob=act.fair_prob,
                         ev=act.ev,
@@ -1872,6 +2698,85 @@ class LiveExecutionRuntime:
                         tick_ts=tick.ts,
                         engine_quote_id=str(getattr(act, "quote_id", "") or ""),
                         best_ask=best_ask,
+                    )
+                elif act.kind == "TAKER_BUY" and act.side is not None and act.tag is not None:
+                    delta_cap = getattr(eng.cfg, "max_symbol_net_delta_usd", None)
+                    port_cap = getattr(eng.cfg, "max_portfolio_net_delta_usd", None)
+                    if str(act.tag) == "mom_taker" and (
+                        delta_cap is not None or port_cap is not None
+                    ):
+                        max_order = float(getattr(self.executor, "max_order_usdc", 10.0))
+                        signed_add = min(act.price * act.shares, max_order) * (
+                            1.0 if act.side == "UP" else -1.0
+                        )
+                        if delta_cap is not None:
+                            cur_delta = self._symbol_net_delta_usd(tick.symbol, tick.ts)
+                            next_delta = cur_delta + signed_add
+                            if (
+                                abs(next_delta) > float(delta_cap)
+                                and abs(next_delta) > abs(cur_delta)
+                            ):
+                                LOG.info(
+                                    "[LIVE TAKER SKIP-DELTA] %s %s %s: "
+                                    "跨周期净敞口 %.1f->%.1f 超上限 %.1f",
+                                    spec.name,
+                                    tick.slug,
+                                    act.side,
+                                    cur_delta,
+                                    next_delta,
+                                    float(delta_cap),
+                                )
+                                continue
+                        if port_cap is not None:
+                            cur_pdelta = self._portfolio_net_delta_usd(tick.ts)
+                            next_pdelta = cur_pdelta + signed_add
+                            if (
+                                abs(next_pdelta) > float(port_cap)
+                                and abs(next_pdelta) > abs(cur_pdelta)
+                            ):
+                                LOG.info(
+                                    "[LIVE TAKER SKIP-PORT-DELTA] %s %s %s: "
+                                    "跨标的组合净敞口 %.1f->%.1f 超上限 %.1f",
+                                    spec.name,
+                                    tick.slug,
+                                    act.side,
+                                    cur_pdelta,
+                                    next_pdelta,
+                                    float(port_cap),
+                                )
+                                continue
+                    tok = yes_token_id if act.side == "UP" else no_token_id
+                    taker_shares = float(act.shares)
+                    if str(act.tag) == "mom_taker" and self.capital_router is not None:
+                        lv_mult = self.capital_router.live_multiplier(spec.name)
+                        if self.capital_router.enabled:
+                            if lv_mult <= 0.0:
+                                self._set_skip_reason(spec.name, tick.slug, "路由切纸盘")
+                                LOG.info(
+                                    "[LIVE ROUTER TAKER PAPER_ONLY] %s %s %s skipped",
+                                    spec.name,
+                                    tick.slug,
+                                    act.side,
+                                )
+                                continue
+                            if lv_mult < 1.0:
+                                taker_shares = round(taker_shares * lv_mult, 2)
+                    await self._submit_live_taker_buy(
+                        spec=spec,
+                        eng=eng,
+                        side=act.side,
+                        token_id=tok,
+                        price=act.price,
+                        shares=taker_shares,
+                        tag=str(act.tag),
+                        fair_prob=act.fair_prob,
+                        ev=act.ev,
+                        fee_rate=tick.fee_rate,
+                        elapsed_sec=tick.elapsed_sec,
+                        min_shares=min_shares,
+                        tick_size=tick_size,
+                        tick_ts=tick.ts,
+                        win_lbl=win_lbl,
                     )
                 elif act.kind == "MERGE":
                     await self._execute_live_merge(
@@ -1890,7 +2795,10 @@ class LiveExecutionRuntime:
         win_lbl: str,
         settled_ts: float,
         paper_pnls: dict[str, float] | None = None,
-    ) -> None:
+        condition_id: str = "",
+    ) -> set[str]:
+        """结算该窗口的所有实盘策略，返回实际发生实盘成交并已推送的策略名集合。"""
+        settled_live_names: set[str] = set()
         # 先等待该窗口在途异步 Merge 完成，确保结算份额精确无竞态
         inflight = [t for t in list(self._merge_tasks) if not t.done()]
         if inflight and any(s == slug for _n, s in self._merge_inflight):
@@ -1931,7 +2839,7 @@ class LiveExecutionRuntime:
                 except Exception as exc:
                     LOG.warning("[LIVE HYDRATE SETTLE] %s %s failed: %s", sname, slug, exc)
             meta = self._win_meta.pop(slug, {})
-            condition_id = str(meta.get("condition_id") or "")
+            resolved_cid = str(meta.get("condition_id") or condition_id or "")
             end_epoch = int(meta.get("end_epoch") or int(settled_ts))
             fee_rate = float(meta.get("fee_rate") or 0.05)
             outcome = "UP" if up_won else "DOWN"
@@ -1955,7 +2863,7 @@ class LiveExecutionRuntime:
                     continue
                 win_sh = eng.up_shares if up_won else eng.down_shares
                 s = eng.settle(up_won)
-                redeem_st = "pending" if (win_sh >= 0.01 and condition_id) else "skipped"
+                redeem_st = "pending" if (win_sh >= 0.01 and resolved_cid) else "skipped"
                 self.con.execute(
                     """
                     INSERT OR REPLACE INTO strategy_live_settlements(
@@ -1973,7 +2881,7 @@ class LiveExecutionRuntime:
                         self.run_tag,
                         s.symbol,
                         s.horizon_min,
-                        condition_id,
+                        resolved_cid,
                         end_epoch,
                         settled_ts,
                         1 if up_won else 0,
@@ -2006,7 +2914,7 @@ class LiveExecutionRuntime:
                 )
                 self.push.send(
                     format_strategy_settle(
-                        strategy=strat_name,
+                        strategy=self._label(strat_name),
                         window=win_lbl,
                         outcome=outcome,
                         fills_n=s.fills_count,
@@ -2022,25 +2930,34 @@ class LiveExecutionRuntime:
                         paper_pnl=(paper_pnls or {}).get(strat_name),
                     )
                 )
+                settled_live_names.add(strat_name)
+                self._last_skip_reason.pop((strat_name, slug), None)
+                for rk in [k for k in self._router_shadow_logged if k[0] == strat_name and k[1] == slug]:
+                    self._router_shadow_logged.pop(rk, None)
+        return settled_live_names
 
     async def redeem_due(self) -> int:
         if not self.executor.has_relayer:
             return 0
-        now_ep = int(time.time())
+        now_ts = time.time()
+        now_ep = int(now_ts)
         rows = self.con.execute(
             """
-            SELECT strategy_name, slug, symbol, condition_id
+            SELECT strategy_name, slug, symbol, condition_id, redeem_attempts
             FROM strategy_live_settlements
             WHERE redeem_status IN ('pending', 'retry')
               AND winning_shares >= 0.01
               AND condition_id != ''
               AND end_epoch <= ?
-              AND redeem_attempts < 5
+              AND redeem_attempts < 25
             """,
-            (now_ep - 150,),
+            (now_ep - 60,),
         ).fetchall()
         redeemed_n = 0
-        for strat_name, slug, sym, cid in rows:
+        for strat_name, slug, sym, cid, attempts in rows:
+            rkey = (str(strat_name), str(slug))
+            if now_ts < self._redeem_next_try.get(rkey, 0.0):
+                continue
             try:
 
                 def _do_redeem(c: str = str(cid)) -> str | None:
@@ -2052,6 +2969,7 @@ class LiveExecutionRuntime:
                     return str(txh) if txh else None
 
                 txh = await asyncio.to_thread(_do_redeem)
+                self._redeem_next_try.pop(rkey, None)
                 self.con.execute(
                     """
                     UPDATE strategy_live_settlements
@@ -2074,7 +2992,17 @@ class LiveExecutionRuntime:
                     )
                 )
             except Exception as exc:
-                LOG.warning("[LIVE REDEEM] %s %s retry: %s", strat_name, slug, exc)
+                next_attempt = int(attempts or 0) + 1
+                backoff_sec = min(600.0, 60.0 * (2 ** min(max(0, next_attempt - 1), 4)))
+                self._redeem_next_try[rkey] = time.time() + backoff_sec
+                LOG.warning(
+                    "[LIVE REDEEM] %s %s retry #%d (next in %.0fs): %s",
+                    strat_name,
+                    slug,
+                    next_attempt,
+                    backoff_sec,
+                    exc,
+                )
                 self.con.execute(
                     """
                     UPDATE strategy_live_settlements
@@ -2087,13 +3015,33 @@ class LiveExecutionRuntime:
         return redeemed_n
 
     def cancel_all_open_sync(self) -> None:
+        now = time.time()
+        canceled_ids: list[str] = []
         for st in list(self._open_orders.values()):
             try:
                 self.executor.trader.cancel_order(st.order_id)
                 LOG.info("[LIVE SHUTDOWN CANCEL] %s %s", st.strategy_name, st.order_id[:12])
+                canceled_ids.append(st.order_id)
             except Exception:
                 pass
             self._release_order(st)
+        if canceled_ids:
+            try:
+                for oid in canceled_ids:
+                    self.con.execute(
+                        """
+                        UPDATE strategy_live_orders
+                        SET status='CANCELED', updated_ts=?, reason='进程优雅停机撤单'
+                        WHERE order_id=?
+                          AND status NOT IN (
+                              'MATCHED','FILLED','CANCELED','CANCELLED','EXPIRED','INVALID','FAILED'
+                          )
+                        """,
+                        (now, oid),
+                    )
+                self.con.commit()
+            except Exception:
+                pass
         self._open_orders.clear()
 
     def digest_map(self) -> dict[str, tuple[int, int, float, int]]:

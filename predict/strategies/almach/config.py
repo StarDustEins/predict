@@ -41,18 +41,33 @@ class AlmachConfig:
     flb_strength: float = 0.20
     flb_max_boost: float = 0.035
     min_spot_lead_bps: float = 1.0
+    # 波动率归一化领先门槛（None 禁用；v4.2=0.55，自动在高波期抬高 bp 门槛防噪声）
+    min_lead_z: float | None = None
     maker_clip_usd: float = 20.0
     max_maker_fills: int = 8
     max_maker_fills_5m: int | None = None
+    # 单窗口 Maker+Taker 总入场上限（None 不限；v4.2=1 严格互斥杜绝同窗双开）
+    max_total_entries: int | None = None
     quote_ttl_sec: float = 20.0
     quote_cooldown_sec: float = 6.0
+    # 挂单防自撤保护：限制挂单价落后买一最大价差（None 不限制；v4.1=0.03 消除 1s 自撤循环）
+    max_bid_lag_on_post: float | None = None
+    # 智能重报：开启后仅当新目标挂单价 >= 原挂单价 + reprice_step 时才撤单追价
+    smart_reprice: bool = False
+    reprice_step: float = 0.03
     # 撤单保护：现货 3s 反向急跌超过阈值时立刻撤掉挂单，防止被延迟 Taker 吃豆腐
     cancel_ret3_bps: float = 4.0
+    # 高位微回踩接针过滤（None 禁用；v4 在 bid>=0.78 时要求 5s 同向位移 <= 1.0bp）
+    max_ret5_pullback_bps: float | None = None
+    pullback_min_px: float = 0.78
+    # 高波自适应防假突破（v4.3：当 120s 实时 sigma >= 阈值时自动将回踩防线放宽至 0.66）
+    high_vol_pullback_sigma_bps: float | None = None
+    high_vol_pullback_min_px: float = 0.66
     # 禁止同侧逆势补仓（消除 @almach 同侧 scale-in 逆向选择漏损）
     forbid_same_side_knife: bool = True
     same_side_add_min_step: float = 0.02
 
-    # --- 3. 引擎 B：高确信度动量 Taker / 大单狙击（~2%-5% 成交占比） ---
+    # --- 3. 引擎 B：高确信度动量 Taker / 大单狙击（~2%-6% 成交占比） ---
     enable_mom_taker: bool = True
     taker_min_px: float = 0.50
     taker_max_px: float = 0.92
@@ -61,6 +76,10 @@ class AlmachConfig:
     taker_max_ev: float = 0.25
     taker_min_ret3_bps: float = 3.5
     taker_min_slope_5s: float = 0.10
+    # Sweet-Spot 波段订单流/60s 速度过滤（None 禁用；v4 限定 tbi>=0.20 且 vel60 ∈ [3, 20]bp）
+    taker_min_tbi: float | None = None
+    taker_min_vel60_bps: float | None = None
+    taker_max_vel60_bps: float | None = None
     taker_size_mult: float = 2.5
     max_taker_entries: int = 1
 
@@ -94,6 +113,8 @@ class AlmachConfig:
     max_window_shares: float = 180.0
     # 同币种跨 5m/15m/1h 同向净敞口硬上限（USD，None 表示不限制）
     max_symbol_net_delta_usd: float | None = None
+    # 全组合跨币种（如 BTC+ETH）同向净敞口硬上限（USD，None 表示不限制）
+    max_portfolio_net_delta_usd: float | None = None
     tick_size: float = 0.01
     # 纸面回测撮合延迟与保守假设
     maker_latency_sec: float = 0.5
@@ -151,10 +172,112 @@ class AlmachConfig:
           6s/4s 黄金窗（3s 强制全撤）、5m/15m 分层开仓带（5m 抬至 80-95c）、屏蔽 UTC 23-02
           毒流时段、单窗反手上限 1 次 + 亏损 Merge 锁窗、关闭负 EV 反边锁利、跨周期 Delta 封顶。
         - ``v3-maker``：v3 纯 0 费 Maker 档（关闭 Taker，极致低费率低回撤）。
+        - ``v4``（``v4-hybrid-knee``）：544 组多目标帕累托消融全局拐点（100% 盲测留存）——
+          价格带优化为 66–92¢(15m)/70–92¢(5m)、现货位移门槛抬至 3.0bp、关闭负 EV 反手对冲、
+          高位(>=78¢)要求 5s 微回踩(<=1bp)、单窗 1 笔低回撤 + 极严苛 Sweet-Spot 动量 Taker
+          （60s 速度 3–20bp 且 15s 主动买流 >=0.20 且净 EV >=2.5¢）。
+        - ``v4-maker-knee``：v4 纯 0 费 Maker 拐点档（关闭 Taker，极低回撤、抗 3s 延迟）。
         """
         key = name.strip().lower()
         if key == "enhanced":
             return cls()
+        if key in ("v4", "v4-hybrid-knee"):
+            return cls(
+                min_elapsed_5m=30.0,
+                min_elapsed_15m=60.0,
+                stop_new_entry_secs_left=6.0,
+                taker_stop_secs_left=4.0,
+                cancel_all_secs_left=3.0,
+                toxic_utc_hours=(23, 0, 1, 2),
+                toxic_hour_scale=0.0,
+                fav_min_px=0.66,
+                fav_max_px=0.92,
+                fav_min_prob=0.69,
+                fav_min_px_5m=0.70,
+                fav_min_prob_5m=0.72,
+                fav_min_edge=0.005,
+                flb_strength=0.20,
+                flb_max_boost=0.035,
+                min_spot_lead_bps=3.0,
+                min_lead_z=0.55,
+                quote_ttl_sec=25.0,
+                max_bid_lag_on_post=0.03,
+                smart_reprice=True,
+                reprice_step=0.04,
+                max_ret5_pullback_bps=1.0,
+                pullback_min_px=0.78,
+                high_vol_pullback_sigma_bps=0.75,
+                high_vol_pullback_min_px=0.66,
+                maker_clip_usd=10.0,
+                max_maker_fills=1,
+                max_maker_fills_5m=1,
+                max_total_entries=1,
+                forbid_same_side_knife=True,
+                enable_mom_taker=True,
+                taker_min_px=0.50,
+                taker_max_px=0.92,
+                taker_min_prob=0.62,
+                taker_min_ev=0.025,
+                taker_min_tbi=0.20,
+                taker_min_vel60_bps=3.0,
+                taker_max_vel60_bps=20.0,
+                taker_size_mult=1.5,
+                max_taker_entries=1,
+                enable_tp_opp_maker=False,
+                enable_flip_hedge=False,
+                flip_allow_taker=False,
+                max_flips_per_window=1,
+                lock_after_loss_merge=True,
+                enable_mid_merge=True,
+                min_merge_secs_left=5.0,
+                max_window_usdc=40.0,
+                max_window_shares=65.0,
+                max_symbol_net_delta_usd=60.0,
+            )
+        if key == "v4-maker-knee":
+            return cls(
+                min_elapsed_5m=30.0,
+                min_elapsed_15m=60.0,
+                stop_new_entry_secs_left=6.0,
+                taker_stop_secs_left=6.0,
+                cancel_all_secs_left=3.0,
+                toxic_utc_hours=(23, 0, 1, 2),
+                toxic_hour_scale=0.0,
+                fav_min_px=0.66,
+                fav_max_px=0.92,
+                fav_min_prob=0.69,
+                fav_min_px_5m=0.70,
+                fav_min_prob_5m=0.72,
+                fav_min_edge=0.005,
+                flb_strength=0.20,
+                flb_max_boost=0.035,
+                min_spot_lead_bps=3.0,
+                min_lead_z=0.55,
+                quote_ttl_sec=25.0,
+                max_bid_lag_on_post=0.03,
+                smart_reprice=True,
+                reprice_step=0.04,
+                max_ret5_pullback_bps=1.0,
+                pullback_min_px=0.78,
+                high_vol_pullback_sigma_bps=0.75,
+                high_vol_pullback_min_px=0.66,
+                maker_clip_usd=10.0,
+                max_maker_fills=1,
+                max_maker_fills_5m=1,
+                max_total_entries=1,
+                forbid_same_side_knife=True,
+                enable_mom_taker=False,
+                enable_tp_opp_maker=False,
+                enable_flip_hedge=False,
+                flip_allow_taker=False,
+                max_flips_per_window=1,
+                lock_after_loss_merge=True,
+                enable_mid_merge=True,
+                min_merge_secs_left=5.0,
+                max_window_usdc=20.0,
+                max_window_shares=32.0,
+                max_symbol_net_delta_usd=30.0,
+            )
         if key in ("v3", "v3-balanced"):
             return cls(
                 min_elapsed_5m=30.0,
@@ -287,5 +410,6 @@ class AlmachConfig:
             )
         raise ValueError(
             f"未知 almach 预设: {name}"
-            "（可选: enhanced / v3 / v3-maker / replica / maker-only / maker-v2 / conservative）"
+            "（可选: enhanced / v3 / v3-maker / v4 / v4-hybrid-knee / v4-maker-knee / "
+            "replica / maker-only / maker-v2 / conservative）"
         )

@@ -46,8 +46,8 @@ class ClosedTakerEntryTests(unittest.TestCase):
                 no_ask=0.61,
                 yes_bid=0.39,
                 no_bid=0.59,
-                closed=0.56,
-                p_model=0.56,
+                closed=0.60,
+                p_model=0.60,
                 ret3=0.0,
                 slope=0.0,
             )

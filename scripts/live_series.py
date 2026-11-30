@@ -161,6 +161,9 @@ class SeriesRecorder:
         self._buf: list[tuple[str, tuple[Any, ...]]] = []
         self.dropped = 0
 
+    def __len__(self) -> int:
+        return len(self._buf)
+
     def _add(self, sql: str, args: tuple[Any, ...]) -> None:
         self._buf.append((sql, args))
         if len(self._buf) > _MAX_BUFFER:
@@ -326,24 +329,43 @@ class SeriesRecorder:
             values.append(None)
         self._add(_INSERT_DECISION, tuple(values))
 
-    def flush(self, con: sqlite3.Connection) -> int:
+    def flush(self, con: sqlite3.Connection, max_rows: int | None = None) -> int:
         if not self._buf:
             return 0
-        batch = self._buf
-        self._buf = []
+        if max_rows is not None and max_rows > 0 and len(self._buf) > max_rows:
+            batch = self._buf[:max_rows]
+            self._buf = self._buf[max_rows:]
+        else:
+            batch = self._buf
+            self._buf = []
         try:
             con.execute("BEGIN")
-            for sql, args in batch:
-                con.execute(sql, args)
+            i = 0
+            n = len(batch)
+            while i < n:
+                sql = batch[i][0]
+                j = i + 1
+                while j < n and batch[j][0] == sql:
+                    j += 1
+                if j - i == 1:
+                    con.execute(sql, batch[i][1])
+                else:
+                    con.executemany(sql, [item[1] for item in batch[i:j]])
+                i = j
             con.commit()
         except Exception:
+            try:
+                if con.in_transaction:
+                    con.rollback()
+            except sqlite3.Error:
+                pass
             self._buf = batch + self._buf
             raise
         return len(batch)
 
-    def flush_quiet(self, con: sqlite3.Connection) -> int:
+    def flush_quiet(self, con: sqlite3.Connection, max_rows: int | None = None) -> int:
         try:
-            return self.flush(con)
+            return self.flush(con, max_rows=max_rows)
         except sqlite3.Error:
             return 0
 

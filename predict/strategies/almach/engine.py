@@ -84,6 +84,11 @@ class AlmachTick:
     fee_rate: float = 0.05
     yes_asks: tuple[tuple[float, float], ...] = ()
     no_asks: tuple[tuple[float, float], ...] = ()
+    ret5_bps: float = 0.0
+    ret60_bps: float = 0.0
+    btc_tbi_15s: float = 0.0
+    model_age_hours: float = 0.0
+    spot_sigma_1s_bps: float | None = None
 
     @property
     def duration_sec(self) -> float:
@@ -284,18 +289,41 @@ class AlmachWindowEngine:
     def _aligned_ret3(self, tick: AlmachTick, side: Side) -> float:
         return tick.ret3_bps if side == "UP" else -tick.ret3_bps
 
+    def _aligned_ret5(self, tick: AlmachTick, side: Side) -> float:
+        val = float(getattr(tick, "ret5_bps", 0.0) or 0.0)
+        return val if side == "UP" else -val
+
+    def _aligned_ret60(self, tick: AlmachTick, side: Side) -> float:
+        val = float(getattr(tick, "ret60_bps", 0.0) or 0.0)
+        return val if side == "UP" else -val
+
+    def _aligned_tbi(self, tick: AlmachTick, side: Side) -> float:
+        val = float(getattr(tick, "btc_tbi_15s", 0.0) or 0.0)
+        return val if side == "UP" else -val
+
     def _aligned_slope(self, tick: AlmachTick, side: Side) -> float:
         return tick.slope_5s if side == "UP" else -tick.slope_5s
 
     def _fair_up(self, tick: AlmachTick) -> float:
-        # 以模型与 BS 均值为基底，叠加受控 FLB 校正
-        p_base = 0.5 * (clamp_prob(tick.p_bs_up) + clamp_prob(tick.p_model_up))
+        # 始终保持模型与实时 BS 50/50 融合（v4.2 实证：高波期滞后纯 BS 误差显著大于模型）
+        p_base = 0.5 * clamp_prob(tick.p_bs_up) + 0.5 * clamp_prob(tick.p_model_up)
         return estimate_flb_fair_prob(
             p_base_up=p_base,
             market_mid_up=tick.mid_yes,
             elapsed_ratio=tick.elapsed_ratio,
             cfg=self.cfg,
         )
+
+    def _lead_z_ok(self, tick: AlmachTick, side: Side) -> bool:
+        """波动率归一化领先校验：aligned_spot_ret_open_bps / (sigma_1s_bps * sqrt(secs_left))。"""
+        if self.cfg.min_lead_z is None:
+            return True
+        sig = getattr(tick, "spot_sigma_1s_bps", None)
+        if sig is None or float(sig) <= 1e-6:
+            return True
+        lead_bps = self._aligned_open_bps(tick, side)
+        denom = float(sig) * math.sqrt(max(10.0, float(tick.secs_left)))
+        return (lead_bps / denom) >= float(self.cfg.min_lead_z)
 
     def _clip_shares_for_budget(self, price: float, target_usdc: float) -> float:
         if price <= 0.005:
@@ -331,7 +359,18 @@ class AlmachWindowEngine:
                 opp_net = self.down_shares if side == "UP" else self.up_shares
                 if opp_net < 1.0:
                     reason = "对侧已无净敞口"
-            elif bid_s is not None and bid_s > q.limit_px + 0.03:
+            elif bid_s is not None and self.cfg.smart_reprice and q.tag == "fav_maker":
+                ask_s = self._side_ask(tick, side)
+                cand_raw = min(bid_s, p_side - self.cfg.fav_min_edge)
+                if ask_s is not None:
+                    cand_raw = min(cand_raw, ask_s - self.cfg.tick_size)
+                cand_lim = floor_tick(cand_raw, self.cfg.tick_size)
+                if (
+                    cand_lim >= q.limit_px + self.cfg.reprice_step - 1e-9
+                    and cand_lim <= self.cfg.fav_max_px
+                ):
+                    reason = f"智能重报上移 {q.limit_px:.2f}->{cand_lim:.2f}"
+            elif bid_s is not None and not self.cfg.smart_reprice and bid_s > q.limit_px + 0.03:
                 reason = f"买一上移至 {bid_s:.2f}，重报挂单"
 
             if reason:
@@ -538,8 +577,13 @@ class AlmachWindowEngine:
                             )
 
         # 6) 引擎 B：选择性高动量 Taker / 大单狙击（复现 1.5% 极高胜率 Taker + >=500sh 动量共振）
+        total_entries_ok = (
+            self.cfg.max_total_entries is None
+            or (self.maker_fill_count + self.taker_entry_count) < self.cfg.max_total_entries
+        )
         if (
             taker_time_ok
+            and total_entries_ok
             and utc_scale > 0.0
             and self.cfg.enable_mom_taker
             and self.taker_entry_count < self.cfg.max_taker_entries
@@ -561,6 +605,21 @@ class AlmachWindowEngine:
                     ret3_s < self.cfg.taker_min_ret3_bps
                     or slope_s < self.cfg.taker_min_slope_5s
                     or lead_s < self.cfg.min_spot_lead_bps
+                    or not self._lead_z_ok(tick, side_lit)
+                ):
+                    continue
+                if self.cfg.taker_min_tbi is not None:
+                    if self._aligned_tbi(tick, side_lit) < self.cfg.taker_min_tbi:
+                        continue
+                vel60_s = self._aligned_ret60(tick, side_lit)
+                if (
+                    self.cfg.taker_min_vel60_bps is not None
+                    and vel60_s < self.cfg.taker_min_vel60_bps
+                ):
+                    continue
+                if (
+                    self.cfg.taker_max_vel60_bps is not None
+                    and vel60_s > self.cfg.taker_max_vel60_bps
                 ):
                     continue
                 fee = float(polymarket_fee(ask, tick.fee_rate))
@@ -592,12 +651,28 @@ class AlmachWindowEngine:
                 if best_taker is None or cand.ev > best_taker.ev:
                     best_taker = cand
             if best_taker is not None:
+                # 发射 Taker 前先撤掉活跃被动挂单，并立即 return 防止同 tick 落入 Step 7 双开
+                for q_side in list(self.active_quotes.keys()):
+                    q = self.active_quotes.pop(q_side)
+                    actions.append(
+                        AlmachAction(
+                            kind="CANCEL_MAKER",
+                            side=q_side,
+                            price=q.limit_px,
+                            shares=q.shares,
+                            tag=q.tag,
+                            quote_id=q.quote_id,
+                            reason="动量 Taker 触发，先撤被动挂单防双开",
+                        )
+                    )
                 actions.append(best_taker)
+                return actions
 
         # 7) 引擎 A：高概率强侧被动 Maker（0% 手续费，吃 75-95c 散户彩票偏好 + 盘口价差）
         max_maker_fills = self.cfg.max_maker_fills_for(self.horizon_min)
         if (
             maker_time_ok
+            and total_entries_ok
             and utc_scale > 0.0
             and self.cfg.enable_fav_maker
             and self.maker_fill_count < max_maker_fills
@@ -618,15 +693,37 @@ class AlmachWindowEngine:
                 and tick.ts - self.last_quote_ts.get(lead_side, 0.0) >= self.cfg.quote_cooldown_sec
                 and p_lead >= fav_min_prob
                 and lead_bps >= self.cfg.min_spot_lead_bps
+                and self._lead_z_ok(tick, lead_side)
                 and ret3_lead > -self.cfg.cancel_ret3_bps
                 and fav_min_px <= bid <= self.cfg.fav_max_px
             )
+            eff_pb_px = self.cfg.pullback_min_px
+            sig_1s = getattr(tick, "spot_sigma_1s_bps", None)
+            if (
+                self.cfg.high_vol_pullback_sigma_bps is not None
+                and sig_1s is not None
+                and float(sig_1s) >= self.cfg.high_vol_pullback_sigma_bps
+            ):
+                eff_pb_px = min(eff_pb_px, self.cfg.high_vol_pullback_min_px)
+            if (
+                can_quote
+                and bid is not None
+                and self.cfg.max_ret5_pullback_bps is not None
+                and bid >= eff_pb_px
+                and self._aligned_ret5(tick, lead_side) > self.cfg.max_ret5_pullback_bps
+            ):
+                can_quote = False
             if can_quote and bid is not None:
                 ask = self._side_ask(tick, lead_side)
                 raw_px = min(bid, p_lead - self.cfg.fav_min_edge)
                 if ask is not None:
                     raw_px = min(raw_px, ask - self.cfg.tick_size)
                 limit_px = floor_tick(raw_px, self.cfg.tick_size)
+                # 防 1s 自撤循环：若公允封顶导致挂单价已落后买一超过 max_bid_lag_on_post，直接跳过
+                lag_ok = (
+                    self.cfg.max_bid_lag_on_post is None
+                    or (bid - limit_px) <= self.cfg.max_bid_lag_on_post + 1e-9
+                )
                 # 防同侧向下接飞刀：若已持有同侧仓位且新价低于上次成交价，禁止逆势加仓
                 prev_px = self.last_fill_px.get(lead_side)
                 same_inv = self.up_shares if lead_side == "UP" else self.down_shares
@@ -637,7 +734,8 @@ class AlmachWindowEngine:
                     and limit_px < prev_px + self.cfg.same_side_add_min_step
                 )
                 if (
-                    not knife_blocked
+                    lag_ok
+                    and not knife_blocked
                     and fav_min_px <= limit_px <= self.cfg.fav_max_px
                     and (p_lead - limit_px) >= self.cfg.fav_min_edge
                 ):
@@ -861,15 +959,27 @@ def config_from_spec(spec: Any, *, live: bool = False) -> AlmachConfig:
         "fav_min_px_5m",
         "fav_min_prob_5m",
         "max_maker_fills_5m",
+        "max_total_entries",
         "flb_strength",
         "flb_max_boost",
         "min_spot_lead_bps",
+        "min_lead_z",
         "quote_ttl_sec",
         "quote_cooldown_sec",
+        "max_bid_lag_on_post",
+        "smart_reprice",
+        "reprice_step",
         "cancel_ret3_bps",
+        "max_ret5_pullback_bps",
+        "pullback_min_px",
+        "high_vol_pullback_sigma_bps",
+        "high_vol_pullback_min_px",
         "forbid_same_side_knife",
         "taker_min_ret3_bps",
         "taker_min_slope_5s",
+        "taker_min_tbi",
+        "taker_min_vel60_bps",
+        "taker_max_vel60_bps",
         "taker_size_mult",
         "enable_tp_opp_maker",
         "tp_opp_max_px",
@@ -886,6 +996,7 @@ def config_from_spec(spec: Any, *, live: bool = False) -> AlmachConfig:
         "min_merge_shares",
         "min_merge_secs_left",
         "max_symbol_net_delta_usd",
+        "max_portfolio_net_delta_usd",
         "maker_rebate_bps",
     ):
         if key in extra:
@@ -897,7 +1008,11 @@ def config_from_spec(spec: Any, *, live: bool = False) -> AlmachConfig:
                 overrides[key] = bool(val)
             elif isinstance(base_val, tuple):
                 overrides[key] = tuple(int(x) for x in val)
-            elif isinstance(base_val, int) or key in ("max_maker_fills_5m", "max_flips_per_window"):
+            elif isinstance(base_val, int) or key in (
+                "max_maker_fills_5m",
+                "max_total_entries",
+                "max_flips_per_window",
+            ):
                 overrides[key] = int(val)
             else:
                 overrides[key] = float(val)

@@ -285,14 +285,23 @@ def fit_reactive_bundle(
 
 
 def save_reactive_bundle(bundle: ReactiveBundle, out_dir: Path) -> Path:
+    import os
+
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = f"{bundle.symbol.lower()}_{bundle.horizon_min}m"
     mm_path = out_dir / f"{stem}_mm.txt"
     alpha_path = out_dir / f"{stem}_alpha.txt"
     meta_path = out_dir / f"{stem}_meta.json"
-    bundle.mm_booster.save_model(str(mm_path))
-    bundle.alpha_booster.save_model(str(alpha_path))
-    meta_path.write_text(json.dumps(bundle.meta, indent=2), encoding="utf-8")
+    mm_tmp = out_dir / f".{stem}_mm.txt.tmp"
+    alpha_tmp = out_dir / f".{stem}_alpha.txt.tmp"
+    meta_tmp = out_dir / f".{stem}_meta.json.tmp"
+    bundle.mm_booster.save_model(str(mm_tmp))
+    bundle.alpha_booster.save_model(str(alpha_tmp))
+    meta_tmp.write_text(json.dumps(bundle.meta, indent=2), encoding="utf-8")
+    # Atomically replace boosters before meta.json so live hot-reload sees consistent files.
+    os.replace(mm_tmp, mm_path)
+    os.replace(alpha_tmp, alpha_path)
+    os.replace(meta_tmp, meta_path)
     return meta_path
 
 

@@ -516,7 +516,7 @@ class V39HardeningTests(unittest.TestCase):
                     )
                 )
                 self.assertTrue(res["executed"])
-                # filled_usdc=5, filled_shares=10, avg_px=0.5, fee_rate=0.05 -> est_fee = 10 * 0.05 * 0.25 = 0.125
+                # Estimated fee = 10 shares * 0.05 fee rate * 0.25 = 0.125.
                 pnl = broker.settle("btc-updown-15m-99", 0)
                 self.assertEqual(pnl, -5.125)
             finally:
@@ -733,7 +733,11 @@ class V39HardeningTests(unittest.TestCase):
             svc.con = _init_db(tmp / "paper.sqlite3")
             svc.push = Push(lambda _msg: None)
             lad = OrderbookLadder()
-            lad.set_full([{"price": "0.63", "size": "100"}], [{"price": "0.64", "size": "100"}], 100.0)
+            lad.set_full(
+                [{"price": "0.63", "size": "100"}],
+                [{"price": "0.64", "size": "100"}],
+                100.0,
+            )
             svc.books = {"yes-token": lad}
             try:
                 cur = svc.con.execute(
@@ -783,11 +787,16 @@ class V39HardeningTests(unittest.TestCase):
                     fee_rate=0.01,
                 )
                 parent.finish_order(
-                    "old-5m-1", status="filled", filled_usdc=5.0, filled_shares=10.0, avg_fill_price=0.5
+                    "old-5m-1",
+                    status="filled",
+                    filled_usdc=5.0,
+                    filled_shares=10.0,
+                    avg_fill_price=0.5,
                 )
                 parent.conn.execute(
                     "UPDATE live_orders SET up_won=1, won=0, realized_pnl_usdc=-5.0, "
-                    "settled_at='2026-11-25T10:00:00Z', settled_utc_day='2026-11-25' WHERE slug='old-5m-1'"
+                    "settled_at='2026-11-25T10:00:00Z', settled_utc_day='2026-11-25' "
+                    "WHERE slug='old-5m-1'"
                 )
                 parent.conn.commit()
                 # Insert 1 fresh NO loss today in reactive ledger
@@ -804,7 +813,11 @@ class V39HardeningTests(unittest.TestCase):
                     fee_rate=0.01,
                 )
                 child.finish_order(
-                    "new-15m-1", status="filled", filled_usdc=10.0, filled_shares=20.0, avg_fill_price=0.5
+                    "new-15m-1",
+                    status="filled",
+                    filled_usdc=10.0,
+                    filled_shares=20.0,
+                    avg_fill_price=0.5,
                 )
                 child.settle_order("new-15m-1", up_won=True, is_win=False, realized_pnl_usdc=-10.0)
 

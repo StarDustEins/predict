@@ -35,16 +35,17 @@ LIVE_RETRY_MIN_LEFT = 60.0
 
 
 def live_max_price(vwap: float, ask_t0: float) -> float:
-    """Cap a FAK buy at the paper walk and at ask plus 1.05 cents, on a 1-cent tick.
+    """Cap a FAK buy at vwap + 1 tick headroom and at ask_t0 + 1.05 cents, on a 1-cent tick.
 
-    The ceiling tick is pulled back down when it would step through the cap.
+    v3.13.0: Adding 1-tick headroom above the 1.2s paper walk avoids zero-headroom FAK
+    rejects on winning +1c ticks while staying strictly inside ask_t0 + SLIP_CAP.
     """
     cap = min(float(ask_t0) + SLIP_CAP, MAX_ASK)
-    raw = min(max(float(vwap), TICK), cap)
+    raw = min(max(round(float(vwap) + TICK, 6), TICK), cap)
     px = ceil_tick(raw, TICK)
     if px > cap + 1e-9:
         px = math.floor((cap + 1e-12) / TICK) * TICK
-    return min(max(px, TICK), MAX_ASK)
+    return round(min(max(px, TICK), MAX_ASK), 4)
 
 
 def live_retryable(status: str) -> bool:
@@ -288,6 +289,7 @@ def open_live_broker(
             fixed_stake_usdc=float(stake_usdc),
             max_equity_pct=1.0,
             daily_loss_limit_usdc=float(daily_loss_limit_usdc),
+            session_drawdown_limit_usdc=max(25.0, float(daily_loss_limit_usdc) * 0.6),
             rolling_24h_loss_limit_usdc=max(50.0, float(daily_loss_limit_usdc)),
             min_cash_reserve_usdc=float(min_cash_reserve_usdc),
             max_consecutive_errors=3,

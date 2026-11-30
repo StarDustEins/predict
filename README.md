@@ -229,7 +229,29 @@ uv run predict market session-key-authorize
 uv run predict market session-key-browser
 ```
 
-### 8. FastAPI 控制面服务（`predict serve`）
+### 8. Reactive Streamlit 策略控制台
+
+用于维护 `scripts/reactive_paper_service.py --strategies` 使用的 JSON 规则，并查看 Reactive 模拟盘/实盘结算统计。控制台与交易服务是两个独立进程，不需要钱包凭证：
+
+```bash
+# 终端 1：启动或继续使用现有 Reactive 交易服务
+uv run python scripts/reactive_paper_service.py \
+  --strategies config/macmini_multi_strategies.json
+
+# 终端 2：启动 Streamlit，仅监听本机
+./scripts/start_reactive_console.sh
+# 打开 http://127.0.0.1:8501
+```
+
+- 单页工作台采用紧凑交易驾驶舱布局：顶部集中账本切换、统计周期、刷新和数据源设置，连续统计带展示净 PnL、胜率、ROI、投入及最大回撤；左侧 DataFrame 展示策略、状态与净 PnL，勾选一行切换策略并支持表头排序，右侧显示该策略的战绩、执行开关和常用配置。
+- 所选策略可修改启用、实盘、Taker/Maker 开关、纸面定额、Almach 实盘单笔、入场价和 EV；其余 JSON 参数收进“更多参数”。保存复用交易服务校验，采用原子写入和并发覆盖检查，成功后在下一轮由 `StrategyCatalog` 热加载。
+- 变更原因及规则前后值记录到配置文件旁的 `*_history.jsonl`。若配置被其他进程改动，控制台会拒绝覆盖并要求重新加载。
+- 底部按市场窗口将 `decision_tape`（缺省时使用 `market_ticks`）重建为可缩放现货 K 线，叠加当前策略的 Taker、Maker、Portfolio 成交与未入场原因；右侧决策流与图表均使用 UTC，避免浏览器本地时区造成误读。
+- 统计分别读取 `data/reactive_paper/reactive_paper.sqlite3` 与 `data/live/reactive/live.sqlite3`，不会合并真实和模拟 PnL。K 线始终读取模拟盘行情磁带；实盘模式只切换决策事件与收益统计。
+- 可通过 `PREDICT_REACTIVE_CONFIG`、`PREDICT_REACTIVE_DB`、`PREDICT_REACTIVE_LIVE_DB` 环境变量设置默认路径，也可在页面侧栏修改。远程 Mac mini 账本需先通过现有备份流程同步到本地；不要把本地路径误当成远端实时文件。
+- 控制台没有登录功能且能修改实盘开关，因此脚本固定默认监听 `127.0.0.1`。不要直接暴露到公网；远程使用建议通过 SSH 端口转发。
+
+### 9. FastAPI 控制面服务（`predict serve`）
 
 将统一多策略实盘服务与 HTTP 控制面跑在同一进程/事件循环，支持不停机动态管理：
 
@@ -284,7 +306,7 @@ uv run predict serve live --probe --host 127.0.0.1 --port 8000 --data-dir data/l
 - **🧪 纸盘**：模拟开仓、未下单、退出、结算与周期统计；纸盘 PnL 不与实盘合并。
 - **👻 影子**：PreOpen / InPlay Shadow 与 Maker 影子信号，保持独立标识。
 - Reactive 使用 `--execute --yes` 且策略开启 `live` 时，启动消息会明确显示“🧪 纸盘持续运行 + 💰 实盘跟踪”。纸盘不会因启用实盘而停止；启动时会另行推送实盘通道、余额、可用额度与定额。
-- Reactive 每 30 分钟简报分别展示纸盘近 30 分钟动态、纸盘累计，以及实盘累计、UTC 当日 PnL、持仓和余额。真实订单从成交/拒单到结算、赎回均有独立的 💰 消息；`/help` 可查看指令，`/s`、`/pnl` 可主动查询。
+- Reactive 启动与事件消息只保留策略汇总、方向、金额、结果和未下单原因，完整模型明细在 Streamlit 决策流查看。每 30 分钟简报展示近 30 分钟动态，以及与控制台默认视图完全同口径的近 30 天净 PnL、结算、胜率、投入、ROI 和最大回撤；纸盘与实盘分行展示，另附实盘持仓和余额，不合并两类 PnL。真实订单从成交/拒单到结算、赎回均有独立的 💰 消息；`/help` 可查看指令，`/s`、`/pnl` 可主动查询。
 
 ## 安全与风控约定
 

@@ -341,7 +341,9 @@ class AlmachPaperRunner:
                 # 发现并评估当前活跃窗口
                 for sym, spot in spots.items():
                     ret3 = self._ret_bps(sym, loop_start, 3.0)
-                    slope5 = self._ret_bps(sym, loop_start, 5.0) / 5.0
+                    ret5 = self._ret_bps(sym, loop_start, 5.0)
+                    ret60 = self._ret_bps(sym, loop_start, 60.0)
+                    slope5 = ret5 / 5.0
                     sig = self._sigma_1s[sym]
                     for hor in self.horizons:
                         meta = self._discover_window(sym, hor, loop_start, spot)
@@ -391,6 +393,8 @@ class AlmachPaperRunner:
                             fee_rate=meta.fee_rate,
                             yes_asks=y_asks,
                             no_asks=n_asks,
+                            ret5_bps=ret5,
+                            ret60_bps=ret60,
                         )
                         # 检查被动挂单成交
                         for side in list(eng.active_quotes.keys()):

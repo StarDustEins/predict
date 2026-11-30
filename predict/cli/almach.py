@@ -242,7 +242,17 @@ def compare_cmd(
     ):
         tbl.add_column(col, justify="right" if col != "预设" else "left")
 
-    for name in ("replica", "enhanced", "v3", "v3-maker", "maker-only", "maker-v2", "conservative"):
+    for name in (
+        "replica",
+        "enhanced",
+        "v3",
+        "v3-maker",
+        "v4-maker-knee",
+        "v4-hybrid-knee",
+        "maker-only",
+        "maker-v2",
+        "conservative",
+    ):
         res = replay_live_series(
             db,
             AlmachConfig.preset(name),
