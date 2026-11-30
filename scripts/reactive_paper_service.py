@@ -1331,7 +1331,7 @@ class ReactivePaperService:
             env_path=env_file,
             enable_status_card=False,
         )
-        self.push = Push(self.tg.enqueue)
+        self.push = Push(self.tg.enqueue, enabled=self.catalog.notifications.enabled)
         router_skip_hrs: dict[str, set[int]] = {}
         for _ps in self.catalog.portfolio_specs():
             _ex = getattr(_ps, "extra", {}) or {}
@@ -1419,7 +1419,8 @@ class ReactivePaperService:
         before = self.catalog.last_error
         if self.catalog.maybe_reload():
             self._bundle_miss.clear()
-            LOG.info("策略已重载 %s", describe(self.catalog.specs))
+            self.push.enabled = self.catalog.notifications.enabled
+            LOG.info("策略与推送配置已重载 %s", describe(self.catalog.specs))
         elif self.catalog.last_error and self.catalog.last_error != before:
             LOG.warning("策略文件未采用: %s", self.catalog.last_error)
 
@@ -3284,7 +3285,9 @@ class ReactivePaperService:
             reason=reason,
             ts=w.best_forecast_ts or time.time(),
         )
-        if w.horizon_min == 15:
+        notifications = getattr(getattr(self, "catalog", None), "notifications", None)
+        no_order_enabled = getattr(notifications, "no_order", True)
+        if w.horizon_min == 15 and no_order_enabled:
             self.push.send(
                 format_no_order(
                     _fmt_win_bjt(w.symbol, w.horizon_min, w.start_epoch),
@@ -4729,7 +4732,8 @@ class ReactivePaperService:
                 )
                 self._update_open_makers(preds, sym_slopes, now_sec)
 
-            if now_ts - self.last_digest_ts >= 1800.0:
+            digest_interval = self.catalog.notifications.digest_minutes * 60
+            if now_ts - self.last_digest_ts >= digest_interval:
                 self.last_digest_ts = now_ts
                 await asyncio.sleep(0)
                 self._log_digest()

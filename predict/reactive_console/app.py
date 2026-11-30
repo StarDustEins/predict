@@ -10,7 +10,11 @@ import streamlit as st
 from predict.reactive_console.config import load_config_document
 from predict.reactive_console.stats import filter_trades
 from predict.reactive_console.theme import apply_theme
-from predict.reactive_console.ui_config import render_strategy_detail, render_strategy_list
+from predict.reactive_console.ui_config import (
+    render_notifications,
+    render_strategy_detail,
+    render_strategy_list,
+)
 from predict.reactive_console.ui_market import render_market_review
 from predict.reactive_console.ui_stats import load_stats, render_top_stats
 
@@ -104,6 +108,7 @@ def main() -> None:
         st.warning(warning)
     trades = filter_trades(all_trades, days=days)
     render_top_stats(trades)
+    render_notifications(config_path, document)
 
     left, right = st.columns([1, 3.35], gap="medium")
     with left:

@@ -78,6 +78,10 @@ def diff_configs(
         new = new_rows.get(name)
         if old != new:
             changes[name] = {"before": old, "after": new}
+    old_notifications = before.get("notifications")
+    new_notifications = after.get("notifications")
+    if old_notifications != new_notifications:
+        changes["notifications"] = {"before": old_notifications, "after": new_notifications}
     return changes
 
 

@@ -89,6 +89,24 @@ class ReactiveConfigTests(unittest.TestCase):
                 )
             self.assertEqual(path.read_text(encoding="utf-8"), original)
 
+    def test_notification_config_is_saved_and_audited(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "strategies.json"
+            path.write_text(json.dumps(_payload()), encoding="utf-8")
+            document = load_config_document(path)
+            payload = json.loads(json.dumps(document.payload))
+            payload["notifications"] = {
+                "enabled": False,
+                "digest_minutes": 60,
+                "no_order": False,
+            }
+            result = save_config_document(
+                path, payload, expected_fingerprint=document.fingerprint, reason="减少推送"
+            )
+            self.assertEqual(list(result.changes), ["notifications"])
+            self.assertEqual(result.document.payload["notifications"]["digest_minutes"], 60)
+            self.assertEqual(read_config_history(path)[0]["reason"], "减少推送")
+
     def test_noop_does_not_add_history(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "strategies.json"

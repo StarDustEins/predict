@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import json
 from pathlib import Path
 from typing import Any
 
@@ -12,12 +11,6 @@ import streamlit as st
 
 from predict.reactive_console.config import ConfigConflict, ConfigDocument, save_config_document
 from predict.reactive_console.stats import summarize_trades
-
-MANAGED_FIELDS = {
-    "enabled", "live", "taker", "maker", "stake_usd", "live_clip_usd",
-    "min_entry_price", "max_entry_price", "taker_min_ev", "maker_min_ev",
-}
-IDENTITY_FIELDS = {"name", "symbol", "horizon_min", "kind"}
 
 
 def _persist(path: Path, document: ConfigDocument, payload: dict[str, Any], reason: str) -> None:
@@ -53,9 +46,10 @@ def render_strategy_list(rows: list[dict[str, Any]], frame: pd.DataFrame) -> str
         {
             "策略": str(row["name"]),
             "状态": (
-                "停用" if not row.get("enabled", True)
-                else "LIVE" if row.get("live", False)
-                else "启用"
+                "⚪ 停用" if not row.get("enabled", True)
+                else "🟢 实盘" if row.get("live", False)
+                else "🟡 观察" if not (row.get("taker", True) or row.get("maker", False))
+                else "🔵 模拟"
             ),
             "净 PnL": float(stats.get(str(row["name"]), {}).get("pnl_usd", 0.0)),
         }
@@ -137,78 +131,59 @@ def _editor(config_path: Path, document: ConfigDocument, index: int) -> None:
             live = c2.toggle("允许实盘", value=bool(row.get("live", False)), key=f"{key}:live")
             taker = c3.toggle("Taker", value=bool(row.get("taker", True)), key=f"{key}:taker")
             maker = c4.toggle("Maker", value=bool(row.get("maker", False)), key=f"{key}:maker")
-        c1, c2, c3 = st.columns(3)
-        stake = c1.number_input(
-            "纸面定额 USDC", min_value=1.0, max_value=100.0,
+        amount_cols = st.columns([1, 1, 1.25], vertical_alignment="bottom")
+        stake = amount_cols[0].number_input(
+            "纸面额度 USDC", min_value=1.0, max_value=100.0,
             value=float(row.get("stake_usd", 10.0)), step=1.0, key=f"{key}:stake",
-        )
-        min_price = c2.number_input(
-            "最低入场价", min_value=0.0, max_value=1.0,
-            value=float(row.get("min_entry_price", 0.25)), step=0.01, key=f"{key}:min-price",
-        )
-        max_price = c3.number_input(
-            "最高入场价", min_value=0.0, max_value=1.0,
-            value=float(row.get("max_entry_price", 0.75)), step=0.01, key=f"{key}:max-price",
-        )
-        c1, c2, c3 = st.columns(3)
-        taker_ev = c1.number_input(
-            "Taker 最低 EV", min_value=0.0, max_value=0.2,
-            value=float(row.get("taker_min_ev", 0.012)), step=0.001, format="%.3f",
-            key=f"{key}:taker-ev",
-        )
-        maker_ev = c2.number_input(
-            "Maker 最低 EV", min_value=0.0, max_value=0.2,
-            value=float(row.get("maker_min_ev", 0.035)), step=0.001, format="%.3f",
-            key=f"{key}:maker-ev",
         )
         live_clip = None
         if row.get("kind") == "almach" or "live_clip_usd" in row:
-            live_clip = c3.number_input(
-                "实盘单笔 USDC", min_value=1.0, max_value=100.0,
+            live_clip = amount_cols[1].number_input(
+                "实盘额度 USDC", min_value=1.0, max_value=100.0,
                 value=float(row.get("live_clip_usd", stake)), step=1.0, key=f"{key}:live-clip",
             )
-        extras = {k: v for k, v in row.items() if k not in MANAGED_FIELDS | IDENTITY_FIELDS}
-        with st.expander("更多参数"):
-            extras_raw = st.text_area(
-                "其余配置（JSON 对象）",
-                value=json.dumps(extras, ensure_ascii=False, indent=2),
-                height=160,
-                key=f"{key}:extras",
-            )
-        reason_col, save_col = st.columns([2.5, 1], vertical_alignment="bottom")
-        reason = reason_col.text_input(
-            "变更原因", key=f"{key}:reason", placeholder="记录这次调整的目的（可选）"
-        )
-        submitted = save_col.form_submit_button(
-            "保存当前策略", type="primary", width="stretch"
+        submitted = amount_cols[2].form_submit_button(
+            "保存策略", type="primary", width="stretch"
         )
     if not submitted:
-        return
-    try:
-        extra = json.loads(extras_raw)
-        if not isinstance(extra, dict):
-            raise ValueError("更多参数必须是 JSON 对象")
-        reserved = (MANAGED_FIELDS | IDENTITY_FIELDS).intersection(extra)
-        if reserved:
-            raise ValueError(f"更多参数包含表单已维护字段：{', '.join(sorted(reserved))}")
-        if min_price > max_price:
-            raise ValueError("最低入场价不能高于最高入场价")
-    except (json.JSONDecodeError, ValueError) as exc:
-        st.error(str(exc))
         return
     updated = copy.deepcopy(row)
     updated.update({
         "enabled": enabled, "live": live, "taker": taker, "maker": maker,
-        "stake_usd": float(stake), "min_entry_price": float(min_price),
-        "max_entry_price": float(max_price), "taker_min_ev": float(taker_ev),
-        "maker_min_ev": float(maker_ev),
+        "stake_usd": float(stake),
     })
     if live_clip is not None:
         updated["live_clip_usd"] = float(live_clip)
-    updated.update(extra)
     payload = copy.deepcopy(document.payload)
     payload["strategies"][index] = updated
-    _persist(config_path, document, payload, reason)
+    _persist(config_path, document, payload, "控制台调整开关或额度")
+
+
+def render_notifications(config_path: Path, document: ConfigDocument) -> None:
+    current = document.payload.get("notifications", {})
+    with st.container(key="notification-strip", border=True):
+        title, enabled_col, digest_col, no_order_col, save_col = st.columns(
+            [1.15, 1, 1.05, 1.1, 0.75], vertical_alignment="bottom"
+        )
+        title.markdown("**🔔 Telegram 推送**")
+        enabled = enabled_col.toggle(
+            "启用推送", value=bool(current.get("enabled", True)), key="notify:enabled"
+        )
+        minutes = current.get("digest_minutes", 30)
+        digest = digest_col.selectbox(
+            "摘要频率", [15, 30, 60],
+            index=[15, 30, 60].index(minutes) if minutes in (15, 30, 60) else 1,
+            format_func=lambda value: f"{value} 分钟", key="notify:digest",
+        )
+        no_order = no_order_col.toggle(
+            "未下单通知", value=bool(current.get("no_order", True)), key="notify:no-order"
+        )
+        if save_col.button("保存推送", type="primary", width="stretch"):
+            payload = copy.deepcopy(document.payload)
+            payload["notifications"] = {
+                "enabled": enabled, "digest_minutes": digest, "no_order": no_order,
+            }
+            _persist(config_path, document, payload, "控制台调整推送配置")
 
 
 def render_strategy_detail(

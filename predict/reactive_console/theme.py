@@ -89,6 +89,19 @@ def apply_theme() -> None:
             letter-spacing: -.025em;
           }
 
+          .st-key-notification-strip {
+            background: var(--surface);
+            border-color: var(--line) !important;
+            margin: -.35rem 0 1rem;
+            padding: .55rem .9rem .7rem;
+          }
+          .st-key-notification-strip [data-testid="stToggle"] {min-height: 2.5rem;}
+          .st-key-notification-strip .stButton button {
+            background: var(--accent);
+            color: var(--accent-ink);
+            font-weight: 700;
+          }
+
           .st-key-strategy-rail, .st-key-detail-panel {
             background: var(--surface);
             border-color: var(--line) !important;

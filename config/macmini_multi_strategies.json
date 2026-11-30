@@ -398,5 +398,10 @@
       "max_portfolio_net_delta_usd": 30,
       "cross_symbol_same_dir_scale": 0.5
     }
-  ]
+  ],
+  "notifications": {
+    "enabled": true,
+    "digest_minutes": 30,
+    "no_order": true
+  }
 }

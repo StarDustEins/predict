@@ -40,6 +40,7 @@ from scripts.reactive_platform import (
     default_strategies,
     describe,
     load_strategies,
+    notifications_from_payload,
     strategy_from_obj,
     with_live_arm,
 )
@@ -76,6 +77,47 @@ class StrategyFileTests(unittest.TestCase):
         self.assertEqual(spec.max_drawdown_30s, 0.05)
         self.assertEqual(spec.entry_policy, "first-hold")
         self.assertEqual(spec.kind, "v38")
+
+    def test_notification_hot_reload_and_master_switch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "strategies.json"
+            strategy = {"name": "btc-15m", "symbol": "BTC", "horizon_min": 15}
+            payload = {
+                "strategies": [strategy],
+                "notifications": {"enabled": False, "digest_minutes": 30, "no_order": True},
+            }
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            catalog = StrategyCatalog(load_strategies(path), path)
+            svc = object.__new__(ReactivePaperService)
+            svc.catalog = catalog
+            svc._bundle_miss = set()
+            sent: list[str] = []
+            svc.push = Push(sent.append, enabled=catalog.notifications.enabled)
+            svc.push.send("muted")
+            self.assertEqual(sent, [])
+
+            payload["notifications"] = {
+                "enabled": True, "digest_minutes": 15, "no_order": False,
+            }
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            future = time.time() + 5
+            os.utime(path, (future, future))
+            svc._refresh_strategies()
+            self.assertTrue(svc.push.enabled)
+            self.assertEqual(catalog.notifications.digest_minutes, 15)
+            self.assertFalse(catalog.notifications.no_order)
+            svc.push.send("visible")
+            self.assertEqual(sent, ["visible"])
+
+            payload["notifications"]["digest_minutes"] = 0
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_strategies(path)
+        defaults = notifications_from_payload({})
+        self.assertEqual(
+            (defaults.enabled, defaults.digest_minutes, defaults.no_order),
+            (True, 30, True),
+        )
 
     def test_bad_stake_and_duplicate_market_are_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

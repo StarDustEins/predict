@@ -121,6 +121,25 @@ class StrategySpec:
         return (self.symbol, self.horizon_min)
 
 
+@dataclass(frozen=True)
+class NotificationSpec:
+    enabled: bool = True
+    digest_minutes: int = 30
+    no_order: bool = True
+
+
+def notifications_from_payload(payload: Any) -> NotificationSpec:
+    raw = payload.get("notifications", {}) if isinstance(payload, dict) else {}
+    if not isinstance(raw, dict):
+        raise ValueError("notifications 必须是对象")
+    enabled = _flag(raw, "enabled", True)
+    no_order = _flag(raw, "no_order", True)
+    minutes = raw.get("digest_minutes", 30)
+    if isinstance(minutes, bool) or not isinstance(minutes, int) or not 5 <= minutes <= 180:
+        raise ValueError("notifications.digest_minutes 必须是 5-180 的整数")
+    return NotificationSpec(enabled=enabled, digest_minutes=minutes, no_order=no_order)
+
+
 def default_strategies(
     *,
     stake_usd: float = 10.0,
@@ -343,15 +362,22 @@ def strategies_from_payload(payload: Any) -> list[StrategySpec]:
         raise ValueError("策略文件需要非空的 strategies 数组")
     specs = [strategy_from_obj(row) for row in rows]
     _validate_strategy_set(specs)
+    notifications_from_payload(payload)
     return specs
 
 
-def load_strategies(path: Path) -> list[StrategySpec]:
+def _read_payload(path: Path) -> dict[str, Any]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise ValueError(f"策略文件不是合法 JSON: {path}") from exc
-    return strategies_from_payload(payload)
+    if not isinstance(payload, dict):
+        raise ValueError("策略文件必须是 JSON 对象")
+    return payload
+
+
+def load_strategies(path: Path) -> list[StrategySpec]:
+    return strategies_from_payload(_read_payload(path))
 
 
 def with_live_arm(specs: list[StrategySpec], *, armed: bool) -> list[StrategySpec]:
@@ -427,6 +453,9 @@ class StrategyCatalog:
         _validate_strategy_set(specs)
         self.specs = list(specs)
         self.path = path
+        self.notifications = (
+            notifications_from_payload(_read_payload(path)) if path is not None else NotificationSpec()
+        )
         self._mtime = path.stat().st_mtime if path is not None and path.exists() else None
         self._last_error = ""
 
@@ -476,7 +505,9 @@ class StrategyCatalog:
         if self._mtime is not None and mtime <= self._mtime:
             return False
         try:
-            specs = load_strategies(self.path)
+            payload = _read_payload(self.path)
+            specs = strategies_from_payload(payload)
+            notifications = notifications_from_payload(payload)
         except ValueError as exc:
             message = str(exc)
             if message != self._last_error:
@@ -484,6 +515,7 @@ class StrategyCatalog:
             self._mtime = mtime
             return False
         self.specs = with_live_arm(specs, armed=self.armed)
+        self.notifications = notifications
         self._mtime = mtime
         self._last_error = ""
         return True

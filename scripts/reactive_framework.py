@@ -426,10 +426,13 @@ class Output:
 class Push:
     """Outbound text. A strategy ``note`` in extra is appended; other keys stay in the DB."""
 
-    def __init__(self, emit: Callable[[str], None]) -> None:
+    def __init__(self, emit: Callable[[str], None], *, enabled: bool = True) -> None:
         self._emit = emit
+        self.enabled = enabled
 
     def send(self, text: str, extra: Mapping[str, Any] | None = None) -> None:
+        if not self.enabled:
+            return
         note = None if extra is None else extra.get("note")
         if isinstance(note, str) and note.strip():
             text = f"{text} | {note.strip()}"
