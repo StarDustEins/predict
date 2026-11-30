@@ -277,8 +277,9 @@ export default function App() {
           </CardContent>
         </Card>
 
-        <Card className="gap-0 py-0">
-          <CardContent className="p-4">
+        <div className="grid min-w-0 content-start gap-3">
+          <Card className="gap-0 py-0">
+            <CardContent className="p-4">
             {draft ? <>
               <div className="flex flex-wrap items-center gap-2">
                 <h1 className="text-lg font-semibold">{draft.name}</h1>
@@ -305,9 +306,8 @@ export default function App() {
             </> : <Skeleton className="h-[220px]" />}
           </CardContent>
         </Card>
-      </main>
 
-      <Card className="mt-3 gap-0 py-0">
+      <Card className="gap-0 py-0">
         <CardHeader className="grid-cols-[minmax(0,1fr)] gap-2.5 px-4 pb-3 pt-3.5">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div><CardTitle className="flex items-center gap-2 text-base"><Activity className="size-4 text-primary" />市场复盘</CardTitle><p className="mt-0.5 text-xs text-muted-foreground">UTC · 拖拽与滚轮缩放 · 行情与决策分账读取</p></div>
@@ -324,7 +324,7 @@ export default function App() {
             </Select>
           </div>
         </CardHeader>
-        <CardContent className="grid gap-3 border-t px-3 pb-3 pt-3 xl:grid-cols-[minmax(0,2.4fr)_minmax(300px,1fr)]">
+        <CardContent className="grid gap-3 border-t px-3 pb-3 pt-3 2xl:grid-cols-[minmax(0,2.4fr)_minmax(300px,1fr)]">
           <div>
             <div className="mb-2 flex flex-wrap gap-4 text-xs text-muted-foreground"><span><i className="mr-1 inline-block size-2 bg-[#34d399]" />上涨</span><span><i className="mr-1 inline-block size-2 bg-[#f87171]" />下跌</span><span><i className="mr-1 inline-block size-2 rounded-full bg-[#60a5fa]" />Taker</span><span><i className="mr-1 inline-block size-2 rounded-full bg-[#34d399]" />Maker</span><span><i className="mr-1 inline-block size-2 rounded-full bg-[#f59e0b]" />跳过</span></div>
             {marketLoading && !market ? <Skeleton className="h-[340px]" /> : market?.candles.length ? <CandleChart candles={market.candles} decisions={market.decisions} /> : <div className="flex h-[340px] items-center justify-center rounded-md border border-dashed text-sm text-muted-foreground">当前市场没有可用行情</div>}
@@ -339,6 +339,8 @@ export default function App() {
           </div>
         </CardContent>
       </Card>
+        </div>
+      </main>
       <footer className="py-3 text-center text-xs text-muted-foreground">FastAPI · shadcn/ui · 静态本地渲染</footer>
     </div>
   )
