@@ -1,4 +1,4 @@
-import type { MarketData, Mode, Notifications, Overview, Strategy } from "./types"
+import type { MarketData, Mode, Notifications, Overview, Strategy, StrategyLog } from "./types"
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, {
@@ -19,6 +19,10 @@ export const api = {
     const params = new URLSearchParams({ strategy, mode, interval })
     if (slug) params.set("slug", slug)
     return request<MarketData>(`/api/market?${params}`)
+  },
+  strategyLog: (strategy: string, mode: Mode, limit = 100) => {
+    const params = new URLSearchParams({ strategy, mode, limit: String(limit) })
+    return request<StrategyLog>(`/api/strategy-log?${params}`)
   },
   saveStrategy: (fingerprint: string, strategy: Strategy) =>
     request<{ ok: boolean }>(`/api/strategies/${encodeURIComponent(strategy.name)}`, {

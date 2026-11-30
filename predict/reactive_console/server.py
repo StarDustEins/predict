@@ -22,6 +22,7 @@ from predict.reactive_console.market import (
     load_decisions,
     load_market_windows,
     load_price_series,
+    load_strategy_log,
     resample_candles,
 )
 from predict.reactive_console.stats import (
@@ -208,12 +209,19 @@ def create_app(
             paper_path, str(selected["symbol"]), int(selected["horizon_min"])
         )
         window_records = _records(windows)
-        if windows.empty:
+        if slug is None and windows.empty:
             return {"windows": [], "candles": [], "decisions": [], "warnings": []}
         chosen = slug or str(windows.iloc[0]["slug"])
-        if chosen not in set(windows["slug"]):
-            raise HTTPException(status_code=404, detail="市场窗口不存在")
         prices = load_price_series(paper_path, chosen)
+        if chosen not in set(windows["slug"]):
+            # Older windows referenced by the strategy log are not in the recent
+            # window list; serve them directly when price data still exists.
+            if prices.empty:
+                raise HTTPException(status_code=404, detail="市场窗口不存在")
+            window_records.insert(0, {
+                "slug": chosen, "start_ts": float(prices["ts"].iloc[0]),
+                "end_ts": float(prices["ts"].iloc[-1]), "ticks": int(len(prices)),
+            })
         candles = resample_candles(prices, interval)
         decisions, warnings = load_decisions(
             live_path if mode == "live" else paper_path, mode, strategy,
@@ -241,6 +249,23 @@ def create_app(
             "windows": window_records, "slug": chosen, "candles": candle_rows,
             "decisions": decision_rows, "latest": latest, "warnings": warnings,
         }
+
+    @app.get("/api/strategy-log")
+    def strategy_log(
+        strategy: str, mode: Mode = "paper", limit: int = Query(default=100, ge=1, le=500)
+    ) -> dict:
+        try:
+            document = load_config_document(config_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        selected = next((row for row in document.strategies if row["name"] == strategy), None)
+        if selected is None:
+            raise HTTPException(status_code=404, detail="策略不存在")
+        rows, warnings = load_strategy_log(
+            live_path if mode == "live" else paper_path,
+            mode, strategy, str(selected.get("kind", "v38")), limit=limit,
+        )
+        return {"events": rows, "warnings": warnings}
 
     app.frontend("/", directory=static_dir, fallback="index.html")
     return app

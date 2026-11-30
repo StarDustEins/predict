@@ -246,7 +246,7 @@ uv run python scripts/reactive_paper_service.py \
 - 前端使用 React、shadcn/ui 和 lightweight-charts，FastAPI 直接托管 `predict/reactive_console/static/` 中的构建产物；策略切换、表单和 K 线都在浏览器本地交互，不再整页 rerun。吸顶头部集中账本切换、统计周期、刷新和 Telegram 推送设置弹层，连续统计带展示净 PnL、胜率、ROI、投入及最大回撤；左侧策略表使用 emoji 展示状态与净 PnL，桌面端随页面吸顶，点击一行切换策略，右侧显示该策略的战绩和精简控制项。
 - 所选策略只展示启用、实盘、Taker/Maker 开关与纸面/实盘额度，高级入场价、EV 和模型参数仍原样保留在 JSON 中但不在主界面展开。头部铃铛弹层可配置 Telegram 总开关、未下单通知和 15/30/60 分钟摘要频率；凭证仍只由服务端环境文件管理。保存复用交易服务校验，采用原子写入和并发覆盖检查，成功后在下一轮热加载。
 - 变更原因及规则前后值记录到配置文件旁的 `*_history.jsonl`。若配置被其他进程改动，控制台会拒绝覆盖并要求重新加载。
-- 底部按市场窗口将 `decision_tape`（缺省时使用 `market_ticks`）重建为可缩放现货 K 线，叠加当前策略的 Taker、Maker、Portfolio 成交与未入场原因；右侧决策流与图表均使用 UTC，避免浏览器本地时区造成误读。
+- 决策交易日志按策略汇总最近的 Taker 信号、Maker 挂单/成交、组合成交、未入场原因与实盘订单（`GET /api/strategy-log`，最新在前），点击任意行自动切换并滚动到对应市场窗口；市场复盘按窗口将 `decision_tape`（缺省时使用 `market_ticks`）重建为可缩放现货 K 线并在图上标记当前窗口决策，全部时间使用 UTC，避免浏览器本地时区造成误读。
 - 统计分别读取 `data/reactive_paper/reactive_paper.sqlite3` 与 `data/live/reactive/live.sqlite3`，不会合并真实和模拟 PnL。K 线始终读取模拟盘行情磁带；实盘模式只切换决策事件与收益统计。
 - 可通过 `PREDICT_REACTIVE_CONFIG`、`PREDICT_REACTIVE_DB`、`PREDICT_REACTIVE_LIVE_DB` 环境变量设置配置和账本路径。修改前端后，在 `predict/reactive_console/web` 执行 `npm ci && npm run build`，将生成的 `static/` 与 Python 后端一起部署；运行环境不需要 Node。
 - 控制台没有登录功能且能修改实盘开关，因此脚本默认监听 `127.0.0.1`。不要直接暴露到公网；远程使用建议通过 SSH 端口转发。确需局域网访问时，可将 `PREDICT_REACTIVE_HOST` 设置为 Mac mini 的具体内网地址，并注意同网段访问者也能修改策略配置。

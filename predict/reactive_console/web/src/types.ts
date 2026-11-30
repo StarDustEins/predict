@@ -69,6 +69,21 @@ export interface Decision {
   spot_now: number | null
 }
 
+export interface LogEvent {
+  ts: number
+  slug: string
+  category: string
+  event: string
+  side: string
+  price: number | null
+  detail: string
+}
+
+export interface StrategyLog {
+  events: LogEvent[]
+  warnings: string[]
+}
+
 export interface MarketData {
   windows: MarketWindow[]
   slug?: string

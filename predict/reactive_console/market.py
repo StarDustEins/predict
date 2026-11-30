@@ -103,7 +103,7 @@ def resample_candles(frame: pd.DataFrame, rule: str) -> pd.DataFrame:
     return candles.reset_index()[columns]
 
 
-def _query(con: sqlite3.Connection, sql: str, params: tuple[str, ...]) -> pd.DataFrame:
+def _query(con: sqlite3.Connection, sql: str, params: tuple) -> pd.DataFrame:
     return pd.read_sql_query(sql, con, params=params)
 
 
@@ -293,6 +293,197 @@ def load_decisions(
     result = result.dropna(subset=["ts"]).sort_values("ts")
     result["time"] = pd.to_datetime(result["ts"], unit="s", utc=True)
     return result[DECISION_COLUMNS + ["time"]].reset_index(drop=True), []
+
+
+def _log_row(
+    ts: float, slug: str, category: str, event: str, side: object,
+    price: object, detail: str,
+) -> dict:
+    return {
+        "ts": float(ts), "slug": str(slug), "category": category, "event": event,
+        "side": str(side) if side is not None and pd.notna(side) else "",
+        "price": None if price is None or pd.isna(price) else float(price),
+        "detail": detail,
+    }
+
+
+def _paper_log(con: sqlite3.Connection, strategy: str, kind: str, limit: int) -> list[dict]:
+    rows: list[dict] = []
+    identity = "COALESCE(NULLIF(strategy_name, ''), LOWER(symbol) || '-' || horizon_min || 'm')"
+    if _columns(con, "taker_trades"):
+        cols = _columns(con, "taker_trades")
+        expr = (
+            identity
+            if "strategy_name" in cols
+            else "LOWER(symbol) || '-' || horizon_min || 'm'"
+        )
+        raw = _query(
+            con,
+            f"SELECT slug, trigger_ts, {_optional(cols, 'exit_ts')} AS exit_ts, "
+            f"{_optional(cols, 'fill_px_1200ms')} AS fill_px, "
+            f"{_optional(cols, 'ask_t0')} AS ask, {_optional(cols, 'ev_t0')} AS ev, "
+            f"{_optional(cols, 'side')} AS side, "
+            f"{_optional(cols, 'exit_reason')} AS exit_reason FROM taker_trades "
+            f"WHERE {expr}=? ORDER BY trigger_ts DESC LIMIT ?",
+            (strategy, limit),
+        )
+        for row in raw.to_dict("records"):
+            price = row.get("fill_px")
+            if not pd.notna(price):
+                price = row.get("ask")
+            price_text = f"{float(price):.3f}" if pd.notna(price) else "—"
+            ev = row.get("ev")
+            ev_text = f"{float(ev):+.3f}" if pd.notna(ev) else "—"
+            rows.append(_log_row(
+                row["trigger_ts"], row["slug"], "Taker", "Taker 信号", row["side"],
+                price, f"价格 {price_text} · EV {ev_text}",
+            ))
+            if pd.notna(row.get("exit_ts")):
+                reason = row.get("exit_reason")
+                rows.append(_log_row(
+                    row["exit_ts"], row["slug"], "其他", "退出", row["side"], None,
+                    str(reason) if pd.notna(reason) else "DynExit",
+                ))
+    if _columns(con, "maker_orders"):
+        cols = _columns(con, "maker_orders")
+        expr = (
+            identity
+            if "strategy_name" in cols
+            else "LOWER(symbol) || '-' || horizon_min || 'm'"
+        )
+        raw = _query(
+            con,
+            f"SELECT slug, post_ts, {_optional(cols, 'done_ts')} AS done_ts, "
+            f"{_optional(cols, 'status')} AS status, "
+            f"{_optional(cols, 'limit_px')} AS limit_px, "
+            f"{_optional(cols, 'notional_usd')} AS notional_usd, "
+            f"{_optional(cols, 'side')} AS side FROM maker_orders "
+            f"WHERE {expr}=? ORDER BY post_ts DESC LIMIT ?",
+            (strategy, limit),
+        )
+        for row in raw.to_dict("records"):
+            limit_px = row.get("limit_px")
+            notional = row.get("notional_usd")
+            limit_text = f"{float(limit_px):.3f}" if pd.notna(limit_px) else "—"
+            notional_text = f"${float(notional):.2f}" if pd.notna(notional) else "—"
+            rows.append(_log_row(
+                row["post_ts"], row["slug"], "Maker", "Maker 挂单", row["side"],
+                limit_px, f"限价 {limit_text} · {notional_text}",
+            ))
+            if row["status"] == "FILLED" and pd.notna(row.get("done_ts")):
+                rows.append(_log_row(
+                    row["done_ts"], row["slug"], "Maker", "Maker 成交", row["side"],
+                    limit_px, f"成交价 {limit_text}",
+                ))
+    if _columns(con, "strategy_fills"):
+        raw = _query(
+            con,
+            "SELECT slug, ts, role, tag, side, price, shares, usdc_cost "
+            "FROM strategy_fills WHERE strategy_name=? ORDER BY ts DESC LIMIT ?",
+            (strategy, limit),
+        )
+        for row in raw.to_dict("records"):
+            role = str(row["role"]).title()
+            rows.append(_log_row(
+                row["ts"], row["slug"], role if role in {"Taker", "Maker"} else "其他",
+                f"{role} 成交", row["side"], row["price"],
+                f"{row['tag']} · {float(row['shares']):.2f} 份 · "
+                f"${float(row['usdc_cost']):.2f}",
+            ))
+    if _columns(con, "strategy_shadow_events"):
+        raw = _query(
+            con,
+            "SELECT slug, ts, event_type, side, value, detail FROM strategy_shadow_events "
+            "WHERE strategy_name=? ORDER BY ts DESC LIMIT ?",
+            (strategy, limit),
+        )
+        for row in raw.to_dict("records"):
+            rows.append(_log_row(
+                row["ts"], row["slug"], "其他", str(row["event_type"]), row.get("side"),
+                row.get("value"), str(row.get("detail") or ""),
+            ))
+    if kind != "almach" and _columns(con, "window_forecasts"):
+        parts = str(strategy).split("-")
+        clauses = "traded=0 AND slug LIKE ?"
+        params: list = [f"{parts[0].lower()}-%"]
+        if len(parts) > 1 and parts[1].endswith("m"):
+            clauses += " AND slug LIKE ?"
+            params.append(f"%-{parts[1]}-%")
+        raw = _query(
+            con,
+            f"SELECT slug, recorded_ts, pred_side, block_reason FROM window_forecasts "
+            f"WHERE {clauses} ORDER BY recorded_ts DESC LIMIT ?",
+            (*params, limit),
+        )
+        for row in raw.to_dict("records"):
+            rows.append(_log_row(
+                row["recorded_ts"], row["slug"], "跳过", "未入场", row.get("pred_side"),
+                None, str(row.get("block_reason") or "无交易信号"),
+            ))
+    return rows
+
+
+def _live_log(con: sqlite3.Connection, strategy: str, limit: int) -> list[dict]:
+    rows: list[dict] = []
+    if _columns(con, "strategy_live_fills"):
+        raw = _query(
+            con,
+            "SELECT slug, ts, role, tag, side, price, shares, usdc_cost "
+            "FROM strategy_live_fills WHERE strategy_name=? ORDER BY ts DESC LIMIT ?",
+            (strategy, limit),
+        )
+        for row in raw.to_dict("records"):
+            role = str(row["role"]).title()
+            rows.append(_log_row(
+                row["ts"], row["slug"], role if role in {"Taker", "Maker"} else "其他",
+                f"实盘 {role} 成交", row["side"], row["price"],
+                f"{row['tag']} · {float(row['shares']):.2f} 份 · "
+                f"${float(row['usdc_cost']):.2f}",
+            ))
+    if _columns(con, "live_orders"):
+        raw = _query(
+            con,
+            "SELECT slug, created_at, status, side, avg_fill_price, requested_usdc, "
+            "start_epoch, end_epoch, symbol FROM live_orders "
+            "ORDER BY created_at DESC LIMIT ?",
+            (max(limit * 3, 200),),
+        )
+        expected = f"{str(strategy).split('-')[0]}-"
+        for row in raw.to_dict("records"):
+            horizon = int((row["end_epoch"] - row["start_epoch"]) / 60)
+            inferred = f"{str(row['symbol']).lower()}-{horizon}m"
+            if inferred != strategy and not str(strategy).startswith(expected):
+                continue
+            parsed = pd.to_datetime(row["created_at"], utc=True, errors="coerce")
+            if pd.isna(parsed):
+                continue
+            rows.append(_log_row(
+                parsed.timestamp(), row["slug"], "Taker", "实盘 Taker 订单",
+                row["side"], row.get("avg_fill_price"),
+                f"{row['status']} · 请求 ${float(row['requested_usdc']):.2f}",
+            ))
+    return rows
+
+
+def load_strategy_log(
+    path: Path, mode: Mode, strategy: str, kind: str, *, limit: int = 100
+) -> tuple[list[dict], list[str]]:
+    """Return the most recent cross-window decision/trade events for one strategy."""
+    con = _open(path)
+    if con is None:
+        return [], [f"账本不存在：{path}"]
+    try:
+        rows = (
+            _paper_log(con, strategy, kind, limit)
+            if mode == "paper"
+            else _live_log(con, strategy, limit)
+        )
+    except (sqlite3.Error, pd.errors.DatabaseError) as exc:
+        return [], [f"读取策略日志失败：{exc}"]
+    finally:
+        con.close()
+    rows.sort(key=lambda row: row["ts"], reverse=True)
+    return rows[:limit], []
 
 
 def attach_spot_prices(decisions: pd.DataFrame, prices: pd.DataFrame) -> pd.DataFrame:

@@ -8,6 +8,7 @@ from predict.reactive_console.market import (
     load_decisions,
     load_market_windows,
     load_price_series,
+    load_strategy_log,
     resample_candles,
 )
 
@@ -123,6 +124,17 @@ class MarketReplayTests(unittest.TestCase):
         skipped, _ = load_decisions(self.path, "paper", "btc-15m", "v38", "w3")
         self.assertEqual(skipped.iloc[0]["category"], "跳过")
         self.assertEqual(skipped.iloc[0]["detail"], "EV 不足")
+    def test_strategy_log_merges_recent_events_across_windows(self) -> None:
+        events, warnings = load_strategy_log(self.path, "paper", "btc-15m", "v38", limit=10)
+        self.assertEqual(warnings, [])
+        self.assertEqual(
+            [row["event"] for row in events],
+            ["Maker 成交", "Maker 挂单", "Taker 信号"],
+        )
+        self.assertTrue(all(row["slug"] == "w1" for row in events))
+        portfolio, _ = load_strategy_log(self.path, "paper", "almach-btc-5m", "almach")
+        self.assertEqual(portfolio[0]["event"], "Maker 成交")
+        self.assertEqual(portfolio[0]["category"], "Maker")
 
 
 if __name__ == "__main__":

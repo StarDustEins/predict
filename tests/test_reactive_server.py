@@ -51,6 +51,13 @@ class ReactiveServerTests(unittest.TestCase):
         market = self.client.get("/api/market?strategy=btc-15m")
         self.assertEqual(market.status_code, 200)
         self.assertEqual(market.json()["windows"], [])
+        missing_window = self.client.get("/api/market?strategy=btc-15m&slug=nope")
+        self.assertEqual(missing_window.status_code, 404)
+        log = self.client.get("/api/strategy-log?strategy=btc-15m")
+        self.assertEqual(log.status_code, 200)
+        self.assertEqual(log.json()["events"], [])
+        missing_log = self.client.get("/api/strategy-log?strategy=nope")
+        self.assertEqual(missing_log.status_code, 404)
 
     def test_strategy_update_preserves_advanced_fields(self) -> None:
         fingerprint = self.client.get("/api/overview").json()["fingerprint"]
