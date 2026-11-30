@@ -59,7 +59,7 @@ class ReactiveConfigTests(unittest.TestCase):
             self.assertEqual(list(result.changes), ["btc-15m"])
             history = read_config_history(path)
             self.assertEqual(history[0]["reason"], "降低频率")
-            self.assertEqual(history[0]["source"], "streamlit")
+            self.assertEqual(history[0]["source"], "fastapi")
 
     def test_concurrent_file_change_is_not_overwritten(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

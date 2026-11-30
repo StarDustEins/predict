@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start the local Streamlit control plane for the reactive strategy process.
+# Start the FastAPI static control plane for the reactive strategy process.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -11,8 +11,6 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 
 # Local-only by default: this UI can change live strategy flags and has no login.
-exec uv run streamlit run predict/reactive_console/app.py \
-  --server.address 127.0.0.1 \
-  --server.port 8501 \
-  --server.headless true \
-  "$@"
+export PREDICT_REACTIVE_HOST="${PREDICT_REACTIVE_HOST:-127.0.0.1}"
+export PREDICT_REACTIVE_PORT="${PREDICT_REACTIVE_PORT:-8501}"
+exec uv run python -m predict.reactive_console.server

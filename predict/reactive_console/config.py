@@ -1,4 +1,4 @@
-"""Validated, auditable file operations for the Streamlit reactive console."""
+"""Validated, auditable file operations for the reactive console."""
 
 from __future__ import annotations
 
@@ -123,7 +123,7 @@ def _append_history(
 ) -> None:
     entry = {
         "ts": utc_iso(),
-        "source": "streamlit",
+        "source": updated_by,
         "updated_by": updated_by,
         "reason": reason.strip(),
         "changes": changes,
@@ -138,7 +138,7 @@ def save_config_document(
     *,
     expected_fingerprint: str | None,
     reason: str = "",
-    updated_by: str = "streamlit",
+    updated_by: str = "fastapi",
 ) -> SaveResult:
     """Validate and atomically save, refusing to overwrite a concurrent edit."""
     strategies_from_payload(payload)

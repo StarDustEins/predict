@@ -1,9 +1,0 @@
-[theme]
-base = "dark"
-primaryColor = "#8FD3B6"
-backgroundColor = "#111310"
-secondaryBackgroundColor = "#1A1D19"
-textColor = "#ECEFE8"
-font = "sans serif"
-baseRadius = "0.45rem"
-showWidgetBorder = true

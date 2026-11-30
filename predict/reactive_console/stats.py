@@ -278,7 +278,7 @@ def summarize_trades(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 def overall_stats(frame: pd.DataFrame) -> dict[str, float | int]:
-    """Single KPI calculation shared by Streamlit and Telegram."""
+    """Single KPI calculation shared by the web console and Telegram."""
     records = len(frame)
     wins = int((frame["pnl_usd"] > 0).sum()) if records else 0
     pnl = float(frame["pnl_usd"].sum()) if records else 0.0
