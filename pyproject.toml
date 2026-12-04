@@ -13,7 +13,7 @@ dependencies = [
     "pyarrow>=21.0.0",
     "python-dotenv>=1.2.4",
     "rich>=14.0.0",
-    "typer>=0.29.2",
+    "typer>=0.29.3",
     "uvicorn>=0.54.0",
     "websockets>=15.0",
 ]
