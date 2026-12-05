@@ -1,1 +1,1 @@
-"""Test suite for Predict."""
+"""Test suite for poly_mm."""
