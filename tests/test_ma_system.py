@@ -10,6 +10,9 @@ import numpy as np
 import pandas as pd
 
 from predict.strategies.reactive_inplay import (
+    DEFAULT_5M_BOUNCE_ANCHORS,
+    DEFAULT_15M_BOUNCE_ANCHORS,
+    DEFAULT_HTF_MA_SPECS,
     MASnapshot,
     MASystemConfig,
     check_ma_exit_signal,
@@ -309,12 +312,18 @@ class TestMASystemCore(unittest.TestCase):
     def test_scenario_uptrend_pullback_support_bounce(self) -> None:
         """Clean uptrend + genuine pullback to MA support + rejection -> UP support_pullback."""
         df = _synth_uptrend_pullback_bars(deep_to_slow=False)
-        snap = compute_ma_snapshot(df, horizon_min=15, last_row_is_live=True)
+        # Default 15m config excludes noisy 1m fast/mid MAs from bounce triggers
+        snap_default = compute_ma_snapshot(df, horizon_min=15, last_row_is_live=True)
+        self.assertIsNone(snap_default.bounce_side)
+
+        # When ema21_1m/ema60_1m are explicitly enabled as bounce_anchors, pullback triggers UP
+        cfg_1m = MASystemConfig(horizon_min=15, bounce_anchors=("ema21_1m", "ema60_1m"))
+        snap = compute_ma_snapshot(df, config=cfg_1m, last_row_is_live=True)
         self.assertFalse(snap.is_chop)
         self.assertEqual(snap.trend_regime, "up")
         self.assertEqual(snap.bounce_side, "UP")
         self.assertEqual(snap.bounce_kind, "support_pullback")
-        self.assertIsNotNone(snap.touched_ma_name)
+        self.assertEqual(snap.touched_ma_name, "ema21_1m")
         self.assertIsNotNone(snap.touched_ma_value)
         self.assertGreaterEqual(snap.prior_excursion_atr, 1.20)
         self.assertGreaterEqual(snap.rejection_score, 0.45)
@@ -323,17 +332,17 @@ class TestMASystemCore(unittest.TestCase):
 
         # Positive micro-slope & 3s return boosts bounce_strength vs falling-knife micro-slope
         snap_boost = compute_ma_snapshot(
-            df, horizon_min=15, slope_5s=1.2, ret3_bps=4.0, last_row_is_live=True
+            df, config=cfg_1m, slope_5s=1.2, ret3_bps=4.0, last_row_is_live=True
         )
         snap_knife = compute_ma_snapshot(
-            df, horizon_min=15, slope_5s=-2.0, ret3_bps=-10.0, last_row_is_live=True
+            df, config=cfg_1m, slope_5s=-2.0, ret3_bps=-10.0, last_row_is_live=True
         )
         self.assertEqual(snap_boost.bounce_side, "UP")
         self.assertGreaterEqual(snap_boost.rejection_score, snap_knife.rejection_score)
 
         # Deeper pullback to EMA60 while EMA21 sits overhead exposes EMA21 as opposing TP target
         df_deep = _synth_uptrend_pullback_bars(deep_to_slow=True)
-        snap_deep = compute_ma_snapshot(df_deep, horizon_min=15, last_row_is_live=True)
+        snap_deep = compute_ma_snapshot(df_deep, config=cfg_1m, last_row_is_live=True)
         self.assertFalse(snap_deep.is_chop)
         self.assertEqual(snap_deep.bounce_side, "UP")
         self.assertEqual(snap_deep.bounce_kind, "support_pullback")
@@ -345,12 +354,13 @@ class TestMASystemCore(unittest.TestCase):
     def test_scenario_downtrend_rally_resistance_bounce(self) -> None:
         """Clean downtrend + rally into MA resistance + rollover -> DOWN resistance_touch."""
         df = _synth_downtrend_rally_bars()
-        snap = compute_ma_snapshot(df, horizon_min=15, last_row_is_live=True)
+        cfg_1m = MASystemConfig(horizon_min=15, bounce_anchors=("ema21_1m", "ema60_1m"))
+        snap = compute_ma_snapshot(df, config=cfg_1m, last_row_is_live=True)
         self.assertFalse(snap.is_chop)
         self.assertEqual(snap.trend_regime, "down")
         self.assertEqual(snap.bounce_side, "DOWN")
         self.assertEqual(snap.bounce_kind, "resistance_touch")
-        self.assertIsNotNone(snap.touched_ma_name)
+        self.assertEqual(snap.touched_ma_name, "ema21_1m")
         self.assertIsNotNone(snap.touched_ma_value)
         self.assertGreaterEqual(snap.prior_excursion_atr, 1.20)
         self.assertGreaterEqual(snap.rejection_score, 0.45)
@@ -382,7 +392,7 @@ class TestMASystemCore(unittest.TestCase):
             if length == 15:
                 self.assertIn("ema7_1m", snap.ma_levels)
                 self.assertNotIn("ema21_1m", snap.ma_levels)
-                self.assertNotIn("ma7_5m", snap.ma_levels)
+                self.assertNotIn("ema7_5m", snap.ma_levels)
 
         # 3. Embedded NaN and invalid non-positive values
         noisy = _synth_random_walk(n=120, seed=11)
@@ -410,7 +420,7 @@ class TestMASystemCore(unittest.TestCase):
             .rename(columns={"index": "open_time"})
         )
         snap_ot = compute_ma_snapshot(df_ot, horizon_min=5, last_row_is_live=True)
-        self.assertIn("ma7_5m", snap_ot.ma_levels)
+        self.assertIn("ema7_5m", snap_ot.ma_levels)
         json.dumps(snap_ot.to_extra_dict(), allow_nan=False)
 
         # 6. Validation errors
@@ -579,7 +589,8 @@ class TestMASystemCore(unittest.TestCase):
             "ma_break_sl",
         )
 
-        # Symmetric DOWN MA-break invalidation SL (spot breaks 1.0 ATR above entry_ma=3005.0)
+        # Symmetric DOWN MA-break invalidation SL:
+        # 5m default disables ma_break_sl (invalidation_break_atr=None) to avoid wick stop-outs
         broken_dn = MASnapshot(
             **{
                 **{f: getattr(clear_sky_snap, f) for f in clear_sky_snap.__slots__},
@@ -589,6 +600,20 @@ class TestMASystemCore(unittest.TestCase):
         self.assertAlmostEqual(
             compute_invalidation_breach_atr(broken_dn, "DOWN", 3005.0), 1.0, places=6
         )
+        self.assertIsNone(
+            evaluate_ma_swing_exit(
+                broken_dn,
+                side="DOWN",
+                horizon_min=5,
+                held_s=25.0,
+                secs_left=120.0,
+                cost_px=0.50,
+                net_bid=0.42,
+                entry_ma_value=3005.0,
+            )
+        )
+        # Explicit invalidation_break_atr on 5m re-enables ma_break_sl
+        cfg_5m_sl = MASystemConfig.from_extra(5, {"ma_break_atr": 0.75})
         self.assertEqual(
             evaluate_ma_swing_exit(
                 broken_dn,
@@ -599,8 +624,24 @@ class TestMASystemCore(unittest.TestCase):
                 cost_px=0.50,
                 net_bid=0.42,
                 entry_ma_value=3005.0,
+                config=cfg_5m_sl,
             ),
             "ma_break_sl",
+        )
+        # Explicit invalidation_break_atr=None on 15m disables ma_break_sl (A/B hold mode)
+        cfg_15m_no_sl = MASystemConfig.from_extra(15, {"ma_break_atr": None})
+        self.assertIsNone(
+            evaluate_ma_swing_exit(
+                broken_up,
+                side="UP",
+                horizon_min=15,
+                held_s=50.0,
+                secs_left=300.0,
+                cost_px=0.50,
+                net_bid=0.40,
+                entry_ma_value=3005.0,
+                config=cfg_15m_no_sl,
+            )
         )
 
         # Non-finite net_bid safely returns None
@@ -619,14 +660,15 @@ class TestMASystemCore(unittest.TestCase):
 
     def test_series_snapshot_parity_on_active_bounce_and_chop_scenarios(self) -> None:
         """Parity holds on rows with active UP/DOWN bounces and chop flags."""
+        cfg_1m = MASystemConfig(horizon_min=15, bounce_anchors=("ema21_1m", "ema60_1m"))
         for df, expected_side, expected_chop in (
             (_synth_uptrend_pullback_bars(deep_to_slow=False), "UP", False),
             (_synth_uptrend_pullback_bars(deep_to_slow=True), "UP", False),
             (_synth_downtrend_rally_bars(), "DOWN", False),
             (_synth_chop_bars(n=200), None, True),
         ):
-            snap = compute_ma_snapshot(df, horizon_min=15, last_row_is_live=True)
-            ser = compute_ma_series(df, horizon_min=15, last_row_is_live=True)
+            snap = compute_ma_snapshot(df, config=cfg_1m, last_row_is_live=True)
+            ser = compute_ma_series(df, config=cfg_1m, last_row_is_live=True)
             row = ser.iloc[-1]
             self.assertEqual(snap.bounce_side, expected_side)
             self.assertEqual(row["bounce_side"], expected_side)
@@ -677,15 +719,70 @@ class TestMASystemCore(unittest.TestCase):
             "ema21_1m",
             "ema60_1m",
             "ema120_1m",
-            "ma7_5m",
-            "ma20_5m",
-            "ma50_5m",
-            "ma7_15m",
-            "ma20_15m",
+            "ema7_5m",
+            "ema20_5m",
+            "ema50_5m",
+            "ema7_15m",
+            "ema20_15m",
         )
         for expected_ma in expected_mas:
             self.assertIn(expected_ma, snap.ma_levels)
         json.dumps(snap.to_extra_dict(), allow_nan=False)
+
+    def test_bounce_anchors_defaults_from_extra_and_snapshot_roundtrip(self) -> None:
+        """Verify empirical OOS HTF EMA defaults, bounce_anchors filtering, and from_extra."""
+        self.assertEqual(
+            DEFAULT_HTF_MA_SPECS,
+            ((5, 7, "ema"), (5, 20, "ema"), (5, 50, "ema"), (15, 7, "ema"), (15, 20, "ema")),
+        )
+        cfg5 = MASystemConfig.for_horizon(5)
+        cfg15 = MASystemConfig.for_horizon(15)
+        self.assertEqual(cfg5.candidate_ma_names(), DEFAULT_5M_BOUNCE_ANCHORS)
+        self.assertEqual(cfg15.candidate_ma_names(), DEFAULT_15M_BOUNCE_ANCHORS)
+        for cfg in (cfg5, cfg15):
+            self.assertNotIn("ema7_1m", cfg.candidate_ma_names())
+            self.assertNotIn("ema21_1m", cfg.candidate_ma_names())
+        self.assertIsNone(cfg5.invalidation_break_atr)
+        self.assertEqual(cfg5.exit_tp_min_hold_s, 10.0)
+        self.assertEqual(cfg15.invalidation_break_atr, 0.75)
+        self.assertEqual(cfg15.exit_tp_min_hold_s, 15.0)
+
+        # Symbol-aware fee-adjusted defaults & overrides via from_extra
+        eth_cfg = MASystemConfig.from_extra(5, {"min_hold_s": 12.0}, symbol="ETH")
+        btc_cfg = MASystemConfig.from_extra(15, {"ma_break_atr": None}, symbol="BTC")
+        self.assertAlmostEqual(eth_cfg.exit_tp_target_gain, 0.08, places=9)
+        self.assertEqual(eth_cfg.exit_tp_min_hold_s, 12.0)
+        self.assertAlmostEqual(btc_cfg.exit_tp_target_gain, 0.10, places=9)
+        self.assertIsNone(btc_cfg.invalidation_break_atr)
+
+        custom = MASystemConfig.from_extra(
+            15,
+            {
+                "tp_net_cents": 9.0,
+                "trailing_arm_cents": 6.5,
+                "trailing_drawdown_cents": 2.5,
+                "bounce_anchors": ["ema50_5m"],
+                "unrelated_strategy_flag": True,
+            },
+            symbol="ETH",
+        )
+        self.assertAlmostEqual(custom.exit_tp_target_gain, 0.09, places=9)
+        self.assertAlmostEqual(custom.exit_trailing_arm_gain, 0.065, places=9)
+        self.assertAlmostEqual(custom.exit_trailing_drawdown, 0.025, places=9)
+        self.assertEqual(custom.candidate_ma_names(), ("ema50_5m",))
+
+        # Empty bounce_anchors cleanly disables bounces without error
+        empty_cfg = MASystemConfig(horizon_min=15, bounce_anchors=())
+        df = _synth_random_walk(n=120, seed=3)
+        snap = compute_ma_snapshot(df, config=empty_cfg, last_row_is_live=True)
+        self.assertIsNone(snap.bounce_side)
+        # Round-trip MASnapshot <-> extra dict
+        rebuilt = MASnapshot.from_extra_dict(snap.to_extra_dict())
+        self.assertEqual(rebuilt, snap)
+
+        # Unknown bounce anchor raises ValueError
+        with self.assertRaises(ValueError):
+            MASystemConfig.from_extra(15, {"bounce_anchors": ["nonexistent_ma"]})
 
 
 if __name__ == "__main__":

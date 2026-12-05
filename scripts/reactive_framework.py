@@ -8,19 +8,92 @@ subclasses :class:`Strategy` and only turns one :class:`Input` into an
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from predict.strategies.reactive_inplay import polymarket_fee
+from predict.strategies.reactive_inplay import (
+    MASnapshot,
+    MASystemConfig,
+    evaluate_ma_swing_exit,
+    polymarket_fee,
+)
 from scripts.reactive_platform import StrategySpec
 
 P_MODEL_MIN = 0.62
 MAX_EV_THRESHOLD = 0.040
 BLACKOUT_HOURS_UTC = {2, 3}
 
+MA_EXIT_REASON_CN: dict[str, str] = {
+    "ma_swing_tp": "均线波段止盈",
+    "ma_trailing_tp": "均线移动止盈",
+    "ma_opposing_tp": "均线遇阻止盈",
+    "ma_break_sl": "均线破位止损",
+}
+
+_MA_TELEMETRY_KEYS: tuple[str, ...] = (
+    "ma_is_chop",
+    "ma_chop_score",
+    "ma_trend_regime",
+    "ma_bounce_side",
+    "ma_touched_name",
+    "ma_bounce_strength",
+)
+
 _REGISTRY: dict[str, type[Strategy]] = {}
+
+
+def _opt_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    return fv if math.isfinite(fv) else None
+
+
+def _compact_ma_telemetry(data: Input, *, chop_blocked: bool = False) -> dict[str, Any]:
+    """Build compact JSON-serializable MA telemetry for Output.extra."""
+    out: dict[str, Any] = {}
+    for key in _MA_TELEMETRY_KEYS:
+        if key in data.extra:
+            val = data.extra[key]
+            if isinstance(val, float) and not math.isfinite(val):
+                continue
+            out[key] = val
+    if chop_blocked:
+        out["ma_chop_blocked"] = True
+    return out
+
+
+def _empty_fallback_snapshot() -> MASnapshot:
+    return MASnapshot(
+        spot=0.0,
+        atr_1m=1e-9,
+        ma_levels={},
+        trend_regime="neutral",
+        ribbon_spread_atr=0.0,
+        cross_count_recent=0,
+        nearest_ma_name=None,
+        nearest_ma_value=None,
+        nearest_ma_dist_atr=0.0,
+        is_chop=False,
+        chop_score=0.0,
+        chop_reasons=(),
+        bounce_side=None,
+        bounce_kind=None,
+        bounce_strength=0.0,
+        touched_ma_name=None,
+        touched_ma_value=None,
+        prior_excursion_atr=0.0,
+        rejection_score=0.0,
+        target_ma_name=None,
+        target_dist_atr=None,
+        invalidation_breach_atr=0.0,
+    )
 
 
 def encode_extra(extra: Mapping[str, Any] | None) -> str | None:
@@ -267,11 +340,22 @@ class V37Strategy(Strategy):
 
     kind = "v37"
 
+    def _chop_blocked(self, data: Input) -> bool:
+        return bool(self.spec.extra.get("ma_chop_filter", False)) and bool(
+            data.extra.get("ma_is_chop", False)
+        )
+
     def on_tick(self, data: Input) -> Output:
         exit_taker = self._exit_taker(data)
         exit_maker = self._exit_maker(data)
         if self._blackout(data):
             return Output(exit_taker=exit_taker, halt=True)
+        if self._chop_blocked(data):
+            return Output(
+                exit_taker=exit_taker,
+                exit_maker=exit_maker,
+                extra={"ma_chop_blocked": True},
+            )
         return Output(
             taker=self._taker(data),
             maker=self._maker(data),
@@ -403,3 +487,212 @@ class V37Strategy(Strategy):
         if side is None:
             return None
         return MakerIntent(side, limit_px, ev, p_model)
+
+
+@register
+class MABounceStrategy(Strategy):
+    """Guarded HTF moving-average pullback/top-touch strategy with fee-aware early swing TP."""
+
+    kind = "ma_bounce"
+
+    def _entry_limit(self) -> int:
+        raw = self.spec.extra.get("max_entries_per_window")
+        if raw is not None:
+            return max(1, int(raw))
+        if self.spec.entry_policy == "baseline":
+            return self.spec.max_taker_entries
+        return 1
+
+    def _min_secs_left(self, horizon_min: int) -> float:
+        raw = self.spec.extra.get("min_secs_left")
+        if raw is not None:
+            return float(raw)
+        return 60.0 if horizon_min <= 5 else 90.0
+
+    def _blackout_hours(self) -> set[int]:
+        raw = self.spec.extra.get("blackout_hours_utc")
+        if isinstance(raw, (list, tuple, set)):
+            return {int(h) for h in raw}
+        return BLACKOUT_HOURS_UTC
+
+    def _flat_entry_slot(self, data: Input) -> bool:
+        spec = self.spec
+        min_secs = self._min_secs_left(data.horizon_min)
+        return (
+            spec.taker
+            and data.open_taker_side is None
+            and not data.pending_taker
+            and data.in_entry_window
+            and not data.taker_stopped
+            and data.taker_entries < self._entry_limit()
+            and data.secs_left >= min_secs
+            and (data.last_close_ts == 0.0 or data.ts - data.last_close_ts >= 90.0)
+        )
+
+    def _blackout(self, data: Input) -> bool:
+        return self._flat_entry_slot(data) and data.hour_utc in self._blackout_hours()
+
+    def _ask_bounds(self) -> tuple[float, float]:
+        band = self.spec.extra.get("ask_band")
+        if isinstance(band, (list, tuple)) and len(band) == 2:
+            return float(band[0]), float(band[1])
+        lo = float(self.spec.extra.get("ask_min", 0.25))
+        hi = float(self.spec.extra.get("ask_max", 0.75))
+        return lo, hi
+
+    def _taker(self, data: Input) -> TakerIntent | None:
+        if not self._flat_entry_slot(data) or data.yes_ask is None or data.no_ask is None:
+            return None
+        if bool(data.extra.get("ma_is_chop", False)):
+            return None
+
+        side = data.extra.get("ma_bounce_side")
+        if side not in ("UP", "DOWN"):
+            return None
+
+        strength = _opt_float(data.extra.get("ma_bounce_strength"))
+        min_strength = float(self.spec.extra.get("min_bounce_strength", 0.35))
+        if strength is None or strength < min_strength:
+            return None
+
+        ask = data.yes_ask if side == "UP" else data.no_ask
+        ask_lo, ask_hi = self._ask_bounds()
+        if not (ask_lo <= ask <= ask_hi):
+            return None
+
+        p_side = data.taker_p if side == "UP" else (1.0 - data.taker_p)
+        p_mm_side = data.taker_mm if side == "UP" else (1.0 - data.taker_mm)
+        p_side_min = float(self.spec.extra.get("p_side_min", 0.45))
+        if not math.isfinite(p_side) or p_side < p_side_min:
+            return None
+
+        ev_guard_min = float(self.spec.extra.get("ev_guard_min", -0.02))
+        ev = p_side - ask - float(polymarket_fee(ask, data.fee_rate))
+        if not math.isfinite(ev) or ev < ev_guard_min:
+            return None
+
+        raw_touched = data.extra.get("ma_touched_name")
+        touched_name = str(raw_touched) if raw_touched is not None else None
+        touched_value = _opt_float(data.extra.get("ma_touched_value"))
+        raw_kind = data.extra.get("ma_bounce_kind")
+        bounce_kind = (
+            str(raw_kind)
+            if raw_kind is not None
+            else ("support_pullback" if side == "UP" else "resistance_touch")
+        )
+        label_cn = "均线回踩" if side == "UP" else "均线触顶"
+        note = f"{label_cn}({touched_name})" if touched_name else label_cn
+
+        return TakerIntent(
+            side=side,
+            ask=ask,
+            ev=ev,
+            p_mm=p_mm_side,
+            p_model=p_side,
+            extra={
+                "entry_source": "ma_bounce",
+                "ma_touched_name": touched_name,
+                "ma_touched_value": touched_value,
+                "ma_bounce_kind": bounce_kind,
+                "ma_bounce_strength": strength,
+                "ev_guard_min": ev_guard_min,
+                "note": note,
+            },
+        )
+
+    def _exit_taker(self, data: Input) -> ExitIntent | None:
+        if not data.open_taker_side or data.taker_net_bid is None:
+            return None
+        if "exit_mode" in self.spec.extra:
+            if str(self.spec.extra["exit_mode"]).strip().lower() == "hold":
+                return None
+        elif self.spec.entry_policy == "first-hold":
+            return None
+
+        snapshot = MASnapshot.from_extra_dict(data.extra) or _empty_fallback_snapshot()
+        ma_cfg = MASystemConfig.from_extra(
+            data.horizon_min, self.spec.extra, symbol=data.symbol
+        )
+        peak_net_bid = _opt_float(data.extra.get("open_taker_peak_net_bid"))
+        entry_ma = _opt_float(data.extra.get("open_taker_entry_ma"))
+        side_d_slp = data.slope_5s if data.open_taker_side == "UP" else -data.slope_5s
+        side_lit = "UP" if data.open_taker_side == "UP" else "DOWN"
+        code = evaluate_ma_swing_exit(
+            snapshot,
+            side=side_lit,
+            horizon_min=data.horizon_min,
+            held_s=data.open_taker_held_s,
+            secs_left=data.secs_left,
+            cost_px=data.open_taker_cost,
+            net_bid=data.taker_net_bid,
+            peak_net_bid=peak_net_bid,
+            entry_ma_value=entry_ma,
+            side_d_slp=side_d_slp,
+            config=ma_cfg,
+        )
+        if code is None:
+            return None
+        reason = MA_EXIT_REASON_CN.get(code, code)
+        return ExitIntent(reason, extra={"ma_exit_code": code})
+
+    def on_tick(self, data: Input) -> Output:
+        exit_taker = self._exit_taker(data)
+        if self._blackout(data):
+            return Output(exit_taker=exit_taker, halt=True)
+        is_chop = bool(data.extra.get("ma_is_chop", False))
+        taker = None if is_chop else self._taker(data)
+        extra = _compact_ma_telemetry(data, chop_blocked=is_chop)
+        return Output(taker=taker, exit_taker=exit_taker, extra=extra)
+
+
+@register
+class HybridMAStrategy(Strategy):
+    """Combines chop-filtered v37 (priority 1) with guarded HTF MA bounce (priority 2)."""
+
+    kind = "ma_hybrid"
+
+    def __init__(self, spec: StrategySpec) -> None:
+        super().__init__(spec)
+        self._v37 = V37Strategy(spec)
+        self._ma = MABounceStrategy(spec)
+
+    def _chop_blocked(self, data: Input) -> bool:
+        return bool(self.spec.extra.get("ma_chop_filter", True)) and bool(
+            data.extra.get("ma_is_chop", False)
+        )
+
+    def _exit_taker(self, data: Input) -> ExitIntent | None:
+        if not data.open_taker_side or data.taker_net_bid is None:
+            return None
+        source = str(data.extra.get("open_taker_entry_source") or "")
+        if source == "ma_bounce":
+            return self._ma._exit_taker(data)
+        return self._v37._exit_taker(data)
+
+    def on_tick(self, data: Input) -> Output:
+        exit_taker = self._exit_taker(data)
+        exit_maker = self._v37._exit_maker(data)
+        if self._v37._blackout(data) or self._ma._blackout(data):
+            return Output(exit_taker=exit_taker, halt=True)
+        if self._chop_blocked(data):
+            return Output(
+                exit_taker=exit_taker,
+                exit_maker=exit_maker,
+                extra=_compact_ma_telemetry(data, chop_blocked=True),
+            )
+        v37_taker = self._v37._taker(data)
+        if v37_taker is not None:
+            taker: TakerIntent | None = replace(
+                v37_taker, extra=merge_extra(v37_taker.extra, {"entry_source": "v37"})
+            )
+        else:
+            taker = self._ma._taker(data)
+        maker = self._v37._maker(data)
+        extra = _compact_ma_telemetry(data, chop_blocked=False)
+        return Output(
+            taker=taker,
+            maker=maker,
+            exit_taker=exit_taker,
+            exit_maker=exit_maker,
+            extra=extra,
+        )

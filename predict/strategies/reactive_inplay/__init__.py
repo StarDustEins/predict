@@ -11,6 +11,8 @@ from .features import (
     polymarket_fee,
 )
 from .ma_system import (
+    DEFAULT_5M_BOUNCE_ANCHORS,
+    DEFAULT_15M_BOUNCE_ANCHORS,
     DEFAULT_HTF_MA_SPECS,
     MASnapshot,
     MASystemConfig,
@@ -29,6 +31,8 @@ from .model import (
 
 __all__ = [
     "ALPHA_FEATURE_NAMES",
+    "DEFAULT_5M_BOUNCE_ANCHORS",
+    "DEFAULT_15M_BOUNCE_ANCHORS",
     "DEFAULT_HTF_MA_SPECS",
     "MASnapshot",
     "MASystemConfig",

@@ -12,7 +12,8 @@ Designed for 5m and 15m Polymarket BTC/ETH reactive strategies:
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, fields
 from typing import Any, Literal
 
 import numpy as np
@@ -24,11 +25,23 @@ BounceKind = Literal["support_pullback", "resistance_touch"]
 MAType = Literal["sma", "ema"]
 
 DEFAULT_HTF_MA_SPECS: tuple[tuple[int, int, MAType], ...] = (
-    (5, 7, "sma"),
-    (5, 20, "sma"),
-    (5, 50, "sma"),
-    (15, 7, "sma"),
-    (15, 20, "sma"),
+    (5, 7, "ema"),
+    (5, 20, "ema"),
+    (5, 50, "ema"),
+    (15, 7, "ema"),
+    (15, 20, "ema"),
+)
+
+DEFAULT_5M_BOUNCE_ANCHORS: tuple[str, ...] = (
+    "ema20_5m",
+    "ema50_5m",
+    "ema7_15m",
+    "ema20_15m",
+)
+
+DEFAULT_15M_BOUNCE_ANCHORS: tuple[str, ...] = (
+    "ema50_5m",
+    "ema20_15m",
 )
 
 
@@ -56,6 +69,9 @@ class MASystemConfig:
 
     # Higher-timeframe closed-bar MAs: (timeframe_min, period, "sma"|"ema")
     htf_ma_specs: tuple[tuple[int, int, MAType], ...] = DEFAULT_HTF_MA_SPECS
+
+    # Optional explicit subset of MAs eligible for bounce triggers (excludes noisy 1m fast MAs)
+    bounce_anchors: tuple[str, ...] | None = None
 
     # Causal volatility unit (1m Wilder ATR)
     atr_window: int = 14
@@ -89,9 +105,9 @@ class MASystemConfig:
     block_counter_trend: bool = True
 
     # Swing exit & MA-break invalidation thresholds
-    invalidation_break_atr: float = 0.75
-    exit_tp_min_hold_s: float = 30.0
-    exit_tp_target_gain: float = 0.12
+    invalidation_break_atr: float | None = 0.75
+    exit_tp_min_hold_s: float = 15.0
+    exit_tp_target_gain: float = 0.10
     exit_trailing_arm_gain: float = 0.08
     exit_trailing_drawdown: float = 0.035
     exit_trailing_min_profit: float = 0.03
@@ -131,15 +147,21 @@ class MASystemConfig:
             raise ValueError("chop_score_threshold must be in [0, 1]")
         if not 0.0 <= self.min_rejection_score <= 1.0:
             raise ValueError("min_rejection_score must be in [0, 1]")
-        if self.invalidation_break_atr <= 0.0:
-            raise ValueError("invalidation_break_atr must be positive")
+        if self.invalidation_break_atr is not None and self.invalidation_break_atr <= 0.0:
+            raise ValueError("invalidation_break_atr must be positive or None")
+        if self.bounce_anchors is not None:
+            valid = set(self.all_ma_names())
+            unknown = [name for name in self.bounce_anchors if name not in valid]
+            if unknown:
+                raise ValueError(f"unknown bounce_anchors: {unknown!r}; valid={sorted(valid)!r}")
 
     @classmethod
     def for_horizon(cls, horizon_min: int = 15) -> MASystemConfig:
-        """Return horizon-aware defaults tuned for 5m vs 15m binary windows."""
+        """Return horizon-aware defaults aligned with empirical OOS findings."""
         if horizon_min <= 5:
             return cls(
                 horizon_min=horizon_min,
+                bounce_anchors=DEFAULT_5M_BOUNCE_ANCHORS,
                 trend_slope_lookback=5,
                 cross_lookback=12,
                 swing_range_lookback=12,
@@ -147,15 +169,106 @@ class MASystemConfig:
                 chop_max_crosses=3,
                 chop_min_swing_range_ratio=0.95,
                 min_prior_excursion_atr=1.10,
-                exit_tp_min_hold_s=15.0,
-                exit_tp_target_gain=0.10,
-                exit_trailing_arm_gain=0.07,
+                invalidation_break_atr=None,
+                exit_tp_min_hold_s=10.0,
+                exit_tp_target_gain=0.08,
+                exit_trailing_arm_gain=0.06,
                 exit_trailing_drawdown=0.030,
                 exit_opposing_ma_min_gain=0.04,
                 exit_sl_min_hold_s=20.0,
                 exit_sl_min_secs_left=45.0,
             )
-        return cls(horizon_min=horizon_min)
+        return cls(
+            horizon_min=horizon_min,
+            bounce_anchors=DEFAULT_15M_BOUNCE_ANCHORS,
+            invalidation_break_atr=0.75,
+            exit_tp_min_hold_s=15.0,
+            exit_tp_target_gain=0.10,
+        )
+
+    @classmethod
+    def from_extra(
+        cls,
+        horizon_min: int,
+        extra: Mapping[str, Any] | None = None,
+        *,
+        symbol: str | None = None,
+    ) -> MASystemConfig:
+        """Build a horizon config with optional overrides parsed from StrategySpec.extra."""
+        base = cls.for_horizon(horizon_min)
+        if not extra and symbol is None:
+            return base
+        src: Mapping[str, Any] = extra or {}
+        kwargs: dict[str, Any] = {f.name: getattr(base, f.name) for f in fields(cls)}
+
+        # Symbol-aware fee-adjusted default TP (ETH 1% -> +8c, BTC 5% -> +10c)
+        sym_upper = symbol.upper() if isinstance(symbol, str) else ""
+        if "tp_net_cents" in src and src["tp_net_cents"] is not None:
+            kwargs["exit_tp_target_gain"] = float(src["tp_net_cents"]) / 100.0
+        elif sym_upper == "ETH":
+            tp_c = src.get("tp_net_cents_eth", 8.0)
+            if tp_c is not None:
+                kwargs["exit_tp_target_gain"] = float(tp_c) / 100.0
+        elif sym_upper == "BTC":
+            tp_c = src.get("tp_net_cents_btc", 10.0)
+            if tp_c is not None:
+                kwargs["exit_tp_target_gain"] = float(tp_c) / 100.0
+
+        # Friendly strategy-config aliases
+        if "trailing_arm_cents" in src and src["trailing_arm_cents"] is not None:
+            kwargs["exit_trailing_arm_gain"] = float(src["trailing_arm_cents"]) / 100.0
+        if "trailing_drawdown_cents" in src and src["trailing_drawdown_cents"] is not None:
+            kwargs["exit_trailing_drawdown"] = float(src["trailing_drawdown_cents"]) / 100.0
+        if "trailing_min_profit_cents" in src and src["trailing_min_profit_cents"] is not None:
+            kwargs["exit_trailing_min_profit"] = float(src["trailing_min_profit_cents"]) / 100.0
+        if "min_hold_s" in src and src["min_hold_s"] is not None:
+            kwargs["exit_tp_min_hold_s"] = float(src["min_hold_s"])
+        if "ma_break_atr" in src:
+            raw_break = src["ma_break_atr"]
+            kwargs["invalidation_break_atr"] = None if raw_break is None else float(raw_break)
+
+        # Bounce anchor overrides ("bounce_anchors" or "anchors")
+        raw_anchors = src.get("bounce_anchors", src.get("anchors"))
+        if raw_anchors is not None:
+            if isinstance(raw_anchors, (list, tuple)):
+                kwargs["bounce_anchors"] = tuple(str(a) for a in raw_anchors)
+            else:
+                raise ValueError("bounce_anchors must be a list or tuple of MA names")
+
+        # Direct MASystemConfig field overrides (ignore unrelated strategy keys)
+        int_fields = {
+            "ema_fast",
+            "ema_mid",
+            "ema_slow",
+            "atr_window",
+            "trend_slope_lookback",
+            "cross_lookback",
+            "swing_range_lookback",
+            "chop_max_crosses",
+            "excursion_lookback",
+            "touch_lookback_bars",
+        }
+        bool_fields = {"block_counter_trend"}
+        opt_int_fields = {"ema_anchor"}
+        opt_float_fields = {"invalidation_break_atr"}
+        skip_fields = {"horizon_min", "htf_ma_specs", "bounce_anchors"}
+
+        valid_field_names = {f.name for f in fields(cls)}
+        for key, val in src.items():
+            if key not in valid_field_names or key in skip_fields:
+                continue
+            if key in bool_fields:
+                kwargs[key] = bool(val)
+            elif key in opt_int_fields:
+                kwargs[key] = None if val is None else int(val)
+            elif key in opt_float_fields:
+                kwargs[key] = None if val is None else float(val)
+            elif key in int_fields:
+                kwargs[key] = int(val)
+            else:
+                kwargs[key] = float(val)
+
+        return cls(**kwargs)
 
     def all_ma_names(self) -> tuple[str, ...]:
         names: list[str] = [
@@ -171,8 +284,11 @@ class MASystemConfig:
 
     def candidate_ma_names(self) -> tuple[str, ...]:
         """Key MAs eligible as structural support/resistance bounce levels."""
+        if self.bounce_anchors is not None:
+            return self.bounce_anchors
         fast_name = f"ema{self.ema_fast}_1m"
-        return tuple(name for name in self.all_ma_names() if name != fast_name)
+        mid_name = f"ema{self.ema_mid}_1m"
+        return tuple(name for name in self.all_ma_names() if name not in (fast_name, mid_name))
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +355,78 @@ class MASnapshot:
             ),
             "ma_invalidation_breach_atr": _clean_float(self.invalidation_breach_atr),
         }
+
+    @classmethod
+    def from_extra_dict(cls, extra: Mapping[str, Any] | None) -> MASnapshot | None:
+        """Reconstruct a MASnapshot from ``to_extra_dict()`` payload in ``Input.extra``."""
+        if not extra or "ma_spot" not in extra:
+            return None
+        raw_levels = extra.get("ma_levels")
+        ma_levels: dict[str, float] = {}
+        if isinstance(raw_levels, Mapping):
+            for k, v in raw_levels.items():
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(fv):
+                    ma_levels[str(k)] = fv
+        raw_trend = str(extra.get("ma_trend_regime") or "neutral")
+        trend: TrendRegime = raw_trend if raw_trend in ("up", "down", "neutral") else "neutral"
+        raw_side = extra.get("ma_bounce_side")
+        side: BounceSide | None = raw_side if raw_side in ("UP", "DOWN") else None
+        raw_kind = extra.get("ma_bounce_kind")
+        kind: BounceKind | None = (
+            raw_kind if raw_kind in ("support_pullback", "resistance_touch") else None
+        )
+        raw_reasons = extra.get("ma_chop_reasons")
+        reasons = (
+            tuple(str(r) for r in raw_reasons)
+            if isinstance(raw_reasons, (list, tuple))
+            else ()
+        )
+
+        def _opt_f(val: Any) -> float | None:
+            if val is None:
+                return None
+            try:
+                fv = float(val)
+            except (TypeError, ValueError):
+                return None
+            return fv if math.isfinite(fv) else None
+
+        spot = _clean_float(extra.get("ma_spot", 0.0))
+        atr = _clean_float(extra.get("ma_atr_1m", 1e-9), 1e-9)
+        return cls(
+            spot=spot,
+            atr_1m=atr if atr > 0.0 else 1e-9,
+            ma_levels=ma_levels,
+            trend_regime=trend,
+            ribbon_spread_atr=_clean_float(extra.get("ma_ribbon_spread_atr", 0.0)),
+            cross_count_recent=int(extra.get("ma_cross_count_recent", 0) or 0),
+            nearest_ma_name=(
+                None if extra.get("ma_nearest_name") is None else str(extra["ma_nearest_name"])
+            ),
+            nearest_ma_value=_opt_f(extra.get("ma_nearest_value")),
+            nearest_ma_dist_atr=_clean_float(extra.get("ma_nearest_dist_atr", 0.0)),
+            is_chop=bool(extra.get("ma_is_chop", False)),
+            chop_score=_clean_float(extra.get("ma_chop_score", 0.0)),
+            chop_reasons=reasons,
+            bounce_side=side,
+            bounce_kind=kind,
+            bounce_strength=_clean_float(extra.get("ma_bounce_strength", 0.0)),
+            touched_ma_name=(
+                None if extra.get("ma_touched_name") is None else str(extra["ma_touched_name"])
+            ),
+            touched_ma_value=_opt_f(extra.get("ma_touched_value")),
+            prior_excursion_atr=_clean_float(extra.get("ma_prior_excursion_atr", 0.0)),
+            rejection_score=_clean_float(extra.get("ma_rejection_score", 0.0)),
+            target_ma_name=(
+                None if extra.get("ma_target_name") is None else str(extra["ma_target_name"])
+            ),
+            target_dist_atr=_opt_f(extra.get("ma_target_dist_atr")),
+            invalidation_breach_atr=_clean_float(extra.get("ma_invalidation_breach_atr", 0.0)),
+        )
 
 
 def _extract_ohlc_and_timestamps(
@@ -1108,70 +1296,78 @@ def _compute_causal_core(
         dn_raw_str[:, j] = np.where(ok_dn, raw_str_dn, -1.0)
 
     # Pick best UP and best DOWN candidate per row, adding small multi-MA confluence bonus
-    up_cnt = np.sum(up_ok_mat, axis=1)
-    dn_cnt = np.sum(dn_ok_mat, axis=1)
-    best_up_j = np.argmax(up_raw_str, axis=1) if k_len > 0 else np.empty(0, dtype=np.int64)
-    best_dn_j = np.argmax(dn_raw_str, axis=1) if k_len > 0 else np.empty(0, dtype=np.int64)
+    if n_cands > 0:
+        up_cnt = np.sum(up_ok_mat, axis=1)
+        dn_cnt = np.sum(dn_ok_mat, axis=1)
+        best_up_j = np.argmax(up_raw_str, axis=1) if k_len > 0 else np.empty(0, dtype=np.int64)
+        best_dn_j = np.argmax(dn_raw_str, axis=1) if k_len > 0 else np.empty(0, dtype=np.int64)
 
-    best_up_str = np.where(
-        up_cnt > 0,
-        np.clip(
-            (up_raw_str[row_idx, best_up_j] if k_len > 0 else np.empty(0))
-            + 0.05 * np.minimum(up_cnt - 1, 3),
+        best_up_str = np.where(
+            up_cnt > 0,
+            np.clip(
+                (up_raw_str[row_idx, best_up_j] if k_len > 0 else np.empty(0))
+                + 0.05 * np.minimum(up_cnt - 1, 3),
+                0.0,
+                1.0,
+            ),
             0.0,
-            1.0,
-        ),
-        0.0,
-    )
-    best_dn_str = np.where(
-        dn_cnt > 0,
-        np.clip(
-            (dn_raw_str[row_idx, best_dn_j] if k_len > 0 else np.empty(0))
-            + 0.05 * np.minimum(dn_cnt - 1, 3),
+        )
+        best_dn_str = np.where(
+            dn_cnt > 0,
+            np.clip(
+                (dn_raw_str[row_idx, best_dn_j] if k_len > 0 else np.empty(0))
+                + 0.05 * np.minimum(dn_cnt - 1, 3),
+                0.0,
+                1.0,
+            ),
             0.0,
-            1.0,
-        ),
-        0.0,
-    )
+        )
 
-    # Resolve side: +1 = UP, -1 = DOWN, 0 = None
-    bounce_code = np.where(
-        (up_cnt > 0) & ((dn_cnt == 0) | (best_up_str >= best_dn_str + 0.05)),
-        1,
-        np.where(
-            (dn_cnt > 0) & ((up_cnt == 0) | (best_dn_str >= best_up_str + 0.05)),
-            -1,
-            0,
-        ),
-    ).astype(np.int8)
+        # Resolve side: +1 = UP, -1 = DOWN, 0 = None
+        bounce_code = np.where(
+            (up_cnt > 0) & ((dn_cnt == 0) | (best_up_str >= best_dn_str + 0.05)),
+            1,
+            np.where(
+                (dn_cnt > 0) & ((up_cnt == 0) | (best_dn_str >= best_up_str + 0.05)),
+                -1,
+                0,
+            ),
+        ).astype(np.int8)
 
-    chosen_j = np.where(bounce_code == 1, best_up_j, np.where(bounce_code == -1, best_dn_j, 0))
-    bounce_strength = np.where(
-        bounce_code == 1, best_up_str, np.where(bounce_code == -1, best_dn_str, 0.0)
-    )
-    touched_val = np.where(
-        bounce_code != 0,
-        cand_vals[row_idx, chosen_j] if k_len > 0 else np.empty(0),
-        np.nan,
-    )
-    prior_exc_out = np.where(
-        bounce_code == 1,
-        up_exc_mat[row_idx, best_up_j] if k_len > 0 else np.empty(0),
-        np.where(
-            bounce_code == -1,
-            dn_exc_mat[row_idx, best_dn_j] if k_len > 0 else np.empty(0),
-            0.0,
-        ),
-    )
-    rej_out = np.where(
-        bounce_code == 1,
-        up_rej_mat[row_idx, best_up_j] if k_len > 0 else np.empty(0),
-        np.where(
-            bounce_code == -1,
-            dn_rej_mat[row_idx, best_dn_j] if k_len > 0 else np.empty(0),
-            0.0,
-        ),
-    )
+        chosen_j = np.where(bounce_code == 1, best_up_j, np.where(bounce_code == -1, best_dn_j, 0))
+        bounce_strength = np.where(
+            bounce_code == 1, best_up_str, np.where(bounce_code == -1, best_dn_str, 0.0)
+        )
+        touched_val = np.where(
+            bounce_code != 0,
+            cand_vals[row_idx, chosen_j] if k_len > 0 else np.empty(0),
+            np.nan,
+        )
+        prior_exc_out = np.where(
+            bounce_code == 1,
+            up_exc_mat[row_idx, best_up_j] if k_len > 0 else np.empty(0),
+            np.where(
+                bounce_code == -1,
+                dn_exc_mat[row_idx, best_dn_j] if k_len > 0 else np.empty(0),
+                0.0,
+            ),
+        )
+        rej_out = np.where(
+            bounce_code == 1,
+            up_rej_mat[row_idx, best_up_j] if k_len > 0 else np.empty(0),
+            np.where(
+                bounce_code == -1,
+                dn_rej_mat[row_idx, best_dn_j] if k_len > 0 else np.empty(0),
+                0.0,
+            ),
+        )
+    else:
+        bounce_code = np.zeros(k_len, dtype=np.int8)
+        chosen_j = np.zeros(k_len, dtype=np.int64)
+        bounce_strength = np.zeros(k_len, dtype=np.float64)
+        touched_val = np.full(k_len, np.nan, dtype=np.float64)
+        prior_exc_out = np.zeros(k_len, dtype=np.float64)
+        rej_out = np.zeros(k_len, dtype=np.float64)
     inv_breach = np.where(
         bounce_code == 1,
         np.maximum(0.0, (touched_val - spot) / eval_atr),
@@ -1185,9 +1381,9 @@ def _compute_causal_core(
     # 10. Next opposing MA in bounce direction (for early TP guidance)
     target_idx = np.full(k_len, -1, dtype=np.int64)
     target_dist = np.full(k_len, np.nan, dtype=np.float64)
-    if k_len > 0:
-        # Map chosen candidate index to ma_names index (cand_names is ma_names[1:])
-        touched_ma_pos = chosen_j + 1
+    if k_len > 0 and n_cands > 0:
+        cand_to_ma_pos = np.array([ma_names.index(name) for name in cand_names], dtype=np.int64)
+        touched_ma_pos = cand_to_ma_pos[chosen_j]
         col_ids = np.arange(n_mas)[None, :]
         not_touched = col_ids != touched_ma_pos[:, None]
         # Exclude fast EMA from structural TP targets
@@ -1586,9 +1782,10 @@ def evaluate_ma_swing_exit(
         if stalled or _near_opposing_ma(snapshot, side, entry_ma_value, cfg):
             return "ma_opposing_tp"
 
-    # 4. MA-Break Invalidation Stop-Loss
+    # 4. MA-Break Invalidation Stop-Loss (disabled when invalidation_break_atr is None)
     if (
-        entry_ma_value is not None
+        cfg.invalidation_break_atr is not None
+        and entry_ma_value is not None
         and math.isfinite(entry_ma_value)
         and held_s >= cfg.exit_sl_min_hold_s
         and secs_left >= cfg.exit_sl_min_secs_left
@@ -1607,6 +1804,8 @@ check_ma_exit_signal = evaluate_ma_swing_exit
 __all__ = [
     "BounceKind",
     "BounceSide",
+    "DEFAULT_5M_BOUNCE_ANCHORS",
+    "DEFAULT_15M_BOUNCE_ANCHORS",
     "DEFAULT_HTF_MA_SPECS",
     "MASnapshot",
     "MASystemConfig",

@@ -33,8 +33,10 @@ import websockets
 
 from predict.core.notify import AsyncTelegramNotifier
 from predict.strategies.reactive_inplay import (
+    MASystemConfig,
     ReactiveBundle,
     compute_asset_feature_frame,
+    compute_ma_snapshot,
     load_reactive_bundle,
     polymarket_fee,
 )
@@ -359,6 +361,9 @@ class ActiveWindow:
     open_taker_shares: float = 0.0
     open_taker_cost_px: float = 0.0
     open_taker_fill_ts: float = 0.0
+    open_taker_peak_net_bid: float | None = None
+    open_taker_entry_ma: float | None = None
+    open_taker_entry_source: str = ""
     taker_stopped_out: bool = False
     taker_sig_side: str | None = None
     taker_sig_streak: int = 0
@@ -675,13 +680,13 @@ class MarketFeedState:
         return [o, h, low, c, max(vol, 1e-9), max(tb, 0.0)]
 
     def build_live_pair_frames(self, now_sec: int) -> tuple[pd.DataFrame, pd.DataFrame] | None:
-        """Build 500-row aligned DataFrames for BTC and ETH ending with live rolling-60s bar."""
+        """Build 600-row aligned DataFrames for BTC and ETH ending with live rolling-60s bar."""
         cur_min = (now_sec // 60) * 60
         out: dict[str, pd.DataFrame] = {}
         for sym in SYMBOLS_BINANCE:
             sp_b = self.spot_bars[sym]
             pp_b = self.perp_bars[sym]
-            keys = sorted(k for k in sp_b if k < cur_min and k in pp_b)[-499:]
+            keys = sorted(k for k in sp_b if k < cur_min and k in pp_b)[-599:]
             if len(keys) < 300:
                 return None
             rows = []
@@ -1469,19 +1474,53 @@ class ReactivePaperService:
                                             break
                                 t_hist = self.con.execute(
                                     "SELECT id, side, fill_shares, fill_cost_usd, fill_ts, "
-                                    "exit_triggered, exit_reason FROM taker_trades "
+                                    "exit_triggered, exit_reason, extra_json FROM taker_trades "
                                     "WHERE slug=? ORDER BY id",
                                     (slug,),
                                 ).fetchall()
                                 w.taker_entries_count = len(t_hist)
-                                w.taker_stopped_out = any(r[6] == "止损" for r in t_hist)
-                                for tid_r, t_side, t_sh, t_cost, t_ts, t_ex, _ in reversed(t_hist):
+                                w.taker_stopped_out = any(
+                                    isinstance(r[6], str) and "止损" in r[6] for r in t_hist
+                                )
+                                for (
+                                    tid_r,
+                                    t_side,
+                                    t_sh,
+                                    t_cost,
+                                    t_ts,
+                                    t_ex,
+                                    _,
+                                    t_extra_json,
+                                ) in reversed(t_hist):
                                     if not t_ex and t_sh and t_cost:
                                         w.open_taker_id = int(tid_r)
                                         w.open_taker_side = str(t_side)
                                         w.open_taker_shares = float(t_sh)
                                         w.open_taker_cost_px = float(t_cost) / float(t_sh)
                                         w.open_taker_fill_ts = float(t_ts or now_f)
+                                        w.open_taker_peak_net_bid = None
+                                        w.open_taker_entry_ma = None
+                                        w.open_taker_entry_source = ""
+                                        if t_extra_json:
+                                            try:
+                                                parsed_extra = json.loads(str(t_extra_json))
+                                            except json.JSONDecodeError:
+                                                parsed_extra = None
+                                            if isinstance(parsed_extra, dict):
+                                                w.open_taker_entry_source = str(
+                                                    parsed_extra.get("entry_source") or ""
+                                                )
+                                                raw_ma = parsed_extra.get("ma_touched_value")
+                                                try:
+                                                    ma_val = (
+                                                        float(raw_ma)
+                                                        if raw_ma is not None
+                                                        else None
+                                                    )
+                                                except (TypeError, ValueError):
+                                                    ma_val = None
+                                                if ma_val is not None and math.isfinite(ma_val):
+                                                    w.open_taker_entry_ma = ma_val
                                         break
 
                                 self.windows[(sym, h_min)] = w
@@ -1742,6 +1781,14 @@ class ReactivePaperService:
                         (up_won, hold_pnl, mid),
                     )
                 self.con.commit()
+                w_active = self.windows.get((sym, h_min))
+                if w_active is not None and w_active.slug == slug:
+                    w_active.open_taker_id = None
+                    w_active.open_taker_side = None
+                    w_active.open_taker_fill_ts = 0.0
+                    w_active.open_taker_peak_net_bid = None
+                    w_active.open_taker_entry_ma = None
+                    w_active.open_taker_entry_source = ""
                 outcome = "UP" if up_won == 1 else "DOWN"
                 LOG.info("Settled %s -> %s", slug, outcome)
                 if t_rows or m_fill_n:
@@ -1820,10 +1867,21 @@ class ReactivePaperService:
             else:
                 p_mm_now, p_mod_now = p_mm, p_mod
             realized_ev = p_mod_now - cost_px
-            if not math.isfinite(realized_ev) or realized_ev < 0.008:
+            entry_source = str((extra or {}).get("entry_source") or "")
+            if entry_source == "ma_bounce":
+                raw_ev_min = (extra or {}).get("ev_guard_min", -0.02)
+                try:
+                    min_realized_ev = float(raw_ev_min)
+                except (TypeError, ValueError):
+                    min_realized_ev = -0.02
+                if not math.isfinite(min_realized_ev):
+                    min_realized_ev = -0.02
+            else:
+                min_realized_ev = 0.008
+            if not math.isfinite(realized_ev) or realized_ev < min_realized_ev:
                 LOG.info(
                     "[TAKER SKIP-SLIP] %s %s | ask=%.1fc->vwap=%.2fc "
-                    "p_mod=%.1fc->%.1fc real_EV=%+.2fc < +0.8c",
+                    "p_mod=%.1fc->%.1fc real_EV=%+.2fc < %+.2fc",
                     w.slug,
                     side,
                     ask_t0 * 100,
@@ -1831,6 +1889,7 @@ class ReactivePaperService:
                     p_mod * 100,
                     p_mod_now * 100,
                     realized_ev * 100,
+                    min_realized_ev * 100,
                 )
                 return
             shares = spent / cost_px
@@ -1872,6 +1931,16 @@ class ReactivePaperService:
             w.open_taker_shares = shares
             w.open_taker_cost_px = cost_px
             w.open_taker_fill_ts = time.time()
+            raw_ma = (extra or {}).get("ma_touched_value")
+            try:
+                parsed_ma = float(raw_ma) if raw_ma is not None else None
+            except (TypeError, ValueError):
+                parsed_ma = None
+            w.open_taker_entry_ma = (
+                parsed_ma if (parsed_ma is not None and math.isfinite(parsed_ma)) else None
+            )
+            w.open_taker_entry_source = entry_source
+            w.open_taker_peak_net_bid = None
             LOG.info(
                 "[TAKER FILL 1.2s] %s %s | p_mod=%.1fc ask_t0=%.1fc -> fill=%.2fc "
                 "(slip=%+.2fc) | sh=%.2f EV0=%+.2fc realEV=%+.2fc",
@@ -1927,8 +1996,11 @@ class ReactivePaperService:
                 w.open_taker_id = None
                 w.open_taker_side = None
                 w.open_taker_fill_ts = 0.0
+                w.open_taker_peak_net_bid = None
+                w.open_taker_entry_ma = None
+                w.open_taker_entry_source = ""
             w.last_trade_close_ts = time.time()
-            if reason_cn == "止损":
+            if "止损" in reason_cn:
                 w.taker_stopped_out = True
             LOG.info(
                 "[TAKER EXIT 1.2s] %s id=%d reason=%s | exit_bid=%.2fc net=$%.2f pnl=$%+.2f",
@@ -2396,6 +2468,32 @@ class ReactivePaperService:
                     )
                     dp_up, ob_up = _compute_causal_momentum(self.con, w.slug, now_ts, "UP")
                     dp_dn, ob_dn = _compute_causal_momentum(self.con, w.slug, now_ts, "DOWN")
+                    taker_net_bid = (
+                        self._net_bid(taker_tok, w.open_taker_shares, w.taker_fee_rate)
+                        if w.open_taker_id is not None
+                        else None
+                    )
+                    if (
+                        w.open_taker_id is not None
+                        and taker_net_bid is not None
+                        and math.isfinite(taker_net_bid)
+                    ):
+                        if (
+                            w.open_taker_peak_net_bid is None
+                            or taker_net_bid > w.open_taker_peak_net_bid
+                        ):
+                            w.open_taker_peak_net_bid = taker_net_bid
+                    sym_df = btc_df if sym == "BTC" else eth_df
+                    ma_cfg = MASystemConfig.from_extra(h_min, spec.extra, symbol=sym)
+                    ma_snap = compute_ma_snapshot(
+                        sym_df,
+                        spot_now=spot_now,
+                        slope_5s=d_s5_sym,
+                        ret3_bps=ret3_sym,
+                        horizon_min=h_min,
+                        config=ma_cfg,
+                        last_row_is_live=True,
+                    )
                     data = Input(
                         ts=now_ts,
                         symbol=sym,
@@ -2422,11 +2520,7 @@ class ReactivePaperService:
                         open_taker_side=w.open_taker_side,
                         open_taker_cost=w.open_taker_cost_px,
                         open_taker_held_s=held_taker,
-                        taker_net_bid=(
-                            self._net_bid(taker_tok, w.open_taker_shares, w.taker_fee_rate)
-                            if w.open_taker_id is not None
-                            else None
-                        ),
+                        taker_net_bid=taker_net_bid,
                         pending_maker=w.pending_maker_id is not None,
                         open_maker_side=w.open_maker_side,
                         open_maker_cost=w.open_maker_cost_px,
@@ -2451,6 +2545,10 @@ class ReactivePaperService:
                             "spread_c": spr_c,
                             "lambda_mm": lam_mm,
                             "open_source": w.open_source,
+                            **ma_snap.to_extra_dict(),
+                            "open_taker_peak_net_bid": w.open_taker_peak_net_bid,
+                            "open_taker_entry_ma": w.open_taker_entry_ma,
+                            "open_taker_entry_source": w.open_taker_entry_source,
                         },
                     )
                     try:
