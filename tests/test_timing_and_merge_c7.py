@@ -530,9 +530,12 @@ def test_c7_production_btc_config_and_zero_regression_static_configs() -> None:
     assert btc.redeem_grace_sec == pytest.approx(120.0)
     assert btc.redeem_poll_sec == pytest.approx(60.0)
 
-    # All other configs load cleanly with opt-in C7 fields disabled by default
+    # All other legacy favorite_mm configs load cleanly with opt-in C7 fields disabled by default
     other_configs = sorted(
-        p for p in CONFIG_DIR.glob("*.json") if p.name != "btc_5m_compounding_ma_merge.json"
+        p
+        for p in CONFIG_DIR.glob("*.json")
+        if p.name != "btc_5m_compounding_ma_merge.json"
+        and load_params(p).strategy_type == "favorite_mm"
     )
     assert len(other_configs) == 16
     for cfg_path in other_configs:

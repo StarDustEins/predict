@@ -412,10 +412,11 @@ def doctor() -> None:
             )
             summary = (
                 f"{params.symbol} {params.interval_mins}m | "
+                f"type={params.strategy_type} | "
                 f"clip={params.clip_shares:.0f}/{params.max_net_shares:.0f} | "
                 f"theta={params.taker_fee_theta} | max_flips={params.max_flips} | "
                 f"pyramid<={params.max_pyramid_cents:.2f} | "
-                f"ma={'on' if params.ma_enabled else 'off'}{dyn_part}"
+                f"ma={'on' if params.needs_ma_engine else 'off'}{dyn_part}"
             )
             cfg_table.add_row(path.name, "[green]OK[/green]", summary)
         except Exception as exc:
@@ -578,7 +579,7 @@ def paper(
     sym = params.symbol.strip().upper().removesuffix("USDT")
     strategy_id = StrategyId(f"POLY-PAPER-{sym}{params.interval_mins}M")
     ma_engine: MultiTimeframeMAEngine | None = (
-        MultiTimeframeMAEngine.from_params(params) if params.ma_enabled else None
+        MultiTimeframeMAEngine.from_params(params) if params.needs_ma_engine else None
     )
     if ma_engine is not None and not dry_run:
         warmup_ma_engine_sync(
@@ -638,13 +639,14 @@ def paper(
         table.add_column("Configuration")
         table.add_row("Config", f"{config} ({params.symbol} {params.interval_mins}m)")
         table.add_row("Strategy", f"{strategy.__class__.__name__} ({strategy.strategy_id})")
+        table.add_row("Strategy Type", params.strategy_type)
         table.add_row("Execution Engine", "NautilusTrader 2.0 SandboxExecutionClient (pUSD + USDC)")
         table.add_row("Spot Feed", f"{spot_id} (Binance Spot JSON public)")
         table.add_row("Proxy URL", creds.polymarket_proxy_url or "(direct)")
         table.add_row("Sim Latency", f"base={base_latency_ms}ms | cancel={cancel_latency_ms}ms")
         table.add_row(
             "MA Regime",
-            "Enabled (warmup skipped in dry-run)" if params.ma_enabled else "Disabled",
+            "Enabled (warmup skipped in dry-run)" if params.needs_ma_engine else "Disabled",
         )
         table.add_row(
             "Dynamic Sizing",
@@ -744,7 +746,7 @@ def live(
     sym = params.symbol.strip().upper().removesuffix("USDT")
     strategy_id = StrategyId(f"POLY-MM-{sym}{params.interval_mins}M")
     ma_engine: MultiTimeframeMAEngine | None = (
-        MultiTimeframeMAEngine.from_params(params) if params.ma_enabled else None
+        MultiTimeframeMAEngine.from_params(params) if params.needs_ma_engine else None
     )
     strategy_cfg = BuyOnlyMMConfig(
         spot_instrument_id=spot_id,
@@ -788,6 +790,7 @@ def live(
         table.add_row("Config", f"{config} ({params.symbol} {params.interval_mins}m)")
         table.add_row("LiveNode TraderId", str(node.trader_id))
         table.add_row("Strategy", f"{strategy.__class__.__name__} ({strategy.strategy_id})")
+        table.add_row("Strategy Type", params.strategy_type)
         table.add_row("Spot Feed", f"{spot_id} (Binance Spot JSON public mode)")
         table.add_row(
             "Polymarket Exec Client",
@@ -810,7 +813,7 @@ def live(
         )
         table.add_row(
             "MA Regime",
-            "Enabled (warmup skipped in dry-run)" if params.ma_enabled else "Disabled",
+            "Enabled (warmup skipped in dry-run)" if params.needs_ma_engine else "Disabled",
         )
         table.add_row(
             "Dynamic Sizing",

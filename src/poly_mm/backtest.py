@@ -1344,7 +1344,7 @@ def _run_on_windows(
     initial_bankroll_usdc: float | None = None,
 ) -> BacktestSummary:
     rolling_ma = ma_engine
-    if params.ma_enabled and rolling_ma is None:
+    if params.needs_ma_engine and rolling_ma is None:
         rolling_ma = MultiTimeframeMAEngine.from_params(params)
         if ma_seed_bars is not None and windows:
             cutoff_ns = windows[0].start_ns
@@ -1353,7 +1353,7 @@ def _run_on_windows(
                 if bars:
                     rolling_ma.seed_klines(tf, bars, now_ns=cutoff_ns)
             rolling_ma.seed_partial_htf_from_1m(cutoff_ns)
-    elif not params.ma_enabled:
+    elif not params.needs_ma_engine:
         rolling_ma = None
 
     if params.dynamic_sizing_enabled:
@@ -1544,7 +1544,7 @@ def run_ablation_suite(
     ]
 
     base_ma_engine: MultiTimeframeMAEngine | None = None
-    if base_params.ma_enabled:
+    if base_params.needs_ma_engine:
         base_ma_engine = MultiTimeframeMAEngine.from_params(base_params)
         if ma_seed_bars is not None and windows:
             cutoff_ns = windows[0].start_ns
@@ -1563,7 +1563,7 @@ def run_ablation_suite(
             base_latency_ms=base_latency_ms,
             ma_engine=(
                 base_ma_engine.clone_seeded()
-                if (base_ma_engine is not None and scenario_params.ma_enabled)
+                if (base_ma_engine is not None and scenario_params.needs_ma_engine)
                 else None
             ),
         )

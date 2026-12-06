@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -20,6 +21,7 @@ class StrategyParams(BaseModel):
     # Market & horizon
     symbol: str = "BTC"
     interval_mins: int = Field(default=5, gt=0)
+    strategy_type: Literal["favorite_mm", "mtf_sniper"] = "favorite_mm"
     taker_fee_theta: float = Field(default=0.05, ge=0.0, le=1.0)
 
     # Sizing & caps (reverse-engineered from mo-money / almach / bosona)
@@ -214,6 +216,43 @@ class StrategyParams(BaseModel):
     ma_warmup_limit: int = Field(default=300, ge=50, le=1000)
     ma_warmup_timeout_sec: float = Field(default=5.0, gt=0.0, le=30.0)
 
+    # Multi-Timeframe Trend + Settlement-Countdown Sniper (strategy_type == "mtf_sniper")
+    sniper_tf_weights_1m_5m_15m_1h: tuple[float, float, float, float] = (
+        0.10,
+        0.20,
+        0.35,
+        0.35,
+    )
+    sniper_macro_trend_min: float = Field(default=0.25, ge=0.0, le=1.0)
+    sniper_max_trend_prob_shift: float = Field(default=0.05, ge=0.0, le=0.20)
+    sniper_trend_drift_z_scale: float = Field(default=0.22, ge=0.0, le=2.0)
+    sniper_dip_enabled: bool = True
+    sniper_dip_min_open_sec: float = Field(default=60.0, ge=0.0)
+    sniper_dip_min_tau_sec: float = Field(default=150.0, ge=0.0)
+    sniper_dip_min_z: float = Field(default=0.80, ge=0.0, le=10.0)
+    sniper_dip_min_price: float = Field(default=0.25, ge=0.02, le=0.95)
+    sniper_dip_max_price: float = Field(default=0.72, ge=0.05, le=0.98)
+    sniper_dip_min_maker_ev: float = Field(default=0.045, ge=0.0, le=0.50)
+    sniper_dip_min_taker_ev: float = Field(default=0.065, ge=0.0, le=0.50)
+    sniper_settle_enabled: bool = True
+    sniper_settle_max_tau_sec: float = Field(default=180.0, ge=1.0)
+    sniper_settle_min_tau_sec: float = Field(default=8.0, ge=1.0)
+    sniper_settle_maker_min_tau_sec: float = Field(default=22.0, ge=1.0)
+    sniper_settle_min_fair_prob: float = Field(default=0.78, ge=0.50, le=0.99)
+    sniper_settle_min_price: float = Field(default=0.55, ge=0.05, le=0.98)
+    sniper_settle_max_price: float = Field(default=0.93, ge=0.10, le=0.99)
+    sniper_settle_min_maker_ev: float = Field(default=0.030, ge=0.0, le=0.50)
+    sniper_settle_min_taker_ev: float = Field(default=0.035, ge=0.0, le=0.50)
+    sniper_settle_max_adverse_1m_bps: float = Field(default=10.0, ge=0.0, le=200.0)
+    sniper_htf_boundary_ev_discount: float = Field(default=0.005, ge=0.0, le=0.05)
+    sniper_allow_maker: bool = True
+    sniper_allow_taker: bool = True
+    sniper_max_entries_per_window: int = Field(default=2, ge=1, le=10)
+    sniper_entry_cooldown_sec: float = Field(default=15.0, ge=0.0)
+    sniper_kelly_ref_fraction: float = Field(default=0.18, gt=0.0, le=1.0)
+    sniper_min_clip_scale: float = Field(default=0.50, gt=0.0, le=1.0)
+    sniper_enable_stop_loss: bool = False
+
     @field_validator("symbol", mode="before")
     @classmethod
     def _normalize_symbol(cls, v: Any) -> Any:
@@ -401,7 +440,48 @@ class StrategyParams(BaseModel):
                     "must be <= 1.0"
                 )
                 raise ValueError(msg)
+        if self.sniper_dip_min_price > self.sniper_dip_max_price:
+            msg = (
+                f"sniper_dip_min_price ({self.sniper_dip_min_price}) must be "
+                f"<= sniper_dip_max_price ({self.sniper_dip_max_price})"
+            )
+            raise ValueError(msg)
+        if self.sniper_settle_min_price > self.sniper_settle_max_price:
+            msg = (
+                f"sniper_settle_min_price ({self.sniper_settle_min_price}) must be "
+                f"<= sniper_settle_max_price ({self.sniper_settle_max_price})"
+            )
+            raise ValueError(msg)
+        if self.sniper_settle_min_tau_sec > self.sniper_settle_max_tau_sec:
+            msg = (
+                f"sniper_settle_min_tau_sec ({self.sniper_settle_min_tau_sec}) must be "
+                f"<= sniper_settle_max_tau_sec ({self.sniper_settle_max_tau_sec})"
+            )
+            raise ValueError(msg)
+        if self.sniper_settle_min_tau_sec > self.sniper_settle_maker_min_tau_sec:
+            msg = (
+                f"sniper_settle_min_tau_sec ({self.sniper_settle_min_tau_sec}) must be "
+                f"<= sniper_settle_maker_min_tau_sec ({self.sniper_settle_maker_min_tau_sec})"
+            )
+            raise ValueError(msg)
+        if any(not math.isfinite(w) or w < 0.0 for w in self.sniper_tf_weights_1m_5m_15m_1h):
+            msg = (
+                "All entries in sniper_tf_weights_1m_5m_15m_1h "
+                f"({self.sniper_tf_weights_1m_5m_15m_1h}) must be finite and >= 0.0"
+            )
+            raise ValueError(msg)
+        if sum(self.sniper_tf_weights_1m_5m_15m_1h) <= 0.0:
+            msg = (
+                "sniper_tf_weights_1m_5m_15m_1h "
+                f"({self.sniper_tf_weights_1m_5m_15m_1h}) must sum to > 0.0"
+            )
+            raise ValueError(msg)
         return self
+
+    @property
+    def needs_ma_engine(self) -> bool:
+        """Whether the multi-timeframe MA engine must be initialized and warmed up."""
+        return bool(self.ma_enabled or self.strategy_type == "mtf_sniper")
 
     @property
     def window_duration_sec(self) -> float:
