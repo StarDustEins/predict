@@ -44,7 +44,7 @@ from nautilus_trader.adapters.sandbox import (
 )
 from nautilus_trader.common import CacheConfig, Environment, LoggerConfig, LogLevel
 from nautilus_trader.execution import ProbabilityPriceFeeModel, StaticLatencyModel
-from nautilus_trader.live import LiveNode
+from nautilus_trader.live import LiveExecutionEngineConfig, LiveNode
 from nautilus_trader.model import (
     AccountType,
     BookType,
@@ -260,6 +260,7 @@ def build_polymarket_data_config(
     periods: int = 3,
     credentials: LiveCredentials | None = None,
     instrument_config: PolymarketInstrumentProviderConfig | None = None,
+    http_timeout_secs: int = 10,
 ) -> PolymarketDataClientConfig:
     """Build NautilusTrader 2.0 ``PolymarketDataClientConfig`` for rolling markets."""
     inst_cfg = instrument_config or build_polymarket_instrument_config(
@@ -270,6 +271,7 @@ def build_polymarket_data_config(
     refresh_mins = max(2, min(interval_mins, 15))
     return PolymarketDataClientConfig(
         instrument_config=inst_cfg,
+        http_timeout_secs=http_timeout_secs,
         update_instruments_interval_mins=refresh_mins,
         subscribe_new_markets=False,
         auto_load_missing_instruments=False,
@@ -289,12 +291,17 @@ def build_polymarket_exec_config(
     instrument_config: PolymarketInstrumentProviderConfig,
     heartbeat_enabled: bool = True,
     max_retries: int = 3,
+    http_timeout_secs: int = 10,
+    retry_delay_initial_ms: int = 150,
+    retry_delay_max_ms: int = 1000,
     account_id: str | None = None,
 ) -> PolymarketExecutionClientConfig:
     """Build NautilusTrader 2.0 ``PolymarketExecutionClientConfig``.
 
     Enables CLOB heartbeat by default so resting Maker orders cancel automatically
-    if the strategy disconnects unexpectedly.
+    if the strategy disconnects unexpectedly, and tightens HTTP timeout & retry
+    backoff (``150ms -> 1000ms`` vs Nautilus default ``1000ms -> 10000ms``) to
+    eliminate 1–3s retry stalls on transient CLOB/Cloudflare errors.
     """
     return PolymarketExecutionClientConfig(
         account_id=account_id,
@@ -304,10 +311,34 @@ def build_polymarket_exec_config(
         passphrase=credentials.passphrase,
         funder=credentials.funder,
         signature_type=credentials.signature_type,
+        http_timeout_secs=http_timeout_secs,
         max_retries=max_retries,
+        retry_delay_initial_ms=retry_delay_initial_ms,
+        retry_delay_max_ms=retry_delay_max_ms,
         heartbeat_enabled=heartbeat_enabled,
         proxy_url=credentials.polymarket_proxy_url,
         instrument_config=instrument_config,
+    )
+
+
+def build_live_exec_engine_config(
+    *,
+    reconciliation: bool = True,
+    inflight_check_interval_ms: int = 500,
+    inflight_check_threshold_ms: int = 1500,
+    inflight_check_retries: int = 5,
+) -> LiveExecutionEngineConfig:
+    """Build low-latency ``LiveExecutionEngineConfig`` for faster stuck-order recovery.
+
+    Tightens in-flight checks from Nautilus defaults (``2000ms`` interval /
+    ``5000ms`` threshold) to ``500ms`` / ``1500ms`` so dropped user-WS acks or
+    cancels reconcile 3–4x faster without adding steady-state REST load.
+    """
+    return LiveExecutionEngineConfig(
+        reconciliation=reconciliation,
+        inflight_check_interval_ms=inflight_check_interval_ms,
+        inflight_check_threshold_ms=inflight_check_threshold_ms,
+        inflight_check_retries=inflight_check_retries,
     )
 
 
@@ -410,6 +441,7 @@ def build_live_node(
     bypass_logging: bool = False,
     include_exec_client: bool = True,
     cache_config: CacheConfig | None = None,
+    exec_engine_config: LiveExecutionEngineConfig | None = None,
     environment: Environment | None = None,
     sandbox_exec_config: SandboxExecutionClientConfig | None = None,
 ) -> LiveNode:
@@ -446,6 +478,9 @@ def build_live_node(
         bypass_logging=bypass_logging,
     )
     resolved_cache_cfg = cache_config or build_cache_config()
+    resolved_exec_engine_cfg = exec_engine_config or build_live_exec_engine_config(
+        reconciliation=reconciliation,
+    )
     resolved_env = environment or (
         Environment.SANDBOX if sandbox_exec_config is not None else Environment.LIVE
     )
@@ -454,7 +489,7 @@ def build_live_node(
         LiveNode.builder(node_name, TraderId(resolved_trader_id), resolved_env)
         .with_logging(logger_cfg)
         .with_cache_config(resolved_cache_cfg)
-        .with_reconciliation(reconciliation)
+        .with_exec_engine_config(resolved_exec_engine_cfg)
         .add_data_client(POLYMARKET, PolymarketDataClientFactory(), poly_data_cfg)
         .add_data_client(BINANCE, BinanceDataClientFactory(), binance_data_cfg)
     )
@@ -573,6 +608,9 @@ def check_live_readiness(
             "ok": config_ok,
             "error": config_error,
             "heartbeat_enabled": True,
+            "http_timeout_secs": 10,
+            "retry_delay_initial_ms": 150,
+            "retry_delay_max_ms": 1000,
             "binance_spot_mode": "Json",
             "symbol": symbol.upper(),
             "interval_mins": interval_mins,
@@ -609,6 +647,7 @@ __all__ = [
     "REGION_LATENCY_HINT",
     "build_binance_data_config",
     "build_cache_config",
+    "build_live_exec_engine_config",
     "build_live_node",
     "build_polymarket_data_config",
     "build_polymarket_exec_config",

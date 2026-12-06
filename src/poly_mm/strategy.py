@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import re
+import statistics
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -164,11 +166,17 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self._last_eth_mid: float | None = None
         self._order_submit_ts_ms: dict[str, int] = {}
         self._order_cancel_ts_ms: dict[str, int] = {}
+        self._order_cancel_queued_ts_ms: dict[str, int] = {}
         self._order_outcome_map: dict[str, str] = {}
         self._last_tape_ts_ms: dict[str, int] = {}
         self._monotonic_ts_ns: int = 0
         self._orders_submitted: int = 0
         self._rejected_post_only_count: int = 0
+        self._cancel_queued_count: int = 0
+        self._deferred_requote_count: int = 0
+        self._accept_latencies_ms: deque[float] = deque(maxlen=256)
+        self._cancel_latencies_ms: deque[float] = deque(maxlen=256)
+        self._pre_accept_cancel_waits_ms: deque[float] = deque(maxlen=256)
         self._stopping: bool = False
         self._notifier: Any | None = config.notifier
         self._store: Any | None = config.store
@@ -290,6 +298,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             self._deferred_requote_cids.discard(cid)
             self._order_submit_ts_ms.pop(cid, None)
             self._order_cancel_ts_ms.pop(cid, None)
+            self._order_cancel_queued_ts_ms.pop(cid, None)
             self._order_outcome_map.pop(cid, None)
         self._last_tape_ts_ms.pop(condition_id, None)
 
@@ -1039,17 +1048,21 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             return self._windows[condition_id]
 
         if self.params.strategy_type == "mtf_sniper":
-            sm: WindowStateMachine = SniperWindowStateMachine(
-                condition_id=condition_id,
-                window_start_ns=window_start_ns,
-                window_end_ns=window_end_ns,
-                params=self.params,
-                vol_estimator=self._vol_estimator,
-                twap_tracker=self._spot_twap,
-                ma_engine=self._ma_engine,
-                cross_asset_monitor=self._cross_asset_monitor,
-                chop_monitor=self._chop_monitor,
-            )
+            sniper_kwargs: dict[str, Any] = {
+                "condition_id": condition_id,
+                "window_start_ns": window_start_ns,
+                "window_end_ns": window_end_ns,
+                "params": self.params,
+                "vol_estimator": self._vol_estimator,
+                "twap_tracker": self._spot_twap,
+                "ma_engine": self._ma_engine,
+            }
+            sniper_sig = inspect.signature(SniperWindowStateMachine.__init__).parameters
+            if "cross_asset_monitor" in sniper_sig:
+                sniper_kwargs["cross_asset_monitor"] = self._cross_asset_monitor
+            if "chop_monitor" in sniper_sig:
+                sniper_kwargs["chop_monitor"] = self._chop_monitor
+            sm: WindowStateMachine = SniperWindowStateMachine(**sniper_kwargs)
         else:
             sm = WindowStateMachine(
                 condition_id=condition_id,
@@ -1067,16 +1080,19 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             anchor: float | None = None
             from_window_start_twap = False
             start_ms = window_start_ns // 1_000_000
-            max_lag_ms = int(round(self.params.sniper_max_open_anchor_lag_sec * 1000.0))
+            max_lag_sec = float(getattr(self.params, "sniper_max_open_anchor_lag_sec", 60.0))
+            max_lag_ms = int(round(max_lag_sec * 1000.0))
             if self.params.twap_window_sec > 0.0:
                 anchor = self._spot_twap.twap(
                     end_ms=start_ms,
                     window_sec=self.params.twap_window_sec,
                 )
+                has_fresh_fn = getattr(self._spot_twap, "has_fresh_sample_near", None)
                 if (
                     anchor is not None
                     and anchor > 0.0
-                    and self._spot_twap.has_fresh_sample_near(start_ms, max_lag_ms)
+                    and callable(has_fresh_fn)
+                    and has_fresh_fn(start_ms, max_lag_ms)
                 ):
                     from_window_start_twap = True
                 elif anchor is None or anchor <= 0.0:
@@ -1084,11 +1100,12 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             resolved_anchor = (
                 anchor if anchor is not None and anchor > 0.0 else self._last_spot_mid
             )
-            if isinstance(sm, SniperWindowStateMachine):
+            if (
+                isinstance(sm, SniperWindowStateMachine)
+                and "clean" in inspect.signature(sm.set_spot_open).parameters
+            ):
                 lag_sec = max(0.0, (now_ns - window_start_ns) / 1e9)
-                clean_anchor = from_window_start_twap or (
-                    lag_sec <= self.params.sniper_max_open_anchor_lag_sec + 1e-9
-                )
+                clean_anchor = from_window_start_twap or (lag_sec <= max_lag_sec + 1e-9)
                 sm.set_spot_open(resolved_anchor, clean=clean_anchor)
             else:
                 sm.set_spot_open(resolved_anchor)
@@ -1225,9 +1242,12 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     and sm.dn_shares <= 0.0
                 ):
                     continue
+                # Skip dynamic sizing recomputation while an order is resting on the book
+                # so the Binance spot hot path hits Cancel-on-Move with zero extra overhead.
                 if (
                     self.params.dynamic_sizing_enabled
                     and not sm.sizing_frozen
+                    and sm.active_order is None
                     and ctx.book_up is not None
                     and ctx.book_dn is not None
                 ):
@@ -1647,12 +1667,31 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         return True
     _NON_ADVERSE_CANCEL_REASONS: frozenset[str] = frozenset({"requote", "stale_order"})
 
-    def _is_adverse_inflight_fill(self, client_order_id: str) -> bool:
-        """Return True for adverse/risk cancel fills, excluding benign requotes."""
+    def _is_adverse_inflight_fill(
+        self,
+        client_order_id: str,
+        *,
+        fill_price: float | None = None,
+        p_fair: float | None = None,
+        intent: OrderIntent | None = None,
+    ) -> bool:
+        """Return True for adverse/risk cancel fills, excluding benign requotes.
+
+        Even if a resting BUILD bid was initially canceling for a benign ``requote``,
+        a fill that occurs after ``p_fair`` has already dropped below ``fill_price``
+        is classified as adverse in-flight (toxic dump sweep during cancel RTT).
+        """
         if client_order_id not in self._pending_cancel_cids:
             return False
         reason = self._cancel_reasons.get(client_order_id)
-        return reason not in self._NON_ADVERSE_CANCEL_REASONS
+        if reason not in self._NON_ADVERSE_CANCEL_REASONS:
+            return True
+        return bool(
+            intent == OrderIntent.BUILD
+            and fill_price is not None
+            and p_fair is not None
+            and fill_price > p_fair + 1e-9
+        )
 
     def _execute_actions(self, ctx: _WindowContext, actions: list[Action], ts_ns: int) -> None:
         for action in actions:
@@ -1663,6 +1702,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     if is_benign_requote:
                         # Defer non-emergency repricing until venue OrderAccepted arrives.
                         self._deferred_requote_cids.add(cid)
+                        self._deferred_requote_count += 1
                         ctx.sm.clear_pending_cancel(cid)
                     else:
                         # Queue emergency cancel to flush immediately on OrderAccepted so Nautilus
@@ -1671,6 +1711,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                         self._deferred_emergency_cancels[cid] = action.reason
                         self._pending_cancel_cids.add(cid)
                         self._cancel_reasons[cid] = action.reason
+                        self._order_cancel_queued_ts_ms.setdefault(cid, ts_ns // 1_000_000)
+                        self._cancel_queued_count += 1
                         self.log.info(
                             f"Queued pre-accept cancel cid={cid} reason={action.reason}"
                         )
@@ -1873,8 +1915,12 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
 
         acc_ts_ns = self._now_ns(event.ts_event)
         acc_ts_ms = acc_ts_ns // 1_000_000
+        if ctx is not None:
+            ctx.sm.on_order_venue_accepted(cid, acc_ts_ns)
         sub_ts_ms = self._order_submit_ts_ms.get(cid)
         acc_lat = float(acc_ts_ms - sub_ts_ms) if sub_ts_ms is not None else None
+        if acc_lat is not None and acc_lat >= 0.0:
+            self._accept_latencies_ms.append(acc_lat)
         if cond_id is not None:
             self._record_order_event(
                 ctx=ctx,
@@ -1888,6 +1934,12 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             )
 
         if deferred_reason is not None:
+            cq_ts_ms = self._order_cancel_queued_ts_ms.pop(cid, None)
+            cq_wait_ms = (
+                float(max(0, acc_ts_ms - cq_ts_ms)) if cq_ts_ms is not None else None
+            )
+            if cq_wait_ms is not None:
+                self._pre_accept_cancel_waits_ms.append(cq_wait_ms)
             self._pending_cancel_cids.add(cid)
             self._cancel_reasons[cid] = deferred_reason
             self._order_cancel_ts_ms[cid] = acc_ts_ms
@@ -1902,6 +1954,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     outcome=self._order_outcome_map.get(cid),
                     intent=meta[1].value if meta is not None else None,
                     reason=deferred_reason,
+                    latency_ms=cq_wait_ms,
                 )
             self.cancel_order(event.client_order_id)
             return
@@ -1932,7 +1985,6 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         # Ignore NautilusTrader synthetic expiration-settlement close fills (EXPIRATION-*)
         if cid.startswith("EXPIRATION-"):
             return
-        adverse_inflight = self._is_adverse_inflight_fill(cid)
         order_meta = self._order_to_window.get(cid)
         inst_meta = self._inst_to_window.get(event.instrument_id)
 
@@ -1945,6 +1997,21 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         if ctx is None:
             return
 
+        px_val = event.last_px.as_double()
+        p_fair_fill: float | None = None
+        if ctx.sm.last_p_twap_bs_up is not None:
+            p_fair_fill = (
+                ctx.sm.last_p_twap_bs_up
+                if outcome == "Up"
+                else 1.0 - ctx.sm.last_p_twap_bs_up
+            )
+        adverse_inflight = self._is_adverse_inflight_fill(
+            cid,
+            fill_price=px_val,
+            p_fair=p_fair_fill,
+            intent=intent,
+        )
+
         ctx.consecutive_po_rejects = 0
         ctx.consecutive_tp_min_size_rejects = 0
         ctx.consecutive_taker_sl_rejects = 0
@@ -1956,7 +2023,6 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
 
         order_closed = self._is_order_closed(event.client_order_id)
         qty_val = event.last_qty.as_double()
-        px_val = event.last_px.as_double()
         fill_notional = qty_val * px_val + fee
         if qty_val > 0.0:
             self._unsettled_fill_spend += fill_notional
@@ -1991,6 +2057,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             self._deferred_requote_cids.discard(cid)
             self._order_submit_ts_ms.pop(cid, None)
             self._order_cancel_ts_ms.pop(cid, None)
+            self._order_cancel_queued_ts_ms.pop(cid, None)
             self._order_outcome_map.pop(cid, None)
 
         if type(self) is BuyOnlyFavoriteMMStrategy:
@@ -2070,6 +2137,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         ctx = self._clear_order_state(cid, event.instrument_id)
         if ctx is not None:
             can_lat = float(ts_ms - cancel_ts_ms) if cancel_ts_ms is not None else None
+            if can_lat is not None and can_lat >= 0.0:
+                self._cancel_latencies_ms.append(can_lat)
             self._record_order_event(
                 ctx=ctx,
                 condition_id=ctx.condition_id,
@@ -2225,6 +2294,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self._deferred_requote_cids.discard(client_order_id)
         self._order_submit_ts_ms.pop(client_order_id, None)
         self._order_cancel_ts_ms.pop(client_order_id, None)
+        self._order_cancel_queued_ts_ms.pop(client_order_id, None)
         self._order_outcome_map.pop(client_order_id, None)
         cond_id = meta[0] if meta is not None else None
         if cond_id is None:
@@ -2357,6 +2427,40 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             "merges_requested": merges_requested,
             "merged_shares": merged_shares,
             "rejected_post_only": self._rejected_post_only_count,
+            "execution_latency": {
+                "cancel_queued_count": self._cancel_queued_count,
+                "deferred_requote_count": self._deferred_requote_count,
+                "accept_latency_p50_ms": (
+                    round(statistics.median(self._accept_latencies_ms), 2)
+                    if self._accept_latencies_ms
+                    else None
+                ),
+                "accept_latency_max_ms": (
+                    round(max(self._accept_latencies_ms), 2)
+                    if self._accept_latencies_ms
+                    else None
+                ),
+                "cancel_latency_p50_ms": (
+                    round(statistics.median(self._cancel_latencies_ms), 2)
+                    if self._cancel_latencies_ms
+                    else None
+                ),
+                "cancel_latency_max_ms": (
+                    round(max(self._cancel_latencies_ms), 2)
+                    if self._cancel_latencies_ms
+                    else None
+                ),
+                "pre_accept_cancel_wait_p50_ms": (
+                    round(statistics.median(self._pre_accept_cancel_waits_ms), 2)
+                    if self._pre_accept_cancel_waits_ms
+                    else None
+                ),
+                "pre_accept_cancel_wait_max_ms": (
+                    round(max(self._pre_accept_cancel_waits_ms), 2)
+                    if self._pre_accept_cancel_waits_ms
+                    else None
+                ),
+            },
             "ma_regime": (
                 self._ma_engine.snapshot(self._last_spot_mid).to_dict()
                 if self._ma_engine is not None

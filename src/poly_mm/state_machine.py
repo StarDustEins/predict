@@ -59,6 +59,7 @@ class ActiveOrder:
     size: float
     intent: OrderIntent
     created_ns: int
+    accepted_ns: int | None = None
 
 
 @dataclass(slots=True)
@@ -1151,13 +1152,23 @@ class WindowStateMachine:
                 (dt_spot_ms <= 500.0 and adv_500 >= self.params.spot_shock_500ms_bps)
                 or (dt_spot_ms <= 1500.0 and adv_1500 >= self.params.spot_shock_1500ms_bps)
                 or (
-                    dt_spot_ms <= 1500.0
+                    dt_spot_ms <= 3000.0
                     and self.params.spot_shock_3000ms_bps > 0.0
                     and adv_3000 >= self.params.spot_shock_3000ms_bps
                 )
             ):
                 self.phase = WindowPhase.IDLE
                 self._record_blocked("spot_shock_active")
+                return actions
+            if (
+                dt_spot_ms <= 3000.0
+                and self.params.activity_burst_ratio_cap > 0.0
+                and self.shock_monitor.activity_burst_ratio
+                >= self.params.activity_burst_ratio_cap * 0.85
+                and max(adv_1500, adv_3000) >= self.params.activity_burst_min_adverse_bps * 0.75
+            ):
+                self.phase = WindowPhase.IDLE
+                self._record_blocked("spot_shock_burst_active")
                 return actions
 
         # Anti-falling-knife 30s momentum guard (blocks catching falling knives on 1st/2nd clips)
@@ -1392,15 +1403,25 @@ class WindowStateMachine:
             return actions
 
         # CLOB-anchored best-bid peg with TWAP-BS sanity ceiling (never post dead deep bids)
-        max_allowed_bid = round_down_tick(
+        raw_max_bid = (
             p_fair
             + self._effective_max_fair_overpay(p_fair)
             + ma_overpay_adjust
             + sess.max_fair_overpay_adjust
-            + chop_overpay_adjust,
-            tick,
+            + chop_overpay_adjust
         )
-        if best_bid_peg > max_allowed_bid + 1e-9:
+        max_allowed_bid = round_down_tick(raw_max_bid, tick)
+        # Prevent 5ms submit -> CANCEL_QUEUED overpriced_vs_fair storms caused by submitting
+        # a brand-new bid with <0.2c headroom right on the round_down_tick boundary.
+        submit_boundary_cushion = (
+            0.002
+            if (self.params.spot_shock_pre_submit_guard and not resting_same_build)
+            else 0.0
+        )
+        if best_bid_peg > max_allowed_bid + 1e-9 or (
+            submit_boundary_cushion > 0.0
+            and best_bid_peg > raw_max_bid - submit_boundary_cushion + 1e-9
+        ):
             if (
                 self.params.keep_cheap_resting_bid
                 and resting_same_build
@@ -1486,6 +1507,8 @@ class WindowStateMachine:
 
         max_drift = self.params.lazy_requote_max_ticks * self.params.tick_size + 1e-9
         age_sec = (ts_ns - active.created_ns) / 1e9
+        rest_anchor_ns = active.accepted_ns if active.accepted_ns is not None else active.created_ns
+        rest_sec = (ts_ns - rest_anchor_ns) / 1e9
 
         if (
             abs(price - active.price) <= max_drift
@@ -1493,19 +1516,38 @@ class WindowStateMachine:
         ):
             return []
 
+        is_downward_reprice = price < active.price - max_drift
+        # min_order_rest_sec throttles upward chase churn after venue acceptance,
+        # but must NEVER delay defensive downward cancels when the book drops below our bid.
         if (
-            age_sec < self.params.lazy_requote_max_age_sec
+            not is_downward_reprice
+            and age_sec < self.params.lazy_requote_max_age_sec
             and self.params.min_order_rest_sec > 0.0
-            and age_sec < self.params.min_order_rest_sec - 1e-9
+            and rest_sec < self.params.min_order_rest_sec - 1e-9
         ):
             return []
 
-        reason = "stale_order" if age_sec >= self.params.lazy_requote_max_age_sec else "requote"
+        if age_sec >= self.params.lazy_requote_max_age_sec:
+            reason = "stale_order"
+        elif is_downward_reprice:
+            reason = "requote_down"
+        else:
+            reason = "requote"
         return [self._record_cancel(active, reason)]
 
     # ------------------------------------------------------------------
     # Execution / Fill / Merge Feedback Hooks
     # ------------------------------------------------------------------
+
+    def on_order_venue_accepted(self, client_order_id: str, ts_ns: int) -> None:
+        """Record actual venue OrderAccepted time so min_order_rest_sec measures real book rest."""
+        ts_ns = self._monotonic_ts(ts_ns)
+        if (
+            self.active_order is not None
+            and self.active_order.client_order_id == client_order_id
+            and self.active_order.accepted_ns is None
+        ):
+            self.active_order.accepted_ns = ts_ns
 
     def on_order_acked(
         self,
