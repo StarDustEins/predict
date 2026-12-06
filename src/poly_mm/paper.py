@@ -499,24 +499,25 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                 spot_mid=self._last_spot_mid,
             )
         ctx_p = self._windows.get(cond_id)
-        self._tg_send(
-            format_fill_alert(
-                mode="PAPER",
-                time_bj=_bj_time_str(),
-                symbol=self.params.symbol,
-                interval_mins=self.params.interval_mins,
-                outcome=outcome,
-                amount_usdc=qty * price + fee,
-                price=price,
-                qty=qty,
-                intent=intent.value if intent is not None else None,
-                book_up_bid=ctx_p.book_up.bid if (ctx_p and ctx_p.book_up) else None,
-                book_up_ask=ctx_p.book_up.ask if (ctx_p and ctx_p.book_up) else None,
-                book_dn_bid=ctx_p.book_dn.bid if (ctx_p and ctx_p.book_dn) else None,
-                book_dn_ask=ctx_p.book_dn.ask if (ctx_p and ctx_p.book_dn) else None,
-                strategy_label=self._tg_strategy_label(),
+        if self._tg_fills_enabled():
+            self._tg_send(
+                format_fill_alert(
+                    mode="PAPER",
+                    time_bj=_bj_time_str(),
+                    symbol=self.params.symbol,
+                    interval_mins=self.params.interval_mins,
+                    outcome=outcome,
+                    amount_usdc=qty * price + fee,
+                    price=price,
+                    qty=qty,
+                    intent=intent.value if intent is not None else None,
+                    book_up_bid=ctx_p.book_up.bid if (ctx_p and ctx_p.book_up) else None,
+                    book_up_ask=ctx_p.book_up.ask if (ctx_p and ctx_p.book_up) else None,
+                    book_dn_bid=ctx_p.book_dn.bid if (ctx_p and ctx_p.book_dn) else None,
+                    book_dn_ask=ctx_p.book_dn.ask if (ctx_p and ctx_p.book_dn) else None,
+                    strategy_label=self._tg_strategy_label(),
+                )
             )
-        )
 
     # ------------------------------------------------------------------
     # Simulated Merge, 5s Markout & Expiry Settlement
@@ -715,7 +716,9 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                 taker_fills=sm.taker_fills,
                 flips=sm.flips,
             )
-        if total_cost > 0.0 or sm.maker_fills + sm.taker_fills > 0:
+        if (
+            total_cost > 0.0 or sm.maker_fills + sm.taker_fills > 0
+        ) and self._tg_settlements_enabled():
             side_label = first_side or winner
             cum_pnl = summary["realized_pnl"]
             self._tg_send(

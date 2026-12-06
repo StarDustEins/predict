@@ -11,6 +11,7 @@ from poly_mm.node import build_live_node
 from poly_mm.service import (
     MergeRedeemRouter,
     MultiStrategyRuntime,
+    PaperMonitorSpec,
     ServiceManifest,
     SharedWarmupCoordinator,
     StrategySlotSpec,
@@ -35,6 +36,7 @@ __all__ = [
     "CrossAssetSnapshot",
     "MergeRedeemRouter",
     "MultiStrategyRuntime",
+    "PaperMonitorSpec",
     "ServiceManifest",
     "SessionProfile",
     "SharedWarmupCoordinator",

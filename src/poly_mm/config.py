@@ -315,6 +315,11 @@ class StrategyParams(BaseModel):
     sniper_min_clip_scale: float = Field(default=0.50, gt=0.0, le=1.0)
     sniper_enable_stop_loss: bool = False
 
+    # Telegram Notification Switches (set False to suppress detail alerts for summary-only mode)
+    tg_notify_fills: bool = True
+    tg_notify_settlements: bool = True
+    tg_notify_circuit_breakers: bool = True
+
     @field_validator("symbol", "cross_asset_symbol", mode="before")
     @classmethod
     def _normalize_symbol(cls, v: Any) -> Any:
@@ -596,6 +601,9 @@ class BuyOnlyMMConfig(StrategyConfig):
     sibling_cumulative_pnl_fn: Callable[[], float] | None
     strategy_label: str | None
     allocated_budget_usdc: float | None
+    tg_notify_fills: bool | None
+    tg_notify_settlements: bool | None
+    tg_notify_circuit_breakers: bool | None
 
     def __new__(
         cls,
@@ -620,6 +628,9 @@ class BuyOnlyMMConfig(StrategyConfig):
         sibling_cumulative_pnl_fn: Callable[[], float] | None = None,
         strategy_label: str | None = None,
         allocated_budget_usdc: float | None = None,
+        tg_notify_fills: bool | None = None,
+        tg_notify_settlements: bool | None = None,
+        tg_notify_circuit_breakers: bool | None = None,
         **kwargs: Any,
     ) -> BuyOnlyMMConfig:
         if allocated_budget_usdc is not None and allocated_budget_usdc <= 0.0:
@@ -649,4 +660,7 @@ class BuyOnlyMMConfig(StrategyConfig):
         inst.allocated_budget_usdc = (
             float(allocated_budget_usdc) if allocated_budget_usdc is not None else None
         )
+        inst.tg_notify_fills = tg_notify_fills
+        inst.tg_notify_settlements = tg_notify_settlements
+        inst.tg_notify_circuit_breakers = tg_notify_circuit_breakers
         return inst

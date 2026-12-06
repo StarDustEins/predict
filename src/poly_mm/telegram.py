@@ -473,6 +473,8 @@ def _format_strategy_summary_line(
     *,
     index: int,
     compact_startup: bool = False,
+    show_mode_tag: bool = False,
+    default_mode: str = "LIVE",
 ) -> str:
     """Format a single numbered strategy line (e.g. ``1️⃣ v5-Chop · BTC 5m ($25)``)."""
     symbol = str(item.get("symbol") or "?").strip().upper()
@@ -496,13 +498,19 @@ def _format_strategy_summary_line(
     name = label or clean_id
 
     badge = _index_badge(index)
+    mode_tag = ""
+    if show_mode_tag:
+        raw_mode = item.get("mode")
+        _, item_prefix = _mode_prefix(str(raw_mode) if raw_mode is not None else default_mode)
+        mode_tag = f"[{item_prefix}] "
+
     head = f"{name} · {market}" if name else market
     budget = item.get("budget_usdc")
     if budget is not None:
         head = f"{head} (${_fmt_num(float(budget), 2)})"
 
     if compact_startup:
-        return f"{badge} {head}"
+        return f"{badge} {mode_tag}{head}"
 
     parts: list[str] = [head]
     pnl = item.get("pnl")
@@ -517,7 +525,7 @@ def _format_strategy_summary_line(
         w_int, l_int = int(wins), int(losses)
         total = w_int + l_int
         parts.append(f"{w_int}W/{l_int}L ({w_int / total * 100.0:.0f}%)")
-    return f"{badge} " + " · ".join(parts)
+    return f"{badge} {mode_tag}" + " · ".join(parts)
 
 
 def format_service_lifecycle_alert(
@@ -538,11 +546,18 @@ def format_service_lifecycle_alert(
     t_str = _short_time(time_bj)
     is_startup = ev_key == "STARTED"
 
+    normalized_modes = {
+        _mode_prefix(str(item.get("mode") or mode))[1] for item in strategies
+    }
+    is_mixed = len(normalized_modes) > 1
+
     rows: list[str] = [f"🕐 {t_str}"]
     if free_usdc is not None:
-        rows.append(f"💵 余额 ${free_usdc:.2f}")
+        bal_label = f"{prefix}余额" if is_mixed else "余额"
+        rows.append(f"💵 {bal_label} ${free_usdc:.2f}")
     if not is_startup and total_pnl is not None:
-        rows.append(f"💰 累计 {_fmt_signed_usdc(total_pnl)}")
+        pnl_label = f"{prefix}累计" if is_mixed else "累计"
+        rows.append(f"💰 {pnl_label} {_fmt_signed_usdc(total_pnl)}")
 
     if strategies:
         for idx, item in enumerate(strategies, start=1):
@@ -551,9 +566,12 @@ def format_service_lifecycle_alert(
                     item,
                     index=idx,
                     compact_startup=is_startup,
+                    show_mode_tag=is_mixed,
+                    default_mode=mode,
                 )
             )
     else:
         rows.append("• 无活跃策略")
 
-    return _render_alert_card(f"{icon} {prefix}{title}", rows)
+    header = f"{icon} {title}" if is_mixed else f"{icon} {prefix}{title}"
+    return _render_alert_card(header, rows)

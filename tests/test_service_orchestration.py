@@ -29,6 +29,7 @@ from poly_mm.merge_worker import BatchMergeRedeemWorker, DryRunRelayerBackend
 from poly_mm.paper import PaperBuyOnlyMMStrategy
 from poly_mm.service import (
     MergeRedeemRouter,
+    PaperMonitorSpec,
     ServiceManifest,
     SharedWarmupCoordinator,
     StrategySlotSpec,
@@ -36,6 +37,7 @@ from poly_mm.service import (
     load_service_manifest,
 )
 from poly_mm.state_machine import WindowStateMachine
+from poly_mm.storage import TradeStore
 from poly_mm.strategy import BuyOnlyFavoriteMMStrategy, _WindowContext
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -535,6 +537,16 @@ def test_btc_5m_v5_research_configs_and_multi_manifest() -> None:
 
     manifest = load_service_manifest(LIVE_MULTI_MANIFEST)
     assert manifest.mode == "live"
+    assert manifest.tg_notify_fills is False
+    assert manifest.tg_notify_settlements is False
+    assert manifest.tg_notify_circuit_breakers is True
+    assert manifest.tg_notify_lifecycle is True
+    assert manifest.tg_notify_summary is True
+    assert manifest.tg_include_paper_monitors is True
+    assert len(manifest.enabled_paper_monitors) == 1
+    assert manifest.enabled_paper_monitors[0].label == "ETH-Paper"
+    assert manifest.enabled_paper_monitors[0].symbol == "ETH"
+    assert manifest.enabled_paper_monitors[0].interval_mins == 5
     assert len(manifest.enabled_strategies) == 3
     ids = [s.id for s in manifest.enabled_strategies]
     labels = [s.label for s in manifest.enabled_strategies]
@@ -610,3 +622,175 @@ def test_cli_service_dry_run_paper_manifest(tmp_path: Path) -> None:
     assert "POLY-PAPER-BTC5M" in res.output
     assert "POLY-PAPER-BTC15M" in res.output
     assert "total=$100.00" in res.output
+
+
+def test_tg_notification_switches_precedence_and_paper_monitors(tmp_path: Path) -> None:
+    gc.collect()
+    # Create a real temporary paper SQLite DB to verify read-only paper monitor stats
+    paper_db = tmp_path / "eth_paper.db"
+    store = TradeStore(paper_db)
+    store.record_window_result(
+        mode="PAPER",
+        symbol="ETH",
+        interval_mins=5,
+        condition_id="0xpaper1",
+        winner="Up",
+        resolution_source="twap_close",
+        side_traded="Up",
+        spot_open=3000.0,
+        spot_close=3010.0,
+        up_shares=5.0,
+        dn_shares=0.0,
+        merged_shares=0.0,
+        total_cost=3.0,
+        total_fees=0.0,
+        payout=5.0,
+        net_pnl=2.0,
+        cumulative_pnl=2.0,
+        maker_fills=1,
+        taker_fills=0,
+        flips=0,
+    )
+    store.record_window_result(
+        mode="PAPER",
+        symbol="ETH",
+        interval_mins=5,
+        condition_id="0xpaper2",
+        winner="Down",
+        resolution_source="twap_close",
+        side_traded="Up",
+        spot_open=3010.0,
+        spot_close=3005.0,
+        up_shares=5.0,
+        dn_shares=0.0,
+        merged_shares=0.0,
+        total_cost=3.5,
+        total_fees=0.0,
+        payout=0.0,
+        net_pnl=-3.5,
+        cumulative_pnl=-1.5,
+        maker_fills=1,
+        taker_fills=0,
+        flips=0,
+    )
+
+    manifest = ServiceManifest(
+        service_name="tg-switch-test",
+        mode="live",
+        tg_summary_mins=15,
+        tg_notify_fills=False,
+        tg_notify_settlements=False,
+        tg_notify_circuit_breakers=True,
+        tg_notify_lifecycle=True,
+        tg_notify_summary=True,
+        tg_include_paper_monitors=True,
+        paper_monitors=[
+            PaperMonitorSpec(
+                id="POLY-PAPER-ETH5M",
+                label="ETH-Paper",
+                symbol="ETH",
+                interval_mins=5,
+                db_path=str(paper_db),
+            ),
+            PaperMonitorSpec(
+                id="POLY-PAPER-MISSING",
+                label="Missing-Paper",
+                symbol="SOL",
+                interval_mins=5,
+                db_path=str(tmp_path / "does_not_exist.db"),
+                enabled=False,
+            ),
+        ],
+        strategies=[
+            StrategySlotSpec(
+                id="STRAT-INHERIT",
+                label="Inherit",
+                config=str(RESEARCH_DIR / "btc_5m_v5_live_canary.json"),
+                allocated_budget_usdc=25.0,
+            ),
+            StrategySlotSpec(
+                id="STRAT-OVERRIDE",
+                label="Override",
+                config=str(CONFIG_DIR / "btc_15m_mtf_sniper_micro_live.json"),
+                allocated_budget_usdc=25.0,
+                tg_notify_fills=True,
+                tg_notify_circuit_breakers=False,
+            ),
+        ],
+    )
+
+    runtime = build_multi_strategy_runtime(manifest, dry_run=True)
+    try:
+        s0, s1 = runtime.strategies
+        # Slot 0 inherits manifest switches (fills=False, settlements=False, cb=True)
+        assert s0._tg_fills_enabled() is False
+        assert s0._tg_settlements_enabled() is False
+        assert s0._tg_circuit_breakers_enabled() is True
+        # Slot 1 overrides fills=True and cb=False while inheriting settlements=False
+        assert s1._tg_fills_enabled() is True
+        assert s1._tg_settlements_enabled() is False
+        assert s1._tg_circuit_breakers_enabled() is False
+
+        # Capture emitted lifecycle & summary cards with fake notifier
+        sent: list[str] = []
+
+        class _FakeNotifier:
+            enabled = True
+
+            def send(self, text: str) -> bool:
+                sent.append(text)
+                return True
+
+            def send_sync(self, text: str) -> bool:
+                sent.append(text)
+                return True
+
+        runtime.notifier = _FakeNotifier()  # type: ignore[assignment]
+        s0._live_wins = 2
+        s0._live_losses = 1
+        s0._live_cumulative_pnl = 3.20
+
+        assert runtime._emit_lifecycle_alert("STARTED") is True
+        assert runtime._emit_lifecycle_alert("SUMMARY") is True
+        assert len(sent) == 2
+        assert "🚀 服务启动" in sent[0]
+        assert "1️⃣ [实盘] Inherit · BTC 5m ($25)" in sent[0]
+        assert "3️⃣ [模拟] ETH-Paper · ETH 5m" in sent[0]
+        assert "Missing-Paper" not in sent[0]
+
+        assert "📊 运行摘要" in sent[1]
+        assert "💰 实盘累计 +$3.20" in sent[1]
+        assert "1️⃣ [实盘] Inherit · BTC 5m ($25) · +$3.20 · 2W/1L (67%)" in sent[1]
+        assert "3️⃣ [模拟] ETH-Paper · ETH 5m · -$1.50 · 1W/1L (50%)" in sent[1]
+
+        # Turning off switches suppresses lifecycle/summary and hides paper monitors
+        runtime.tg_include_paper_monitors = False
+        assert runtime._emit_lifecycle_alert("SUMMARY") is True
+        assert "ETH-Paper" not in sent[-1]
+        assert "📊 实盘运行摘要" in sent[-1]
+
+        runtime.tg_notify_summary = False
+        runtime.tg_notify_lifecycle = False
+        assert runtime._emit_lifecycle_alert("SUMMARY") is False
+        assert runtime._emit_lifecycle_alert("STARTED") is False
+    finally:
+        runtime.close()
+
+
+def test_cli_paper_tg_summary_only_dry_run() -> None:
+    gc.collect()
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        [
+            "paper",
+            "--config",
+            str(CONFIG_DIR / "eth_5m_paper_ma.json"),
+            "--tg-summary-only",
+            "--dry-run",
+        ],
+        env={"COLUMNS": "200"},
+    )
+    assert res.exit_code == 0, res.output
+    assert "fills=0/1" in res.output
+    assert "settlements=0/1" in res.output

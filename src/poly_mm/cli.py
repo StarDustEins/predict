@@ -449,6 +449,19 @@ def backtest(
         _render_backtest_summary(summary)
 
 
+def _resolve_cli_tg_detail_flags(
+    *,
+    summary_only: bool,
+    tg_fills: bool | None,
+    tg_settlements: bool | None,
+    tg_circuit_breakers: bool | None,
+) -> tuple[bool | None, bool | None, bool | None]:
+    """Resolve CLI detail notification switches, applying ``--tg-summary-only`` shorthand."""
+    eff_fills = False if (summary_only and tg_fills is None) else tg_fills
+    eff_settlements = False if (summary_only and tg_settlements is None) else tg_settlements
+    return eff_fills, eff_settlements, tg_circuit_breakers
+
+
 @app.command()
 def paper(
     config: Annotated[
@@ -491,6 +504,24 @@ def paper(
         int,
         typer.Option("--tg-summary-mins", min=5, help="Interval (mins) between TG summary pushes."),
     ] = 30,
+    tg_summary_only: Annotated[
+        bool,
+        typer.Option(
+            "--tg-summary-only",
+            help="Suppress per-fill & per-window detail alerts (keep summary only).",
+        ),
+    ] = False,
+    tg_fills: Annotated[
+        bool | None,
+        typer.Option("--tg-fills/--no-tg-fills", help="Toggle per-fill detail TG alerts."),
+    ] = None,
+    tg_settlements: Annotated[
+        bool | None,
+        typer.Option(
+            "--tg-settlements/--no-tg-settlements",
+            help="Toggle per-window settlement detail TG alerts.",
+        ),
+    ] = None,
     dry_run: Annotated[
         bool,
         typer.Option("--dry-run", help="Build and validate data-only LiveNode without connecting."),
@@ -505,6 +536,12 @@ def paper(
     ] = None,
 ) -> None:
     """Run real-time paper trading against live Binance + Polymarket feeds (zero real orders)."""
+    eff_fills, eff_settlements, _ = _resolve_cli_tg_detail_flags(
+        summary_only=tg_summary_only,
+        tg_fills=tg_fills,
+        tg_settlements=tg_settlements,
+        tg_circuit_breakers=None,
+    )
     manifest = ServiceManifest(
         service_name="poly-mm-paper",
         mode="paper",
@@ -518,6 +555,8 @@ def paper(
         log_level=log_level,
         tg_enabled=tg,
         tg_summary_mins=tg_summary_mins,
+        tg_notify_fills=eff_fills,
+        tg_notify_settlements=eff_settlements,
         proxy=proxy,
         periods=periods,
         data_dir=data_dir,
@@ -580,6 +619,31 @@ def live(
         int,
         typer.Option("--tg-summary-mins", min=5, help="Interval (mins) between TG summary pushes."),
     ] = 30,
+    tg_summary_only: Annotated[
+        bool,
+        typer.Option(
+            "--tg-summary-only",
+            help="Suppress per-fill & per-window detail alerts (keep summary only).",
+        ),
+    ] = False,
+    tg_fills: Annotated[
+        bool | None,
+        typer.Option("--tg-fills/--no-tg-fills", help="Toggle per-fill detail TG alerts."),
+    ] = None,
+    tg_settlements: Annotated[
+        bool | None,
+        typer.Option(
+            "--tg-settlements/--no-tg-settlements",
+            help="Toggle per-window settlement detail TG alerts.",
+        ),
+    ] = None,
+    tg_circuit_breakers: Annotated[
+        bool | None,
+        typer.Option(
+            "--tg-circuit-breakers/--no-tg-circuit-breakers",
+            help="Toggle risk circuit-breaker TG alerts.",
+        ),
+    ] = None,
     db_path: Annotated[
         Path,
         typer.Option("--db-path", help="SQLite database path for live fills & window PnL."),
@@ -590,6 +654,12 @@ def live(
     ] = "INFO",
 ) -> None:
     """Wire and launch (or dry-run validate) the NautilusTrader 2.0 LiveNode."""
+    eff_fills, eff_settlements, eff_cb = _resolve_cli_tg_detail_flags(
+        summary_only=tg_summary_only,
+        tg_fills=tg_fills,
+        tg_settlements=tg_settlements,
+        tg_circuit_breakers=tg_circuit_breakers,
+    )
     config_paths = list(config) if config else [Path("config/btc_5m_small.json")]
     manifest = ServiceManifest(
         service_name="poly-mm",
@@ -609,6 +679,9 @@ def live(
             log_level=log_level,
             tg_enabled=tg,
             tg_summary_mins=tg_summary_mins,
+            tg_notify_fills=eff_fills,
+            tg_notify_settlements=eff_settlements,
+            tg_notify_circuit_breakers=eff_cb,
             proxy=proxy,
         )
     except ValueError as exc:
@@ -680,8 +753,60 @@ def service(
         int | None,
         typer.Option("--tg-summary-mins", min=5, help="Override TG summary interval (mins)."),
     ] = None,
+    tg_summary_only: Annotated[
+        bool,
+        typer.Option(
+            "--tg-summary-only",
+            help="Suppress per-fill & per-window detail alerts (keep summary only).",
+        ),
+    ] = False,
+    tg_fills: Annotated[
+        bool | None,
+        typer.Option("--tg-fills/--no-tg-fills", help="Override per-fill detail TG alerts."),
+    ] = None,
+    tg_settlements: Annotated[
+        bool | None,
+        typer.Option(
+            "--tg-settlements/--no-tg-settlements",
+            help="Override per-window settlement detail TG alerts.",
+        ),
+    ] = None,
+    tg_circuit_breakers: Annotated[
+        bool | None,
+        typer.Option(
+            "--tg-circuit-breakers/--no-tg-circuit-breakers",
+            help="Override risk circuit-breaker TG alerts.",
+        ),
+    ] = None,
+    tg_lifecycle: Annotated[
+        bool | None,
+        typer.Option(
+            "--tg-lifecycle/--no-tg-lifecycle",
+            help="Override service STARTED/STOPPED TG alerts.",
+        ),
+    ] = None,
+    tg_summary: Annotated[
+        bool | None,
+        typer.Option(
+            "--tg-summary/--no-tg-summary",
+            help="Override periodic TG summary stats push.",
+        ),
+    ] = None,
+    tg_paper_monitors: Annotated[
+        bool | None,
+        typer.Option(
+            "--tg-paper-monitors/--no-tg-paper-monitors",
+            help="Override inclusion of paper monitors in TG summary cards.",
+        ),
+    ] = None,
 ) -> None:
     """Run (or dry-run validate) a multi-strategy parallel service from a JSON manifest."""
+    eff_fills, eff_settlements, eff_cb = _resolve_cli_tg_detail_flags(
+        summary_only=tg_summary_only,
+        tg_fills=tg_fills,
+        tg_settlements=tg_settlements,
+        tg_circuit_breakers=tg_circuit_breakers,
+    )
     try:
         loaded_manifest = load_service_manifest(manifest)
         runtime = build_multi_strategy_runtime(
@@ -692,6 +817,12 @@ def service(
             log_level=log_level,
             tg_enabled=tg,
             tg_summary_mins=tg_summary_mins,
+            tg_notify_fills=eff_fills,
+            tg_notify_settlements=eff_settlements,
+            tg_notify_circuit_breakers=eff_cb,
+            tg_notify_lifecycle=tg_lifecycle,
+            tg_notify_summary=tg_summary,
+            tg_include_paper_monitors=tg_paper_monitors,
             proxy=proxy,
             env_file=env_file,
         )

@@ -617,6 +617,21 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         ctx.sm.set_unfrozen_sizing(decision)
         return decision
 
+    def _tg_fills_enabled(self) -> bool:
+        if self.config.tg_notify_fills is not None:
+            return bool(self.config.tg_notify_fills)
+        return bool(self.params.tg_notify_fills)
+
+    def _tg_settlements_enabled(self) -> bool:
+        if self.config.tg_notify_settlements is not None:
+            return bool(self.config.tg_notify_settlements)
+        return bool(self.params.tg_notify_settlements)
+
+    def _tg_circuit_breakers_enabled(self) -> bool:
+        if self.config.tg_notify_circuit_breakers is not None:
+            return bool(self.config.tg_notify_circuit_breakers)
+        return bool(self.params.tg_notify_circuit_breakers)
+
     def _tg_send(self, text: str) -> None:
         if self._notifier is not None:
             self._notifier.send(text)
@@ -664,21 +679,22 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     self._live_losses += 1
                 self._live_cumulative_pnl += net_pnl
                 side_label = first_side or winner or ""
-                self._tg_send(
-                    format_window_alert(
-                        mode="LIVE",
-                        time_bj=_bj_time_str(),
-                        symbol=self.params.symbol,
-                        interval_mins=self.params.interval_mins,
-                        side_label=side_label,
-                        amount_usdc=total_cost,
-                        net_pnl=net_pnl,
-                        cumulative_pnl=self._live_cumulative_pnl,
-                        wins=self._live_wins,
-                        losses=self._live_losses,
-                        strategy_label=self._tg_strategy_label(),
+                if self._tg_settlements_enabled():
+                    self._tg_send(
+                        format_window_alert(
+                            mode="LIVE",
+                            time_bj=_bj_time_str(),
+                            symbol=self.params.symbol,
+                            interval_mins=self.params.interval_mins,
+                            side_label=side_label,
+                            amount_usdc=total_cost,
+                            net_pnl=net_pnl,
+                            cumulative_pnl=self._live_cumulative_pnl,
+                            wins=self._live_wins,
+                            losses=self._live_losses,
+                            strategy_label=self._tg_strategy_label(),
+                        )
                     )
-                )
             if self._store is not None:
                 self._store.record_window_result(
                     mode="LIVE",
@@ -1444,27 +1460,28 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             ]
             if free_cash is not None:
                 details.append(f"💵 可用余额：${free_cash:.2f}")
-            self._tg_send_throttled(
-                f"circuit_breaker_loss:{strat_id}",
-                format_circuit_breaker_alert(
-                    mode="LIVE",
-                    time_bj=_bj_time_str(),
-                    symbol=self.params.symbol,
-                    interval_mins=self.params.interval_mins,
-                    reason_title="累计亏损触及硬上限",
-                    detail_lines=details,
-                    strategy_label=strat_label,
-                    strategy_id=strat_id,
-                ),
-                min_interval_sec=1800.0,
-            )
+            if self._tg_circuit_breakers_enabled():
+                self._tg_send_throttled(
+                    f"circuit_breaker_loss:{strat_id}",
+                    format_circuit_breaker_alert(
+                        mode="LIVE",
+                        time_bj=_bj_time_str(),
+                        symbol=self.params.symbol,
+                        interval_mins=self.params.interval_mins,
+                        reason_title="累计亏损触及硬上限",
+                        detail_lines=details,
+                        strategy_label=strat_label,
+                        strategy_id=strat_id,
+                    ),
+                    min_interval_sec=1800.0,
+                )
             return False
 
         if self.params.dynamic_sizing_enabled:
             dec = ctx.sm.sizing_decision or self._bankroll_tracker.last_decision
             if dec is not None and dec.pause_build and dec.reason == "dd_stop":
                 ctx.sm._record_blocked("circuit_breaker_dd_stop")
-                if is_live:
+                if is_live and self._tg_circuit_breakers_enabled():
                     self._tg_send_throttled(
                         f"circuit_breaker_dd_stop:{strat_id}",
                         format_circuit_breaker_alert(
@@ -1499,7 +1516,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 eff_floor > 0.0 and free_cash is not None and free_cash < eff_floor - 1e-9
             ):
                 ctx.sm._record_blocked("circuit_breaker_balance")
-                if is_live:
+                if is_live and self._tg_circuit_breakers_enabled():
                     shown_free = (
                         free_cash
                         if free_cash is not None
@@ -1543,23 +1560,24 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 and wallet_free < self.params.min_free_balance_usdc
             ):
                 ctx.sm._record_blocked("circuit_breaker_balance")
-                self._tg_send_throttled(
-                    f"circuit_breaker_balance:{strat_id}",
-                    format_circuit_breaker_alert(
-                        mode="LIVE",
-                        time_bj=_bj_time_str(),
-                        symbol=self.params.symbol,
-                        interval_mins=self.params.interval_mins,
-                        reason_title="可用余额低于硬底线",
-                        detail_lines=[
-                            f"💵 可用余额：${wallet_free:.2f} "
-                            f"(底线 ${self.params.min_free_balance_usdc:.2f})",
-                        ],
-                        strategy_label=strat_label,
-                        strategy_id=strat_id,
-                    ),
-                    min_interval_sec=1800.0,
-                )
+                if self._tg_circuit_breakers_enabled():
+                    self._tg_send_throttled(
+                        f"circuit_breaker_balance:{strat_id}",
+                        format_circuit_breaker_alert(
+                            mode="LIVE",
+                            time_bj=_bj_time_str(),
+                            symbol=self.params.symbol,
+                            interval_mins=self.params.interval_mins,
+                            reason_title="可用余额低于硬底线",
+                            detail_lines=[
+                                f"💵 可用余额：${wallet_free:.2f} "
+                                f"(底线 ${self.params.min_free_balance_usdc:.2f})",
+                            ],
+                            strategy_label=strat_label,
+                            strategy_id=strat_id,
+                        ),
+                        min_interval_sec=1800.0,
+                    )
                 return False
 
             effective_free = wallet_free
@@ -1947,24 +1965,25 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     spot_mid=self._last_spot_mid,
                     strategy_id=str(self.strategy_id),
                 )
-            self._tg_send(
-                format_fill_alert(
-                    mode="LIVE",
-                    time_bj=_bj_time_str(),
-                    symbol=self.params.symbol,
-                    interval_mins=self.params.interval_mins,
-                    outcome=outcome,
-                    amount_usdc=fill_notional,
-                    price=px_val,
-                    qty=qty_val,
-                    intent=intent.value if intent is not None else None,
-                    book_up_bid=ctx.book_up.bid if ctx.book_up is not None else None,
-                    book_up_ask=ctx.book_up.ask if ctx.book_up is not None else None,
-                    book_dn_bid=ctx.book_dn.bid if ctx.book_dn is not None else None,
-                    book_dn_ask=ctx.book_dn.ask if ctx.book_dn is not None else None,
-                    strategy_label=self._tg_strategy_label(),
+            if self._tg_fills_enabled():
+                self._tg_send(
+                    format_fill_alert(
+                        mode="LIVE",
+                        time_bj=_bj_time_str(),
+                        symbol=self.params.symbol,
+                        interval_mins=self.params.interval_mins,
+                        outcome=outcome,
+                        amount_usdc=fill_notional,
+                        price=px_val,
+                        qty=qty_val,
+                        intent=intent.value if intent is not None else None,
+                        book_up_bid=ctx.book_up.bid if ctx.book_up is not None else None,
+                        book_up_ask=ctx.book_up.ask if ctx.book_up is not None else None,
+                        book_dn_bid=ctx.book_dn.bid if ctx.book_dn is not None else None,
+                        book_dn_ask=ctx.book_dn.ask if ctx.book_dn is not None else None,
+                        strategy_label=self._tg_strategy_label(),
+                    )
                 )
-            )
 
         merge_action = ctx.sm.check_merge(ts_ns)
         if merge_action is not None:

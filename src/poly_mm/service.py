@@ -10,10 +10,14 @@ Centralizes all shared multi-strategy runtime plumbing:
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import gc
+import json
+import sqlite3
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -140,6 +144,35 @@ class StrategySlotSpec(BaseModel):
     config: str
     enabled: bool = True
     allocated_budget_usdc: float | None = Field(default=None, gt=0.0)
+    tg_notify_fills: bool | None = None
+    tg_notify_settlements: bool | None = None
+    tg_notify_circuit_breakers: bool | None = None
+
+
+class PaperMonitorSpec(BaseModel):
+    """Read-only spec for an external paper strategy shown inside service TG summaries."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str | None = None
+    label: str
+    symbol: str
+    interval_mins: int = Field(ge=1)
+    db_path: str | None = None
+    status_path: str | None = None
+    strategy_id: str | None = None
+    enabled: bool = True
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _normalize_symbol(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            cleaned = v.strip().upper().removesuffix("USDT")
+            if not cleaned:
+                msg = "PaperMonitorSpec.symbol must be a non-empty string"
+                raise ValueError(msg)
+            return cleaned
+        return v
 
 
 class ServiceManifest(BaseModel):
@@ -153,6 +186,13 @@ class ServiceManifest(BaseModel):
     backend: str = "auto"
     log_level: str = "INFO"
     tg_summary_mins: int = Field(default=30, ge=5)
+    tg_notify_fills: bool | None = None
+    tg_notify_settlements: bool | None = None
+    tg_notify_circuit_breakers: bool | None = None
+    tg_notify_lifecycle: bool = True
+    tg_notify_summary: bool = True
+    tg_include_paper_monitors: bool = True
+    paper_monitors: list[PaperMonitorSpec] = Field(default_factory=list)
     strategies: list[StrategySlotSpec]
 
     @field_validator("backend", mode="before")
@@ -178,6 +218,11 @@ class ServiceManifest(BaseModel):
     def enabled_strategies(self) -> list[StrategySlotSpec]:
         """Return all enabled strategy slots in declaration order."""
         return [slot for slot in self.strategies if slot.enabled]
+
+    @property
+    def enabled_paper_monitors(self) -> list[PaperMonitorSpec]:
+        """Return all enabled paper monitor entries in declaration order."""
+        return [mon for mon in self.paper_monitors if mon.enabled]
 
 
 def _resolve_manifest_config_path(raw_path: str, manifest_dir: Path) -> str:
@@ -208,7 +253,98 @@ def load_service_manifest(path: str | Path) -> ServiceManifest:
         )
         for slot in manifest.strategies
     ]
-    return manifest.model_copy(update={"strategies": resolved_slots})
+    resolved_monitors = [
+        mon.model_copy(
+            update={
+                "db_path": (
+                    _resolve_manifest_config_path(mon.db_path, manifest_dir)
+                    if mon.db_path
+                    else None
+                ),
+                "status_path": (
+                    _resolve_manifest_config_path(mon.status_path, manifest_dir)
+                    if mon.status_path
+                    else None
+                ),
+            }
+        )
+        for mon in manifest.paper_monitors
+    ]
+    return manifest.model_copy(
+        update={"strategies": resolved_slots, "paper_monitors": resolved_monitors}
+    )
+
+
+def _read_paper_monitor_stats(mon: PaperMonitorSpec) -> tuple[int, int, float]:
+    """Read cumulative ``(wins, losses, pnl)`` for a paper monitor fail-open and read-only."""
+    if mon.db_path:
+        db_file = Path(mon.db_path)
+        if db_file.is_file():
+            conn: sqlite3.Connection | None = None
+            try:
+                conn = sqlite3.connect(
+                    f"file:{db_file.resolve()}?mode=ro",
+                    uri=True,
+                    timeout=2.0,
+                )
+                cols = {
+                    row[1]
+                    for row in conn.execute("PRAGMA table_info(window_results)").fetchall()
+                }
+                where = ["UPPER(mode) = 'PAPER'", "UPPER(symbol) = ?", "interval_mins = ?"]
+                params: list[Any] = [mon.symbol.upper(), int(mon.interval_mins)]
+                if mon.strategy_id and "strategy_id" in cols:
+                    where.append("strategy_id = ?")
+                    params.append(mon.strategy_id)
+                row = conn.execute(
+                    f"""
+                    SELECT
+                        COALESCE(SUM(CASE WHEN net_pnl > 1e-6 THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN net_pnl < -1e-6 THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(net_pnl), 0.0)
+                    FROM window_results
+                    WHERE {' AND '.join(where)}
+                    """,
+                    params,
+                ).fetchone()
+                if row is not None:
+                    return int(row[0] or 0), int(row[1] or 0), float(row[2] or 0.0)
+            except sqlite3.Error:
+                pass
+            finally:
+                if conn is not None:
+                    conn.close()
+
+    if mon.status_path:
+        status_file = Path(mon.status_path)
+        if status_file.is_file():
+            try:
+                payload = json.loads(status_file.read_text(encoding="utf-8"))
+                if isinstance(payload, dict):
+                    return (
+                        int(payload.get("winning_windows") or 0),
+                        int(payload.get("losing_windows") or 0),
+                        float(payload.get("realized_pnl") or 0.0),
+                    )
+            except (OSError, ValueError, TypeError):
+                pass
+
+    return 0, 0, 0.0
+
+
+def _read_paper_monitor_row(mon: PaperMonitorSpec) -> dict[str, Any]:
+    """Build a summary row dict for an external paper monitor."""
+    wins, losses, pnl = _read_paper_monitor_stats(mon)
+    return {
+        "id": mon.id or f"POLY-PAPER-{mon.symbol.upper()}{mon.interval_mins}M",
+        "label": mon.label,
+        "symbol": mon.symbol.upper(),
+        "interval_mins": mon.interval_mins,
+        "mode": "PAPER",
+        "wins": wins,
+        "losses": losses,
+        "pnl": pnl,
+    }
 
 
 class MergeRedeemRouter:
@@ -554,6 +690,11 @@ class MultiStrategyRuntime:
     data_dir: Path | None = None
     base_latency_ms: int = 120
     cancel_latency_ms: int = 120
+    tg_summary_mins: int = 30
+    tg_notify_lifecycle: bool = True
+    tg_notify_summary: bool = True
+    tg_include_paper_monitors: bool = True
+    paper_monitors: list[PaperMonitorSpec] = field(default_factory=list)
 
     @property
     def multi_strategy(self) -> bool:
@@ -738,7 +879,38 @@ class MultiStrategyRuntime:
                 for p in params_list
             ),
         )
+        if self.paper_monitors:
+            table.add_row(
+                "Paper Monitors",
+                " | ".join(
+                    f"{mon.label} ({mon.symbol} {mon.interval_mins}m)"
+                    for mon in self.paper_monitors
+                )
+                + ("" if self.tg_include_paper_monitors else " [hidden in TG]"),
+            )
+        else:
+            table.add_row("Paper Monitors", "Disabled")
+        fills_on = sum(1 for s in self.strategies if s._tg_fills_enabled())
+        settle_on = sum(1 for s in self.strategies if s._tg_settlements_enabled())
+        cb_on = sum(1 for s in self.strategies if s._tg_circuit_breakers_enabled())
+        n_strats = len(self.strategies)
+        table.add_row(
+            "TG Alerts",
+            f"summary={'on' if self.tg_notify_summary else 'off'} ({self.tg_summary_mins}m) | "
+            f"lifecycle={'on' if self.tg_notify_lifecycle else 'off'} | "
+            f"fills={fills_on}/{n_strats} | "
+            f"settlements={settle_on}/{n_strats} | "
+            f"cb={cb_on}/{n_strats} | "
+            f"paper={'on' if (self.tg_include_paper_monitors and self.paper_monitors) else 'off'}",
+        )
         return table
+
+    def _current_free_usdc(self) -> float | None:
+        for strat in self.strategies:
+            free_val = strat._free_collateral()
+            if free_val is not None:
+                return free_val
+        return None
 
     def _lifecycle_strategy_rows(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
@@ -750,6 +922,7 @@ class MultiStrategyRuntime:
                 "strategy_type": strat.params.strategy_type,
                 "symbol": strat.params.symbol,
                 "interval_mins": strat.params.interval_mins,
+                "mode": self.mode.upper(),
                 "wins": strat._live_wins,
                 "losses": strat._live_losses,
                 "pnl": strat._live_cumulative_pnl,
@@ -757,26 +930,44 @@ class MultiStrategyRuntime:
             if budget is not None:
                 row["budget_usdc"] = budget
             rows.append(row)
+        if self.tg_include_paper_monitors and self.paper_monitors:
+            for mon in self.paper_monitors:
+                if mon.enabled:
+                    rows.append(_read_paper_monitor_row(mon))
         return rows
 
-    def _emit_lifecycle_alert(self, event: Literal["STARTED", "STOPPED"]) -> None:
+    def _emit_lifecycle_alert(self, event: Literal["STARTED", "STOPPED", "SUMMARY"]) -> bool:
         if not self.notifier.enabled:
-            return
+            return False
+        if event in ("STARTED", "STOPPED") and not self.tg_notify_lifecycle:
+            return False
+        if event == "SUMMARY" and not self.tg_notify_summary:
+            return False
         bj_now = datetime.now(timezone(timedelta(hours=8))).strftime("%m-%d %H:%M:%S")
         rows = self._lifecycle_strategy_rows()
         total_pnl = sum(s._live_cumulative_pnl for s in self.strategies)
+        free_usdc = None if event == "STARTED" else self._current_free_usdc()
         msg = format_service_lifecycle_alert(
             mode=self.mode.upper(),
             event=event,
             time_bj=bj_now,
             service_name=self.service_name,
             strategies=rows,
-            total_pnl=total_pnl if event == "STOPPED" else None,
+            free_usdc=free_usdc,
+            total_pnl=total_pnl if event != "STARTED" else None,
         )
         if event == "STOPPED":
-            self.notifier.send_sync(msg)
-        else:
-            self.notifier.send(msg)
+            return self.notifier.send_sync(msg)
+        return self.notifier.send(msg)
+
+    async def _summary_loop(self) -> None:
+        interval_sec = max(60, int(self.tg_summary_mins) * 60)
+        while True:
+            await asyncio.sleep(interval_sec)
+            try:
+                self._emit_lifecycle_alert("SUMMARY")
+            except Exception:
+                pass
 
     async def run_async(self, *, logger: Any | None = None) -> None:
         """Warm up shared feeds once per symbol, start worker, and run the LiveNode."""
@@ -790,9 +981,19 @@ class MultiStrategyRuntime:
         if self.worker is not None:
             await self.worker.start()
         self._emit_lifecycle_alert("STARTED")
+        summary_task: asyncio.Task[None] | None = None
+        if self.notifier.enabled and self.tg_notify_summary and self.tg_summary_mins > 0:
+            summary_task = asyncio.create_task(
+                self._summary_loop(),
+                name="poly-mm-tg-summary",
+            )
         try:
             await self.node.run_async()
         finally:
+            if summary_task is not None:
+                summary_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await summary_task
             self._emit_lifecycle_alert("STOPPED")
             if self.worker is not None:
                 await self.worker.stop(flush=True)
@@ -860,6 +1061,12 @@ def build_multi_strategy_runtime(
     log_level: str | None = None,
     tg_enabled: bool = True,
     tg_summary_mins: int | None = None,
+    tg_notify_fills: bool | None = None,
+    tg_notify_settlements: bool | None = None,
+    tg_notify_circuit_breakers: bool | None = None,
+    tg_notify_lifecycle: bool | None = None,
+    tg_notify_summary: bool | None = None,
+    tg_include_paper_monitors: bool | None = None,
     proxy: str | None = None,
     env_file: str | Path | None = None,
     periods: int = 3,
@@ -893,6 +1100,17 @@ def build_multi_strategy_runtime(
 
     eff_tg_summary_mins = (
         tg_summary_mins if tg_summary_mins is not None else manifest.tg_summary_mins
+    )
+    eff_tg_lifecycle = (
+        tg_notify_lifecycle if tg_notify_lifecycle is not None else manifest.tg_notify_lifecycle
+    )
+    eff_tg_summary = (
+        tg_notify_summary if tg_notify_summary is not None else manifest.tg_notify_summary
+    )
+    eff_tg_include_paper = (
+        tg_include_paper_monitors
+        if tg_include_paper_monitors is not None
+        else manifest.tg_include_paper_monitors
     )
     eff_log_level = log_level if log_level is not None else manifest.log_level
     eff_db_path = Path(db_path) if db_path is not None else Path(manifest.db_path)
@@ -991,6 +1209,33 @@ def build_multi_strategy_runtime(
             if slot.allocated_budget_usdc is not None
             else p.allocated_budget_usdc
         )
+        eff_slot_fills = (
+            tg_notify_fills
+            if tg_notify_fills is not None
+            else (
+                slot.tg_notify_fills
+                if slot.tg_notify_fills is not None
+                else manifest.tg_notify_fills
+            )
+        )
+        eff_slot_settlements = (
+            tg_notify_settlements
+            if tg_notify_settlements is not None
+            else (
+                slot.tg_notify_settlements
+                if slot.tg_notify_settlements is not None
+                else manifest.tg_notify_settlements
+            )
+        )
+        eff_slot_cb = (
+            tg_notify_circuit_breakers
+            if tg_notify_circuit_breakers is not None
+            else (
+                slot.tg_notify_circuit_breakers
+                if slot.tg_notify_circuit_breakers is not None
+                else manifest.tg_notify_circuit_breakers
+            )
+        )
 
         merge_cb: Callable[[str, float], None] | None = None
         redeem_cb: Callable[[str, float], None] | None = None
@@ -1021,6 +1266,9 @@ def build_multi_strategy_runtime(
             sibling_cumulative_pnl_fn=sib_pnl_fn,
             strategy_label=slot.label if slot.label else p.strategy_label,
             allocated_budget_usdc=eff_budget,
+            tg_notify_fills=eff_slot_fills,
+            tg_notify_settlements=eff_slot_settlements,
+            tg_notify_circuit_breakers=eff_slot_cb,
             strategy_id=sid,
         )
 
@@ -1138,12 +1386,18 @@ def build_multi_strategy_runtime(
         data_dir=Path(data_dir) if manifest.mode == "paper" else None,
         base_latency_ms=base_latency_ms,
         cancel_latency_ms=cancel_latency_ms,
+        tg_summary_mins=eff_tg_summary_mins,
+        tg_notify_lifecycle=eff_tg_lifecycle,
+        tg_notify_summary=eff_tg_summary,
+        tg_include_paper_monitors=eff_tg_include_paper,
+        paper_monitors=list(manifest.enabled_paper_monitors),
     )
 
 
 __all__ = [
     "MergeRedeemRouter",
     "MultiStrategyRuntime",
+    "PaperMonitorSpec",
     "ResolvedStrategySlot",
     "ServiceManifest",
     "SharedWarmupCoordinator",

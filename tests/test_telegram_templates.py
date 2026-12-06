@@ -372,3 +372,74 @@ def test_format_service_lifecycle_alert_events_and_multi_strategy_list() -> None
         strategies=[],
     )
     assert "• 无活跃策略" in empty
+
+
+def test_format_service_lifecycle_alert_mixed_live_and_paper() -> None:
+    mixed = [
+        {
+            "id": "POLY-MM-BTC5M",
+            "label": "v5-Chop",
+            "symbol": "BTC",
+            "interval_mins": 5,
+            "mode": "LIVE",
+            "budget_usdc": 25.0,
+            "wins": 1,
+            "losses": 0,
+            "pnl": 1.25,
+        },
+        {
+            "id": "POLY-SNIPER-BTC15M",
+            "label": "Sniper-15m",
+            "symbol": "BTC",
+            "interval_mins": 15,
+            "mode": "LIVE",
+            "budget_usdc": 25.0,
+            "wins": 0,
+            "losses": 0,
+            "pnl": 0.0,
+        },
+        {
+            "id": "POLY-PAPER-ETH5M",
+            "label": "ETH-Paper",
+            "symbol": "ETH",
+            "interval_mins": 5,
+            "mode": "PAPER",
+            "wins": 47,
+            "losses": 35,
+            "pnl": -44.59,
+        },
+    ]
+
+    started = format_service_lifecycle_alert(
+        mode="LIVE",
+        event="STARTED",
+        time_bj="2026-12-07 01:30:00",
+        service_name="poly-mm-btc-multi",
+        strategies=mixed,
+    )
+    assert started == (
+        "🚀 服务启动\n\n"
+        "🕐 01:30:00\n"
+        "1️⃣ [实盘] v5-Chop · BTC 5m ($25)\n"
+        "2️⃣ [实盘] Sniper-15m · BTC 15m ($25)\n"
+        "3️⃣ [模拟] ETH-Paper · ETH 5m"
+    )
+
+    summary = format_service_lifecycle_alert(
+        mode="LIVE",
+        event="SUMMARY",
+        time_bj="2026-12-07 02:00:00",
+        service_name="poly-mm-btc-multi",
+        strategies=mixed,
+        free_usdc=73.58,
+        total_pnl=1.25,
+    )
+    assert summary == (
+        "📊 运行摘要\n\n"
+        "🕐 02:00:00\n"
+        "💵 实盘余额 $73.58\n"
+        "💰 实盘累计 +$1.25\n"
+        "1️⃣ [实盘] v5-Chop · BTC 5m ($25) · +$1.25 · 1W/0L (100%)\n"
+        "2️⃣ [实盘] Sniper-15m · BTC 15m ($25)\n"
+        "3️⃣ [模拟] ETH-Paper · ETH 5m · -$44.59 · 47W/35L (57%)"
+    )
