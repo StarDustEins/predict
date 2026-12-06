@@ -26,23 +26,23 @@
     {
       "id": "POLY-MM-BTC5M",
       "label": "v5-Chop",
-      "config": "config/research/btc_5m_v5_live_canary.json",
+      "config": "config/research/btc_5m_v5_compound_v2.json",
       "enabled": true,
-      "allocated_budget_usdc": 25.0
+      "allocated_budget_usdc": 45.0
     },
     {
       "id": "POLY-SNIPER-BTC15M",
       "label": "Sniper-15m",
-      "config": "config/btc_15m_mtf_sniper_micro_live.json",
+      "config": "config/research/btc_15m_mtf_sniper_live_v2.json",
       "enabled": true,
-      "allocated_budget_usdc": 25.0
+      "allocated_budget_usdc": 12.0
     },
     {
       "id": "POLY-SNIPER-BTC60M",
       "label": "Sniper-1h",
-      "config": "config/btc_1h_mtf_sniper_micro_live.json",
+      "config": "config/research/btc_1h_mtf_sniper_live_v2.json",
       "enabled": true,
-      "allocated_budget_usdc": 25.0
+      "allocated_budget_usdc": 8.0
     }
   ]
 }

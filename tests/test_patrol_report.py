@@ -741,11 +741,11 @@ def test_sniper_v2_research_configs_disable_tp_lock_and_dip(
     sm.on_spot_tick(100_005.0, w_start + 240 * ns, BookTop(0.49, 0.51), BookTop(0.49, 0.51))
     assert sm.blocked_by_reason.get("dip_chop", 0) == 0
 
-    t_settle = w_start + (dur - 90) * ns
-    acts = sm.on_spot_tick(100_450.0, t_settle, BookTop(0.76, 0.78), BookTop(0.22, 0.24))
+    t_settle = w_start + (dur - 45) * ns
+    acts = sm.on_spot_tick(100_600.0, t_settle, BookTop(0.84, 0.86), BookTop(0.14, 0.16))
     assert any(getattr(a, "intent", None) == OrderIntent.BUILD for a in acts)
 
-    sm.on_fill("Up", 5.0, 0.78, is_taker=True, ts_ns=t_settle + ns, intent=OrderIntent.BUILD)
+    sm.on_fill("Up", 5.0, 0.86, is_taker=True, ts_ns=t_settle + ns, intent=OrderIntent.BUILD)
     tp_acts = sm.on_book_update(t_settle + 10 * ns, BookTop(0.98, 0.99), BookTop(0.01, 0.02))
     assert not any(getattr(a, "intent", None) == OrderIntent.TP_LOCK for a in tp_acts)
 

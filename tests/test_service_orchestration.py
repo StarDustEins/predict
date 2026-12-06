@@ -553,7 +553,7 @@ def test_btc_5m_v5_research_configs_and_multi_manifest() -> None:
     budgets = [s.allocated_budget_usdc for s in manifest.enabled_strategies]
     assert ids == ["POLY-MM-BTC5M", "POLY-SNIPER-BTC15M", "POLY-SNIPER-BTC60M"]
     assert labels == ["v5-Chop", "Sniper-15m", "Sniper-1h"]
-    assert budgets == [pytest.approx(25.0), pytest.approx(25.0), pytest.approx(25.0)]
+    assert budgets == [pytest.approx(45.0), pytest.approx(12.0), pytest.approx(8.0)]
 
 
 def test_cli_service_dry_run_live_btc_multi() -> None:
@@ -580,8 +580,10 @@ def test_cli_service_dry_run_live_btc_multi() -> None:
     assert "ETHUSDT.BINANCE" in out
     assert "Chop Regime" in out
     assert "Enabled" in out
-    assert "$25.00" in out
-    assert "total=$75.00" in out
+    assert "$45.00" in out
+    assert "$12.00" in out
+    assert "$8.00" in out
+    assert "total=$65.00" in out
     assert "cid-routed (3 isolated strategies)" in out
 
 
