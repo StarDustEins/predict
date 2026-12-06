@@ -538,13 +538,24 @@ class WindowStateMachine:
                 ):
                     self.phase = WindowPhase.HARD_SL
                     self._in_stop_loss = True
+                    # Reserve any in-flight same-outcome hedge (SOFT_SL/TP_LOCK) size so
+                    # HARD_SL IOC + a late cancel-window fill cannot overshoot flat 0.
+                    active = self.active_order
+                    inflight_same_opp = (
+                        active.size
+                        if active is not None
+                        and active.outcome == opp
+                        and active.intent in (OrderIntent.SOFT_SL, OrderIntent.TP_LOCK)
+                        else 0.0
+                    )
                     actions.extend(self._cancel_active("hard_sl_override"))
 
+                    safe_shares = net_qty - inflight_same_opp
                     taker_inflight = (
                         self._pending_taker_sl_id is not None
                         and (ts_ns - self._pending_taker_sl_ns) < 1_000_000_000
                     )
-                    if not taker_inflight:
+                    if not taker_inflight and safe_shares >= self.params.dust_shares:
                         max_px = min(
                             0.99,
                             round_up_tick(opp_book.ask + self.params.taker_slip_cap, tick),
@@ -552,7 +563,7 @@ class WindowStateMachine:
                         actions.append(
                             PlaceTakerBuy(
                                 outcome=opp,
-                                shares=net_qty,
+                                shares=safe_shares,
                                 max_price=max_px,
                                 intent=OrderIntent.HARD_SL,
                             )
@@ -1053,7 +1064,9 @@ class WindowStateMachine:
                     or self.phase == WindowPhase.TP_LOCKING
                 )
             )
-            if self.abs_net <= self.params.dust_shares:
+            if self.abs_net <= self.params.dust_shares or (
+                self.dominant_side is not None and self.dominant_side != prev_dom
+            ):
                 if is_sl:
                     self.sl_exits += 1
                     self.flips += 1

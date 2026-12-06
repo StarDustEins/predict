@@ -560,6 +560,118 @@ def test_two_stage_synthetic_stop_loss_with_dynamic_theta_and_max_flips() -> Non
     assert sm_5m.blocked_by_reason.get("max_flips", 0) >= 1
 
 
+def test_hard_sl_reserves_inflight_soft_sl_no_overshoot_and_max_flips_zero() -> None:
+    """HARD_SL must reserve in-flight SOFT_SL shares so cancel-RTT fills never overshoot 0."""
+    # Scenario A: SOFT_SL fills in cancel RTT -> flat 0, zero overshoot, max_flips=0 blocks re-entry
+    sm = _make_sm(
+        clip_shares=25.0,
+        max_net_shares=100.0,
+        soft_sl_loss_cents=0.24,
+        soft_sl_opp_price=0.65,
+        soft_sl_fair_prob=0.62,
+        hard_sl_loss_cents=0.34,
+        hard_sl_opp_price=0.70,
+        hard_sl_fair_prob=0.66,
+        max_flips=0,
+    )
+    sm.on_spot_tick(100_000.0, W_START)
+    t1 = W_START + 20 * NS_PER_SEC
+    sm.on_fill("Up", 100.0, 0.68, is_taker=False, ts_ns=t1, intent=OrderIntent.BUILD)
+
+    # Trigger SOFT_SL on Down for 25 shares
+    sm.on_spot_tick(99_750.0, t1 + 10 * NS_PER_SEC)
+    soft_actions = sm.on_book_update(
+        t1 + 10 * NS_PER_SEC, BookTop(bid=0.32, ask=0.34), BookTop(bid=0.66, ask=0.68)
+    )
+    soft_bids = [a for a in soft_actions if isinstance(a, PlaceMakerBid)]
+    assert len(soft_bids) == 1 and soft_bids[0].intent == OrderIntent.SOFT_SL
+    assert soft_bids[0].size == pytest.approx(25.0)
+    sm.on_order_acked("SOFT-1", "Down", 0.66, 25.0, OrderIntent.SOFT_SL, t1 + 10 * NS_PER_SEC)
+
+    # Sudden jump to HARD_SL while SOFT-1 (25 sh Down) is still live in-flight!
+    sm.on_spot_tick(99_600.0, t1 + 12 * NS_PER_SEC)
+    hard_actions = sm.on_book_update(
+        t1 + 12 * NS_PER_SEC, BookTop(bid=0.26, ask=0.28), BookTop(bid=0.71, ask=0.73)
+    )
+    cancels = [a for a in hard_actions if isinstance(a, CancelOrder)]
+    takers = [a for a in hard_actions if isinstance(a, PlaceTakerBuy)]
+    assert len(cancels) == 1 and cancels[0].client_order_id == "SOFT-1"
+    assert len(takers) == 1
+    assert takers[0].shares == pytest.approx(75.0)  # 100 - 25 reserved!
+
+    # Both HARD_SL (75) and in-flight SOFT-1 (25) fill -> exact flat 0, ZERO overshoot!
+    sm.on_taker_submitted("HARD-1", t1 + 12 * NS_PER_SEC)
+    sm.on_fill(
+        "Down",
+        75.0,
+        0.73,
+        is_taker=True,
+        ts_ns=t1 + 12 * NS_PER_SEC + 50_000_000,
+        client_order_id="HARD-1",
+        intent=OrderIntent.HARD_SL,
+    )
+    sm.on_fill(
+        "Down",
+        25.0,
+        0.66,
+        is_taker=False,
+        ts_ns=t1 + 12 * NS_PER_SEC + 95_000_000,
+        client_order_id="SOFT-1",
+        intent=OrderIntent.SOFT_SL,
+    )
+    assert sm.net_shares == pytest.approx(0.0)
+    assert sm.dominant_side is None
+    assert sm.sl_exits == 1
+    assert sm.flips == 1
+
+    # With max_flips=0, any post-SL BUILD on Down must be strictly blocked!
+    after_sl = sm.on_book_update(
+        t1 + 20 * NS_PER_SEC, BookTop(bid=0.22, ask=0.24), BookTop(bid=0.76, ask=0.78)
+    )
+    assert not any(isinstance(a, (PlaceMakerBid, PlaceTakerBuy)) for a in after_sl)
+    assert sm.blocked_by_reason.get("max_flips", 0) >= 1
+
+    # Scenario B: SOFT-1 cancels cleanly after 120ms -> immediate sweep of remaining 25 shares
+    sm2 = _make_sm(
+        clip_shares=25.0,
+        max_net_shares=100.0,
+        soft_sl_loss_cents=0.24,
+        soft_sl_opp_price=0.65,
+        soft_sl_fair_prob=0.62,
+        hard_sl_loss_cents=0.34,
+        hard_sl_opp_price=0.70,
+        hard_sl_fair_prob=0.66,
+        max_flips=0,
+    )
+    sm2.on_spot_tick(100_000.0, W_START)
+    sm2.on_fill("Up", 100.0, 0.68, is_taker=False, ts_ns=t1, intent=OrderIntent.BUILD)
+    sm2.on_order_acked("SOFT-2", "Down", 0.66, 25.0, OrderIntent.SOFT_SL, t1 + 10 * NS_PER_SEC)
+    sm2.on_spot_tick(99_600.0, t1 + 12 * NS_PER_SEC)
+    h2 = sm2.on_book_update(
+        t1 + 12 * NS_PER_SEC, BookTop(bid=0.26, ask=0.28), BookTop(bid=0.71, ask=0.73)
+    )
+    assert [a for a in h2 if isinstance(a, PlaceTakerBuy)][0].shares == pytest.approx(75.0)
+    sm2.on_taker_submitted("HARD-2A", t1 + 12 * NS_PER_SEC)
+    sm2.on_fill(
+        "Down",
+        75.0,
+        0.73,
+        is_taker=True,
+        ts_ns=t1 + 12 * NS_PER_SEC + 50_000_000,
+        client_order_id="HARD-2A",
+        intent=OrderIntent.HARD_SL,
+    )
+    # SOFT-2 cancels cleanly -> next book update sweeps the exact remaining 25 shares
+    sm2.on_order_canceled("SOFT-2")
+    h2_rem = sm2.on_book_update(
+        t1 + 12 * NS_PER_SEC + 120_000_000,
+        BookTop(bid=0.26, ask=0.28),
+        BookTop(bid=0.71, ask=0.73),
+    )
+    rem_takers = [a for a in h2_rem if isinstance(a, PlaceTakerBuy)]
+    assert len(rem_takers) == 1 and rem_takers[0].shares == pytest.approx(25.0)
+
+
 def test_chop_filter_and_open_crosses_block_entries() -> None:
     # 1. Chop filter blocks entries when explicitly enabled even if max_open_crosses is relaxed
     sm_chop = _make_sm(chop_filter_enabled=True, max_open_crosses=999)

@@ -13,6 +13,7 @@ import os
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ from nautilus_trader.adapters.binance import (
 )
 from nautilus_trader.adapters.polymarket import (
     POLYMARKET,
+    POLYMARKET_VENUE,
     PolymarketDataClientConfig,
     PolymarketDataClientFactory,
     PolymarketExecutionClientConfig,
@@ -36,9 +38,22 @@ from nautilus_trader.adapters.polymarket import (
     PolymarketSignatureType,
     PolymarketUpDownEventSlugConfig,
 )
+from nautilus_trader.adapters.sandbox import (
+    SandboxExecutionClientConfig,
+    SandboxExecutionClientFactory,
+)
 from nautilus_trader.common import CacheConfig, Environment, LoggerConfig, LogLevel
+from nautilus_trader.execution import ProbabilityPriceFeeModel, StaticLatencyModel
 from nautilus_trader.live import LiveNode
-from nautilus_trader.model import TraderId
+from nautilus_trader.model import (
+    AccountType,
+    BookType,
+    Currency,
+    CurrencyType,
+    Money,
+    OmsType,
+    TraderId,
+)
 
 OPTIMAL_DEPLOY_REGIONS: frozenset[str] = frozenset({"eu-west-1", "eu-west-2"})
 REGION_LATENCY_HINT = (
@@ -204,8 +219,8 @@ def build_polymarket_data_config(
     return PolymarketDataClientConfig(
         instrument_config=inst_cfg,
         update_instruments_interval_mins=refresh_mins,
-        subscribe_new_markets=True,
-        auto_load_missing_instruments=True,
+        subscribe_new_markets=False,
+        auto_load_missing_instruments=False,
         drop_quotes_missing_side=True,
         book_stale_check_interval_secs=5,
         resolve_poll_enabled=True,
@@ -272,6 +287,38 @@ def build_binance_data_config(
     )
 
 
+def build_sandbox_exec_config(
+    *,
+    taker_fee_theta: float = 0.05,
+    base_latency_ms: int = 120,
+    cancel_latency_ms: int = 120,
+    starting_balance: float = 1_000_000.0,
+) -> SandboxExecutionClientConfig:
+    """Build native NautilusTrader 2.0 ``SandboxExecutionClientConfig`` for Polymarket paper mode.
+
+    Funds both ``pUSD`` (live Polymarket v2 BinaryOption quote currency) and ``USDC``
+    (synthetic/fallback) with exact 2026 ``ProbabilityPriceFeeModel`` and
+    ``StaticLatencyModel`` cancel/submission RTT simulation.
+    """
+    pusd = Currency("pUSD", 6, 0, "pUSD", CurrencyType.CRYPTO)
+    usdc = Currency.from_str("USDC")
+    return SandboxExecutionClientConfig(
+        venue=POLYMARKET_VENUE,
+        starting_balances=[
+            Money(starting_balance, pusd),
+            Money(starting_balance, usdc),
+        ],
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.CASH,
+        book_type=BookType.L1_MBP,
+        fee_model=ProbabilityPriceFeeModel(Decimal("0"), Decimal(str(taker_fee_theta))),
+        latency_model=StaticLatencyModel(
+            base_latency_nanos=max(0, int(base_latency_ms)) * 1_000_000,
+            cancel_latency_nanos=max(0, int(cancel_latency_ms)) * 1_000_000,
+        ),
+    )
+
+
 def build_cache_config(
     *,
     data_capacity: int = 64,
@@ -299,11 +346,14 @@ def build_live_node(
     bypass_logging: bool = False,
     include_exec_client: bool = True,
     cache_config: CacheConfig | None = None,
+    environment: Environment | None = None,
+    sandbox_exec_config: SandboxExecutionClientConfig | None = None,
 ) -> LiveNode:
     """Build a NautilusTrader 2.0 :class:`LiveNode` wired for Polymarket + Binance Spot.
 
-    Accepts an optional ``strategy`` instance (typed ``Any | None``) to avoid any
-    import-time coupling to ``poly_mm.strategy``.
+    When ``sandbox_exec_config`` is supplied, wires NautilusTrader's native
+    ``SandboxExecutionClient`` via ``add_simulated_exec_client`` under
+    ``Environment.SANDBOX`` (for real-time paper trading against live market data).
     """
     creds = credentials or LiveCredentials.from_env()
     resolved_trader_id = trader_id or creds.trader_id or "POLY-MM-001"
@@ -331,9 +381,12 @@ def build_live_node(
         bypass_logging=bypass_logging,
     )
     resolved_cache_cfg = cache_config or build_cache_config()
+    resolved_env = environment or (
+        Environment.SANDBOX if sandbox_exec_config is not None else Environment.LIVE
+    )
 
     builder = (
-        LiveNode.builder(node_name, TraderId(resolved_trader_id), Environment.LIVE)
+        LiveNode.builder(node_name, TraderId(resolved_trader_id), resolved_env)
         .with_logging(logger_cfg)
         .with_cache_config(resolved_cache_cfg)
         .with_reconciliation(reconciliation)
@@ -341,7 +394,13 @@ def build_live_node(
         .add_data_client(BINANCE, BinanceDataClientFactory(), binance_data_cfg)
     )
 
-    if include_exec_client:
+    if sandbox_exec_config is not None:
+        builder = builder.add_simulated_exec_client(
+            POLYMARKET,
+            SandboxExecutionClientFactory(),
+            sandbox_exec_config,
+        )
+    elif include_exec_client:
         poly_exec_cfg = build_polymarket_exec_config(
             credentials=creds,
             instrument_config=inst_cfg,
@@ -409,9 +468,12 @@ def check_live_readiness(
             max_retries=3,
         )
         binance_data_cfg = build_binance_data_config(symbol=symbol, credentials=creds)
+        sandbox_cfg = build_sandbox_exec_config()
         assert poly_exec_cfg.heartbeat_enabled is True
         assert binance_data_cfg.spot_market_data_mode == BinanceSpotMarketDataMode.Json
-        assert poly_data_cfg.subscribe_new_markets is True
+        assert poly_data_cfg.subscribe_new_markets is False
+        assert poly_data_cfg.auto_load_missing_instruments is False
+        assert sandbox_cfg.venue == POLYMARKET_VENUE
     except Exception as exc:  # pragma: no cover - defensive guard
         config_ok = False
         config_error = str(exc)
@@ -481,6 +543,7 @@ __all__ = [
     "build_polymarket_data_config",
     "build_polymarket_exec_config",
     "build_polymarket_instrument_config",
+    "build_sandbox_exec_config",
     "check_live_readiness",
     "parse_signature_type",
 ]

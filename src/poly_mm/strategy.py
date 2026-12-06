@@ -4,18 +4,23 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any
 
 from nautilus_trader.adapters.polymarket import POLYMARKET_VENUE
+from nautilus_trader.common import TimeEvent
 from nautilus_trader.model import (
     BinaryOption,
     ClientOrderId,
+    InstrumentClose,
+    InstrumentCloseType,
     InstrumentId,
     LiquiditySide,
     OrderCanceled,
     OrderDenied,
     OrderExpired,
     OrderFilled,
+    OrderPendingCancel,
     OrderRejected,
     OrderSide,
     Price,
@@ -59,6 +64,7 @@ class _WindowContext:
     sm: WindowStateMachine
     book_up: BookTop | None = None
     book_dn: BookTop | None = None
+    resolved_winner: Outcome | None = None
 
 
 class BuyOnlyFavoriteMMStrategy(Strategy):
@@ -86,10 +92,11 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self._windows: dict[str, _WindowContext] = {}
         self._inst_to_window: dict[InstrumentId, tuple[str, Outcome]] = {}
         self._order_to_window: dict[str, tuple[str, OrderIntent]] = {}
+        self._pending_cancel_cids: set[str] = set()
+        self._cancel_reasons: dict[str, str] = {}
         self._pending_instruments: dict[str, dict[Outcome, BinaryOption]] = {}
         self._last_spot_mid: float | None = None
         self._monotonic_ts_ns: int = 0
-        self._last_prune_ns: int = 0
         self._orders_submitted: int = 0
         self._rejected_post_only_count: int = 0
         self._stopping: bool = False
@@ -136,12 +143,35 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         except RuntimeError:
             pass
 
+    def _safe_subscribe_instrument_close(self, instrument_id: InstrumentId) -> None:
+        """Subscribe to native Polymarket resolution events; ignore unregistered errors."""
+        try:
+            self.subscribe_instrument_close(instrument_id)
+        except RuntimeError:
+            pass
+
+    def _safe_unsubscribe_instrument_close(self, instrument_id: InstrumentId) -> None:
+        """Unsubscribe instrument close stream; ignore unregistered errors."""
+        try:
+            self.unsubscribe_instrument_close(instrument_id)
+        except RuntimeError:
+            pass
+
+    def _safe_cancel_all_orders(self, instrument_id: InstrumentId) -> None:
+        """Cancel all resting orders on an instrument; ignore unregistered errors."""
+        try:
+            self.cancel_all_orders(instrument_id)
+        except RuntimeError:
+            pass
+
     def _prune_order_map_for_window(self, condition_id: str) -> None:
         stale_cids = [
             cid for cid, meta in self._order_to_window.items() if meta[0] == condition_id
         ]
         for cid in stale_cids:
             self._order_to_window.pop(cid, None)
+            self._pending_cancel_cids.discard(cid)
+            self._cancel_reasons.pop(cid, None)
 
     def _prune_pending_instruments(self, now_ns: int) -> None:
         if now_ns <= 0 or not self._pending_instruments:
@@ -180,6 +210,9 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             "blocked_by_reason": dict(sm.blocked_by_reason),
         }
 
+    def _on_window_expiring(self, ctx: _WindowContext, now_ns: int) -> None:
+        """Lifecycle hook called right before an expired window is unsubscribed and pruned."""
+
     def _prune_expired_windows(self, now_ns: int, *, grace_ns: int = 5_000_000_000) -> None:
         """Unsubscribe and release expired windows to keep 24/7 memory flat."""
         self._prune_pending_instruments(now_ns)
@@ -194,6 +227,9 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             cid = ctx.condition_id
             sm = ctx.sm
             sm.phase = WindowPhase.EXPIRED
+            self._on_window_expiring(ctx, now_ns)
+            self._safe_cancel_all_orders(ctx.up_instrument_id)
+            self._safe_cancel_all_orders(ctx.down_instrument_id)
             self._archived_maker_fills += sm.maker_fills
             self._archived_taker_fills += sm.taker_fills
             self._archived_merges_requested += sm.merge_requests
@@ -211,6 +247,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
 
             self._safe_unsubscribe_quotes(ctx.up_instrument_id)
             self._safe_unsubscribe_quotes(ctx.down_instrument_id)
+            self._safe_unsubscribe_instrument_close(ctx.up_instrument_id)
+            self._safe_unsubscribe_instrument_close(ctx.down_instrument_id)
             self._windows.pop(cid, None)
             self._inst_to_window.pop(ctx.up_instrument_id, None)
             self._inst_to_window.pop(ctx.down_instrument_id, None)
@@ -222,9 +260,13 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
     # ------------------------------------------------------------------
 
     def on_start(self) -> None:
-        """Subscribe to spot feed and static or dynamically discovered Polymarket windows."""
+        """Subscribe to spot feed, native housekeeping timer, and Polymarket windows."""
         self._stopping = False
         self.subscribe_quotes(self.config.spot_instrument_id)
+        self.clock.set_timer(
+            name="window_housekeeping",
+            interval=timedelta(seconds=5),
+        )
 
         if self.config.up_instrument_id is not None and self.config.down_instrument_id is not None:
             up_id = self.config.up_instrument_id
@@ -256,8 +298,35 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         """Cancel all open Polymarket orders cleanly across every active window."""
         self._stopping = True
         for ctx in self._windows.values():
-            self.cancel_all_orders(ctx.up_instrument_id)
-            self.cancel_all_orders(ctx.down_instrument_id)
+            self._safe_cancel_all_orders(ctx.up_instrument_id)
+            self._safe_cancel_all_orders(ctx.down_instrument_id)
+
+    def on_time_event(self, event: TimeEvent) -> None:
+        """Handle native NautilusTrader periodic housekeeping timers."""
+        if event.name == "window_housekeeping":
+            self._prune_expired_windows(self._now_ns(event.ts_event))
+
+    def on_instrument_close(self, close: InstrumentClose) -> None:
+        """Consume native Polymarket resolution events (``resolve_poll_enabled=True``)."""
+        mapping = self._inst_to_window.get(close.instrument_id)
+        if mapping is None:
+            return
+        cond_id, outcome = mapping
+        ctx = self._windows.get(cond_id)
+        if ctx is None:
+            return
+        close_px = close.close_price.as_double()
+        if close_px >= 0.5:
+            ctx.resolved_winner = outcome
+        else:
+            ctx.resolved_winner = "Down" if outcome == "Up" else "Up"
+        if close.close_type in (
+            InstrumentCloseType.CONTRACT_EXPIRED,
+            InstrumentCloseType.SETTLEMENT,
+        ):
+            ctx.sm.phase = WindowPhase.EXPIRED
+            self._safe_cancel_all_orders(ctx.up_instrument_id)
+            self._safe_cancel_all_orders(ctx.down_instrument_id)
 
     # ------------------------------------------------------------------
     # Instrument Discovery & Window Registration
@@ -350,6 +419,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
 
         self.subscribe_quotes(up_instrument_id)
         self.subscribe_quotes(down_instrument_id)
+        self._safe_subscribe_instrument_close(up_instrument_id)
+        self._safe_subscribe_instrument_close(down_instrument_id)
         return ctx
 
     def _resolve_window_bounds(self, inst: Any) -> tuple[int, int]:
@@ -452,9 +523,6 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             if mid <= 0.0:
                 return
             self._update_shared_spot_trackers(mid, ts_ns)
-            if ts_ns - self._last_prune_ns >= 5_000_000_000:
-                self._last_prune_ns = ts_ns
-                self._prune_expired_windows(ts_ns)
             for ctx in self._windows.values():
                 if ctx.sm.phase == WindowPhase.EXPIRED:
                     continue
@@ -491,9 +559,22 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
     # Order Execution
     # ------------------------------------------------------------------
 
+    def _handle_merge_request(
+        self,
+        condition_id: str,
+        matched_shares: float,
+        ts_ns: int,
+    ) -> None:
+        """Dispatch a merge request (overridable for simulated merges in paper mode)."""
+        _ = ts_ns
+        if self.config.merge_callback is not None:
+            self.config.merge_callback(condition_id, matched_shares)
+
     def _execute_actions(self, ctx: _WindowContext, actions: list[Action], ts_ns: int) -> None:
         for action in actions:
             if isinstance(action, CancelOrder):
+                self._pending_cancel_cids.add(action.client_order_id)
+                self._cancel_reasons[action.client_order_id] = action.reason
                 self.cancel_order(ClientOrderId(action.client_order_id))
 
             elif isinstance(action, PlaceMakerBid):
@@ -546,8 +627,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 self.submit_order(order)
 
             elif isinstance(action, RequestMerge):
-                if self.config.merge_callback is not None:
-                    self.config.merge_callback(action.condition_id, action.matched_shares)
+                self._handle_merge_request(action.condition_id, action.matched_shares, ts_ns)
 
     def _make_price(self, instrument_id: InstrumentId, value: float) -> Price:
         inst = self.cache.instrument(instrument_id)
@@ -598,10 +678,16 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         # Clean order tracking once active order is fully filled
         if ctx.sm.active_order is None or ctx.sm.active_order.client_order_id != cid:
             self._order_to_window.pop(cid, None)
+            self._pending_cancel_cids.discard(cid)
+            self._cancel_reasons.pop(cid, None)
 
         merge_action = ctx.sm.check_merge(ts_ns)
         if merge_action is not None:
             self._execute_actions(ctx, [merge_action], ts_ns)
+
+    def on_order_pending_cancel(self, event: OrderPendingCancel) -> None:
+        """Track native in-flight cancel state for adverse-fill telemetry."""
+        self._pending_cancel_cids.add(event.client_order_id.value)
 
     def on_order_canceled(self, event: OrderCanceled) -> None:
         """Clear canceled order state and immediately re-evaluate if not in cooldown."""
@@ -640,6 +726,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         instrument_id: InstrumentId,
     ) -> _WindowContext | None:
         meta = self._order_to_window.pop(client_order_id, None)
+        self._pending_cancel_cids.discard(client_order_id)
+        self._cancel_reasons.pop(client_order_id, None)
         cond_id = meta[0] if meta is not None else None
         if cond_id is None:
             inst_meta = self._inst_to_window.get(instrument_id)

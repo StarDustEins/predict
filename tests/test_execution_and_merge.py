@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
 import json
 from collections.abc import Sequence
 from decimal import Decimal
@@ -42,6 +43,7 @@ from poly_mm.node import (
     build_polymarket_data_config,
     build_polymarket_exec_config,
     build_polymarket_instrument_config,
+    build_sandbox_exec_config,
     check_live_readiness,
     parse_signature_type,
 )
@@ -447,8 +449,8 @@ def test_nautilus_2_client_configs_and_live_node_builder_offline() -> None:
     binance_data = build_binance_data_config(symbol="BTC", credentials=creds)
 
     assert isinstance(poly_data, PolymarketDataClientConfig)
-    assert poly_data.subscribe_new_markets is True
-    assert poly_data.auto_load_missing_instruments is True
+    assert poly_data.subscribe_new_markets is False
+    assert poly_data.auto_load_missing_instruments is False
     assert poly_data.drop_quotes_missing_side is True
     assert poly_data.book_stale_check_interval_secs == 5
     assert poly_data.resolve_poll_enabled is True
@@ -480,6 +482,32 @@ def test_nautilus_2_client_configs_and_live_node_builder_offline() -> None:
     )
     assert isinstance(node, LiveNode)
     assert str(node.trader_id) == "POLY-MM-TEST"
+    node = None
+    gc.collect()
+
+    sandbox_cfg = build_sandbox_exec_config(
+        taker_fee_theta=0.05,
+        base_latency_ms=120,
+        cancel_latency_ms=120,
+    )
+    balance_codes = {m.currency.code for m in sandbox_cfg.starting_balances}
+    assert {"pUSD", "USDC"}.issubset(balance_codes)
+    sandbox_node = build_live_node(
+        symbol="BTC",
+        interval_mins=5,
+        periods=3,
+        credentials=creds,
+        strategy=_DummyStrategy(),
+        trader_id="POLY-SANDBOX-TEST",
+        reconciliation=False,
+        bypass_logging=True,
+        include_exec_client=False,
+        sandbox_exec_config=sandbox_cfg,
+    )
+    assert isinstance(sandbox_node, LiveNode)
+    assert str(sandbox_node.trader_id) == "POLY-SANDBOX-TEST"
+    sandbox_node = None
+    gc.collect()
 
 
 def test_check_live_readiness_reports_versions_configs_and_region_hint() -> None:
@@ -519,7 +547,7 @@ def test_check_live_readiness_reports_versions_configs_and_region_hint() -> None
                 "taker_fee_theta": 0.05,
                 "clip_shares": 25.0,
                 "max_net_shares": 100.0,
-                "max_flips": 1,
+                "max_flips": 0,
                 "min_merge_shares": 10.0,
                 "min_open_sec": 8.0,
                 "entry_cutoff_sec": 60.0,
@@ -546,7 +574,7 @@ def test_check_live_readiness_reports_versions_configs_and_region_hint() -> None
                 "taker_fee_theta": 0.05,
                 "clip_shares": 500.0,
                 "max_net_shares": 2000.0,
-                "max_flips": 1,
+                "max_flips": 0,
                 "min_merge_shares": 100.0,
                 "min_open_sec": 5.0,
                 "entry_cutoff_sec": 60.0,

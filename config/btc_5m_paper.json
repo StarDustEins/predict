@@ -50,7 +50,7 @@
   "hard_sl_opp_price": 0.72,
   "hard_sl_fair_prob": 0.66,
   "taker_slip_cap": 0.03,
-  "max_flips": 1,
+  "max_flips": 0,
   "post_flip_min_fair_prob": 0.72,
   "cross_deadband_bps": 5.0,
   "max_open_crosses": 4,

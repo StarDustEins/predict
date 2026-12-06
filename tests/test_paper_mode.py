@@ -1,20 +1,44 @@
-"""Unit tests for real-time PaperBuyOnlyMMStrategy and `poly-mm paper` CLI."""
+"""Unit & BacktestEngine integration tests for PaperBuyOnlyMMStrategy and `poly-mm paper`."""
 
 from __future__ import annotations
 
 import gc
 import json
 import tracemalloc
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 
-from nautilus_trader.model import InstrumentId, Price, Quantity, QuoteTick, StrategyId
+from nautilus_trader.adapters.polymarket import POLYMARKET_VENUE
+from nautilus_trader.backtest import BacktestEngine, BacktestEngineConfig
+from nautilus_trader.common import LoggerConfig
+from nautilus_trader.execution import (
+    MakerTakerFeeModel,
+    ProbabilityPriceFeeModel,
+    StaticLatencyModel,
+)
+from nautilus_trader.model import (
+    AccountType,
+    BookType,
+    Currency,
+    InstrumentClose,
+    InstrumentCloseType,
+    InstrumentId,
+    Money,
+    OmsType,
+    Price,
+    Quantity,
+    QuoteTick,
+    StrategyId,
+    TraderId,
+)
 from typer.testing import CliRunner
 
+from poly_mm.backtest import BINANCE_VENUE, _make_binary_option, _make_spot_instrument
 from poly_mm.cli import app
 from poly_mm.config import BuyOnlyMMConfig, StrategyParams, load_params
 from poly_mm.paper import PaperBuyOnlyMMStrategy
-from poly_mm.state_machine import BookTop, OrderIntent, WindowStateMachine
+from poly_mm.state_machine import OrderIntent, WindowStateMachine
 from poly_mm.strategy import _WindowContext
 
 runner = CliRunner()
@@ -33,7 +57,67 @@ def _quote(inst_id: InstrumentId, bid: float, ask: float, ts_ns: int) -> QuoteTi
     )
 
 
-def test_paper_strategy_maker_fill_merge_markout_and_settlement(tmp_path: Path) -> None:
+def _build_paper_backtest_engine(
+    *,
+    t0: int,
+    t_end: int,
+    condition_id: str,
+    taker_fee_theta: float = 0.05,
+    base_latency_ms: int = 100,
+    cancel_latency_ms: int = 100,
+):
+    engine = BacktestEngine(
+        BacktestEngineConfig(
+            trader_id=TraderId("PAPER-BT-001"),
+            logging=LoggerConfig(bypass_logging=True),
+        )
+    )
+    usdc = Currency.from_str("USDC")
+    engine.add_venue(
+        venue=BINANCE_VENUE,
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.CASH,
+        starting_balances=[Money(100_000.0, usdc)],
+        book_type=BookType.L1_MBP,
+        fee_model=MakerTakerFeeModel(Decimal("0"), Decimal("0")),
+    )
+    engine.add_venue(
+        venue=POLYMARKET_VENUE,
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.CASH,
+        starting_balances=[Money(1_000_000.0, usdc)],
+        book_type=BookType.L1_MBP,
+        fee_model=ProbabilityPriceFeeModel(Decimal("0"), Decimal(str(taker_fee_theta))),
+        latency_model=StaticLatencyModel(
+            base_latency_nanos=base_latency_ms * 1_000_000,
+            cancel_latency_nanos=cancel_latency_ms * 1_000_000,
+        ),
+    )
+    spot_inst = _make_spot_instrument("BTC")
+    up_inst = _make_binary_option(
+        condition_id=condition_id,
+        token_suffix="UP",
+        outcome="Up",
+        activation_ns=t0,
+        expiration_ns=t_end,
+        symbol="BTC",
+    )
+    dn_inst = _make_binary_option(
+        condition_id=condition_id,
+        token_suffix="DN",
+        outcome="Down",
+        activation_ns=t0,
+        expiration_ns=t_end,
+        symbol="BTC",
+    )
+    engine.add_instrument(spot_inst)
+    engine.add_instrument(up_inst)
+    engine.add_instrument(dn_inst)
+    return engine, spot_inst.id, up_inst.id, dn_inst.id
+
+
+def test_paper_strategy_native_matching_fill_merge_markout_and_settlement(tmp_path: Path) -> None:
+    """PaperBuyOnlyMMStrategy runs 100% through native NautilusTrader matching + timers."""
     params = StrategyParams(
         symbol="BTC",
         interval_mins=5,
@@ -42,16 +126,20 @@ def test_paper_strategy_maker_fill_merge_markout_and_settlement(tmp_path: Path) 
         min_open_sec=10.0,
         entry_cutoff_sec=40.0,
         maker_entry_edge=0.02,
+        max_fair_overpay=0.00,
+        max_delta_cents_per_bp=0.0,
         tp_min_margin_cents=0.10,
         tp_max_opp_price=0.20,
         min_merge_shares=10.0,
     )
-    spot_id = InstrumentId.from_str("BTCUSDT.BINANCE")
-    up_id = InstrumentId.from_str("0xTEST-UP.POLYMARKET")
-    dn_id = InstrumentId.from_str("0xTEST-DN.POLYMARKET")
-
     t0 = 1_796_470_000 * _NS
     t_end = t0 + 300 * _NS
+    engine, spot_id, up_id, dn_id = _build_paper_backtest_engine(
+        t0=t0,
+        t_end=t_end,
+        condition_id="0xPAPER_TEST",
+    )
+
     cfg = BuyOnlyMMConfig(
         spot_instrument_id=spot_id,
         up_instrument_id=up_id,
@@ -69,61 +157,47 @@ def test_paper_strategy_maker_fill_merge_markout_and_settlement(tmp_path: Path) 
         merge_delay_sec=10.0,
         data_dir=tmp_path,
     )
+    engine.add_strategy(strat)
 
-    sm = WindowStateMachine(
-        condition_id="0xPAPER_TEST",
-        window_start_ns=t0,
-        window_end_ns=t_end,
-        params=params,
-        vol_estimator=strat._vol_estimator,
-    )
-    ctx = _WindowContext(
-        condition_id="0xPAPER_TEST",
-        up_instrument_id=up_id,
-        down_instrument_id=dn_id,
-        sm=sm,
-    )
-    strat._windows["0xPAPER_TEST"] = ctx
-    strat._inst_to_window[up_id] = ("0xPAPER_TEST", "Up")
-    strat._inst_to_window[dn_id] = ("0xPAPER_TEST", "Down")
-    strat._window_cost["0xPAPER_TEST"] = 0.0
+    data = [
+        # Establish open spot at t0
+        _quote(spot_id, 50000.0, 50000.0, t0),
+        # Spot rallies at t0+20s -> favorite Up around ~0.73, place passive Maker bid at 0.70
+        _quote(spot_id, 50120.0, 50120.0, t0 + 20 * _NS),
+        _quote(up_id, 0.70, 0.72, t0 + 21 * _NS),
+        _quote(dn_id, 0.28, 0.30, t0 + 21 * _NS + 1),
+        # Advance clock past 100ms base latency so BUY @ 0.70 rests on the book before dipping
+        _quote(up_id, 0.70, 0.72, t0 + 21 * _NS + 500_000_000),
+        # Market dips through resting Maker bid at t0+22s -> native Rust matching fills passively
+        _quote(up_id, 0.68, 0.70, t0 + 22 * _NS),
+        # 6s later spot rallies further -> 5s markout evaluated cleanly
+        _quote(spot_id, 50300.0, 50300.0, t0 + 28 * _NS),
+        # Strong rally -> Down drops to 0.04/0.06 -> old BUILD cancels, TP_LOCK rests on Down
+        _quote(up_id, 0.94, 0.96, t0 + 120 * _NS),
+        _quote(dn_id, 0.04, 0.06, t0 + 120 * _NS + 1),
+        # Flush cancel on Up (>200ms) and submit latency on Down so TP_LOCK @ 0.04 rests
+        _quote(up_id, 0.94, 0.96, t0 + 120 * _NS + 500_000_000),
+        _quote(dn_id, 0.04, 0.06, t0 + 121 * _NS),
+        _quote(dn_id, 0.03, 0.04, t0 + 122 * _NS),
+        # Advance past 10s merge delay -> simulated merge confirmed
+        _quote(spot_id, 50320.0, 50320.0, t0 + 140 * _NS),
+        # Advance past window end + 5s housekeeping grace -> timer settles & prunes cleanly
+        _quote(spot_id, 50350.0, 50350.0, t_end + 12 * _NS),
+    ]
+    engine.add_data(data)
+    engine.run()
 
-    # Establish open spot at t0
-    strat.on_quote(_quote(spot_id, 50000.0, 50000.0, t0))
-    # Spot trends up at t0+20s -> favorite Up around 0.72, place resting Maker bid
-    strat.on_quote(_quote(spot_id, 50120.0, 50120.0, t0 + 20 * _NS))
-    strat.on_quote(_quote(up_id, 0.70, 0.72, t0 + 21 * _NS))
-    strat.on_quote(_quote(dn_id, 0.28, 0.30, t0 + 21 * _NS))
-    assert strat.ledger.orders_submitted >= 1
-    assert strat.ledger.sell_orders_submitted == 0
-
-    # Market dips through resting Maker bid at t0+22s -> fills passively
-    resting_px = next(iter(strat._resting.values())).price
-    strat.on_quote(_quote(up_id, max(0.01, resting_px - 0.02), resting_px, t0 + 22 * _NS))
-    assert strat.ledger.maker_fills >= 1
-
-    # 6s later spot continues up -> 5s markout evaluated cleanly
-    strat.on_quote(_quote(spot_id, 50300.0, 50300.0, t0 + 28 * _NS))
+    summary = strat.get_paper_summary()
+    assert summary["execution_engine"] == "SandboxExecutionClient"
+    assert summary["orders_submitted"] >= 2
+    assert summary["sell_orders_submitted"] == 0
+    assert summary["maker_fills"] >= 2
     assert len(strat.ledger.markout_5s_samples) >= 1
     assert strat.ledger.markout_5s_samples[0] > 0.0
-
-    # Strong rally -> Down drops to 0.05 -> old BUILD cancels, TP_LOCK Maker bid placed on Down
-    strat.on_quote(_quote(up_id, 0.94, 0.96, t0 + 120 * _NS))
-    strat.on_quote(_quote(dn_id, 0.04, 0.06, t0 + 120 * _NS))
-    # Advance past 100ms cancel latency + 100ms placement latency so TP_LOCK bid is live
-    strat.on_quote(_quote(dn_id, 0.04, 0.06, t0 + 121 * _NS))
-    # Down ask touches resting TP bid -> filled -> RequestMerge queued
-    strat.on_quote(_quote(dn_id, 0.02, 0.03, t0 + 122 * _NS))
-    # Advance past merge delay -> merge confirmed
-    strat.on_quote(_quote(spot_id, 50320.0, 50320.0, t0 + 140 * _NS))
-    assert strat.ledger.merges_completed >= 1
-    assert strat.ledger.merged_shares >= 25.0
-
-    # Settle after window end
-    strat.on_quote(_quote(spot_id, 50350.0, 50350.0, t_end + 5 * _NS))
-    assert strat.ledger.windows_settled == 1
-    assert strat.ledger.realized_pnl > 0.0
-    assert strat.ledger.sell_orders_submitted == 0
+    assert summary["merges_completed"] >= 1
+    assert summary["merged_shares"] >= 25.0
+    assert summary["windows_settled"] == 1
+    assert summary["realized_pnl"] > 0.0
 
     status_file = tmp_path / "paper_status.json"
     events_file = tmp_path / "paper_events.jsonl"
@@ -136,7 +210,7 @@ def test_paper_strategy_maker_fill_merge_markout_and_settlement(tmp_path: Path) 
     assert "sigma_1m_bps" in status
     assert status["sigma_1m_bps"] > 0.0
     assert "active_window_snapshots" in status
-    assert isinstance(BookTop(0.5, 0.51), BookTop)
+    engine.dispose()
 
 
 def test_btc_5m_paper_config_and_cli_dry_run(tmp_path: Path) -> None:
@@ -149,7 +223,7 @@ def test_btc_5m_paper_config_and_cli_dry_run(tmp_path: Path) -> None:
     assert params.max_delta_cents_per_bp == 0.0
     assert params.spot_shock_3000ms_bps == 3.0
     assert params.tp_min_tau_sec == 30.0
-    assert params.max_flips == 1
+    assert params.max_flips == 0
 
     res = runner.invoke(
         app,
@@ -166,6 +240,7 @@ def test_btc_5m_paper_config_and_cli_dry_run(tmp_path: Path) -> None:
     )
     assert res.exit_code == 0, res.output
     assert "Paper Trading Dry-Run Validation" in res.output
+    assert "SandboxExecutionClient" in res.output
     assert "http://127.0.0.1:10819" in res.output
 
 
@@ -179,17 +254,20 @@ def test_paper_clock_skew_zero_spurious_cooldown_or_pre_open_cancels(tmp_path: P
         min_open_sec=10.0,
         entry_cutoff_sec=40.0,
         maker_entry_edge=0.02,
+        max_fair_overpay=0.00,
+        max_delta_cents_per_bp=0.0,
         spot_shock_500ms_bps=3.5,
         cancel_cooldown_ms=3000,
     )
-    spot_id = InstrumentId.from_str("BTCUSDT.BINANCE")
-    up_id = InstrumentId.from_str("0xSKEW-UP.POLYMARKET")
-    dn_id = InstrumentId.from_str("0xSKEW-DN.POLYMARKET")
-
     t0 = 1_796_470_000 * _NS
     t_end = t0 + 300 * _NS
     skew_ns = 2 * _NS  # Polymarket ts_event lags Binance ts_event by 2.0 seconds
 
+    engine, spot_id, up_id, dn_id = _build_paper_backtest_engine(
+        t0=t0,
+        t_end=t_end,
+        condition_id="0xSKEW_TEST",
+    )
     cfg = BuyOnlyMMConfig(
         spot_instrument_id=spot_id,
         up_instrument_id=up_id,
@@ -207,88 +285,68 @@ def test_paper_clock_skew_zero_spurious_cooldown_or_pre_open_cancels(tmp_path: P
         merge_delay_sec=10.0,
         data_dir=tmp_path,
     )
-    sm = WindowStateMachine(
-        condition_id="0xSKEW_TEST",
-        window_start_ns=t0,
-        window_end_ns=t_end,
-        params=params,
-        vol_estimator=strat._vol_estimator,
-    )
-    ctx = _WindowContext(
-        condition_id="0xSKEW_TEST",
-        up_instrument_id=up_id,
-        down_instrument_id=dn_id,
-        sm=sm,
-    )
-    strat._windows["0xSKEW_TEST"] = ctx
-    strat._inst_to_window[up_id] = ("0xSKEW_TEST", "Up")
-    strat._inst_to_window[dn_id] = ("0xSKEW_TEST", "Down")
-    strat._window_cost["0xSKEW_TEST"] = 0.0
+    engine.add_strategy(strat)
 
-    # Prime window open & initial book right at pre_open boundary
-    strat.on_quote(_quote(spot_id, 50000.0, 50000.0, t0))
-    strat.on_quote(_quote(up_id, 0.70, 0.72, t0 + 5 * _NS))
-    strat.on_quote(_quote(dn_id, 0.28, 0.30, t0 + 5 * _NS))
+    def _skewed_quote(inst_id: InstrumentId, bid: float, ask: float, ts_event: int, ts_init: int):
+        return QuoteTick(
+            instrument_id=inst_id,
+            bid_price=Price(bid, 2),
+            ask_price=Price(ask, 2),
+            bid_size=Quantity(100.0, 2),
+            ask_size=Quantity(100.0, 2),
+            ts_event=ts_event,
+            ts_init=ts_init,
+        )
 
-    # 1. Pre-open boundary under 2s skew:
-    #    Binance crosses t0 + 10.5s (past min_open_sec=10s) -> submits Maker bid;
-    #    Polymarket arrives immediately after with ts_event = t0 + 8.5s (< min_open_sec!).
+    data: list[QuoteTick] = [
+        _quote(spot_id, 50000.0, 50000.0, t0),
+        _quote(up_id, 0.70, 0.72, t0 + 5 * _NS),
+        _quote(dn_id, 0.28, 0.30, t0 + 5 * _NS),
+    ]
+    # 1. Cross min_open_sec=10s on Binance, then receive 2s-skewed Polymarket quotes
     t_open_cross = t0 + 10_500_000_000
-    strat.on_quote(_quote(spot_id, 50150.0, 50150.0, t_open_cross))
-    assert strat.ledger.orders_submitted == 1
-    assert len(strat._resting) == 1
-
+    data.append(_quote(spot_id, 50150.0, 50150.0, t_open_cross))
     for i in range(10):
-        poly_ts = t_open_cross - skew_ns + i * 50_000_000  # 8.5s .. 8.95s < 10s
-        strat.on_quote(_quote(up_id, 0.70, 0.72, poly_ts))
-        strat.on_quote(_quote(dn_id, 0.28, 0.30, poly_ts))
+        init_ts = t_open_cross + (i + 1) * 50_000_000
+        poly_event_ts = init_ts - skew_ns  # < min_open_sec!
+        data.append(_skewed_quote(up_id, 0.70, 0.72, poly_event_ts, init_ts))
+        data.append(_skewed_quote(dn_id, 0.28, 0.30, poly_event_ts, init_ts + 1))
 
-    assert strat.ledger.cancels_by_reason.get("pre_open", 0) == 0
-    assert len(strat._resting) == 1
-
-    # 2. Cancel-on-Move + cooldown boundary under 2s skew:
-    #    Trigger real -5 bps adverse shock on Binance at t0 + 20.0s -> cancel_on_move_500ms,
-    #    setting cancel_cooldown_until_ns = t0 + 23.0s.
+    # 2. Trigger real -5 bps adverse shock at t0 + 20s -> cancel_on_move_500ms
     t_shock = t0 + 20 * _NS
-    strat.on_quote(_quote(spot_id, 50150.0, 50150.0, t_shock))
-    strat.on_quote(_quote(spot_id, 50120.0, 50120.0, t_shock + 200_000_000))
-    assert strat.ledger.cancels_by_reason.get("cancel_on_move_500ms", 0) == 1
+    data.append(_quote(spot_id, 50150.0, 50150.0, t_shock))
+    data.append(_quote(spot_id, 50120.0, 50120.0, t_shock + 200_000_000))
 
-    # Advance past 3s cooldown on Binance -> fresh Maker bid submitted at t0 + 23.5s
+    # 3. Advance past 3s cooldown, submit fresh bid, interleave 20 skewed Polymarket quotes
     t_after_cd = t_shock + 3_500_000_000
-    strat.on_quote(_quote(spot_id, 50150.0, 50150.0, t_after_cd))
-    assert len(strat._resting) == 1
-    resting_order = next(iter(strat._resting.values()))
-    assert resting_order.cancel_effective_ns is None
-
-    # Interleave 20 Polymarket quotes whose ts_event is 2s behind Binance (t0 + 21.5s..22.5s),
-    # strictly < cancel_cooldown_until_ns (t0 + 23.2s) if raw ts_event were trusted!
+    data.append(_quote(spot_id, 50150.0, 50150.0, t_after_cd))
     for i in range(20):
         b_ts = t_after_cd + (i + 1) * 40_000_000
-        p_ts = b_ts - skew_ns
-        strat.on_quote(_quote(spot_id, 50150.0, 50150.0, b_ts))
-        strat.on_quote(_quote(up_id, 0.70, 0.72, p_ts))
-        strat.on_quote(_quote(dn_id, 0.28, 0.30, p_ts))
+        p_event_ts = b_ts - skew_ns
+        data.append(_quote(spot_id, 50150.0, 50150.0, b_ts))
+        data.append(_skewed_quote(up_id, 0.70, 0.72, p_event_ts, b_ts + 1))
+        data.append(_skewed_quote(dn_id, 0.28, 0.30, p_event_ts, b_ts + 2))
 
-    assert strat.ledger.cancels_by_reason.get("cooldown", 0) == 0
-    assert strat.ledger.cancels_by_reason.get("pre_open", 0) == 0
-    assert len(strat._resting) == 1
+    # 4. Passive fill with skewed Polymarket ts_event
+    fill_init_ts = t_after_cd + 1_200_000_000
+    data.append(_skewed_quote(up_id, 0.68, 0.70, fill_init_ts - skew_ns, fill_init_ts))
 
-    # Resting order fills cleanly even when the fill quote carries a 2s-lagged Polymarket ts_event
-    fill_px = next(iter(strat._resting.values())).price
-    strat.on_quote(
-        _quote(up_id, max(0.01, fill_px - 0.02), fill_px, t_after_cd + 1_000_000_000 - skew_ns)
-    )
-    assert strat.ledger.maker_fills == 1
-    assert strat.ledger.cancels_by_reason.get("cooldown", 0) == 0
-    assert strat.ledger.cancels_by_reason.get("pre_open", 0) == 0
+    engine.add_data(data)
+    engine.run()
+
+    summary = strat.get_paper_summary()
+    assert summary["cancels_by_reason"].get("cancel_on_move_500ms", 0) >= 1
+    assert summary["cancels_by_reason"].get("pre_open", 0) == 0
+    assert summary["cancels_by_reason"].get("cooldown", 0) == 0
+    assert summary["maker_fills"] >= 1
+    engine.dispose()
 
 
-def test_paper_settle_unsubscribes_prunes_and_heartbeat_logs_rss(
+def test_paper_settle_unsubscribes_prunes_instrument_close_and_heartbeat_rss(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    """Settlement must unsubscribe expired streams, prune maps, and heartbeat logs rss_mb."""
+    """Native housekeeping settles (preferring InstrumentClose), unsubscribes & logs RSS."""
     params = StrategyParams(symbol="BTC", interval_mins=5)
     spot_id = InstrumentId.from_str("BTCUSDT.BINANCE")
     up_id = InstrumentId.from_str("0xPRUNE-UP.POLYMARKET")
@@ -303,29 +361,52 @@ def test_paper_settle_unsubscribes_prunes_and_heartbeat_logs_rss(
     )
     strat = PaperBuyOnlyMMStrategy(cfg, data_dir=tmp_path)
 
-    unsubscribed: list[InstrumentId] = []
-    monkeypatch.setattr(strat, "unsubscribe_quotes", unsubscribed.append)
+    unsub_quotes: list[InstrumentId] = []
+    unsub_closes: list[InstrumentId] = []
+    canceled_all: list[InstrumentId] = []
+    monkeypatch.setattr(strat, "unsubscribe_quotes", unsub_quotes.append)
+    monkeypatch.setattr(strat, "unsubscribe_instrument_close", unsub_closes.append)
+    monkeypatch.setattr(strat, "cancel_all_orders", canceled_all.append)
 
     sm = WindowStateMachine("0xPRUNE", t0, t_end, params, vol_estimator=strat._vol_estimator)
+    sm.on_fill("Down", 25.0, 0.60, is_taker=False, ts_ns=t0 + 30 * _NS, intent=OrderIntent.BUILD)
     ctx = _WindowContext("0xPRUNE", up_id, dn_id, sm)
     strat._windows["0xPRUNE"] = ctx
     strat._inst_to_window[up_id] = ("0xPRUNE", "Up")
     strat._inst_to_window[dn_id] = ("0xPRUNE", "Down")
     strat._order_to_window["PAPER-STALE-1"] = ("0xPRUNE", OrderIntent.BUILD)
+    strat._pending_cancel_cids.add("PAPER-STALE-1")
     strat._pending_instruments["0xEXPIRED_SINGLE"] = {
         "Up": SimpleNamespace(expiration_ns=t0 + 60 * _NS),  # type: ignore[dict-item]
     }
-    strat._window_cost["0xPRUNE"] = 0.0
+    strat._window_cost["0xPRUNE"] = 15.0
 
-    # Trigger window settlement past t_end + 2s
-    strat.on_quote(_quote(spot_id, 50000.0, 50000.0, t_end + 5 * _NS))
+    # Deliver official Polymarket InstrumentClose resolving Down=1.00 (overrides spot TWAP!)
+    strat.on_instrument_close(
+        InstrumentClose(
+            instrument_id=dn_id,
+            close_price=Price(1.00, 2),
+            close_type=InstrumentCloseType.SETTLEMENT,
+            ts_event=t_end + _NS,
+            ts_init=t_end + _NS,
+        )
+    )
+    assert ctx.resolved_winner == "Down"
 
-    assert set(unsubscribed) == {up_id, dn_id}
+    # Trigger native window_housekeeping timer past t_end + 5s grace
+    strat.on_time_event(SimpleNamespace(name="window_housekeeping", ts_event=t_end + 6 * _NS))
+
+    assert set(unsub_quotes) == {up_id, dn_id}
+    assert set(unsub_closes) == {up_id, dn_id}
+    assert set(canceled_all) == {up_id, dn_id}
     assert "0xPRUNE" not in strat._windows
     assert up_id not in strat._inst_to_window
     assert dn_id not in strat._inst_to_window
     assert "PAPER-STALE-1" not in strat._order_to_window
+    assert "PAPER-STALE-1" not in strat._pending_cancel_cids
     assert "0xEXPIRED_SINGLE" not in strat._pending_instruments
+    assert strat.ledger.resolved_by_exchange == 1
+    assert strat.ledger.realized_pnl == 10.0  # 25 * $1.00 - $15.00
 
     # Verify paper_heartbeat runs gc.collect() and records positive rss_mb in paper_status.json
     gc_calls = 0
@@ -344,6 +425,7 @@ def test_paper_settle_unsubscribes_prunes_and_heartbeat_logs_rss(
     assert status["rss_mb"] > 0.0
     assert isinstance(status["phys_footprint_mb"], float)
     assert status["phys_footprint_mb"] > 0.0
+    assert status["resolved_by_exchange"] == 1
 
 
 def test_paper_200k_ticks_flat_memory_and_throttle(tmp_path: Path) -> None:
@@ -376,10 +458,10 @@ def test_paper_200k_ticks_flat_memory_and_throttle(tmp_path: Path) -> None:
     strat._inst_to_window[dn_id] = ("0xMEM", "Down")
     strat._window_cost["0xMEM"] = 0.0
 
-    # Prime window open and books
+    # Prime window open & neutral book (no orders placed so no live engine needed)
     strat.on_quote(_quote(spot_id, 70000.0, 70000.0, t0))
-    strat.on_quote(_quote(up_id, 0.65, 0.67, t0 + 15 * _NS))
-    strat.on_quote(_quote(dn_id, 0.33, 0.35, t0 + 15 * _NS))
+    strat.on_quote(_quote(up_id, 0.50, 0.52, t0 + 15 * _NS))
+    strat.on_quote(_quote(dn_id, 0.48, 0.50, t0 + 15 * _NS))
 
     # Measure Python heap delta across 200,000 high-frequency Binance spot ticks (1ms apart)
     gc.collect()
@@ -389,7 +471,7 @@ def test_paper_200k_ticks_flat_memory_and_throttle(tmp_path: Path) -> None:
         base_ts = t0 + 16 * _NS
         for i in range(200_000):
             ts = base_ts + i * 1_000_000  # 1ms spacing = 200s total inside the 5m window
-            px = 70050.0 + (i % 4) * 0.002  # < $0.01 jitter -> exercises 50ms eval throttle
+            px = 70000.5 + (i % 4) * 0.002  # < $0.01 jitter -> exercises 50ms eval throttle
             strat.on_quote(_quote(spot_id, px, px + 0.01, ts))
         gc.collect()
         after_current, _ = tracemalloc.get_traced_memory()

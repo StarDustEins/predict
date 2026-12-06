@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
+from nautilus_trader.common import Environment
 from nautilus_trader.model import InstrumentId, StrategyId
 from rich.console import Console
 from rich.panel import Panel
@@ -31,6 +32,7 @@ from poly_mm.node import (
     REGION_LATENCY_HINT,
     LiveCredentials,
     build_live_node,
+    build_sandbox_exec_config,
     check_live_readiness,
 )
 from poly_mm.paper import PaperBuyOnlyMMStrategy
@@ -535,6 +537,11 @@ def paper(
         data_dir=data_dir,
         heartbeat_sec=heartbeat_sec,
     )
+    sandbox_exec_cfg = build_sandbox_exec_config(
+        taker_fee_theta=params.taker_fee_theta,
+        base_latency_ms=base_latency_ms,
+        cancel_latency_ms=cancel_latency_ms,
+    )
 
     node = build_live_node(
         symbol=params.symbol,
@@ -548,11 +555,13 @@ def paper(
         log_level=log_level,
         bypass_logging=dry_run,
         include_exec_client=False,
+        environment=Environment.SANDBOX,
+        sandbox_exec_config=sandbox_exec_cfg,
     )
 
     if dry_run:
         table = Table(
-            title="Paper Trading Dry-Run Validation (Data-Only LiveNode)",
+            title="Paper Trading Dry-Run Validation (Native SandboxExecutionClient)",
             show_header=True,
             header_style="bold green",
         )
@@ -560,6 +569,7 @@ def paper(
         table.add_column("Configuration")
         table.add_row("Config", f"{config} ({params.symbol} {params.interval_mins}m)")
         table.add_row("Strategy", f"{strategy.__class__.__name__} ({strategy.strategy_id})")
+        table.add_row("Execution Engine", "NautilusTrader 2.0 SandboxExecutionClient (pUSD + USDC)")
         table.add_row("Spot Feed", f"{spot_id} (Binance Spot JSON public)")
         table.add_row("Proxy URL", creds.polymarket_proxy_url or "(direct)")
         table.add_row("Sim Latency", f"base={base_latency_ms}ms | cancel={cancel_latency_ms}ms")
