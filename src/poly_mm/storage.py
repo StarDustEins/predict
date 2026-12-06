@@ -21,41 +21,20 @@ from typing import Any
 logger = logging.getLogger(__name__)
 _BJ_TZ = timezone(timedelta(hours=8))
 
-_SCHEMA_SQL = """
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
-PRAGMA busy_timeout = 5000;
+_STRATEGY_TABLES: tuple[str, ...] = (
+    "fills",
+    "window_results",
+    "capital_events",
+    "market_tape",
+    "order_events",
+)
 
-CREATE TABLE IF NOT EXISTS fills (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts_utc TEXT NOT NULL,
-    ts_bj TEXT NOT NULL,
-    mode TEXT NOT NULL,
-    symbol TEXT NOT NULL,
-    interval_mins INTEGER NOT NULL,
-    condition_id TEXT NOT NULL,
-    order_id TEXT NOT NULL,
-    outcome TEXT NOT NULL,
-    side TEXT NOT NULL,
-    intent TEXT NOT NULL,
-    liquidity TEXT NOT NULL,
-    qty REAL NOT NULL,
-    price REAL NOT NULL,
-    notional REAL NOT NULL,
-    fee REAL NOT NULL,
-    adverse_inflight INTEGER NOT NULL DEFAULT 0,
-    spot_mid REAL
-);
-
-CREATE INDEX IF NOT EXISTS idx_fills_mode_ts ON fills(mode, ts_utc);
-CREATE INDEX IF NOT EXISTS idx_fills_cond ON fills(condition_id);
-CREATE INDEX IF NOT EXISTS idx_fills_target ON fills(mode, symbol, interval_mins);
-
-CREATE TABLE IF NOT EXISTS window_results (
+_WINDOW_RESULTS_TABLE_BODY_SQL = """
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     settled_at_utc TEXT NOT NULL,
     settled_at_bj TEXT NOT NULL,
     mode TEXT NOT NULL,
+    strategy_id TEXT NOT NULL DEFAULT '',
     symbol TEXT NOT NULL,
     interval_mins INTEGER NOT NULL,
     condition_id TEXT NOT NULL,
@@ -75,17 +54,44 @@ CREATE TABLE IF NOT EXISTS window_results (
     maker_fills INTEGER NOT NULL,
     taker_fills INTEGER NOT NULL,
     flips INTEGER NOT NULL,
-    UNIQUE(mode, condition_id)
+    UNIQUE(mode, strategy_id, condition_id)
+"""
+
+_SCHEMA_SQL = f"""
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA busy_timeout = 5000;
+
+CREATE TABLE IF NOT EXISTS fills (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_utc TEXT NOT NULL,
+    ts_bj TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    strategy_id TEXT NOT NULL DEFAULT '',
+    symbol TEXT NOT NULL,
+    interval_mins INTEGER NOT NULL,
+    condition_id TEXT NOT NULL,
+    order_id TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    side TEXT NOT NULL,
+    intent TEXT NOT NULL,
+    liquidity TEXT NOT NULL,
+    qty REAL NOT NULL,
+    price REAL NOT NULL,
+    notional REAL NOT NULL,
+    fee REAL NOT NULL,
+    adverse_inflight INTEGER NOT NULL DEFAULT 0,
+    spot_mid REAL
 );
 
-CREATE INDEX IF NOT EXISTS idx_windows_mode_ts ON window_results(mode, settled_at_utc);
-CREATE INDEX IF NOT EXISTS idx_windows_target ON window_results(mode, symbol, interval_mins);
+CREATE TABLE IF NOT EXISTS window_results ({_WINDOW_RESULTS_TABLE_BODY_SQL});
 
 CREATE TABLE IF NOT EXISTS capital_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts_utc TEXT NOT NULL,
     ts_bj TEXT NOT NULL,
     mode TEXT NOT NULL,
+    strategy_id TEXT NOT NULL DEFAULT '',
     symbol TEXT NOT NULL,
     interval_mins INTEGER NOT NULL,
     condition_id TEXT NOT NULL,
@@ -93,12 +99,11 @@ CREATE TABLE IF NOT EXISTS capital_events (
     amount_usdc REAL NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_capital_mode_ts ON capital_events(mode, ts_utc);
-
 CREATE TABLE IF NOT EXISTS market_tape (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts_ms INTEGER NOT NULL,
     ts_bj TEXT NOT NULL,
+    strategy_id TEXT NOT NULL DEFAULT '',
     symbol TEXT NOT NULL,
     interval_mins INTEGER NOT NULL,
     condition_id TEXT NOT NULL,
@@ -124,13 +129,11 @@ CREATE TABLE IF NOT EXISTS market_tape (
     dn_shares REAL NOT NULL DEFAULT 0.0
 );
 
-CREATE INDEX IF NOT EXISTS idx_tape_cond_ts ON market_tape(condition_id, ts_ms);
-CREATE INDEX IF NOT EXISTS idx_tape_ts ON market_tape(ts_ms);
-
 CREATE TABLE IF NOT EXISTS order_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts_ms INTEGER NOT NULL,
     ts_bj TEXT NOT NULL,
+    strategy_id TEXT NOT NULL DEFAULT '',
     symbol TEXT NOT NULL,
     interval_mins INTEGER NOT NULL,
     condition_id TEXT NOT NULL,
@@ -154,6 +157,22 @@ CREATE TABLE IF NOT EXISTS order_events (
     session TEXT,
     eth_rel_bps REAL
 );
+"""
+
+_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_fills_mode_ts ON fills(mode, ts_utc);
+CREATE INDEX IF NOT EXISTS idx_fills_cond ON fills(condition_id);
+CREATE INDEX IF NOT EXISTS idx_fills_target ON fills(mode, symbol, interval_mins);
+CREATE INDEX IF NOT EXISTS idx_fills_mode_strategy_id ON fills(mode, strategy_id, id);
+
+CREATE INDEX IF NOT EXISTS idx_windows_mode_ts ON window_results(mode, settled_at_utc);
+CREATE INDEX IF NOT EXISTS idx_windows_target ON window_results(mode, symbol, interval_mins);
+CREATE INDEX IF NOT EXISTS idx_windows_mode_strategy_id ON window_results(mode, strategy_id, id);
+
+CREATE INDEX IF NOT EXISTS idx_capital_mode_ts ON capital_events(mode, ts_utc);
+
+CREATE INDEX IF NOT EXISTS idx_tape_cond_ts ON market_tape(condition_id, ts_ms);
+CREATE INDEX IF NOT EXISTS idx_tape_ts ON market_tape(ts_ms);
 
 CREATE INDEX IF NOT EXISTS idx_oe_cond_ts ON order_events(condition_id, ts_ms);
 CREATE INDEX IF NOT EXISTS idx_oe_order ON order_events(order_id);
@@ -161,43 +180,43 @@ CREATE INDEX IF NOT EXISTS idx_oe_order ON order_events(order_id);
 
 _INSERT_FILL_SQL = """
 INSERT INTO fills (
-    ts_utc, ts_bj, mode, symbol, interval_mins, condition_id, order_id,
+    ts_utc, ts_bj, mode, strategy_id, symbol, interval_mins, condition_id, order_id,
     outcome, side, intent, liquidity, qty, price, notional, fee,
     adverse_inflight, spot_mid
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 _INSERT_WINDOW_SQL = """
 INSERT OR REPLACE INTO window_results (
-    settled_at_utc, settled_at_bj, mode, symbol, interval_mins, condition_id,
+    settled_at_utc, settled_at_bj, mode, strategy_id, symbol, interval_mins, condition_id,
     winner, resolution_source, side_traded, spot_open, spot_close,
     up_shares, dn_shares, merged_shares, total_cost, total_fees,
     payout, net_pnl, cumulative_pnl, maker_fills, taker_fills, flips
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 _INSERT_CAPITAL_SQL = """
 INSERT INTO capital_events (
-    ts_utc, ts_bj, mode, symbol, interval_mins, condition_id, event_type, amount_usdc
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ts_utc, ts_bj, mode, strategy_id, symbol, interval_mins, condition_id, event_type, amount_usdc
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 _INSERT_TAPE_SQL = """
 INSERT INTO market_tape (
-    ts_ms, ts_bj, symbol, interval_mins, condition_id, window_start_sec, window_end_sec,
-    t_rel, btc_mid, eth_mid, spot_open, up_bid, up_ask, dn_bid, dn_ask,
+    ts_ms, ts_bj, strategy_id, symbol, interval_mins, condition_id, window_start_sec,
+    window_end_sec, t_rel, btc_mid, eth_mid, spot_open, up_bid, up_ask, dn_bid, dn_ask,
     sigma_1m_bps, p_fair_up, session, eth_ready, btc_ret_60s_bps, eth_ret_60s_bps,
     eth_rel_up_bps, phase, up_shares, dn_shares
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 _INSERT_ORDER_EVENT_SQL = """
 INSERT INTO order_events (
-    ts_ms, ts_bj, symbol, interval_mins, condition_id, order_id, event_type,
+    ts_ms, ts_bj, strategy_id, symbol, interval_mins, condition_id, order_id, event_type,
     outcome, intent, price, qty, reason, latency_ms, adverse_inflight,
     btc_mid, eth_mid, up_bid, up_ask, dn_bid, dn_ask, p_fair_up,
     sigma_1m_bps, session, eth_rel_bps
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 
@@ -232,12 +251,7 @@ class TradeStore:
         self._tape_dropped = 0
 
         # Initialize schema synchronously so readers can query immediately
-        conn = sqlite3.connect(self._db_path)
-        try:
-            conn.executescript(_SCHEMA_SQL)
-            conn.commit()
-        finally:
-            conn.close()
+        self._init_db()
 
         self._thread = threading.Thread(
             target=self._writer_loop,
@@ -245,6 +259,97 @@ class TradeStore:
             daemon=True,
         )
         self._thread.start()
+
+    def _init_db(self) -> None:
+        """Create schema, run idempotent migrations, and ensure indexes."""
+        conn = sqlite3.connect(self._db_path, timeout=5.0)
+        try:
+            conn.executescript(_SCHEMA_SQL)
+            self._ensure_strategy_id_columns(conn)
+            conn.executescript(_INDEX_SQL)
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _window_results_needs_unique_migration(conn: sqlite3.Connection) -> bool:
+        """Return True if ``window_results`` still has legacy ``UNIQUE(mode, condition_id)``."""
+        has_legacy_unique = False
+        has_strategy_unique = False
+        for row in conn.execute("PRAGMA index_list('window_results')").fetchall():
+            idx_name = str(row[1])
+            is_unique = int(row[2]) == 1
+            if not is_unique:
+                continue
+            cols = [
+                str(col[2])
+                for col in conn.execute(f'PRAGMA index_info("{idx_name}")').fetchall()
+            ]
+            if cols == ["mode", "strategy_id", "condition_id"]:
+                has_strategy_unique = True
+            elif cols == ["mode", "condition_id"]:
+                has_legacy_unique = True
+        return has_legacy_unique and not has_strategy_unique
+
+    @staticmethod
+    def _ensure_strategy_id_columns(conn: sqlite3.Connection) -> None:
+        """Idempotently add ``strategy_id`` to legacy tables without losing any rows."""
+        missing_tables: list[str] = []
+        for table in _STRATEGY_TABLES:
+            cols = {
+                str(row[1])
+                for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            if cols and "strategy_id" not in cols:
+                missing_tables.append(table)
+
+        needs_unique_upgrade = TradeStore._window_results_needs_unique_migration(conn)
+        if not missing_tables and not needs_unique_upgrade:
+            return
+
+        if conn.in_transaction:
+            conn.commit()
+        prev_isolation = conn.isolation_level
+        conn.isolation_level = None
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for table in missing_tables:
+                conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN strategy_id TEXT NOT NULL DEFAULT ''"
+                )
+
+            if needs_unique_upgrade:
+                conn.execute("DROP TABLE IF EXISTS window_results__migration")
+                conn.execute(
+                    f"CREATE TABLE window_results__migration ({_WINDOW_RESULTS_TABLE_BODY_SQL})"
+                )
+                existing_cols = [
+                    str(r[1])
+                    for r in conn.execute("PRAGMA table_info(window_results)").fetchall()
+                ]
+                new_cols = {
+                    str(r[1])
+                    for r in conn.execute(
+                        "PRAGMA table_info(window_results__migration)"
+                    ).fetchall()
+                }
+                copy_cols = [c for c in existing_cols if c in new_cols]
+                cols_csv = ", ".join(copy_cols)
+                conn.execute(
+                    f"INSERT INTO window_results__migration ({cols_csv}) "
+                    f"SELECT {cols_csv} FROM window_results"
+                )
+                conn.execute("DROP TABLE window_results")
+                conn.execute(
+                    "ALTER TABLE window_results__migration RENAME TO window_results"
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.isolation_level = prev_isolation
 
     @property
     def db_path(self) -> Path:
@@ -296,6 +401,7 @@ class TradeStore:
         fee: float = 0.0,
         adverse_inflight: bool = False,
         spot_mid: float | None = None,
+        strategy_id: str = "",
     ) -> bool:
         """Non-blockingly enqueue a single order fill record."""
         ts_utc, ts_bj = _now_timestamps()
@@ -306,6 +412,7 @@ class TradeStore:
                 ts_utc,
                 ts_bj,
                 mode.upper(),
+                str(strategy_id or "").strip(),
                 symbol.upper(),
                 int(interval_mins),
                 condition_id,
@@ -346,6 +453,7 @@ class TradeStore:
         maker_fills: int,
         taker_fills: int,
         flips: int,
+        strategy_id: str = "",
     ) -> bool:
         """Non-blockingly enqueue a settled window PnL record."""
         ts_utc, ts_bj = _now_timestamps()
@@ -355,6 +463,7 @@ class TradeStore:
                 ts_utc,
                 ts_bj,
                 mode.upper(),
+                str(strategy_id or "").strip(),
                 symbol.upper(),
                 int(interval_mins),
                 condition_id,
@@ -386,6 +495,7 @@ class TradeStore:
         condition_id: str,
         event_type: str,
         amount_usdc: float,
+        strategy_id: str = "",
     ) -> bool:
         """Non-blockingly enqueue a Merge or Redeem collateral recycling record."""
         ts_utc, ts_bj = _now_timestamps()
@@ -395,6 +505,7 @@ class TradeStore:
                 ts_utc,
                 ts_bj,
                 mode.upper(),
+                str(strategy_id or "").strip(),
                 symbol.upper(),
                 int(interval_mins),
                 condition_id,
@@ -430,6 +541,7 @@ class TradeStore:
         phase: str | None = None,
         up_shares: float = 0.0,
         dn_shares: float = 0.0,
+        strategy_id: str = "",
     ) -> bool:
         """Non-blockingly enqueue a synchronized 1Hz spot+CLOB telemetry snapshot."""
         ts_i = int(ts_ms)
@@ -438,6 +550,7 @@ class TradeStore:
             (
                 ts_i,
                 _bj_ts_from_ms(ts_i),
+                str(strategy_id or "").strip(),
                 symbol.upper(),
                 int(interval_mins),
                 condition_id,
@@ -491,6 +604,7 @@ class TradeStore:
         sigma_1m_bps: float | None = None,
         session: str | None = None,
         eth_rel_bps: float | None = None,
+        strategy_id: str = "",
     ) -> bool:
         """Non-blockingly enqueue a lifecycle order telemetry record."""
         ts_i = int(ts_ms)
@@ -499,6 +613,7 @@ class TradeStore:
             (
                 ts_i,
                 _bj_ts_from_ms(ts_i),
+                str(strategy_id or "").strip(),
                 symbol.upper(),
                 int(interval_mins),
                 condition_id,
@@ -632,19 +747,94 @@ class TradeStore:
     def query_target_stats(
         db_path: str | Path,
         *,
-        mode: str,
+        mode: str = "LIVE",
         symbol: str,
         interval_mins: int,
+        strategy_id: str | None = None,
+        fallback_legacy_unlabeled: bool = False,
     ) -> tuple[int, int, float]:
-        """Return ``(wins, losses, cumulative_pnl)`` for one ``(mode, symbol, interval_mins)``.
+        """Return ``(wins, losses, cumulative_pnl)`` for one target or strategy.
 
-        Counts at most 1 win or 1 loss per ``condition_id`` (``UNIQUE(mode, condition_id)``).
+        When ``strategy_id`` is provided and non-empty, only rows with that exact
+        ``strategy_id`` are aggregated. If zero rows match and
+        ``fallback_legacy_unlabeled`` is True, unlabeled legacy rows
+        (``strategy_id = ''``) for ``(mode, symbol, interval_mins)`` are returned;
+        otherwise ``(0, 0, 0.0)`` is returned so a new strategy never inherits
+        another strategy's PnL.
+
+        When ``strategy_id`` is ``None`` (or empty), legacy behavior aggregates
+        all rows matching ``(mode, symbol, interval_mins)``.
         """
         path = Path(db_path)
         if not path.exists():
             return (0, 0, 0.0)
+        mode_u = mode.upper()
+        sym_u = symbol.strip().upper().removesuffix("USDT")
+        int_m = int(interval_mins)
+        sid = strategy_id.strip() if strategy_id is not None else ""
+
         conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
         try:
+            if sid:
+                cols = {
+                    str(r[1])
+                    for r in conn.execute("PRAGMA table_info(window_results)").fetchall()
+                }
+                if "strategy_id" not in cols:
+                    if not fallback_legacy_unlabeled:
+                        return (0, 0, 0.0)
+                    row = conn.execute(
+                        """
+                        SELECT
+                            COALESCE(SUM(CASE WHEN total_cost > 0 AND net_pnl > 1e-6
+                                              THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN total_cost > 0 AND net_pnl < -1e-6
+                                              THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(net_pnl), 0.0)
+                        FROM window_results
+                        WHERE mode = ? AND symbol = ? AND interval_mins = ?
+                        """,
+                        (mode_u, sym_u, int_m),
+                    ).fetchone()
+                    if not row:
+                        return (0, 0, 0.0)
+                    return (int(row[0]), int(row[1]), float(row[2]))
+
+                row = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*),
+                        COALESCE(SUM(CASE WHEN total_cost > 0 AND net_pnl > 1e-6
+                                          THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN total_cost > 0 AND net_pnl < -1e-6
+                                          THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(net_pnl), 0.0)
+                    FROM window_results
+                    WHERE mode = ? AND symbol = ? AND interval_mins = ? AND strategy_id = ?
+                    """,
+                    (mode_u, sym_u, int_m, sid),
+                ).fetchone()
+                if row and int(row[0]) > 0:
+                    return (int(row[1]), int(row[2]), float(row[3]))
+                if not fallback_legacy_unlabeled:
+                    return (0, 0, 0.0)
+                legacy_row = conn.execute(
+                    """
+                    SELECT
+                        COALESCE(SUM(CASE WHEN total_cost > 0 AND net_pnl > 1e-6
+                                          THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN total_cost > 0 AND net_pnl < -1e-6
+                                          THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(net_pnl), 0.0)
+                    FROM window_results
+                    WHERE mode = ? AND symbol = ? AND interval_mins = ? AND strategy_id = ''
+                    """,
+                    (mode_u, sym_u, int_m),
+                ).fetchone()
+                if not legacy_row:
+                    return (0, 0, 0.0)
+                return (int(legacy_row[0]), int(legacy_row[1]), float(legacy_row[2]))
+
             row = conn.execute(
                 """
                 SELECT
@@ -656,11 +846,89 @@ class TradeStore:
                 FROM window_results
                 WHERE mode = ? AND symbol = ? AND interval_mins = ?
                 """,
-                (mode.upper(), symbol.strip().upper().removesuffix("USDT"), int(interval_mins)),
+                (mode_u, sym_u, int_m),
             ).fetchone()
             if not row:
                 return (0, 0, 0.0)
             return (int(row[0]), int(row[1]), float(row[2]))
+        finally:
+            conn.close()
+
+    @staticmethod
+    def query_all_strategy_stats(
+        db_path: str | Path,
+        *,
+        mode: str = "LIVE",
+    ) -> list[dict[str, Any]]:
+        """Aggregate ``window_results`` grouped by ``(strategy_id, symbol, interval_mins)``."""
+        path = Path(db_path)
+        if not path.exists():
+            return []
+
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(window_results)").fetchall()
+            }
+            if not cols:
+                return []
+            has_strategy_col = "strategy_id" in cols
+            mode_u = mode.upper() if mode else ""
+            where = "WHERE mode = ?" if mode_u else ""
+            args: tuple[Any, ...] = (mode_u,) if mode_u else ()
+
+            if has_strategy_col:
+                sql = f"""
+                SELECT
+                    strategy_id,
+                    symbol,
+                    interval_mins,
+                    COALESCE(SUM(CASE WHEN total_cost > 0 AND net_pnl > 1e-6
+                                      THEN 1 ELSE 0 END), 0) AS wins,
+                    COALESCE(SUM(CASE WHEN total_cost > 0 AND net_pnl < -1e-6
+                                      THEN 1 ELSE 0 END), 0) AS losses,
+                    COUNT(*) AS windows,
+                    COALESCE(SUM(net_pnl), 0.0) AS net_pnl,
+                    COALESCE(SUM(total_cost), 0.0) AS total_cost,
+                    COALESCE(SUM(merged_shares), 0.0) AS merged_shares
+                FROM window_results {where}
+                GROUP BY strategy_id, symbol, interval_mins
+                ORDER BY strategy_id, symbol, interval_mins
+                """
+            else:
+                sql = f"""
+                SELECT
+                    '' AS strategy_id,
+                    symbol,
+                    interval_mins,
+                    COALESCE(SUM(CASE WHEN total_cost > 0 AND net_pnl > 1e-6
+                                      THEN 1 ELSE 0 END), 0) AS wins,
+                    COALESCE(SUM(CASE WHEN total_cost > 0 AND net_pnl < -1e-6
+                                      THEN 1 ELSE 0 END), 0) AS losses,
+                    COUNT(*) AS windows,
+                    COALESCE(SUM(net_pnl), 0.0) AS net_pnl,
+                    COALESCE(SUM(total_cost), 0.0) AS total_cost,
+                    COALESCE(SUM(merged_shares), 0.0) AS merged_shares
+                FROM window_results {where}
+                GROUP BY symbol, interval_mins
+                ORDER BY symbol, interval_mins
+                """
+            return [
+                {
+                    "strategy_id": str(r["strategy_id"]),
+                    "symbol": str(r["symbol"]),
+                    "interval_mins": int(r["interval_mins"]),
+                    "wins": int(r["wins"]),
+                    "losses": int(r["losses"]),
+                    "windows": int(r["windows"]),
+                    "net_pnl": float(r["net_pnl"]),
+                    "total_cost": float(r["total_cost"]),
+                    "merged_shares": float(r["merged_shares"]),
+                }
+                for r in conn.execute(sql, args).fetchall()
+            ]
         finally:
             conn.close()
 
