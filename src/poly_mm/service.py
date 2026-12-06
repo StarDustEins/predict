@@ -10,10 +10,12 @@ Centralizes all shared multi-strategy runtime plumbing:
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import gc
 import json
 import sqlite3
-import threading
+import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
@@ -961,13 +963,19 @@ class MultiStrategyRuntime:
             return self.notifier.send_sync(msg)
         return self.notifier.send(msg)
 
-    def _summary_loop_worker(self, stop_event: threading.Event) -> None:
+    async def _summary_loop(self) -> None:
+        """Periodic TG summary emitter on the main asyncio loop (PyO3 Strategy is !Send)."""
         interval_sec = max(60, int(self.tg_summary_mins) * 60)
-        while not stop_event.wait(timeout=interval_sec):
+        while True:
+            await asyncio.sleep(interval_sec)
             try:
                 self._emit_lifecycle_alert("SUMMARY")
-            except Exception:
-                pass
+            except Exception as exc:
+                print(
+                    f"[TG] summary loop error: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
     async def run_async(self, *, logger: Any | None = None) -> None:
         """Warm up shared feeds once per symbol, start worker, and run the LiveNode."""
@@ -981,22 +989,19 @@ class MultiStrategyRuntime:
         if self.worker is not None:
             await self.worker.start()
         self._emit_lifecycle_alert("STARTED")
-        summary_stop = threading.Event()
-        summary_thread: threading.Thread | None = None
+        summary_task: asyncio.Task[None] | None = None
         if self.notifier.enabled and self.tg_notify_summary and self.tg_summary_mins > 0:
-            summary_thread = threading.Thread(
-                target=self._summary_loop_worker,
-                args=(summary_stop,),
+            summary_task = asyncio.create_task(
+                self._summary_loop(),
                 name="poly-mm-tg-summary",
-                daemon=True,
             )
-            summary_thread.start()
         try:
             await self.node.run_async()
         finally:
-            summary_stop.set()
-            if summary_thread is not None:
-                summary_thread.join(timeout=1.0)
+            if summary_task is not None:
+                summary_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await summary_task
             self._emit_lifecycle_alert("STOPPED")
             self.notifier.stop(wait_sec=2.0)
             if self.worker is not None:
