@@ -7,10 +7,14 @@ NautilusTrader event loop never block on HTTP I/O. Automatically disables itself
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
 import queue
+import socket
+import ssl
+import sys
 import threading
 import time
 import urllib.error
@@ -19,6 +23,41 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
+
+
+class _IPv4HTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection resolving AF_INET only to bypass blackholed IPv6 routes."""
+
+    def connect(self) -> None:
+        infos = socket.getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_STREAM)
+        last_err: OSError | None = None
+        ctx = getattr(self, "_context", None) or ssl.create_default_context()
+        for family, socktype, proto, _, sockaddr in infos:
+            sock: socket.socket | None = None
+            try:
+                sock = socket.socket(family, socktype, proto)
+                if self.timeout is not None:
+                    sock.settimeout(self.timeout)
+                sock.connect(sockaddr)
+                self.sock = ctx.wrap_socket(sock, server_hostname=self.host)
+                return
+            except OSError as exc:
+                last_err = exc
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+        if last_err is not None:
+            raise last_err
+        super().connect()
+
+
+class _IPv4HTTPSHandler(urllib.request.HTTPSHandler):
+    """urllib HTTPSHandler preferring IPv4 sockets for reliable Telegram API pushes."""
+
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_IPv4HTTPSConnection, req, context=self._context)
 
 
 class TelegramNotifier:
@@ -33,12 +72,16 @@ class TelegramNotifier:
         enabled: bool = True,
         max_queue: int = 64,
         timeout_sec: float = 8.0,
+        max_retries: int = 3,
+        retry_backoff_sec: float = 0.5,
     ) -> None:
         self._bot_token = (bot_token or "").strip()
         self._chat_id = (chat_id or "").strip()
         self._proxy_url = (proxy_url or "").strip() or None
         self._enabled = bool(enabled and self._bot_token and self._chat_id)
         self._timeout_sec = max(1.0, float(timeout_sec))
+        self._max_retries = max(1, int(max_retries))
+        self._retry_backoff_sec = max(0.0, float(retry_backoff_sec))
 
         self._queue: queue.Queue[str | None] = queue.Queue(maxsize=max(4, max_queue))
         self._throttle_lock = threading.Lock()
@@ -89,7 +132,7 @@ class TelegramNotifier:
         if proxy_url:
             handler = urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
             return urllib.request.build_opener(handler)
-        return urllib.request.build_opener()
+        return urllib.request.build_opener(_IPv4HTTPSHandler(context=ssl.create_default_context()))
 
     @property
     def enabled(self) -> bool:
@@ -170,21 +213,53 @@ class TelegramNotifier:
         req = urllib.request.Request(
             url,
             data=payload,
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "Connection": "close",
+            },
             method="POST",
         )
-        try:
-            with self._opener.open(req, timeout=self._timeout_sec) as resp:
-                ok = 200 <= getattr(resp, "status", 200) < 300
-                if ok:
-                    self._sent_count += 1
-                else:
-                    self._error_count += 1
-                return ok
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            self._error_count += 1
-            logger.warning("Telegram sendMessage failed: %s", exc)
-            return False
+        title = text.splitlines()[0][:60] if text else ""
+        last_exc: Exception | None = None
+        for attempt in range(1, self._max_retries + 1):
+            try:
+                with self._opener.open(req, timeout=self._timeout_sec) as resp:
+                    status = int(getattr(resp, "status", 200))
+                    ok = 200 <= status < 300
+                    if ok:
+                        self._sent_count += 1
+                        print(
+                            f"[TG] sent ok (#{self._sent_count}, attempt={attempt}): {title}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        return True
+                    last_exc = RuntimeError(f"HTTP {status}")
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                last_exc = exc
+                # Non-retryable 4xx client error (except 429 rate-limit)
+                if (
+                    isinstance(exc, urllib.error.HTTPError)
+                    and 400 <= exc.code < 500
+                    and exc.code != 429
+                ):
+                    break
+            if attempt < self._max_retries and self._retry_backoff_sec > 0.0:
+                time.sleep(self._retry_backoff_sec * attempt)
+
+        self._error_count += 1
+        logger.warning(
+            "Telegram sendMessage failed after %d attempt(s) (%s): %s",
+            self._max_retries,
+            title,
+            last_exc,
+        )
+        print(
+            f"[TG] sendMessage FAILED after {self._max_retries} attempt(s) ({title}): {last_exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
 
     def _worker_loop(self) -> None:
         while True:

@@ -10,11 +10,10 @@ Centralizes all shared multi-strategy runtime plumbing:
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
 import gc
 import json
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
@@ -962,10 +961,9 @@ class MultiStrategyRuntime:
             return self.notifier.send_sync(msg)
         return self.notifier.send(msg)
 
-    async def _summary_loop(self) -> None:
+    def _summary_loop_worker(self, stop_event: threading.Event) -> None:
         interval_sec = max(60, int(self.tg_summary_mins) * 60)
-        while True:
-            await asyncio.sleep(interval_sec)
+        while not stop_event.wait(timeout=interval_sec):
             try:
                 self._emit_lifecycle_alert("SUMMARY")
             except Exception:
@@ -983,20 +981,24 @@ class MultiStrategyRuntime:
         if self.worker is not None:
             await self.worker.start()
         self._emit_lifecycle_alert("STARTED")
-        summary_task: asyncio.Task[None] | None = None
+        summary_stop = threading.Event()
+        summary_thread: threading.Thread | None = None
         if self.notifier.enabled and self.tg_notify_summary and self.tg_summary_mins > 0:
-            summary_task = asyncio.create_task(
-                self._summary_loop(),
+            summary_thread = threading.Thread(
+                target=self._summary_loop_worker,
+                args=(summary_stop,),
                 name="poly-mm-tg-summary",
+                daemon=True,
             )
+            summary_thread.start()
         try:
             await self.node.run_async()
         finally:
-            if summary_task is not None:
-                summary_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await summary_task
+            summary_stop.set()
+            if summary_thread is not None:
+                summary_thread.join(timeout=1.0)
             self._emit_lifecycle_alert("STOPPED")
+            self.notifier.stop(wait_sec=2.0)
             if self.worker is not None:
                 await self.worker.stop(flush=True)
 

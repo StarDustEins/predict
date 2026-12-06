@@ -443,3 +443,42 @@ def test_format_service_lifecycle_alert_mixed_live_and_paper() -> None:
         "2️⃣ [实盘] Sniper-15m · BTC 15m ($25)\n"
         "3️⃣ [模拟] ETH-Paper · ETH 5m · -$44.59 · 47W/35L (57%)"
     )
+
+
+def test_telegram_notifier_retries_transient_connection_reset() -> None:
+    notifier = tg.TelegramNotifier(
+        bot_token="123:test",
+        chat_id="999",
+        enabled=True,
+        max_retries=3,
+        retry_backoff_sec=0.0,
+    )
+    attempts = 0
+
+    class _FakeResp:
+        status = 200
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    class _FlakyOpener:
+        def open(self, _req: object, timeout: float = 8.0) -> _FakeResp:
+            nonlocal attempts
+            _ = timeout
+            attempts += 1
+            if attempts < 2:
+                raise ConnectionResetError(104, "Connection reset by peer")
+            return _FakeResp()
+
+    try:
+        notifier._opener = _FlakyOpener()  # type: ignore[assignment]
+        ok = notifier.send_sync("🚀 服务启动\n\n🕐 03:00:00")
+        assert ok is True
+        assert attempts == 2
+        assert notifier.sent_count == 1
+        assert notifier.error_count == 0
+    finally:
+        notifier.stop(wait_sec=1.0)
