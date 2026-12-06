@@ -314,6 +314,26 @@ def _read_cgroup_cpu_throttle() -> dict[str, Any]:
     return out
 
 
+def _check_polymarket_geoblock() -> dict[str, Any]:
+    """Check official Polymarket geoblock status from this server's egress IP."""
+    raw = _fetch_text("https://polymarket.com/api/geoblock", timeout=4.0)
+    if not raw:
+        return {"checked": False}
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return {
+                "checked": True,
+                "blocked": bool(data.get("blocked")),
+                "country": data.get("country"),
+                "region": data.get("region"),
+                "ip": data.get("ip"),
+            }
+    except Exception:
+        pass
+    return {"checked": False}
+
+
 def probe_host_layer(env: dict[str, str]) -> dict[str, Any]:
     load_avg = os.getloadavg() if hasattr(os, "getloadavg") else None
     proxies = {
@@ -332,6 +352,7 @@ def probe_host_layer(env: dict[str, str]) -> dict[str, Any]:
     cgroup_throttle = _read_cgroup_cpu_throttle()
     loop_jitter = asyncio.run(_measure_event_loop_jitter())
     geo = _detect_cloud_and_geo()
+    geoblock = _check_polymarket_geoblock()
     clock = _measure_clock_skew()
     return {
         "hostname": socket.gethostname(),
@@ -344,6 +365,7 @@ def probe_host_layer(env: dict[str, str]) -> dict[str, Any]:
         "event_loop_jitter": asdict(loop_jitter),
         "proxies": proxies,
         "cloud_geo": geo,
+        "polymarket_geoblock": geoblock,
         "clock_skew": clock,
     }
 
@@ -984,6 +1006,33 @@ def build_diagnosis(report: dict[str, Any]) -> list[dict[str, str]]:
     auth = report["auth_clob"]
     db = report["live_db"]
 
+    # 0. Polymarket Geo-Block check (HARD blocker for live order placement)
+    gb = host.get("polymarket_geoblock") or {}
+    if gb.get("checked"):
+        if gb.get("blocked"):
+            findings.append(
+                {
+                    "layer": "GEOBLOCK",
+                    "status": "FAIL",
+                    "detail": (
+                        f"Polymarket GEO-BLOCKED this egress IP ({gb.get('ip')}, "
+                        f"{gb.get('country')}/{gb.get('region')})! "
+                        "Live POST /order will be rejected."
+                    ),
+                }
+            )
+        else:
+            findings.append(
+                {
+                    "layer": "GEOBLOCK",
+                    "status": "PASS",
+                    "detail": (
+                        f"Polymarket trading ALLOWED from {gb.get('country')}/{gb.get('region')} "
+                        f"({gb.get('ip')})."
+                    ),
+                }
+            )
+
     # 1. Server / CPU / Event-loop check
     steal = host.get("cpu_steal", {}).get("steal_pct")
     jitter_p95 = _stat_p95(host.get("event_loop_jitter"))
@@ -1130,6 +1179,12 @@ def print_report(report: dict[str, Any]) -> None:
     print("\n[Layer 0] Host & System")
     print(f"  Host / Cloud : {h['hostname']} | {cloud.strip()}")
     print(f"  Public IP/Geo: {geo.get('public_ip', '?')} | {loc or '?'} | {geo.get('org', '?')}")
+    gb = h.get("polymarket_geoblock") or {}
+    if gb.get("checked"):
+        gb_tag = "BLOCKED" if gb.get("blocked") else "ALLOWED"
+        print(
+            f"  Poly Geoblock: {gb_tag} (country={gb.get('country')}, region={gb.get('region')})"
+        )
     print(f"  CPU / Load   : {h['cpu_count']} vCPU | load={h['load_avg']} | steal={h['cpu_steal']}")
     if h.get("cgroup_throttle"):
         print(f"  Cgroup Throt : {h['cgroup_throttle']}")
