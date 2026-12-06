@@ -2396,3 +2396,103 @@ def test_min_order_shares_guard_blocks_sub_minimum_orders(
         assert all(order.side == OrderSide.BUY for order in submitted)
     finally:
         engine.dispose()
+
+
+def test_far_future_pre_open_windows_skip_hot_path_eval_while_keeping_book_warm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Future rolling windows skip hot-path eval until open, cutting multi-window CPU."""
+    params = StrategyParams(min_open_sec=10.0, twap_window_sec=0.0)
+    engine, strat, ctx, up_inst, dn_inst, _submitted, _canceled = _build_registered_live_strategy(
+        monkeypatch, params, strategy_id_str="BUY-ONLY-PREOPEN-1"
+    )
+    try:
+        spot_inst_id = strat.config.spot_instrument_id
+        # 60s before window start: spot tick updates shared tracker, skips far-future window SM
+        t_far = W_START - 60 * NS_PER_SEC
+        strat.on_quote(_quote(spot_inst_id, "100000.00", "100000.00", "1.0000", t_far))
+        assert ctx.sm.last_spot is None
+
+        # Pre-open Polymarket quotes keep book_up/book_dn warm without invoking on_book_update
+        strat.on_quote(_quote(up_inst.id, "0.52", "0.54", "50.00", t_far + NS_PER_SEC))
+        strat.on_quote(_quote(dn_inst.id, "0.46", "0.48", "50.00", t_far + NS_PER_SEC))
+        assert ctx.book_up is not None and ctx.book_up.bid == pytest.approx(0.52)
+        assert ctx.book_dn is not None and ctx.book_dn.bid == pytest.approx(0.46)
+        assert ctx.sm.blocked_by_reason.get("pre_open", 0) == 0
+
+        # Within 5s of window start: spot tick warms up window shock monitor normally
+        t_near = W_START - 2 * NS_PER_SEC
+        strat.on_quote(_quote(spot_inst_id, "100010.00", "100010.00", "1.0000", t_near))
+        assert ctx.sm.last_spot == pytest.approx(100010.0)
+        pre_after_near = ctx.sm.blocked_by_reason.get("pre_open", 0)
+
+        # After window start: book update evaluates normally
+        strat.on_quote(_quote(up_inst.id, "0.55", "0.57", "50.00", W_START + NS_PER_SEC))
+        assert ctx.sm.blocked_by_reason.get("pre_open", 0) == pre_after_near + 1
+    finally:
+        engine.dispose()
+
+
+def test_hard_sl_fak_rejection_applies_short_backoff_without_blocking_soft_sl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HARD_SL FAK rejects back off 150->300->500ms without triggering 2s SOFT_SL lockout."""
+    params = StrategyParams(min_order_shares=5.0)
+    engine, strat, ctx, up_inst, dn_inst, submitted, _canceled = _build_registered_live_strategy(
+        monkeypatch, params, strategy_id_str="BUY-ONLY-FAK-1"
+    )
+    try:
+        monkeypatch.setattr(strat, "_free_collateral", lambda: 100.0)
+        t0 = W_START + 30 * NS_PER_SEC
+        strat._execute_actions(ctx, [PlaceTakerBuy("Down", 5.0, 0.82, OrderIntent.HARD_SL)], t0)
+        assert len(submitted) == 1
+        cid1 = submitted[-1].client_order_id.value
+
+        def _fak_reject(cid_str: str, ts_ns: int) -> OrderRejected:
+            return OrderRejected(
+                trader_id=strat.trader_id,
+                strategy_id=strat.strategy_id,
+                instrument_id=dn_inst.id,
+                client_order_id=ClientOrderId(cid_str),
+                account_id=AccountId("POLYMARKET-001"),
+                reason="no orders found to match with FAK order.",
+                event_id=UUID4(),
+                ts_event=ts_ns,
+                ts_init=ts_ns,
+                reconciliation=False,
+                due_post_only=False,
+            )
+
+        # 1st FAK reject -> 150ms backoff on taker SL only; reject_backoff_until_ns stays 0
+        strat.on_order_rejected(_fak_reject(cid1, t0 + 10 * NS_PER_MS))
+        assert ctx.taker_sl_backoff_until_ns == t0 + 160 * NS_PER_MS
+        assert ctx.reject_backoff_until_ns == 0
+
+        # Blocked within 150ms, while SOFT_SL maker bid is NOT blocked
+        strat._execute_actions(
+            ctx,
+            [
+                PlaceTakerBuy("Down", 5.0, 0.82, OrderIntent.HARD_SL),
+                PlaceMakerBid("Down", 0.78, 5.0, OrderIntent.SOFT_SL),
+            ],
+            t0 + 100 * NS_PER_MS,
+        )
+        assert ctx.sm.blocked_by_reason.get("taker_sl_reject_backoff", 0) == 1
+        assert len(submitted) == 2  # SOFT_SL went through!
+
+        # After 150ms, 2nd HARD_SL submits; 2nd FAK reject -> 300ms; 3rd -> 500ms
+        t1 = t0 + 170 * NS_PER_MS
+        strat._execute_actions(ctx, [PlaceTakerBuy("Down", 5.0, 0.83, OrderIntent.HARD_SL)], t1)
+        assert len(submitted) == 3
+        cid2 = submitted[-1].client_order_id.value
+        strat.on_order_rejected(_fak_reject(cid2, t1 + 10 * NS_PER_MS))
+        assert ctx.taker_sl_backoff_until_ns == t1 + 310 * NS_PER_MS
+
+        t2 = t1 + 320 * NS_PER_MS
+        strat._execute_actions(ctx, [PlaceTakerBuy("Down", 5.0, 0.84, OrderIntent.HARD_SL)], t2)
+        assert len(submitted) == 4
+        cid3 = submitted[-1].client_order_id.value
+        strat.on_order_rejected(_fak_reject(cid3, t2 + 10 * NS_PER_MS))
+        assert ctx.taker_sl_backoff_until_ns == t2 + 510 * NS_PER_MS
+    finally:
+        engine.dispose()

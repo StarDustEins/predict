@@ -95,6 +95,8 @@ class _WindowContext:
     consecutive_po_rejects: int = 0
     consecutive_tp_min_size_rejects: int = 0
     tp_lock_extra_buffer_until_ns: int = 0
+    taker_sl_backoff_until_ns: int = 0
+    consecutive_taker_sl_rejects: int = 0
 
 
 class BuyOnlyFavoriteMMStrategy(Strategy):
@@ -335,6 +337,12 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         if isinstance(sm, SniperWindowStateMachine):
             summary["strategy_type"] = "mtf_sniper"
             summary["p_model_up"] = snap.get("p_model_up")
+            summary["p_stat_up"] = snap.get("p_stat_up")
+            summary["z_score"] = snap.get("z_score")
+            summary["expected_return_bps"] = snap.get("expected_return_bps")
+            summary["spot_return_bps"] = snap.get("spot_return_bps")
+            summary["sigma_cons_1m_bps"] = snap.get("sigma_cons_1m_bps")
+            summary["spot_open_clean"] = snap.get("spot_open_clean")
             summary["signal_track"] = snap.get("signal_track")
             summary["entries_filled"] = snap.get("entries_filled", 0)
             summary["entries_by_track"] = snap.get("entries_by_track", {})
@@ -1039,6 +1047,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 vol_estimator=self._vol_estimator,
                 twap_tracker=self._spot_twap,
                 ma_engine=self._ma_engine,
+                cross_asset_monitor=self._cross_asset_monitor,
+                chop_monitor=self._chop_monitor,
             )
         else:
             sm = WindowStateMachine(
@@ -1055,14 +1065,33 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         now_ns = self._now_ns()
         if now_ns >= window_start_ns and self._last_spot_mid is not None:
             anchor: float | None = None
+            from_window_start_twap = False
+            start_ms = window_start_ns // 1_000_000
+            max_lag_ms = int(round(self.params.sniper_max_open_anchor_lag_sec * 1000.0))
             if self.params.twap_window_sec > 0.0:
                 anchor = self._spot_twap.twap(
-                    end_ms=window_start_ns // 1_000_000,
+                    end_ms=start_ms,
                     window_sec=self.params.twap_window_sec,
                 )
-                if anchor is None:
+                if (
+                    anchor is not None
+                    and anchor > 0.0
+                    and self._spot_twap.has_fresh_sample_near(start_ms, max_lag_ms)
+                ):
+                    from_window_start_twap = True
+                elif anchor is None or anchor <= 0.0:
                     anchor = self._spot_twap.twap(window_sec=self.params.twap_window_sec)
-            sm.set_spot_open(anchor if anchor is not None else self._last_spot_mid)
+            resolved_anchor = (
+                anchor if anchor is not None and anchor > 0.0 else self._last_spot_mid
+            )
+            if isinstance(sm, SniperWindowStateMachine):
+                lag_sec = max(0.0, (now_ns - window_start_ns) / 1e9)
+                clean_anchor = from_window_start_twap or (
+                    lag_sec <= self.params.sniper_max_open_anchor_lag_sec + 1e-9
+                )
+                sm.set_spot_open(resolved_anchor, clean=clean_anchor)
+            else:
+                sm.set_spot_open(resolved_anchor)
         ctx = _WindowContext(
             condition_id=condition_id,
             up_instrument_id=up_instrument_id,
@@ -1184,16 +1213,26 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 return
             self._update_shared_spot_trackers(mid, ts_ns)
             for ctx in self._windows.values():
-                if ctx.sm.phase == WindowPhase.EXPIRED:
+                sm = ctx.sm
+                if sm.phase == WindowPhase.EXPIRED:
+                    continue
+                # Skip far-future pre-open windows (>5s before open) on the spot hot path
+                # to eliminate redundant per-tick evaluations across 20+ rolling windows.
+                if (
+                    ts_ns + 5_000_000_000 < sm.window_start_ns
+                    and sm.active_order is None
+                    and sm.up_shares <= 0.0
+                    and sm.dn_shares <= 0.0
+                ):
                     continue
                 if (
                     self.params.dynamic_sizing_enabled
-                    and not ctx.sm.sizing_frozen
+                    and not sm.sizing_frozen
                     and ctx.book_up is not None
                     and ctx.book_dn is not None
                 ):
                     self._refresh_window_sizing(ctx, ts_ns)
-                actions = ctx.sm.on_spot_tick(mid, ts_ns, ctx.book_up, ctx.book_dn)
+                actions = sm.on_spot_tick(mid, ts_ns, ctx.book_up, ctx.book_dn)
                 if actions:
                     self._execute_actions(ctx, actions, ts_ns)
             return
@@ -1228,10 +1267,23 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         else:
             ctx.book_dn = top
 
+        sm = ctx.sm
+        if sm.phase == WindowPhase.EXPIRED:
+            return
+        # Keep top-of-book warm for future windows, but skip heavy book evaluation & tape
+        # until window_start_ns so future rolling windows don't starve the event loop.
+        if (
+            ts_ns < sm.window_start_ns
+            and sm.active_order is None
+            and sm.up_shares <= 0.0
+            and sm.dn_shares <= 0.0
+        ):
+            return
+
         if ctx.book_up is not None and ctx.book_dn is not None:
-            if self.params.dynamic_sizing_enabled and not ctx.sm.sizing_frozen:
+            if self.params.dynamic_sizing_enabled and not sm.sizing_frozen:
                 self._refresh_window_sizing(ctx, ts_ns)
-            actions = ctx.sm.on_book_update(ts_ns, ctx.book_up, ctx.book_dn)
+            actions = sm.on_book_update(ts_ns, ctx.book_up, ctx.book_dn)
             if actions:
                 self._execute_actions(ctx, actions, ts_ns)
             self._maybe_record_market_tape(ctx, ts_ns)
@@ -1735,6 +1787,12 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 if action.intent == OrderIntent.BUILD and ts_ns < ctx.reject_backoff_until_ns:
                     ctx.sm._record_blocked("reject_backoff")
                     continue
+                if (
+                    action.intent in (OrderIntent.HARD_SL, OrderIntent.TP_LOCK)
+                    and ts_ns < ctx.taker_sl_backoff_until_ns
+                ):
+                    ctx.sm._record_blocked("taker_sl_reject_backoff")
+                    continue
                 inst_id = (
                     ctx.up_instrument_id if action.outcome == "Up" else ctx.down_instrument_id
                 )
@@ -1807,6 +1865,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         if ctx is not None:
             ctx.consecutive_po_rejects = 0
             ctx.consecutive_tp_min_size_rejects = 0
+            ctx.consecutive_taker_sl_rejects = 0
+            ctx.taker_sl_backoff_until_ns = 0
 
         acc_ts_ns = self._now_ns(event.ts_event)
         acc_ts_ms = acc_ts_ns // 1_000_000
@@ -1884,6 +1944,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
 
         ctx.consecutive_po_rejects = 0
         ctx.consecutive_tp_min_size_rejects = 0
+        ctx.consecutive_taker_sl_rejects = 0
+        ctx.taker_sl_backoff_until_ns = 0
 
         is_taker = event.liquidity_side == LiquiditySide.TAKER
         fee = event.commission.as_double() if event.commission is not None else 0.0
@@ -2053,6 +2115,24 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             latency_ms=float(now_ms - sub_ts_ms) if sub_ts_ms is not None else None,
         )
         reason_lower = (event.reason or "").lower()
+        is_fak_no_match = (
+            "no orders found to match" in reason_lower
+            or "fak" in reason_lower
+            or "fok" in reason_lower
+        )
+        if rejected_intent in (OrderIntent.HARD_SL, OrderIntent.TP_LOCK) and is_fak_no_match:
+            ctx.consecutive_taker_sl_rejects += 1
+            if ctx.consecutive_taker_sl_rejects == 1:
+                sl_backoff_ns = 150_000_000
+            elif ctx.consecutive_taker_sl_rejects == 2:
+                sl_backoff_ns = 300_000_000
+            else:
+                sl_backoff_ns = 500_000_000
+            ctx.taker_sl_backoff_until_ns = max(
+                ctx.taker_sl_backoff_until_ns,
+                now_ns + sl_backoff_ns,
+            )
+            return
         if event.due_post_only:
             if rejected_intent == OrderIntent.SOFT_SL:
                 backoff_ns = 0
