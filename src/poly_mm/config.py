@@ -22,6 +22,8 @@ class StrategyParams(BaseModel):
     symbol: str = "BTC"
     interval_mins: int = Field(default=5, gt=0)
     strategy_type: Literal["favorite_mm", "mtf_sniper"] = "favorite_mm"
+    strategy_label: str | None = None
+    allocated_budget_usdc: float | None = Field(default=None, gt=0.0)
     taker_fee_theta: float = Field(default=0.05, ge=0.0, le=1.0)
 
     # Sizing & caps (reverse-engineered from mo-money / almach / bosona)
@@ -91,6 +93,9 @@ class StrategyParams(BaseModel):
     # Notional-gated IOC taker dust TP_LOCK (opt-in; 0.0 = disabled)
     tp_taker_max_ask: float = Field(default=0.0, ge=0.0, le=0.25)
     tp_taker_min_notional_usdc: float = Field(default=1.02, ge=0.0)
+    # Opt-in EV-gated TP_LOCK guard (consumed by state_machine)
+    tp_require_ev_positive: bool = False
+    tp_ev_min_edge_cents: float = Field(default=0.005, ge=0.0, le=0.20)
     max_tp_cycles: int = Field(default=1, ge=1)
     post_tp_min_tau_sec: float = Field(default=240.0, ge=0.0)
     post_tp_max_price: float = Field(default=0.85, ge=0.01, le=0.99)
@@ -589,6 +594,8 @@ class BuyOnlyMMConfig(StrategyConfig):
     initial_peak_equity_usdc: float | None
     sibling_locked_collateral_fn: Callable[[], float] | None
     sibling_cumulative_pnl_fn: Callable[[], float] | None
+    strategy_label: str | None
+    allocated_budget_usdc: float | None
 
     def __new__(
         cls,
@@ -611,8 +618,13 @@ class BuyOnlyMMConfig(StrategyConfig):
         chop_monitor: Any | None = None,
         sibling_locked_collateral_fn: Callable[[], float] | None = None,
         sibling_cumulative_pnl_fn: Callable[[], float] | None = None,
+        strategy_label: str | None = None,
+        allocated_budget_usdc: float | None = None,
         **kwargs: Any,
     ) -> BuyOnlyMMConfig:
+        if allocated_budget_usdc is not None and allocated_budget_usdc <= 0.0:
+            msg = f"allocated_budget_usdc ({allocated_budget_usdc}) must be > 0.0"
+            raise ValueError(msg)
         inst = super().__new__(cls, **kwargs)
         inst.spot_instrument_id = spot_instrument_id
         inst.cross_asset_instrument_id = cross_asset_instrument_id
@@ -633,4 +645,8 @@ class BuyOnlyMMConfig(StrategyConfig):
         inst.initial_peak_equity_usdc = initial_peak_equity_usdc
         inst.sibling_locked_collateral_fn = sibling_locked_collateral_fn
         inst.sibling_cumulative_pnl_fn = sibling_cumulative_pnl_fn
+        inst.strategy_label = strategy_label
+        inst.allocated_budget_usdc = (
+            float(allocated_budget_usdc) if allocated_budget_usdc is not None else None
+        )
         return inst
