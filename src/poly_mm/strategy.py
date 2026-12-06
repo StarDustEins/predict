@@ -1535,16 +1535,12 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 ctx.sm._record_blocked("insufficient_balance")
                 return False
         else:
-            free_cash = self._free_collateral()
-            if avail_budget is not None:
-                free_cash = (
-                    min(free_cash, avail_budget) if free_cash is not None else avail_budget
-                )
+            wallet_free = self._free_collateral()
             if (
                 is_live
                 and self.params.min_free_balance_usdc > 0.0
-                and free_cash is not None
-                and free_cash < self.params.min_free_balance_usdc
+                and wallet_free is not None
+                and wallet_free < self.params.min_free_balance_usdc
             ):
                 ctx.sm._record_blocked("circuit_breaker_balance")
                 self._tg_send_throttled(
@@ -1556,7 +1552,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                         interval_mins=self.params.interval_mins,
                         reason_title="可用余额低于硬底线",
                         detail_lines=[
-                            f"💵 可用余额：${free_cash:.2f} "
+                            f"💵 可用余额：${wallet_free:.2f} "
                             f"(底线 ${self.params.min_free_balance_usdc:.2f})",
                         ],
                         strategy_label=strat_label,
@@ -1566,7 +1562,12 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 )
                 return False
 
-            if free_cash is not None and free_cash < required_usdc:
+            effective_free = wallet_free
+            if avail_budget is not None:
+                effective_free = (
+                    min(wallet_free, avail_budget) if wallet_free is not None else avail_budget
+                )
+            if effective_free is not None and effective_free < required_usdc:
                 ctx.sm._record_blocked("insufficient_balance")
                 return False
 
