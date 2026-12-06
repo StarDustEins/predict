@@ -47,7 +47,7 @@
   "tp_max_opp_price": 0.0,
   "tp_dust_opp_price": 0.02,
   "tp_dust_min_margin_cents": 0.04,
-  "tp_min_tau_sec": 30.0,
+  "tp_min_tau_sec": 90.0,
   "tp_taker_max_ask": 0.02,
   "tp_taker_min_notional_usdc": 1.02,
   "max_tp_cycles": 1,

@@ -740,6 +740,7 @@ def test_eqband_12_to_10_taper_and_production_config() -> None:
     assert btc.ma_cross_pinch_anchor_atr == pytest.approx(0.65)
     assert btc.ma_cross_pinch_max_fair_prob == pytest.approx(0.78)
     assert btc.ma_wall_confluence_block_atr == pytest.approx(0.60)
+    assert btc.tp_min_tau_sec == pytest.approx(90.0)
     assert btc.spot_shock_pre_submit_guard is True
     assert btc.soft_sl_cooldown_sec == pytest.approx(0.0)
     assert btc.soft_sl_clip_multiple == pytest.approx(2.0)
