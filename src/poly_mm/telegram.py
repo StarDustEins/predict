@@ -15,7 +15,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
 
@@ -198,7 +199,15 @@ class TelegramNotifier:
             self._post_message(item)
 
 
-__all__ = ["TelegramNotifier", "format_fill_alert", "format_window_alert"]
+__all__ = [
+    "TelegramNotifier",
+    "format_circuit_breaker_alert",
+    "format_fill_alert",
+    "format_service_lifecycle_alert",
+    "format_target_header",
+    "format_window_alert",
+    "resolve_strategy_label",
+]
 
 
 _INTENT_LABELS = {
@@ -207,6 +216,18 @@ _INTENT_LABELS = {
     "SOFT_SL": "软止损",
     "HARD_SL": "硬止损",
 }
+
+_LIFECYCLE_EVENTS: dict[str, tuple[str, str]] = {
+    "STARTED": ("🚀", "服务启动"),
+    "STOPPED": ("⏹️", "服务停止"),
+    "SUMMARY": ("📊", "运行摘要"),
+}
+
+
+def _mode_prefix(mode: str) -> tuple[bool, str]:
+    """Return ``(is_live, zh_prefix)`` normalized from mode string."""
+    is_live = mode.strip().upper() == "LIVE"
+    return is_live, ("实盘" if is_live else "模拟")
 
 
 def _short_time(time_bj: str) -> str:
@@ -228,6 +249,76 @@ def _fmt_odds(price: float) -> str:
     return f"{1.0 / price:.2f}x"
 
 
+def _fmt_signed_usdc(val: float) -> str:
+    """Format a signed USDC amount (e.g. '+$1.20', '-$3.50'), avoiding '-$0.00'."""
+    if val >= 0.0 or abs(val) < 0.005:
+        return f"+${abs(val):.2f}"
+    return f"-${abs(val):.2f}"
+
+
+def _render_alert_card(header: str, rows: Sequence[str]) -> str:
+    """Render a unified mobile-friendly Telegram card: header + blank line + rows."""
+    clean_header = header.strip()
+    clean_rows = [row for row in rows if row and row.strip()]
+    if not clean_rows:
+        return clean_header
+    return "\n".join([clean_header, "", *clean_rows])
+
+
+def resolve_strategy_label(
+    *,
+    strategy_type: str = "favorite_mm",
+    custom_label: str | None = None,
+    explicit_default: bool = False,
+) -> str | None:
+    """Resolve human-readable strategy badge for Telegram alert headers.
+
+    Priority:
+    1. Non-empty ``custom_label`` (stripped).
+    2. ``"Sniper"`` when ``strategy_type == "mtf_sniper"``.
+    3. ``"Favorite-MM"`` when ``explicit_default`` is True.
+    4. ``None`` otherwise (backward-compatible default).
+    """
+    if custom_label is not None:
+        cleaned = custom_label.strip()
+        if cleaned:
+            return cleaned
+    if strategy_type.strip().lower() == "mtf_sniper":
+        return "Sniper"
+    if explicit_default:
+        return "Favorite-MM"
+    return None
+
+
+def format_target_header(
+    symbol: str,
+    interval_mins: int,
+    strategy_label: str | None = None,
+    strategy_id: str | None = None,
+) -> str:
+    """Format target market header: ``BTC 5m`` or ``BTC 15m [Sniper]``."""
+    _ = strategy_id
+    sym = symbol.strip().upper()
+    clean_label = (strategy_label or "").strip()
+    if clean_label:
+        return f"{sym} {interval_mins}m [{clean_label}]"
+    return f"{sym} {interval_mins}m"
+
+
+def _strategy_id_row(
+    strategy_id: str | None,
+    strategy_label: str | None = None,
+) -> str | None:
+    """Return compact strategy identity line when ``strategy_id`` adds distinct info."""
+    clean_id = (strategy_id or "").strip()
+    if not clean_id:
+        return None
+    clean_label = (strategy_label or "").strip()
+    if clean_label and clean_id.lower() == clean_label.lower():
+        return None
+    return f"🧩 策略 {clean_id}"
+
+
 def format_fill_alert(
     *,
     mode: str,
@@ -244,12 +335,12 @@ def format_fill_alert(
     book_dn_bid: float | None = None,
     book_dn_ask: float | None = None,
     strategy_label: str | None = None,
+    strategy_id: str | None = None,
 ) -> str:
     """Format a clean multi-line mobile-friendly Telegram alert for an executed fill."""
     _ = (book_up_bid, book_up_ask, book_dn_bid, book_dn_ask)
-    is_live = mode.upper() == "LIVE"
+    is_live, prefix = _mode_prefix(mode)
     icon = "⚡" if is_live else "📝"
-    prefix = "实盘" if is_live else "模拟"
     action = _INTENT_LABELS.get((intent or "").upper(), "下单")
     t_str = _short_time(time_bj)
 
@@ -257,21 +348,23 @@ def format_fill_alert(
     if qty is not None and qty > 0.0:
         amt = f"{amt} ({_fmt_num(qty, 1)}股)"
 
-    target_str = (
-        f"{symbol.upper()} {interval_mins}m [{strategy_label}]"
-        if strategy_label
-        else f"{symbol.upper()} {interval_mins}m"
+    target_str = format_target_header(
+        symbol,
+        interval_mins,
+        strategy_label=strategy_label,
+        strategy_id=strategy_id,
     )
-    lines = [
-        f"{icon} {prefix}{action}",
-        "",
+    rows: list[str] = [
         f"🕐 {t_str}",
         f"🎯 {target_str} · 买{outcome}",
-        f"💵 {amt}",
     ]
+    sid_row = _strategy_id_row(strategy_id, strategy_label)
+    if sid_row is not None:
+        rows.append(sid_row)
+    rows.append(f"💵 {amt}")
     if price is not None and price > 0.0:
-        lines.append(f"📈 {_fmt_num(price * 100.0, 1)}¢ · {_fmt_odds(price)}")
-    return "\n".join(lines)
+        rows.append(f"📈 {_fmt_num(price * 100.0, 1)}¢ · {_fmt_odds(price)}")
+    return _render_alert_card(f"{icon} {prefix}{action}", rows)
 
 
 def format_window_alert(
@@ -287,16 +380,17 @@ def format_window_alert(
     wins: int | None = None,
     losses: int | None = None,
     strategy_label: str | None = None,
+    strategy_id: str | None = None,
 ) -> str:
     """Format a clean multi-line mobile-friendly Telegram alert for a settled window."""
     _ = side_label  # Aggregate stats pushes strictly by asset+interval (no Up/Down split)
-    is_live = mode.upper() == "LIVE"
-    prefix = "实盘" if is_live else "模拟"
+    _is_live, prefix = _mode_prefix(mode)
     t_str = _short_time(time_bj)
-    target = (
-        f"{symbol.upper()} {interval_mins}m [{strategy_label}]"
-        if strategy_label
-        else f"{symbol.upper()} {interval_mins}m"
+    target = format_target_header(
+        symbol,
+        interval_mins,
+        strategy_label=strategy_label,
+        strategy_id=strategy_id,
     )
 
     if net_pnl > 1e-6:
@@ -306,23 +400,150 @@ def format_window_alert(
     else:
         dot, pnl_icon = "⚪", "➖"
 
-    sign_pnl = f"+${net_pnl:.2f}" if net_pnl >= 0 else f"-${abs(net_pnl):.2f}"
-    lines = [
-        f"{dot} {prefix}结算",
-        "",
+    rows: list[str] = [
         f"🕐 {t_str}",
         f"🎯 {target}",
-        f"💵 投入 ${amount_usdc:.2f}",
-        f"{pnl_icon} 盈亏 {sign_pnl}",
     ]
+    sid_row = _strategy_id_row(strategy_id, strategy_label)
+    if sid_row is not None:
+        rows.append(sid_row)
+    rows.extend(
+        [
+            f"💵 投入 ${amount_usdc:.2f}",
+            f"{pnl_icon} 盈亏 {_fmt_signed_usdc(net_pnl)}",
+        ]
+    )
 
     if cumulative_pnl is not None:
-        sign_cum = (
-            f"+${cumulative_pnl:.2f}" if cumulative_pnl >= 0 else f"-${abs(cumulative_pnl):.2f}"
-        )
-        lines.append(f"📊 累计 {sign_cum}")
+        rows.append(f"📊 累计 {_fmt_signed_usdc(cumulative_pnl)}")
     if wins is not None and losses is not None and (wins + losses) > 0:
         total = wins + losses
         wr = wins / total * 100.0
-        lines.append(f"🏆 胜率 {wr:.1f}% ({wins}/{total})")
-    return "\n".join(lines)
+        rows.append(f"🏆 胜率 {wr:.1f}% ({wins}/{total})")
+    return _render_alert_card(f"{dot} {prefix}结算", rows)
+
+
+def format_circuit_breaker_alert(
+    *,
+    mode: str,
+    time_bj: str,
+    symbol: str,
+    interval_mins: int,
+    reason_title: str,
+    detail_lines: Sequence[str] = (),
+    strategy_label: str | None = None,
+    strategy_id: str | None = None,
+    action_note: str = "已暂停新开仓(BUILD)，保留止盈/止损与撤单",
+) -> str:
+    """Format a unified mobile-friendly Telegram alert for a risk circuit breaker."""
+    is_live, prefix = _mode_prefix(mode)
+    mode_tag = "LIVE" if is_live else (mode.strip().upper() or "PAPER")
+    t_str = _short_time(time_bj)
+    target = format_target_header(
+        symbol,
+        interval_mins,
+        strategy_label=strategy_label,
+        strategy_id=strategy_id,
+    )
+
+    rows: list[str] = [
+        f"🕐 {t_str}",
+        f"🎯 {target}",
+    ]
+    sid_row = _strategy_id_row(strategy_id, strategy_label)
+    if sid_row is not None:
+        rows.append(sid_row)
+    rows.append(f"🚫 原因：{reason_title.strip()}")
+    for detail in detail_lines:
+        cleaned = detail.strip()
+        if cleaned:
+            rows.append(cleaned)
+    clean_note = action_note.strip()
+    if clean_note:
+        rows.append(f"🛡️ {clean_note}")
+    return _render_alert_card(f"🛑 {prefix}风控熔断 · {mode_tag}", rows)
+
+
+def _format_strategy_summary_line(item: Mapping[str, Any]) -> str:
+    """Format a single strategy entry inside a service lifecycle card."""
+    symbol = str(item.get("symbol") or "?")
+    raw_interval = item.get("interval_mins")
+    interval_mins = int(raw_interval) if raw_interval is not None else 0
+
+    raw_label = item.get("label") if "label" in item else item.get("strategy_label")
+    raw_type = item.get("strategy_type")
+    if raw_label is not None or raw_type:
+        label = resolve_strategy_label(
+            strategy_type=str(raw_type or "favorite_mm"),
+            custom_label=str(raw_label) if raw_label is not None else None,
+            explicit_default=False,
+        )
+    else:
+        label = None
+
+    raw_id = item.get("id") if "id" in item else item.get("strategy_id")
+    clean_id = str(raw_id).strip() if raw_id is not None else ""
+
+    target = format_target_header(
+        symbol,
+        interval_mins,
+        strategy_label=label,
+        strategy_id=clean_id or None,
+    )
+    if clean_id and (not label or clean_id.lower() != label.lower()):
+        head = f"{target} ({clean_id})"
+    else:
+        head = target
+
+    parts: list[str] = [head]
+    budget = item.get("budget_usdc")
+    if budget is not None:
+        parts.append(f"预算 ${float(budget):.2f}")
+    pnl = item.get("pnl")
+    if pnl is not None:
+        parts.append(_fmt_signed_usdc(float(pnl)))
+    wins = item.get("wins")
+    losses = item.get("losses")
+    if wins is not None and losses is not None:
+        w_int, l_int = int(wins), int(losses)
+        total = w_int + l_int
+        if total > 0:
+            parts.append(f"{w_int}W/{l_int}L ({w_int / total * 100.0:.1f}%)")
+        else:
+            parts.append("0W/0L")
+    return "• " + " · ".join(parts)
+
+
+def format_service_lifecycle_alert(
+    *,
+    mode: str,
+    event: Literal["STARTED", "STOPPED", "SUMMARY"],
+    time_bj: str,
+    service_name: str,
+    strategies: Sequence[Mapping[str, Any]],
+    free_usdc: float | None = None,
+    total_pnl: float | None = None,
+) -> str:
+    """Format a unified multi-strategy service lifecycle or periodic summary card."""
+    _is_live, prefix = _mode_prefix(mode)
+    ev_key = event.strip().upper()
+    icon, title = _LIFECYCLE_EVENTS.get(ev_key, ("ℹ️", f"服务通知 ({ev_key})"))
+    t_str = _short_time(time_bj)
+
+    rows: list[str] = [f"🕐 {t_str}"]
+    clean_service = service_name.strip()
+    if clean_service:
+        rows.append(f"🖥️ 服务 {clean_service}")
+    if free_usdc is not None:
+        rows.append(f"💵 可用余额 ${free_usdc:.2f}")
+    if total_pnl is not None:
+        rows.append(f"💰 累计盈亏 {_fmt_signed_usdc(total_pnl)}")
+
+    rows.append(f"🧩 策略列表 ({len(strategies)})")
+    if strategies:
+        for item in strategies:
+            rows.append(_format_strategy_summary_line(item))
+    else:
+        rows.append("• (无活跃策略)")
+
+    return _render_alert_card(f"{icon} {prefix}{title}", rows)
