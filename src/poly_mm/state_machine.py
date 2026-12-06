@@ -1018,14 +1018,14 @@ class WindowStateMachine:
                 return actions
 
         # Anti-falling-knife 30s momentum guard (blocks catching falling knives on 1st/2nd clips)
+        resting_same = (
+            self.active_order is not None
+            and self.active_order.intent == OrderIntent.BUILD
+            and self.active_order.outcome == side
+        )
         if self.params.entry_min_signed_30s_bps is not None:
             ret_30s = self.shock_monitor.ret_30s_bps
             signed_30s = ret_30s if side == "Up" else -ret_30s
-            resting_same = (
-                self.active_order is not None
-                and self.active_order.intent == OrderIntent.BUILD
-                and self.active_order.outcome == side
-            )
             if resting_same:
                 cancel_floor = (
                     self.params.entry_min_signed_30s_bps
@@ -1040,6 +1040,30 @@ class WindowStateMachine:
                 self.phase = WindowPhase.IDLE
                 self._record_blocked("anti_falling_knife")
                 actions.extend(self._cancel_active("anti_falling_knife"))
+                return actions
+
+        # Submit-only Clip #2+ 30s momentum confirmation gate (after full Clip #1)
+        if (
+            self.params.add_min_signed_30s_bps is not None
+            and dom is not None
+            and net_qty >= self.effective_clip_shares - self.params.dust_shares - 1e-9
+            and not resting_same
+        ):
+            ret_30s = self.shock_monitor.ret_30s_bps
+            signed_30s = ret_30s if side == "Up" else -ret_30s
+            if signed_30s < self.params.add_min_signed_30s_bps - 1e-9:
+                self.phase = WindowPhase.IDLE
+                self._record_blocked("add_momentum_low")
+                return actions
+
+        # 10s favorable vertical-spike anti-chase guard (block + cancel resting BUILD)
+        if self.params.entry_max_fav_10s_bps > 0.0:
+            ret_10s = self.shock_monitor.ret_10s_bps
+            signed_10s = ret_10s if side == "Up" else -ret_10s
+            if signed_10s >= self.params.entry_max_fav_10s_bps - 1e-9:
+                self.phase = WindowPhase.IDLE
+                self._record_blocked("fav_spike_10s")
+                actions.extend(self._cancel_active("fav_spike_10s"))
                 return actions
 
         # Quote-activity burst toxicity guard (only blocks on adverse drift for candidate side)
@@ -1085,6 +1109,7 @@ class WindowStateMachine:
                 has_inventory=has_full_clip_inv,
                 params=self.params,
                 sigma_1m_bps=self.vol_estimator.sigma_1m_bps,
+                p_fair=p_fair,
             )
             self.last_ma_decision = ma_dec
             if not ma_dec.allow:
@@ -1315,6 +1340,11 @@ class WindowStateMachine:
         self._pending_taker_sl_id = client_order_id
         self._pending_taker_sl_ns = ts_ns
         self._pending_taker_sl_remaining = max(0.0, shares)
+
+    def clear_pending_cancel(self, client_order_id: str) -> None:
+        """Release pending-cancel lock when a non-emergency cancel is deferred pre-accept."""
+        if self._pending_cancel_id == client_order_id:
+            self._pending_cancel_id = None
 
     def on_order_canceled(self, client_order_id: str | None = None) -> None:
         """Clear active or in-flight order state after cancel, reject, deny, or expiry."""

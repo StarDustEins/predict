@@ -579,7 +579,13 @@ def test_catastrophe_dd_stop_pauses_only_build_never_blocks_exits(
 
 
 def test_per_window_atomic_sizing_freeze_prevents_mid_window_thrash() -> None:
-    params = _btc_compounding_params()
+    params = _btc_compounding_params().model_copy(
+        update={
+            "entry_min_signed_30s_bps": None,
+            "add_min_signed_30s_bps": None,
+            "entry_max_fav_10s_bps": 0.0,
+        }
+    )
     t0 = 1_700_000_000 * _NS
     sm = WindowStateMachine(
         condition_id="0xFREEZE",
@@ -635,7 +641,14 @@ def test_per_window_atomic_sizing_freeze_prevents_mid_window_thrash() -> None:
 
 
 def test_soft_sl_sizing_and_partial_fill_tail_preservation() -> None:
-    params = _btc_compounding_params().model_copy(update={"ma_enabled": False})
+    params = _btc_compounding_params().model_copy(
+        update={
+            "ma_enabled": False,
+            "entry_min_signed_30s_bps": None,
+            "add_min_signed_30s_bps": None,
+            "entry_max_fav_10s_bps": 0.0,
+        }
+    )
     t0 = 1_700_000_000 * _NS
     sm = WindowStateMachine(
         condition_id="0xSOFTSL",

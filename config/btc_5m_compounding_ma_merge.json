@@ -30,8 +30,10 @@
   "early_min_fair_prob": 0.65,
   "pullback_throttle_inv_pct": 0.25,
   "pullback_throttle_30s_bps": 4.0,
-  "entry_min_signed_30s_bps": 0.0,
+  "entry_min_signed_30s_bps": 1.5,
   "entry_signed_30s_cancel_hyst_bps": 0.5,
+  "add_min_signed_30s_bps": 3.5,
+  "entry_max_fav_10s_bps": 22.0,
   "cancel_on_move_enabled": true,
   "spot_shock_pre_submit_guard": true,
   "spot_shock_500ms_bps": 3.5,
@@ -125,7 +127,7 @@
   "ma_tailwind_overpay_bonus": 0.01,
   "ma_flip_require_open_air": true,
   "ma_wall_block_atr": 0.0,
-  "ma_wall_confluence_block_atr": 0.0,
+  "ma_wall_confluence_block_atr": 0.6,
   "ma_wall_caution_atr": 0.0,
   "ma_caution_overpay_penalty": 0.04,
   "ma_wall_caution_cap_single_clip": false,
@@ -133,5 +135,8 @@
   "ma5_5m_max_stretch_atr": 2.5,
   "ma5_5m_max_counter_trend_atr": 2.5,
   "ma5_stretch_min_sigma_1m_bps": 15.0,
-  "ma_chop_enabled": false
+  "ma_chop_enabled": false,
+  "ma_cross_pinch_ribbon_atr": 0.65,
+  "ma_cross_pinch_anchor_atr": 0.65,
+  "ma_cross_pinch_max_fair_prob": 0.78
 }

@@ -62,6 +62,10 @@ class StrategyParams(BaseModel):
     entry_min_signed_30s_bps: float | None = Field(default=None, ge=-100.0, le=100.0)
     # Submit-vs-cancel hysteresis deadband on entry_min_signed_30s_bps (opt-in; 0.0 = disabled)
     entry_signed_30s_cancel_hyst_bps: float = Field(default=0.0, ge=0.0, le=50.0)
+    # Submit-only 30s signed momentum floor for Clip #2+ adds after full Clip #1 (None = disabled)
+    add_min_signed_30s_bps: float | None = Field(default=None, ge=-100.0, le=100.0)
+    # Favorable 10s vertical-spike anti-chase cap for BUILD (0.0 = disabled)
+    entry_max_fav_10s_bps: float = Field(default=0.0, ge=0.0, le=200.0)
 
     # Low-latency Cancel-on-Move anti-toxic guard
     cancel_on_move_enabled: bool = True
@@ -209,6 +213,11 @@ class StrategyParams(BaseModel):
     ma_chop_anchor_dist_atr: float = Field(default=0.50, gt=0.0, le=10.0)
     ma_chop_min_crosses: int = Field(default=3, ge=1, le=30)
     ma_chop_max_range_ratio: float = Field(default=1.10, gt=0.0, le=10.0)
+
+    # Module 5b: Causal 1m MA Ribbon Cross-Pinch No-Trade Zone (0.0 = off)
+    ma_cross_pinch_ribbon_atr: float = Field(default=0.0, ge=0.0, le=5.0)
+    ma_cross_pinch_anchor_atr: float = Field(default=0.0, ge=0.0, le=5.0)
+    ma_cross_pinch_max_fair_prob: float = Field(default=0.78, ge=0.0, le=1.0)
 
     # Historical Binance REST warmup settings
     ma_warmup_limit: int = Field(default=300, ge=50, le=1000)

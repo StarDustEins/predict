@@ -410,7 +410,7 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
         cid = event.client_order_id.value
         if cid.startswith("EXPIRATION-"):
             return
-        adverse_inflight = cid in self._pending_cancel_cids
+        adverse_inflight = self._is_adverse_inflight_fill(cid)
         order_meta = self._order_to_window.get(cid)
         inst_meta = self._inst_to_window.get(event.instrument_id)
 

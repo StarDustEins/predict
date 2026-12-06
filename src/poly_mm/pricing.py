@@ -654,6 +654,11 @@ class SpotShockMonitor:
         return ((cur_px - ref_px) / ref_px) * 10_000.0
 
     @property
+    def ret_10s_bps(self) -> float:
+        """Signed spot return over the last ~10s in basis points (0.0 until >= 8s history)."""
+        return self._ret_horizon_bps(10, 8)
+
+    @property
     def ret_30s_bps(self) -> float:
         """Signed spot return over the last ~30s in basis points (0.0 until >= 25s history)."""
         return self._ret_horizon_bps(30, 25)
