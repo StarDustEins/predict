@@ -14,6 +14,7 @@ import gc
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -51,7 +52,7 @@ from poly_mm.node import (
 from poly_mm.paper import PaperBuyOnlyMMStrategy
 from poly_mm.storage import TradeStore
 from poly_mm.strategy import BuyOnlyFavoriteMMStrategy
-from poly_mm.telegram import TelegramNotifier
+from poly_mm.telegram import TelegramNotifier, format_service_lifecycle_alert
 
 if TYPE_CHECKING:
     from nautilus_trader.live import LiveNode
@@ -739,6 +740,44 @@ class MultiStrategyRuntime:
         )
         return table
 
+    def _lifecycle_strategy_rows(self) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for strat in self.strategies:
+            budget = strat.config.allocated_budget_usdc or strat.params.allocated_budget_usdc
+            row: dict[str, Any] = {
+                "id": str(strat.strategy_id),
+                "label": strat._tg_strategy_label(),
+                "strategy_type": strat.params.strategy_type,
+                "symbol": strat.params.symbol,
+                "interval_mins": strat.params.interval_mins,
+                "wins": strat._live_wins,
+                "losses": strat._live_losses,
+                "pnl": strat._live_cumulative_pnl,
+            }
+            if budget is not None:
+                row["budget_usdc"] = budget
+            rows.append(row)
+        return rows
+
+    def _emit_lifecycle_alert(self, event: Literal["STARTED", "STOPPED"]) -> None:
+        if not self.notifier.enabled:
+            return
+        bj_now = datetime.now(timezone(timedelta(hours=8))).strftime("%m-%d %H:%M:%S")
+        rows = self._lifecycle_strategy_rows()
+        total_pnl = sum(s._live_cumulative_pnl for s in self.strategies)
+        msg = format_service_lifecycle_alert(
+            mode=self.mode.upper(),
+            event=event,
+            time_bj=bj_now,
+            service_name=self.service_name,
+            strategies=rows,
+            total_pnl=total_pnl if event == "STOPPED" else None,
+        )
+        if event == "STOPPED":
+            self.notifier.send_sync(msg)
+        else:
+            self.notifier.send(msg)
+
     async def run_async(self, *, logger: Any | None = None) -> None:
         """Warm up shared feeds once per symbol, start worker, and run the LiveNode."""
         if self.node is None:
@@ -750,9 +789,11 @@ class MultiStrategyRuntime:
         )
         if self.worker is not None:
             await self.worker.start()
+        self._emit_lifecycle_alert("STARTED")
         try:
             await self.node.run_async()
         finally:
+            self._emit_lifecycle_alert("STOPPED")
             if self.worker is not None:
                 await self.worker.stop(flush=True)
 

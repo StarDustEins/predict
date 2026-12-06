@@ -57,7 +57,12 @@ from poly_mm.state_machine import (
     WindowPhase,
     WindowStateMachine,
 )
-from poly_mm.telegram import format_fill_alert, format_window_alert
+from poly_mm.telegram import (
+    format_circuit_breaker_alert,
+    format_fill_alert,
+    format_window_alert,
+    resolve_strategy_label,
+)
 
 _BJ_TZ = timezone(timedelta(hours=8))
 
@@ -195,6 +200,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 mode="LIVE",
                 symbol=self.params.symbol,
                 interval_mins=self.params.interval_mins,
+                strategy_id=str(self.strategy_id),
             )
             self._live_wins = w
             self._live_losses = lo
@@ -460,13 +466,13 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         return open_inv + self._pending_redeem_total() + max(0.0, self._recycled_cash_credit)
 
     def _tg_strategy_label(self) -> str | None:
-        cfg_label = (self.config.strategy_label or "").strip()
-        if cfg_label:
-            return cfg_label
-        param_label = (self.params.strategy_label or "").strip()
-        if param_label:
-            return param_label
-        return "Sniper" if self.params.strategy_type == "mtf_sniper" else None
+        custom = (self.config.strategy_label or "").strip() or (
+            self.params.strategy_label or ""
+        ).strip()
+        return resolve_strategy_label(
+            strategy_type=self.params.strategy_type,
+            custom_label=custom or None,
+        )
 
     def _allow_withdrawal_rebase(self) -> bool:
         """Allow HWM withdrawal rebasing only when live balances are settled and unencumbered."""
@@ -695,6 +701,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     maker_fills=sm.maker_fills,
                     taker_fills=sm.taker_fills,
                     flips=sm.flips,
+                    strategy_id=str(self.strategy_id),
                 )
 
         if self.config.redeem_callback is None:
@@ -1312,6 +1319,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             phase=ctx.sm.phase.value,
             up_shares=ctx.sm.up_shares,
             dn_shares=ctx.sm.dn_shares,
+            strategy_id=str(self.strategy_id),
         )
 
     def _record_order_event(
@@ -1376,6 +1384,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             sigma_1m_bps=sigma_1m,
             session=sess_name,
             eth_rel_bps=eth_rel_bps,
+            strategy_id=str(self.strategy_id),
         )
 
     # ------------------------------------------------------------------
@@ -1416,10 +1425,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         """
         is_live = type(self) is BuyOnlyFavoriteMMStrategy
         strat_label = self._tg_strategy_label()
-        target_tag = (
-            f"{self.params.symbol.upper()} {self.params.interval_mins}m"
-            + (f" [{strat_label}]" if strat_label else "")
-        )
+        strat_id = str(self.strategy_id)
         avail_budget = self.strategy_available_budget_usdc()
         if (
             is_live
@@ -1432,18 +1438,23 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 free_cash = (
                     min(free_cash, avail_budget) if free_cash is not None else avail_budget
                 )
-            bal_line = f"\n💵 可用余额：${free_cash:.2f}" if free_cash is not None else ""
+            details = [
+                f"📊 累计盈亏：{self._live_cumulative_pnl:+.2f} USDC "
+                f"(上限 -{self.params.max_session_loss_usdc:.2f})",
+            ]
+            if free_cash is not None:
+                details.append(f"💵 可用余额：${free_cash:.2f}")
             self._tg_send_throttled(
-                f"circuit_breaker_loss:{self.strategy_id}",
-                (
-                    "🛑 实盘风控熔断 · LIVE\n\n"
-                    f"🕐 时间：{_bj_time_str()}\n"
-                    f"🎯 标的：{target_tag}\n"
-                    "🚫 原因：累计亏损触及硬上限\n"
-                    f"📊 累计盈亏：{self._live_cumulative_pnl:+.2f} USDC"
-                    f" (上限 -{self.params.max_session_loss_usdc:.2f})"
-                    f"{bal_line}\n"
-                    "🛡️ 已暂停新开仓(BUILD)，保留止盈/止损与撤单"
+                f"circuit_breaker_loss:{strat_id}",
+                format_circuit_breaker_alert(
+                    mode="LIVE",
+                    time_bj=_bj_time_str(),
+                    symbol=self.params.symbol,
+                    interval_mins=self.params.interval_mins,
+                    reason_title="累计亏损触及硬上限",
+                    detail_lines=details,
+                    strategy_label=strat_label,
+                    strategy_id=strat_id,
                 ),
                 min_interval_sec=1800.0,
             )
@@ -1455,18 +1466,21 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 ctx.sm._record_blocked("circuit_breaker_dd_stop")
                 if is_live:
                     self._tg_send_throttled(
-                        f"circuit_breaker_dd_stop:{self.strategy_id}",
-                        (
-                            "🛑 实盘风控熔断 · LIVE\n\n"
-                            f"🕐 时间：{_bj_time_str()}\n"
-                            f"🎯 标的：{target_tag}\n"
-                            "🚫 原因：动态回撤触及熔断上限\n"
-                            f"📉 当前权益：${dec.equity_usdc:.2f} / "
-                            f"HWM ${dec.peak_equity_usdc:.2f} "
-                            f"(DD {dec.drawdown_pct * 100.0:.1f}% >= "
-                            f"{self.params.dynamic_max_drawdown_stop_pct * 100:.0f}%"
-                            ")\n"
-                            "🛡️ 已暂停新开仓(BUILD)，保留止盈/止损与撤单"
+                        f"circuit_breaker_dd_stop:{strat_id}",
+                        format_circuit_breaker_alert(
+                            mode="LIVE",
+                            time_bj=_bj_time_str(),
+                            symbol=self.params.symbol,
+                            interval_mins=self.params.interval_mins,
+                            reason_title="动态回撤触及熔断上限",
+                            detail_lines=[
+                                f"📉 当前权益：${dec.equity_usdc:.2f} / "
+                                f"HWM ${dec.peak_equity_usdc:.2f} "
+                                f"(DD {dec.drawdown_pct * 100.0:.1f}% >= "
+                                f"{self.params.dynamic_max_drawdown_stop_pct * 100:.0f}%)",
+                            ],
+                            strategy_label=strat_label,
+                            strategy_id=strat_id,
                         ),
                         min_interval_sec=1800.0,
                     )
@@ -1492,15 +1506,18 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                         else (dec.free_usdc if dec is not None else 0.0)
                     )
                     self._tg_send_throttled(
-                        f"circuit_breaker_balance:{self.strategy_id}",
-                        (
-                            "🛑 实盘风控熔断 · LIVE\n\n"
-                            f"🕐 时间：{_bj_time_str()}\n"
-                            f"🎯 标的：{target_tag}\n"
-                            "🚫 原因：可用余额低于动态储备底线\n"
-                            f"💵 可用余额：${shown_free:.2f}"
-                            f" (底线 ${eff_floor:.2f})\n"
-                            "🛡️ 已暂停新开仓(BUILD)，保留止盈/止损与撤单"
+                        f"circuit_breaker_balance:{strat_id}",
+                        format_circuit_breaker_alert(
+                            mode="LIVE",
+                            time_bj=_bj_time_str(),
+                            symbol=self.params.symbol,
+                            interval_mins=self.params.interval_mins,
+                            reason_title="可用余额低于动态储备底线",
+                            detail_lines=[
+                                f"💵 可用余额：${shown_free:.2f} (底线 ${eff_floor:.2f})",
+                            ],
+                            strategy_label=strat_label,
+                            strategy_id=strat_id,
                         ),
                         min_interval_sec=1800.0,
                     )
@@ -1531,15 +1548,19 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             ):
                 ctx.sm._record_blocked("circuit_breaker_balance")
                 self._tg_send_throttled(
-                    f"circuit_breaker_balance:{self.strategy_id}",
-                    (
-                        "🛑 实盘风控熔断 · LIVE\n\n"
-                        f"🕐 时间：{_bj_time_str()}\n"
-                        f"🎯 标的：{target_tag}\n"
-                        "🚫 原因：可用余额低于硬底线\n"
-                        f"💵 可用余额：${free_cash:.2f}"
-                        f" (底线 ${self.params.min_free_balance_usdc:.2f})\n"
-                        "🛡️ 已暂停新开仓(BUILD)，保留止盈/止损与撤单"
+                    f"circuit_breaker_balance:{strat_id}",
+                    format_circuit_breaker_alert(
+                        mode="LIVE",
+                        time_bj=_bj_time_str(),
+                        symbol=self.params.symbol,
+                        interval_mins=self.params.interval_mins,
+                        reason_title="可用余额低于硬底线",
+                        detail_lines=[
+                            f"💵 可用余额：${free_cash:.2f} "
+                            f"(底线 ${self.params.min_free_balance_usdc:.2f})",
+                        ],
+                        strategy_label=strat_label,
+                        strategy_id=strat_id,
                     ),
                     min_interval_sec=1800.0,
                 )
@@ -1923,6 +1944,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     fee=fee,
                     adverse_inflight=adverse_inflight,
                     spot_mid=self._last_spot_mid,
+                    strategy_id=str(self.strategy_id),
                 )
             self._tg_send(
                 format_fill_alert(
@@ -2147,6 +2169,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     condition_id=condition_id,
                     event_type="MERGE",
                     amount_usdc=merged_shares,
+                    strategy_id=str(self.strategy_id),
                 )
         ctx = self._windows.get(condition_id)
         if ctx is not None:
@@ -2183,6 +2206,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     condition_id=condition_id,
                     event_type="REDEEM",
                     amount_usdc=est_usdc,
+                    strategy_id=str(self.strategy_id),
                 )
 
     def clear_pending_redeem(self, condition_id: str) -> None:
