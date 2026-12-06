@@ -37,6 +37,7 @@ from poly_mm.config import BuyOnlyMMConfig, StrategyParams
 from poly_mm.ma_regime import MultiTimeframeMAEngine
 from poly_mm.pricing import RollingSubsampledVolEstimator, SpotTwapTracker
 from poly_mm.sizing import BankrollTracker, SizingDecision
+from poly_mm.sniper_state_machine import SniperWindowStateMachine
 from poly_mm.state_machine import (
     Action,
     BookTop,
@@ -278,6 +279,14 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             summary["effective_max_net_shares"] = snap["effective_max_net_shares"]
             summary["sizing_frozen"] = snap["sizing_frozen"]
             summary["sizing_reason"] = snap["sizing_reason"]
+        if isinstance(sm, SniperWindowStateMachine):
+            summary["strategy_type"] = "mtf_sniper"
+            summary["p_model_up"] = snap.get("p_model_up")
+            summary["signal_track"] = snap.get("signal_track")
+            summary["entries_filled"] = snap.get("entries_filled", 0)
+            summary["entries_by_track"] = snap.get("entries_by_track", {})
+            summary["mtf_trend"] = snap.get("mtf_trend")
+            summary["settlement_timing"] = snap.get("settlement_timing")
         return summary
 
     def _account_balance_pair(self) -> tuple[float, float] | None:
@@ -831,7 +840,12 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         if condition_id in self._windows:
             return self._windows[condition_id]
 
-        sm = WindowStateMachine(
+        sm_cls = (
+            SniperWindowStateMachine
+            if self.params.strategy_type == "mtf_sniper"
+            else WindowStateMachine
+        )
+        sm = sm_cls(
             condition_id=condition_id,
             window_start_ns=window_start_ns,
             window_end_ns=window_end_ns,
@@ -1268,7 +1282,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 )
                 cid = order.client_order_id.value
                 self._order_to_window[cid] = (ctx.condition_id, action.intent)
-                ctx.sm.on_taker_submitted(cid, ts_ns, shares=qty.as_double())
+                ctx.sm.on_taker_submitted(cid, ts_ns, shares=qty.as_double(), intent=action.intent)
                 self._orders_submitted += 1
                 self.submit_order(order)
                 if self.params.dynamic_sizing_enabled and action.intent == OrderIntent.BUILD:
