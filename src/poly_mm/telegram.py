@@ -290,33 +290,58 @@ def resolve_strategy_label(
     return None
 
 
+_NUMBER_EMOJIS: tuple[str, ...] = (
+    "1️⃣",
+    "2️⃣",
+    "3️⃣",
+    "4️⃣",
+    "5️⃣",
+    "6️⃣",
+    "7️⃣",
+    "8️⃣",
+    "9️⃣",
+    "🔟",
+)
+
+
+def _index_badge(index: int) -> str:
+    """Return 1-based keycap emoji badge (1️⃣..🔟), falling back to ``N.``."""
+    if 1 <= index <= len(_NUMBER_EMOJIS):
+        return _NUMBER_EMOJIS[index - 1]
+    return f"{index}."
+
+
+def _fmt_interval(interval_mins: int) -> str:
+    """Format interval minutes compactly (e.g. 5 -> '5m', 60 -> '1h')."""
+    if interval_mins >= 60 and interval_mins % 60 == 0:
+        return f"{interval_mins // 60}h"
+    return f"{interval_mins}m"
+
+
 def format_target_header(
     symbol: str,
     interval_mins: int,
     strategy_label: str | None = None,
     strategy_id: str | None = None,
 ) -> str:
-    """Format target market header: ``BTC 5m`` or ``BTC 15m [Sniper]``."""
-    _ = strategy_id
+    """Format compact market target (e.g. ``BTC 5m``); strategy renders on its own line."""
+    _ = (strategy_label, strategy_id)
     sym = symbol.strip().upper()
-    clean_label = (strategy_label or "").strip()
-    if clean_label:
-        return f"{sym} {interval_mins}m [{clean_label}]"
     return f"{sym} {interval_mins}m"
 
 
-def _strategy_id_row(
-    strategy_id: str | None,
+def _strategy_row(
     strategy_label: str | None = None,
+    strategy_id: str | None = None,
 ) -> str | None:
-    """Return compact strategy identity line when ``strategy_id`` adds distinct info."""
-    clean_id = (strategy_id or "").strip()
-    if not clean_id:
-        return None
+    """Return dedicated single-line strategy row (e.g. ``🧩 v5-Chop``)."""
     clean_label = (strategy_label or "").strip()
-    if clean_label and clean_id.lower() == clean_label.lower():
-        return None
-    return f"🧩 策略 {clean_id}"
+    if clean_label:
+        return f"🧩 {clean_label}"
+    clean_id = (strategy_id or "").strip()
+    if clean_id:
+        return f"🧩 {clean_id}"
+    return None
 
 
 def format_fill_alert(
@@ -348,19 +373,12 @@ def format_fill_alert(
     if qty is not None and qty > 0.0:
         amt = f"{amt} ({_fmt_num(qty, 1)}股)"
 
-    target_str = format_target_header(
-        symbol,
-        interval_mins,
-        strategy_label=strategy_label,
-        strategy_id=strategy_id,
-    )
-    rows: list[str] = [
-        f"🕐 {t_str}",
-        f"🎯 {target_str} · 买{outcome}",
-    ]
-    sid_row = _strategy_id_row(strategy_id, strategy_label)
-    if sid_row is not None:
-        rows.append(sid_row)
+    target_str = format_target_header(symbol, interval_mins)
+    rows: list[str] = [f"🕐 {t_str}"]
+    strat_row = _strategy_row(strategy_label, strategy_id)
+    if strat_row is not None:
+        rows.append(strat_row)
+    rows.append(f"🎯 {target_str} · 买{outcome}")
     rows.append(f"💵 {amt}")
     if price is not None and price > 0.0:
         rows.append(f"📈 {_fmt_num(price * 100.0, 1)}¢ · {_fmt_odds(price)}")
@@ -386,12 +404,7 @@ def format_window_alert(
     _ = side_label  # Aggregate stats pushes strictly by asset+interval (no Up/Down split)
     _is_live, prefix = _mode_prefix(mode)
     t_str = _short_time(time_bj)
-    target = format_target_header(
-        symbol,
-        interval_mins,
-        strategy_label=strategy_label,
-        strategy_id=strategy_id,
-    )
+    target = format_target_header(symbol, interval_mins)
 
     if net_pnl > 1e-6:
         dot, pnl_icon = "🟢", "💰"
@@ -400,15 +413,13 @@ def format_window_alert(
     else:
         dot, pnl_icon = "⚪", "➖"
 
-    rows: list[str] = [
-        f"🕐 {t_str}",
-        f"🎯 {target}",
-    ]
-    sid_row = _strategy_id_row(strategy_id, strategy_label)
-    if sid_row is not None:
-        rows.append(sid_row)
+    rows: list[str] = [f"🕐 {t_str}"]
+    strat_row = _strategy_row(strategy_label, strategy_id)
+    if strat_row is not None:
+        rows.append(strat_row)
     rows.extend(
         [
+            f"🎯 {target}",
             f"💵 投入 ${amount_usdc:.2f}",
             f"{pnl_icon} 盈亏 {_fmt_signed_usdc(net_pnl)}",
         ]
@@ -439,20 +450,13 @@ def format_circuit_breaker_alert(
     is_live, prefix = _mode_prefix(mode)
     mode_tag = "LIVE" if is_live else (mode.strip().upper() or "PAPER")
     t_str = _short_time(time_bj)
-    target = format_target_header(
-        symbol,
-        interval_mins,
-        strategy_label=strategy_label,
-        strategy_id=strategy_id,
-    )
+    target = format_target_header(symbol, interval_mins)
 
-    rows: list[str] = [
-        f"🕐 {t_str}",
-        f"🎯 {target}",
-    ]
-    sid_row = _strategy_id_row(strategy_id, strategy_label)
-    if sid_row is not None:
-        rows.append(sid_row)
+    rows: list[str] = [f"🕐 {t_str}"]
+    strat_row = _strategy_row(strategy_label, strategy_id)
+    if strat_row is not None:
+        rows.append(strat_row)
+    rows.append(f"🎯 {target}")
     rows.append(f"🚫 原因：{reason_title.strip()}")
     for detail in detail_lines:
         cleaned = detail.strip()
@@ -464,11 +468,17 @@ def format_circuit_breaker_alert(
     return _render_alert_card(f"🛑 {prefix}风控熔断 · {mode_tag}", rows)
 
 
-def _format_strategy_summary_line(item: Mapping[str, Any]) -> str:
-    """Format a single strategy entry inside a service lifecycle card."""
-    symbol = str(item.get("symbol") or "?")
+def _format_strategy_summary_line(
+    item: Mapping[str, Any],
+    *,
+    index: int,
+    compact_startup: bool = False,
+) -> str:
+    """Format a single numbered strategy line (e.g. ``1️⃣ v5-Chop · BTC 5m ($25)``)."""
+    symbol = str(item.get("symbol") or "?").strip().upper()
     raw_interval = item.get("interval_mins")
     interval_mins = int(raw_interval) if raw_interval is not None else 0
+    market = f"{symbol} {_fmt_interval(interval_mins)}"
 
     raw_label = item.get("label") if "label" in item else item.get("strategy_label")
     raw_type = item.get("strategy_type")
@@ -483,35 +493,31 @@ def _format_strategy_summary_line(item: Mapping[str, Any]) -> str:
 
     raw_id = item.get("id") if "id" in item else item.get("strategy_id")
     clean_id = str(raw_id).strip() if raw_id is not None else ""
+    name = label or clean_id
 
-    target = format_target_header(
-        symbol,
-        interval_mins,
-        strategy_label=label,
-        strategy_id=clean_id or None,
-    )
-    if clean_id and (not label or clean_id.lower() != label.lower()):
-        head = f"{target} ({clean_id})"
-    else:
-        head = target
-
-    parts: list[str] = [head]
+    badge = _index_badge(index)
+    head = f"{name} · {market}" if name else market
     budget = item.get("budget_usdc")
     if budget is not None:
-        parts.append(f"预算 ${float(budget):.2f}")
+        head = f"{head} (${_fmt_num(float(budget), 2)})"
+
+    if compact_startup:
+        return f"{badge} {head}"
+
+    parts: list[str] = [head]
     pnl = item.get("pnl")
-    if pnl is not None:
-        parts.append(_fmt_signed_usdc(float(pnl)))
     wins = item.get("wins")
     losses = item.get("losses")
-    if wins is not None and losses is not None:
+    has_trades = (
+        wins is not None and losses is not None and (int(wins) + int(losses)) > 0
+    )
+    if pnl is not None and (has_trades or abs(float(pnl)) >= 0.005):
+        parts.append(_fmt_signed_usdc(float(pnl)))
+    if has_trades and wins is not None and losses is not None:
         w_int, l_int = int(wins), int(losses)
         total = w_int + l_int
-        if total > 0:
-            parts.append(f"{w_int}W/{l_int}L ({w_int / total * 100.0:.1f}%)")
-        else:
-            parts.append("0W/0L")
-    return "• " + " · ".join(parts)
+        parts.append(f"{w_int}W/{l_int}L ({w_int / total * 100.0:.0f}%)")
+    return f"{badge} " + " · ".join(parts)
 
 
 def format_service_lifecycle_alert(
@@ -524,26 +530,30 @@ def format_service_lifecycle_alert(
     free_usdc: float | None = None,
     total_pnl: float | None = None,
 ) -> str:
-    """Format a unified multi-strategy service lifecycle or periodic summary card."""
+    """Format a compact mobile-friendly service lifecycle or summary card."""
+    _ = service_name
     _is_live, prefix = _mode_prefix(mode)
     ev_key = event.strip().upper()
     icon, title = _LIFECYCLE_EVENTS.get(ev_key, ("ℹ️", f"服务通知 ({ev_key})"))
     t_str = _short_time(time_bj)
+    is_startup = ev_key == "STARTED"
 
     rows: list[str] = [f"🕐 {t_str}"]
-    clean_service = service_name.strip()
-    if clean_service:
-        rows.append(f"🖥️ 服务 {clean_service}")
     if free_usdc is not None:
-        rows.append(f"💵 可用余额 ${free_usdc:.2f}")
-    if total_pnl is not None:
-        rows.append(f"💰 累计盈亏 {_fmt_signed_usdc(total_pnl)}")
+        rows.append(f"💵 余额 ${free_usdc:.2f}")
+    if not is_startup and total_pnl is not None:
+        rows.append(f"💰 累计 {_fmt_signed_usdc(total_pnl)}")
 
-    rows.append(f"🧩 策略列表 ({len(strategies)})")
     if strategies:
-        for item in strategies:
-            rows.append(_format_strategy_summary_line(item))
+        for idx, item in enumerate(strategies, start=1):
+            rows.append(
+                _format_strategy_summary_line(
+                    item,
+                    index=idx,
+                    compact_startup=is_startup,
+                )
+            )
     else:
-        rows.append("• (无活跃策略)")
+        rows.append("• 无活跃策略")
 
     return _render_alert_card(f"{icon} {prefix}{title}", rows)

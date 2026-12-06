@@ -196,7 +196,7 @@ def test_strategy_label_precedence_live_and_paper(tmp_path: Path) -> None:
     paper_strat._window_side["0xPAPER1"] = "Up"
     paper_strat._settle_window(ctx, 1_301_000_000_000)
     assert sent_msgs
-    assert "[v5-Chop]" in sent_msgs[-1]
+    assert "\n🧩 v5-Chop\n🎯 BTC 5m\n" in sent_msgs[-1]
 
 
 def test_manifest_load_filtering_and_duplicate_interval_strategy_id_isolation(

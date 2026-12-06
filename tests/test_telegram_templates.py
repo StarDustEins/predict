@@ -80,7 +80,7 @@ def test_format_target_header_backward_compatibility() -> None:
     assert format_target_header("BTC", 5, strategy_label=None) == "BTC 5m"
     assert format_target_header("BTC", 5, strategy_label="") == "BTC 5m"
     assert format_target_header("BTC", 5, strategy_label="   ") == "BTC 5m"
-    assert format_target_header("btc", 15, strategy_label="Sniper") == "BTC 15m [Sniper]"
+    assert format_target_header("btc", 15, strategy_label="Sniper") == "BTC 15m"
     assert (
         format_target_header(
             "ETH",
@@ -88,7 +88,7 @@ def test_format_target_header_backward_compatibility() -> None:
             strategy_label="  Sniper  ",
             strategy_id="POLY-SNIPER-ETH60M",
         )
-        == "ETH 60m [Sniper]"
+        == "ETH 60m"
     )
     assert (
         format_target_header("BTC", 5, strategy_label=None, strategy_id="POLY-MM-BTC5M") == "BTC 5m"
@@ -96,7 +96,7 @@ def test_format_target_header_backward_compatibility() -> None:
 
 
 def test_format_fill_alert_backward_compat_and_strategy_identity() -> None:
-    # Exact backward compatibility without strategy_id
+    # Exact backward compatibility without strategy_label / strategy_id
     legacy = format_fill_alert(
         mode="LIVE",
         time_bj="2026-12-06 10:45:00",
@@ -116,7 +116,7 @@ def test_format_fill_alert_backward_compat_and_strategy_identity() -> None:
         "⚡ 实盘开仓\n\n🕐 10:45:00\n🎯 BTC 5m · 买Up\n💵 $2.90 (5股)\n📈 58¢ · 1.72x"
     )
 
-    # With strategy_label and distinct strategy_id
+    # Strategy renders cleanly on its own dedicated line
     sniper_with_id = format_fill_alert(
         mode="LIVE",
         time_bj="2026-12-06 23:00:00",
@@ -127,13 +127,19 @@ def test_format_fill_alert_backward_compat_and_strategy_identity() -> None:
         price=0.62,
         qty=5.0,
         intent="BUILD",
-        strategy_label="Sniper",
+        strategy_label="Sniper-1h",
         strategy_id="POLY-SNIPER-BTC60M",
     )
-    assert "🎯 BTC 60m [Sniper] · 买Up" in sniper_with_id
-    assert "🧩 策略 POLY-SNIPER-BTC60M" in sniper_with_id
+    assert sniper_with_id == (
+        "⚡ 实盘开仓\n\n"
+        "🕐 23:00:00\n"
+        "🧩 Sniper-1h\n"
+        "🎯 BTC 60m · 买Up\n"
+        "💵 $3.10 (5股)\n"
+        "📈 62¢ · 1.61x"
+    )
 
-    # When strategy_id matches strategy_label, suppress redundant line
+    # Paper TP_LOCK with strategy_label on its own line
     dedup = format_fill_alert(
         mode="PAPER",
         time_bj="10:00:00",
@@ -146,10 +152,9 @@ def test_format_fill_alert_backward_compat_and_strategy_identity() -> None:
         strategy_id="sniper",
     )
     assert dedup.startswith("📝 模拟锁利\n\n")
-    assert "🎯 BTC 15m [Sniper] · 买Down" in dedup
-    assert "🧩 策略" not in dedup
+    assert "\n🧩 Sniper\n🎯 BTC 15m · 买Down\n" in dedup
 
-    # When strategy_label is None but strategy_id is provided
+    # When strategy_label is None but strategy_id is provided, fallback to strategy_id
     id_only = format_fill_alert(
         mode="LIVE",
         time_bj="10:00:00",
@@ -161,8 +166,7 @@ def test_format_fill_alert_backward_compat_and_strategy_identity() -> None:
         strategy_id="POLY-MM-BTC5M",
     )
     assert id_only.startswith("⚡ 实盘下单\n\n")
-    assert "🎯 BTC 5m · 买Up" in id_only
-    assert "🧩 策略 POLY-MM-BTC5M" in id_only
+    assert "\n🧩 POLY-MM-BTC5M\n🎯 BTC 5m · 买Up\n" in id_only
     assert "[]" not in id_only
 
 
@@ -189,7 +193,7 @@ def test_format_window_alert_backward_compat_and_strategy_identity() -> None:
         "🏆 胜率 66.7% (4/6)"
     )
 
-    # Loss with strategy_label + strategy_id
+    # Loss with strategy_label on its own line
     loss_msg = format_window_alert(
         mode="LIVE",
         time_bj="2026-12-06 23:15:00",
@@ -200,17 +204,16 @@ def test_format_window_alert_backward_compat_and_strategy_identity() -> None:
         cumulative_pnl=-1.50,
         wins=0,
         losses=0,
-        strategy_label="Sniper",
+        strategy_label="Sniper-15m",
         strategy_id="POLY-SNIPER-BTC15M",
     )
     assert loss_msg.startswith("🔴 实盘结算\n\n")
-    assert "🎯 BTC 15m [Sniper]" in loss_msg
-    assert "🧩 策略 POLY-SNIPER-BTC15M" in loss_msg
+    assert "\n🧩 Sniper-15m\n🎯 BTC 15m\n" in loss_msg
     assert "💸 盈亏 -$3.20" in loss_msg
     assert "📊 累计 -$1.50" in loss_msg
     assert "🏆 胜率" not in loss_msg
 
-    # Flat PnL and matching strategy_id/label suppression
+    # Flat PnL
     flat_msg = format_window_alert(
         mode="LIVE",
         time_bj="23:20:00",
@@ -218,12 +221,12 @@ def test_format_window_alert_backward_compat_and_strategy_identity() -> None:
         interval_mins=5,
         amount_usdc=10.0,
         net_pnl=0.0,
-        strategy_label="Favorite-MM",
-        strategy_id="Favorite-MM",
+        strategy_label="v5-Chop",
+        strategy_id="POLY-MM-ETH5M",
     )
     assert flat_msg.startswith("⚪ 实盘结算\n\n")
+    assert "\n🧩 v5-Chop\n🎯 ETH 5m\n" in flat_msg
     assert "➖ 盈亏 +$0.00" in flat_msg
-    assert "🧩 策略" not in flat_msg
 
 
 def test_format_circuit_breaker_alert_live_paper_and_identity() -> None:
@@ -238,14 +241,14 @@ def test_format_circuit_breaker_alert_live_paper_and_identity() -> None:
             "",
             "💵 可用余额：$36.40",
         ],
-        strategy_label="Favorite-MM",
+        strategy_label="v5-Chop",
         strategy_id="POLY-MM-BTC5M",
     )
     assert live_cb == (
         "🛑 实盘风控熔断 · LIVE\n\n"
         "🕐 23:30:12\n"
-        "🎯 BTC 5m [Favorite-MM]\n"
-        "🧩 策略 POLY-MM-BTC5M\n"
+        "🧩 v5-Chop\n"
+        "🎯 BTC 5m\n"
         "🚫 原因：累计亏损触及硬上限\n"
         "📊 累计盈亏：-10.00 USDC (上限 -10.00)\n"
         "💵 可用余额：$36.40\n"
@@ -263,8 +266,7 @@ def test_format_circuit_breaker_alert_live_paper_and_identity() -> None:
         action_note="已停止全部开仓",
     )
     assert paper_cb.startswith("🛑 模拟风控熔断 · PAPER\n\n")
-    assert "🎯 BTC 15m [Sniper]" in paper_cb
-    assert "🧩 策略" not in paper_cb
+    assert "\n🧩 Sniper\n🎯 BTC 15m\n" in paper_cb
     assert "🚫 原因：动态回撤触及熔断上限" in paper_cb
     assert "🛡️ 已停止全部开仓" in paper_cb
 
@@ -278,7 +280,7 @@ def test_format_circuit_breaker_alert_live_paper_and_identity() -> None:
         action_note="",
     )
     assert "🎯 BTC 5m\n" in minimal_cb
-    assert "[]" not in minimal_cb
+    assert "🧩" not in minimal_cb
     assert "🛡️" not in minimal_cb
 
 
@@ -286,29 +288,31 @@ def test_format_service_lifecycle_alert_events_and_multi_strategy_list() -> None
     strategies = [
         {
             "id": "POLY-MM-BTC5M",
-            "label": "Favorite-MM",
+            "label": "v5-Chop",
             "symbol": "BTC",
             "interval_mins": 5,
-            "budget_usdc": 250.0,
+            "budget_usdc": 25.0,
             "wins": 12,
             "losses": 3,
             "pnl": 18.40,
         },
         {
             "id": "POLY-SNIPER-BTC15M",
+            "label": "Sniper-15m",
             "strategy_type": "mtf_sniper",
             "symbol": "BTC",
             "interval_mins": 15,
-            "budget_usdc": 15.0,
+            "budget_usdc": 25.0,
             "wins": 2,
             "losses": 1,
             "pnl": -1.25,
         },
         {
             "strategy_id": "POLY-SNIPER-BTC60M",
-            "strategy_label": "Sniper",
+            "strategy_label": "Sniper-1h",
             "symbol": "BTC",
             "interval_mins": 60,
+            "budget_usdc": 25.0,
             "wins": 0,
             "losses": 0,
         },
@@ -318,21 +322,15 @@ def test_format_service_lifecycle_alert_events_and_multi_strategy_list() -> None
         mode="LIVE",
         event="STARTED",
         time_bj="2026-12-06 23:00:00",
-        service_name="poly-mm-multi",
+        service_name="poly-mm-btc-multi",
         strategies=strategies,
-        free_usdc=312.50,
-        total_pnl=17.15,
     )
     assert started == (
         "🚀 实盘服务启动\n\n"
         "🕐 23:00:00\n"
-        "🖥️ 服务 poly-mm-multi\n"
-        "💵 可用余额 $312.50\n"
-        "💰 累计盈亏 +$17.15\n"
-        "🧩 策略列表 (3)\n"
-        "• BTC 5m [Favorite-MM] (POLY-MM-BTC5M) · 预算 $250.00 · +$18.40 · 12W/3L (80.0%)\n"
-        "• BTC 15m [Sniper] (POLY-SNIPER-BTC15M) · 预算 $15.00 · -$1.25 · 2W/1L (66.7%)\n"
-        "• BTC 60m [Sniper] (POLY-SNIPER-BTC60M) · 0W/0L"
+        "1️⃣ v5-Chop · BTC 5m ($25)\n"
+        "2️⃣ Sniper-15m · BTC 15m ($25)\n"
+        "3️⃣ Sniper-1h · BTC 1h ($25)"
     )
 
     stopped = format_service_lifecycle_alert(
@@ -344,20 +342,27 @@ def test_format_service_lifecycle_alert_events_and_multi_strategy_list() -> None
         total_pnl=-4.50,
     )
     assert stopped.startswith("⏹️ 模拟服务停止\n\n")
-    assert "💵 可用余额" not in stopped
-    assert "💰 累计盈亏 -$4.50" in stopped
-    assert "• BTC 5m" in stopped
+    assert "💰 累计 -$4.50" in stopped
+    assert "1️⃣ BTC 5m" in stopped
 
     summary = format_service_lifecycle_alert(
         mode="LIVE",
         event="SUMMARY",
         time_bj="00:00:00",
         service_name="poly-mm-multi",
-        strategies=[{"id": "Sniper", "label": "Sniper", "symbol": "BTC", "interval_mins": 15}],
+        strategies=strategies,
+        free_usdc=75.0,
+        total_pnl=17.15,
     )
-    assert summary.startswith("📊 实盘运行摘要\n\n")
-    assert "• BTC 15m [Sniper]" in summary
-    assert "(Sniper)" not in summary
+    assert summary == (
+        "📊 实盘运行摘要\n\n"
+        "🕐 00:00:00\n"
+        "💵 余额 $75.00\n"
+        "💰 累计 +$17.15\n"
+        "1️⃣ v5-Chop · BTC 5m ($25) · +$18.40 · 12W/3L (80%)\n"
+        "2️⃣ Sniper-15m · BTC 15m ($25) · -$1.25 · 2W/1L (67%)\n"
+        "3️⃣ Sniper-1h · BTC 1h ($25)"
+    )
 
     empty = format_service_lifecycle_alert(
         mode="LIVE",
@@ -366,5 +371,4 @@ def test_format_service_lifecycle_alert_events_and_multi_strategy_list() -> None
         service_name="empty-svc",
         strategies=[],
     )
-    assert "🧩 策略列表 (0)" in empty
-    assert "• (无活跃策略)" in empty
+    assert "• 无活跃策略" in empty

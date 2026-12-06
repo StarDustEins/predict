@@ -112,7 +112,7 @@ def test_telegram_strategy_label_separates_sniper_from_c7() -> None:
         net_pnl=1.2,
     )
     assert "🎯 BTC 5m" in msg_c7
-    assert "[Sniper]" not in msg_c7
+    assert "🧩" not in msg_c7
 
     msg_sniper = format_window_alert(
         mode="LIVE",
@@ -123,7 +123,7 @@ def test_telegram_strategy_label_separates_sniper_from_c7() -> None:
         net_pnl=2.0,
         strategy_label="Sniper",
     )
-    assert "🎯 BTC 15m [Sniper]" in msg_sniper
+    assert "\n🧩 Sniper\n🎯 BTC 15m\n" in msg_sniper
 
     fill_sniper = format_fill_alert(
         mode="LIVE",
@@ -137,7 +137,7 @@ def test_telegram_strategy_label_separates_sniper_from_c7() -> None:
         intent="BUILD",
         strategy_label="Sniper",
     )
-    assert "🎯 BTC 60m [Sniper] · 买Up" in fill_sniper
+    assert "\n🧩 Sniper\n🎯 BTC 60m · 买Up\n" in fill_sniper
 
 
 def test_cli_live_dry_run_multi_strategy_5m_15m_1h() -> None:
