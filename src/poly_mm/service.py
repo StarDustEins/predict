@@ -907,7 +907,9 @@ class MultiStrategyRuntime:
 
     def _current_free_usdc(self) -> float | None:
         for strat in self.strategies:
-            free_val = strat._free_collateral()
+            free_val = strat._wallet_free_collateral()
+            if free_val is None:
+                free_val = strat._free_collateral()
             if free_val is not None:
                 return free_val
         return None

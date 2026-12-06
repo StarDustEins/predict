@@ -1604,7 +1604,10 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 ctx.sm._record_blocked("insufficient_balance")
                 return False
         else:
-            wallet_free = self._free_collateral()
+            raw_wallet_free = self._wallet_free_collateral()
+            wallet_free = (
+                raw_wallet_free if raw_wallet_free is not None else self._free_collateral()
+            )
             if (
                 is_live
                 and self.params.min_free_balance_usdc > 0.0

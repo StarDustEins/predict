@@ -794,3 +794,52 @@ def test_cli_paper_tg_summary_only_dry_run() -> None:
     assert res.exit_code == 0, res.output
     assert "fills=0/1" in res.output
     assert "settlements=0/1" in res.output
+
+
+def test_allocated_budget_below_wallet_min_free_does_not_false_trip_circuit_breaker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """min_free_balance_usdc checks raw wallet free collateral, not isolated strategy budget."""
+    p = StrategyParams(
+        symbol="BTC",
+        interval_mins=5,
+        min_free_balance_usdc=18.0,
+        max_session_loss_usdc=15.0,
+        dynamic_sizing_enabled=False,
+        allocated_budget_usdc=25.0,
+    )
+    cfg = BuyOnlyMMConfig(
+        spot_instrument_id=InstrumentId.from_str("BTCUSDT.BINANCE"),
+        params=p,
+        allocated_budget_usdc=25.0,
+        strategy_id=StrategyId("POLY-MM-BTC5M-CB"),
+    )
+    strat = BuyOnlyFavoriteMMStrategy(cfg)
+    strat._live_cumulative_pnl = -9.35  # isolated remaining budget = $15.65 < $18.0 wallet floor
+    monkeypatch.setattr(strat, "_wallet_free_collateral", lambda: 64.72)
+
+    sm = WindowStateMachine(
+        condition_id="0xcb_iso",
+        window_start_ns=1_700_000_000 * 1_000_000_000,
+        window_end_ns=1_700_000_300 * 1_000_000_000,
+        params=p,
+    )
+    ctx = _WindowContext(
+        condition_id="0xcb_iso",
+        up_instrument_id=InstrumentId.from_str("0xcb_iso-up.POLYMARKET"),
+        down_instrument_id=InstrumentId.from_str("0xcb_iso-dn.POLYMARKET"),
+        sm=sm,
+    )
+
+    # Wallet has $64.72 (>= $18 floor) and strategy has $15.65 left (>= $3.50 order) -> ALLOWED
+    assert strat._check_build_circuit_breakers(ctx, required_usdc=3.50) is True
+    assert ctx.sm.blocked_by_reason.get("circuit_breaker_balance", 0) == 0
+
+    # Order exceeding strategy's remaining isolated budget ($16.00 > $15.65) -> BLOCKED
+    assert strat._check_build_circuit_breakers(ctx, required_usdc=16.00) is False
+    assert ctx.sm.blocked_by_reason.get("insufficient_balance", 0) == 1
+
+    # Real wallet drops below $18.0 floor -> circuit breaker MUST trip
+    monkeypatch.setattr(strat, "_wallet_free_collateral", lambda: 17.50)
+    assert strat._check_build_circuit_breakers(ctx, required_usdc=3.50) is False
+    assert ctx.sm.blocked_by_reason.get("circuit_breaker_balance", 0) == 1
