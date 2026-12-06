@@ -45,7 +45,7 @@
   "vol_sample_sec": 15.0,
   "vol_iv_scale": 0.8,
   "default_sigma_1m_bps": 22.0,
-  "min_sigma_1m_bps": 10.0,
+  "min_sigma_1m_bps": 18.0,
   "max_sigma_1m_bps": 55.0,
   "sigma_ewma_alpha": 0.1,
   "min_merge_shares": 1.0,

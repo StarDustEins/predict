@@ -606,6 +606,7 @@ def paper(
         data_dir=data_dir,
         heartbeat_sec=heartbeat_sec,
         initial_bankroll_usdc=initial_bankroll,
+        enable_store=not dry_run,
     )
     sandbox_exec_cfg = build_sandbox_exec_config(
         taker_fee_theta=params.taker_fee_theta,

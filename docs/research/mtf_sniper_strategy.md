@@ -395,3 +395,28 @@ uv run poly-mm live --config config/btc_15m_mtf_sniper_compounding.json --dry-ru
 uv run poly-mm live --config config/btc_1h_mtf_sniper_paper.json --dry-run
 uv run poly-mm live --config config/btc_1h_mtf_sniper_compounding.json --dry-run
 ```
+
+---
+
+## 8. 审查修复与 BTC 1h 校准复核（Post-Review Addendum）
+
+基于独立代码审查（`sniper-review`：0 P0 / 4 P1 / 4 P2）与本报告第 5 节暴露的校准/CLI 缺陷，后续已完成全部加固并复测：
+
+1. **4 项 P1 + 4 项 P2 边界加固（commit `698f5e5`）**：
+   - 修复部分成交 Maker BUILD 挂单被 `max_entries_reached` / `entry_cooldown` 自撤问题；
+   - 补齐空盘口、单边盘口、倒挂盘口（`bid >= ask`）及非有限值 `NaN/inf` 防护；
+   - 严格执行 `TP_LOCK + Merge` 后的 `max_tp_cycles` 与 `post_tp_min_tau_sec` / `post_tp_max_price` 守卫；
+   - `mtf_sniper` 动态仓位刷新改按 `window_start_ns` 解锁，`PlaceTakerBuy(BUILD)` 可用现金检查改用含动态 $\Theta$ 手续费的 `effective_taker_price`；
+   - `macro_ready=False` 冷启动屏蔽 5m 单周期漂移与 HTF 折让、`SpotShock` 增加 `dt_spot_ms` 陈旧度检查、Taker `max_price` 对齐 `round_up_tick`、`PAPER_STARTED` 写入 `strategy_type`、`_is_flat_across_windows` 计入在途 Taker。
+2. **BTC 1h `min_sigma_1m_bps: 10.0 -> 18.0` 校准 + `paper --dry-run` 跳过 SQLite 初始化**：
+   - `4x` 并发 `poly-mm paper --dry-run` 全部通过（彻底消除并发 `database is locked`）。
+   - 修复与校准后在 `120ms / 120ms` 对称延迟 Sniper Benchmark 上全部 4 份配置均稳定正收益且 **0 SELL**：
+
+| 配置（`120ms / 120ms` 对称延迟） | 窗口数 | Total PnL | Cost ROI | Win Rate (`W/L/F`) | Max DD | Equity (`Init -> Final`) | SELL |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `btc_15m_mtf_sniper_paper.json` | `32` | **`+$99.68`** | **`+28.69%`** | **`92.9%`** (`26/2/4`) | `$12.83` | — | **`0`** |
+| `btc_15m_mtf_sniper_compounding.json` | `32` | **`+$75.96`** | **`+30.87%`** | **`92.9%`** (`26/2/4`) | **`7.33%`** (`$7.70`) | **`$100.00 -> $175.96`** | **`0`** |
+| `btc_1h_mtf_sniper_paper.json` | `24` | **`+$47.33`** | **`+21.26%`** | **`82.4%`** (`14/3/7`) | `$13.14` | — | **`0`** |
+| `btc_1h_mtf_sniper_compounding.json` | `24` | **`+$29.02`** | **`+20.59%`** | **`82.4%`** (`14/3/7`) | **`7.09%`** (`$9.20`) | **`$100.00 -> $129.02`** | **`0`** |
+
+全仓最终验证：`uv run ruff check src tests` 零告警、`uv run pytest -q` **191 passed**、`uv run poly-mm doctor` 全部配置 `OK`。
