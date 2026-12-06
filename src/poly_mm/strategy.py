@@ -356,8 +356,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     return (bal.free.as_double(), bal.total.as_double())
         return (items[0].free.as_double(), items[0].total.as_double())
 
-    def _free_collateral(self) -> float | None:
-        """Return free Polymarket collateral (pUSD or USDC) from NautilusTrader cache."""
+    def _wallet_free_collateral(self) -> float | None:
+        """Return raw wallet free Polymarket collateral (pUSD or USDC) from NautilusTrader cache."""
         pair = self._account_balance_pair()
         if pair is None:
             return None
@@ -391,6 +391,16 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self._last_reported_acct_free = acct_free
         return acct_free + self._recycled_cash_credit
 
+    def _free_collateral(self) -> float | None:
+        """Return effective free collateral, capped by isolated per-strategy budget if set."""
+        wallet_free = self._wallet_free_collateral()
+        if wallet_free is None:
+            return None
+        avail = self.strategy_available_budget_usdc()
+        if avail is not None:
+            return min(wallet_free, avail)
+        return wallet_free
+
     def _pending_redeem_total(self) -> float:
         """Total pending on-chain redemption USDC bridging expiry -> confirm_redeem."""
         if not self._pending_redeem_usdc:
@@ -414,8 +424,29 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             for ctx in self._windows.values()
         )
 
+    def _budget_realized_pnl(self) -> float:
+        """Per-strategy realized cumulative PnL used for isolated budget accounting."""
+        return self._live_cumulative_pnl
+
+    def effective_allocated_budget_usdc(self) -> float | None:
+        """Return this strategy's isolated virtual bankroll budget cap, or None if shared."""
+        if self.config.allocated_budget_usdc is not None:
+            return float(self.config.allocated_budget_usdc)
+        if self.params.allocated_budget_usdc is not None:
+            return float(self.params.allocated_budget_usdc)
+        return None
+
+    def strategy_available_budget_usdc(self) -> float | None:
+        """Return isolated available budget ``max(0, budget + pnl - own_locked)``, or None."""
+        eff_budget = self.effective_allocated_budget_usdc()
+        if eff_budget is None:
+            return None
+        return max(0.0, eff_budget + self._budget_realized_pnl() - self.locked_collateral_usdc())
+
     def _sizing_cumulative_pnl(self) -> float:
         """Cumulative realized PnL used for external withdrawal detection (overridable)."""
+        if self.effective_allocated_budget_usdc() is not None:
+            return self._budget_realized_pnl()
         sibling_pnl = (
             float(self.config.sibling_cumulative_pnl_fn())
             if self.config.sibling_cumulative_pnl_fn is not None
@@ -429,6 +460,12 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         return open_inv + self._pending_redeem_total() + max(0.0, self._recycled_cash_credit)
 
     def _tg_strategy_label(self) -> str | None:
+        cfg_label = (self.config.strategy_label or "").strip()
+        if cfg_label:
+            return cfg_label
+        param_label = (self.params.strategy_label or "").strip()
+        if param_label:
+            return param_label
         return "Sniper" if self.params.strategy_type == "mtf_sniper" else None
 
     def _allow_withdrawal_rebase(self) -> bool:
@@ -512,6 +549,18 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             if self.config.sibling_locked_collateral_fn is not None
             else 0.0
         )
+        eff_budget = self.effective_allocated_budget_usdc()
+        if eff_budget is not None:
+            avail = self.strategy_available_budget_usdc()
+            assert avail is not None
+            wallet_free_for_eq = (
+                pair[0] + self._recycled_cash_credit if pair is not None else free_cash
+            )
+            wallet_equity = (
+                wallet_free_for_eq + locked + open_inv + pending_redeem + sibling_locked
+            )
+            virtual_equity = max(0.0, eff_budget + self._budget_realized_pnl())
+            return (min(wallet_equity, virtual_equity), min(free_cash, avail))
         equity = free_cash + locked + open_inv + pending_redeem + sibling_locked
         return (equity, free_cash)
 
@@ -1366,6 +1415,12 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         recording the block reason and sending any throttled live TG alert.
         """
         is_live = type(self) is BuyOnlyFavoriteMMStrategy
+        strat_label = self._tg_strategy_label()
+        target_tag = (
+            f"{self.params.symbol.upper()} {self.params.interval_mins}m"
+            + (f" [{strat_label}]" if strat_label else "")
+        )
+        avail_budget = self.strategy_available_budget_usdc()
         if (
             is_live
             and self.params.max_session_loss_usdc > 0.0
@@ -1373,14 +1428,17 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         ):
             ctx.sm._record_blocked("circuit_breaker_loss")
             free_cash = self._free_collateral()
+            if avail_budget is not None:
+                free_cash = (
+                    min(free_cash, avail_budget) if free_cash is not None else avail_budget
+                )
             bal_line = f"\n💵 可用余额：${free_cash:.2f}" if free_cash is not None else ""
             self._tg_send_throttled(
-                f"circuit_breaker_loss:{self.params.symbol}:{self.params.interval_mins}",
+                f"circuit_breaker_loss:{self.strategy_id}",
                 (
                     "🛑 实盘风控熔断 · LIVE\n\n"
                     f"🕐 时间：{_bj_time_str()}\n"
-                    f"🎯 标的：{self.params.symbol.upper()}"
-                    f" {self.params.interval_mins}m\n"
+                    f"🎯 标的：{target_tag}\n"
                     "🚫 原因：累计亏损触及硬上限\n"
                     f"📊 累计盈亏：{self._live_cumulative_pnl:+.2f} USDC"
                     f" (上限 -{self.params.max_session_loss_usdc:.2f})"
@@ -1397,15 +1455,11 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 ctx.sm._record_blocked("circuit_breaker_dd_stop")
                 if is_live:
                     self._tg_send_throttled(
-                        (
-                            f"circuit_breaker_dd_stop:{self.params.symbol}:"
-                            f"{self.params.interval_mins}"
-                        ),
+                        f"circuit_breaker_dd_stop:{self.strategy_id}",
                         (
                             "🛑 实盘风控熔断 · LIVE\n\n"
                             f"🕐 时间：{_bj_time_str()}\n"
-                            f"🎯 标的：{self.params.symbol.upper()}"
-                            f" {self.params.interval_mins}m\n"
+                            f"🎯 标的：{target_tag}\n"
                             "🚫 原因：动态回撤触及熔断上限\n"
                             f"📉 当前权益：${dec.equity_usdc:.2f} / "
                             f"HWM ${dec.peak_equity_usdc:.2f} "
@@ -1423,6 +1477,10 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             )
             bal = self._sizing_balances()
             free_cash = bal[1] if bal is not None else self._free_collateral()
+            if avail_budget is not None:
+                free_cash = (
+                    min(free_cash, avail_budget) if free_cash is not None else avail_budget
+                )
             if (dec is not None and dec.pause_build and dec.reason == "below_free_reserve") or (
                 eff_floor > 0.0 and free_cash is not None and free_cash < eff_floor - 1e-9
             ):
@@ -1434,15 +1492,11 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                         else (dec.free_usdc if dec is not None else 0.0)
                     )
                     self._tg_send_throttled(
-                        (
-                            f"circuit_breaker_balance:{self.params.symbol}:"
-                            f"{self.params.interval_mins}"
-                        ),
+                        f"circuit_breaker_balance:{self.strategy_id}",
                         (
                             "🛑 实盘风控熔断 · LIVE\n\n"
                             f"🕐 时间：{_bj_time_str()}\n"
-                            f"🎯 标的：{self.params.symbol.upper()}"
-                            f" {self.params.interval_mins}m\n"
+                            f"🎯 标的：{target_tag}\n"
                             "🚫 原因：可用余额低于动态储备底线\n"
                             f"💵 可用余额：${shown_free:.2f}"
                             f" (底线 ${eff_floor:.2f})\n"
@@ -1465,6 +1519,10 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 return False
         else:
             free_cash = self._free_collateral()
+            if avail_budget is not None:
+                free_cash = (
+                    min(free_cash, avail_budget) if free_cash is not None else avail_budget
+                )
             if (
                 is_live
                 and self.params.min_free_balance_usdc > 0.0
@@ -1473,12 +1531,11 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             ):
                 ctx.sm._record_blocked("circuit_breaker_balance")
                 self._tg_send_throttled(
-                    (f"circuit_breaker_balance:{self.params.symbol}:{self.params.interval_mins}"),
+                    f"circuit_breaker_balance:{self.strategy_id}",
                     (
                         "🛑 实盘风控熔断 · LIVE\n\n"
                         f"🕐 时间：{_bj_time_str()}\n"
-                        f"🎯 标的：{self.params.symbol.upper()}"
-                        f" {self.params.interval_mins}m\n"
+                        f"🎯 标的：{target_tag}\n"
                         "🚫 原因：可用余额低于硬底线\n"
                         f"💵 可用余额：${free_cash:.2f}"
                         f" (底线 ${self.params.min_free_balance_usdc:.2f})\n"

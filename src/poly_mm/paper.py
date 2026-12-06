@@ -200,10 +200,11 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
         self._cancel_latency_ms = max(0, int(cancel_latency_ms))
         self._merge_delay_ns = max(0, int(merge_delay_sec * _NS_PER_SEC))
         self._heartbeat_sec = max(5, int(heartbeat_sec))
+        eff_budget = self.effective_allocated_budget_usdc()
         self._paper_initial_bankroll_usdc: float = float(
             initial_bankroll_usdc
             if initial_bankroll_usdc is not None
-            else self.params.paper_initial_bankroll_usdc
+            else (eff_budget if eff_budget is not None else self.params.paper_initial_bankroll_usdc)
         )
         self._data_dir = Path(data_dir)
         if enable_store:
@@ -242,6 +243,9 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                 allow_withdrawal_rebase=False,
             )
 
+    def _budget_realized_pnl(self) -> float:
+        return self.ledger.realized_pnl
+
     def _sizing_cumulative_pnl(self) -> float:
         return self.ledger.realized_pnl
 
@@ -261,6 +265,12 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                 resting_locked += ctx.sm.active_order.price * ctx.sm.active_order.size
         paper_equity = max(0.0, base_equity - open_net_spent + open_inv_value)
         paper_free = max(0.0, base_equity - open_net_spent - resting_locked)
+        eff_budget = self.effective_allocated_budget_usdc()
+        if eff_budget is not None:
+            avail = self.strategy_available_budget_usdc()
+            assert avail is not None
+            paper_equity = min(paper_equity, max(0.0, eff_budget + self.ledger.realized_pnl))
+            paper_free = min(paper_free, avail)
         return (paper_equity, paper_free)
 
     # ------------------------------------------------------------------
@@ -504,6 +514,7 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                 book_up_ask=ctx_p.book_up.ask if (ctx_p and ctx_p.book_up) else None,
                 book_dn_bid=ctx_p.book_dn.bid if (ctx_p and ctx_p.book_dn) else None,
                 book_dn_ask=ctx_p.book_dn.ask if (ctx_p and ctx_p.book_dn) else None,
+                strategy_label=self._tg_strategy_label(),
             )
         )
 
@@ -719,6 +730,7 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                     cumulative_pnl=cum_pnl,
                     wins=summary["winning_windows"],
                     losses=summary["losing_windows"],
+                    strategy_label=self._tg_strategy_label(),
                 )
             )
 

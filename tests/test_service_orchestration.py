@@ -1,0 +1,612 @@
+"""Tests for Multi-Strategy Parallel Service orchestration, budget isolation & BTC 5m v5 configs."""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from nautilus_trader.model import InstrumentId, StrategyId
+from typer.testing import CliRunner
+
+import poly_mm
+import poly_mm.service as service_mod
+from poly_mm.chop_regime import ChopRegimeMonitor
+from poly_mm.cli import app
+from poly_mm.config import BuyOnlyMMConfig, StrategyParams, load_params
+from poly_mm.ma_regime import (
+    ALL_TIMEFRAMES,
+    NS_PER_MS,
+    TF_DURATION_NS,
+    MultiTimeframeMAEngine,
+    OHLCBar,
+)
+from poly_mm.ma_warmup import WarmupReport
+from poly_mm.merge_worker import BatchMergeRedeemWorker, DryRunRelayerBackend
+from poly_mm.paper import PaperBuyOnlyMMStrategy
+from poly_mm.service import (
+    MergeRedeemRouter,
+    ServiceManifest,
+    SharedWarmupCoordinator,
+    StrategySlotSpec,
+    build_multi_strategy_runtime,
+    load_service_manifest,
+)
+from poly_mm.state_machine import WindowStateMachine
+from poly_mm.strategy import BuyOnlyFavoriteMMStrategy, _WindowContext
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CONFIG_DIR = REPO_ROOT / "config"
+RESEARCH_DIR = CONFIG_DIR / "research"
+LIVE_MULTI_MANIFEST = RESEARCH_DIR / "live_service_btc_multi.json"
+
+
+def _make_closed_bars(tf: str, count: int, end_ms: int) -> list[OHLCBar]:
+    tf_ms = TF_DURATION_NS[tf] // NS_PER_MS
+    aligned_end = (end_ms // tf_ms) * tf_ms
+    bars: list[OHLCBar] = []
+    px = 90_000.0
+    for i in range(count):
+        open_ms = aligned_end - (count - i) * tf_ms
+        close_ms = open_ms + tf_ms
+        o = px + (i % 5) * 4.0
+        c = o + (8.0 if i % 2 == 0 else -6.0)
+        bars.append(
+            OHLCBar(
+                open_ns=open_ms * NS_PER_MS,
+                close_ns=close_ms * NS_PER_MS,
+                open=o,
+                high=max(o, c) + 12.0,
+                low=min(o, c) - 10.0,
+                close=c,
+            )
+        )
+    return bars
+
+
+def test_public_exports_and_new_config_fields() -> None:
+    for name in (
+        "ServiceManifest",
+        "StrategySlotSpec",
+        "MergeRedeemRouter",
+        "SharedWarmupCoordinator",
+        "MultiStrategyRuntime",
+        "build_multi_strategy_runtime",
+        "load_service_manifest",
+    ):
+        assert hasattr(poly_mm, name), f"Missing top-level export {name}"
+
+    default_p = StrategyParams()
+    assert default_p.strategy_label is None
+    assert default_p.allocated_budget_usdc is None
+    assert default_p.tp_require_ev_positive is False
+    assert default_p.tp_ev_min_edge_cents == pytest.approx(0.005)
+
+    custom_p = StrategyParams(
+        strategy_label="v5-Chop",
+        allocated_budget_usdc=25.0,
+        tp_require_ev_positive=True,
+        tp_ev_min_edge_cents=0.01,
+    )
+    assert custom_p.strategy_label == "v5-Chop"
+    assert custom_p.allocated_budget_usdc == pytest.approx(25.0)
+    assert custom_p.tp_require_ev_positive is True
+    assert custom_p.tp_ev_min_edge_cents == pytest.approx(0.01)
+
+    with pytest.raises(ValueError):
+        StrategyParams(allocated_budget_usdc=0.0)
+    with pytest.raises(ValueError):
+        BuyOnlyMMConfig(
+            spot_instrument_id=InstrumentId.from_str("BTCUSDT.BINANCE"),
+            allocated_budget_usdc=-5.0,
+        )
+
+
+def test_strategy_label_precedence_live_and_paper(tmp_path: Path) -> None:
+    spot_id = InstrumentId.from_str("BTCUSDT.BINANCE")
+
+    # 1. config.strategy_label wins over params.strategy_label and mtf_sniper default
+    s1 = BuyOnlyFavoriteMMStrategy(
+        BuyOnlyMMConfig(
+            spot_instrument_id=spot_id,
+            params=StrategyParams(strategy_type="mtf_sniper", strategy_label="ParamLabel"),
+            strategy_label="ConfigLabel",
+            strategy_id=StrategyId("TEST-LBL-1"),
+        )
+    )
+    assert s1._tg_strategy_label() == "ConfigLabel"
+
+    # 2. params.strategy_label wins over default
+    s2 = BuyOnlyFavoriteMMStrategy(
+        BuyOnlyMMConfig(
+            spot_instrument_id=spot_id,
+            params=StrategyParams(strategy_label="v5-Chop"),
+            strategy_id=StrategyId("TEST-LBL-2"),
+        )
+    )
+    assert s2._tg_strategy_label() == "v5-Chop"
+
+    # 3. mtf_sniper default fallback -> "Sniper"
+    s3 = BuyOnlyFavoriteMMStrategy(
+        BuyOnlyMMConfig(
+            spot_instrument_id=spot_id,
+            params=StrategyParams(strategy_type="mtf_sniper"),
+            strategy_id=StrategyId("TEST-LBL-3"),
+        )
+    )
+    assert s3._tg_strategy_label() == "Sniper"
+
+    # 4. favorite_mm without label -> None
+    s4 = BuyOnlyFavoriteMMStrategy(
+        BuyOnlyMMConfig(
+            spot_instrument_id=spot_id,
+            params=StrategyParams(),
+            strategy_id=StrategyId("TEST-LBL-4"),
+        )
+    )
+    assert s4._tg_strategy_label() is None
+
+    # 5. PaperBuyOnlyMMStrategy preserves label & passes strategy_label into TG window alert
+    sent_msgs: list[str] = []
+
+    class _FakeNotifier:
+        enabled = True
+
+        def send(self, text: str) -> None:
+            sent_msgs.append(text)
+
+        def send_throttled(self, _key: str, text: str, *, min_interval_sec: float = 300.0) -> None:
+            _ = min_interval_sec
+            sent_msgs.append(text)
+
+        def stop(self, wait_sec: float = 2.0) -> None:
+            _ = wait_sec
+
+    paper_strat = PaperBuyOnlyMMStrategy(
+        BuyOnlyMMConfig(
+            spot_instrument_id=spot_id,
+            params=StrategyParams(symbol="BTC", interval_mins=5, strategy_label="v5-Chop"),
+            notifier=_FakeNotifier(),
+            strategy_id=StrategyId("POLY-PAPER-LBL"),
+        ),
+        data_dir=tmp_path,
+        enable_store=False,
+    )
+    assert paper_strat._tg_strategy_label() == "v5-Chop"
+    sm = WindowStateMachine(
+        condition_id="0xPAPER1",
+        window_start_ns=1_000_000_000_000,
+        window_end_ns=1_300_000_000_000,
+        params=paper_strat.params,
+    )
+    sm.up_shares = 5.0
+    sm.up_cost = 3.0
+    sm.maker_fills = 1
+    ctx = _WindowContext(
+        condition_id="0xPAPER1",
+        up_instrument_id=InstrumentId.from_str("0xPAPER1-UP.POLYMARKET"),
+        down_instrument_id=InstrumentId.from_str("0xPAPER1-DN.POLYMARKET"),
+        sm=sm,
+        resolved_winner="Up",
+    )
+    paper_strat._window_cost["0xPAPER1"] = 3.0
+    paper_strat._window_side["0xPAPER1"] = "Up"
+    paper_strat._settle_window(ctx, 1_301_000_000_000)
+    assert sent_msgs
+    assert "[v5-Chop]" in sent_msgs[-1]
+
+
+def test_manifest_load_filtering_and_duplicate_interval_strategy_id_isolation(
+    tmp_path: Path,
+) -> None:
+    manifest_file = tmp_path / "svc_manifest.json"
+    manifest_payload = {
+        "service_name": "test-dup-svc",
+        "mode": "live",
+        "db_path": str(tmp_path / "trades.db"),
+        "backend": "dry-run",
+        "log_level": "INFO",
+        "tg_summary_mins": 15,
+        "strategies": [
+            {
+                "label": "v5-A",
+                "config": "config/research/btc_5m_v5_live_canary.json",
+                "enabled": True,
+                "allocated_budget_usdc": 25.0,
+            },
+            {
+                "label": "v5-Disabled",
+                "config": "config/btc_15m_mtf_sniper_micro_live.json",
+                "enabled": False,
+                "allocated_budget_usdc": 10.0,
+            },
+            {
+                "label": "v5-B",
+                "config": "config/btc_5m_small.json",
+                "enabled": True,
+                "allocated_budget_usdc": 30.0,
+            },
+        ],
+    }
+    manifest_file.write_text(json.dumps(manifest_payload), encoding="utf-8")
+
+    loaded = load_service_manifest(manifest_file)
+    assert loaded.service_name == "test-dup-svc"
+    assert len(loaded.strategies) == 3
+    assert len(loaded.enabled_strategies) == 2
+    assert all(Path(s.config).exists() for s in loaded.enabled_strategies)
+
+    gc.collect()
+    runtime = build_multi_strategy_runtime(loaded, dry_run=True)
+    try:
+        assert len(runtime.strategies) == 2
+        sids = [str(s.strategy_id) for s in runtime.strategies]
+        assert sids == ["POLY-MM-BTC5M", "POLY-MM-BTC5M-2"]
+        assert runtime.strategies[0]._tg_strategy_label() == "v5-A"
+        assert runtime.strategies[1]._tg_strategy_label() == "v5-B"
+        assert runtime.strategies[0].effective_allocated_budget_usdc() == pytest.approx(25.0)
+        assert runtime.strategies[1].effective_allocated_budget_usdc() == pytest.approx(30.0)
+        # ETH cross-asset deduplicated from v5-A
+        assert runtime.extra_spot_symbols == ("ETH",)
+    finally:
+        runtime.close()
+
+    # Duplicate explicit ID must fail loudly
+    dup_explicit = ServiceManifest(
+        service_name="dup-explicit",
+        strategies=[
+            StrategySlotSpec(id="SAME-ID", config=str(CONFIG_DIR / "btc_5m_small.json")),
+            StrategySlotSpec(id="SAME-ID", config=str(CONFIG_DIR / "btc_5m_small.json")),
+        ],
+    )
+    with pytest.raises(ValueError, match="Duplicate explicit StrategyId"):
+        build_multi_strategy_runtime(dup_explicit, dry_run=True)
+
+    # All-disabled manifest must raise
+    all_disabled = ServiceManifest(
+        service_name="none-enabled",
+        strategies=[
+            StrategySlotSpec(
+                config=str(CONFIG_DIR / "btc_5m_small.json"),
+                enabled=False,
+            )
+        ],
+    )
+    with pytest.raises(ValueError, match="at least one enabled strategy"):
+        build_multi_strategy_runtime(all_disabled, dry_run=True)
+
+
+def test_strict_allocated_budget_isolation_between_parallel_strategies() -> None:
+    spot_id = InstrumentId.from_str("BTCUSDT.BINANCE")
+    p_a = StrategyParams(
+        symbol="BTC",
+        interval_mins=5,
+        clip_shares=5.0,
+        max_net_shares=5.0,
+        min_free_balance_usdc=0.0,
+        max_session_loss_usdc=15.0,
+        dynamic_sizing_enabled=False,
+    )
+    p_b = StrategyParams(
+        symbol="BTC",
+        interval_mins=15,
+        strategy_type="mtf_sniper",
+        clip_shares=5.0,
+        max_net_shares=5.0,
+        min_free_balance_usdc=20.0,
+        max_session_loss_usdc=15.0,
+        dynamic_sizing_enabled=False,
+    )
+
+    strategies: list[BuyOnlyFavoriteMMStrategy] = []
+    s_a = BuyOnlyFavoriteMMStrategy(
+        BuyOnlyMMConfig(
+            spot_instrument_id=spot_id,
+            params=p_a,
+            strategy_label="v5-Chop",
+            allocated_budget_usdc=25.0,
+            sibling_locked_collateral_fn=lambda: strategies[1].locked_collateral_usdc(),
+            sibling_cumulative_pnl_fn=lambda: strategies[1]._live_cumulative_pnl,
+            strategy_id=StrategyId("POLY-MM-BTC5M"),
+        )
+    )
+    s_b = BuyOnlyFavoriteMMStrategy(
+        BuyOnlyMMConfig(
+            spot_instrument_id=spot_id,
+            params=p_b,
+            strategy_label="Sniper-15m",
+            allocated_budget_usdc=25.0,
+            sibling_locked_collateral_fn=lambda: strategies[0].locked_collateral_usdc(),
+            sibling_cumulative_pnl_fn=lambda: strategies[0]._live_cumulative_pnl,
+            strategy_id=StrategyId("POLY-SNIPER-BTC15M"),
+        )
+    )
+    strategies.extend([s_a, s_b])
+
+    # Shared wallet starts at $50.00. Strategy A locks $20.00 -> wallet free drops to $30.00.
+    s_a._pending_redeem_usdc["0xA1"] = (20.0, 1e18)
+    s_a._account_balance_pair = lambda: (30.0, 30.0)  # type: ignore[method-assign]
+    s_b._account_balance_pair = lambda: (30.0, 30.0)  # type: ignore[method-assign]
+
+    assert s_a.strategy_available_budget_usdc() == pytest.approx(5.0)
+    assert s_b.strategy_available_budget_usdc() == pytest.approx(25.0)
+    assert s_a._free_collateral() == pytest.approx(5.0)
+    assert s_b._free_collateral() == pytest.approx(25.0)
+
+    eq_a, free_a = s_a._sizing_balances() or (0.0, 0.0)
+    eq_b, free_b = s_b._sizing_balances() or (0.0, 0.0)
+    assert eq_a == pytest.approx(25.0)
+    assert free_a == pytest.approx(5.0)
+    assert eq_b == pytest.approx(25.0)
+    assert free_b == pytest.approx(25.0)
+
+    ctx_a = _WindowContext(
+        condition_id="0xA2",
+        up_instrument_id=InstrumentId.from_str("0xA2-UP.POLYMARKET"),
+        down_instrument_id=InstrumentId.from_str("0xA2-DN.POLYMARKET"),
+        sm=WindowStateMachine("0xA2", 1_000_000, 301_000_000, p_a),
+    )
+    ctx_b = _WindowContext(
+        condition_id="0xB1",
+        up_instrument_id=InstrumentId.from_str("0xB1-UP.POLYMARKET"),
+        down_instrument_id=InstrumentId.from_str("0xB1-DN.POLYMARKET"),
+        sm=WindowStateMachine("0xB1", 1_000_000, 901_000_000, p_b),
+    )
+    # Strategy A cannot spend $6.00 (only $5.00 budget left), but Strategy B can spend $3.50!
+    assert s_a._check_build_circuit_breakers(ctx_a, required_usdc=6.0) is False
+    assert ctx_a.sm.blocked_by_reason.get("insufficient_balance", 0) == 1
+    assert s_b._check_build_circuit_breakers(ctx_b, required_usdc=3.5) is True
+
+    # Strategy A loses -$10 realized (unlocks its $20) -> A virtual equity=$15, B untouched=$25
+    s_a._pending_redeem_usdc.clear()
+    s_a._live_cumulative_pnl = -10.0
+    s_a._account_balance_pair = lambda: (40.0, 40.0)  # type: ignore[method-assign]
+    s_b._account_balance_pair = lambda: (40.0, 40.0)  # type: ignore[method-assign]
+    assert s_a._sizing_balances() == pytest.approx((15.0, 15.0))
+    assert s_b._sizing_balances() == pytest.approx((25.0, 25.0))
+    assert s_a._sizing_cumulative_pnl() == pytest.approx(-10.0)
+    assert s_b._sizing_cumulative_pnl() == pytest.approx(0.0)
+
+    # Real wallet shortfall (< allocated budget) still caps Strategy B safely
+    s_b._account_balance_pair = lambda: (12.0, 12.0)  # type: ignore[method-assign]
+    assert s_b._free_collateral() == pytest.approx(12.0)
+    assert s_b._sizing_balances() == pytest.approx((12.0, 12.0))
+
+
+def test_merge_redeem_router_across_three_strategies() -> None:
+    worker = BatchMergeRedeemWorker(backend=DryRunRelayerBackend(), min_merge_shares=1.0)
+    calls: dict[int, list[tuple[str, str, float]]] = {0: [], 1: [], 2: []}
+
+    class _FakeStrat:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self._windows: dict[str, Any] = {}
+            self._merge_enqueue_acct_free: dict[str, float] = {}
+            self._pending_redeem_usdc: dict[str, tuple[float, float]] = {}
+            self._redeem_enqueue_acct_free: dict[str, float] = {}
+
+        def confirm_merge(self, cid: str, shares: float) -> None:
+            calls[self.idx].append(("merge", cid, shares))
+
+        def confirm_redeem(self, cid: str, usdc: float) -> None:
+            calls[self.idx].append(("redeem", cid, usdc))
+
+        def clear_pending_redeem(self, cid: str) -> None:
+            calls[self.idx].append(("dropped", cid, 0.0))
+
+    strats = [_FakeStrat(0), _FakeStrat(1), _FakeStrat(2)]
+    router = MergeRedeemRouter(worker, strats)  # type: ignore[arg-type]
+    router.wire_worker()
+
+    cb_m0 = router.make_merge_callback(0)
+    cb_m1 = router.make_merge_callback(1)
+    cb_r2 = router.make_redeem_callback(2)
+    cb_r1 = router.make_redeem_callback(1)
+
+    cb_m0("0xCID0", 5.0)
+    cb_m1("0xCID1", 7.0)
+    cb_r2("0xCID2", 4.5)
+    cb_r1("0xCID1_DROP", 3.0)
+
+    assert worker.on_merge_confirmed is not None
+    assert worker.on_redeem_confirmed is not None
+    assert worker.on_redeem_dropped is not None
+
+    worker.on_merge_confirmed("0xCID0", 5.0)
+    worker.on_merge_confirmed("0xCID1", 7.0)
+    worker.on_redeem_confirmed("0xCID2", 4.5)
+    worker.on_redeem_dropped("0xCID1_DROP")
+
+    assert calls[0] == [("merge", "0xCID0", 5.0)]
+    assert calls[1] == [("merge", "0xCID1", 7.0), ("dropped", "0xCID1_DROP", 0.0)]
+    assert calls[2] == [("redeem", "0xCID2", 4.5)]
+    assert "0xCID2" not in router.cid_owner
+    assert "0xCID1_DROP" not in router.cid_owner
+
+    # Fallback routing when cid_owner does not contain cid
+    strats[2]._windows["0xFALLBACK_M"] = object()
+    router.route_merge_confirmed("0xFALLBACK_M", 2.0)
+    assert calls[2][-1] == ("merge", "0xFALLBACK_M", 2.0)
+
+
+def test_shared_warmup_coordinator_deduplicates_per_symbol(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    p1 = StrategyParams(symbol="BTC", interval_mins=5, ma_enabled=True, chop_regime_enabled=True)
+    p2 = StrategyParams(symbol="BTC", interval_mins=15, strategy_type="mtf_sniper")
+    p3 = StrategyParams(symbol="BTC", interval_mins=60, strategy_type="mtf_sniper")
+
+    eng1 = MultiTimeframeMAEngine.from_params(p1)
+    eng2 = MultiTimeframeMAEngine.from_params(p2)
+    eng3 = MultiTimeframeMAEngine.from_params(p3)
+    chop1 = ChopRegimeMonitor(lookback_bars=30, min_bars=10)
+    chop2 = ChopRegimeMonitor(lookback_bars=30, min_bars=10)
+
+    coord = SharedWarmupCoordinator()
+    coord.register(p1, ma_engine=eng1, chop_monitor=chop1)
+    coord.register(p2, ma_engine=eng2, chop_monitor=chop2)
+    coord.register(p3, ma_engine=eng3)
+
+    assert coord.symbols == ("BTC",)
+    assert coord.ma_count == 3
+    assert coord.chop_count == 2
+
+    now_ms = 1_760_000_000_000
+    now_ns = now_ms * NS_PER_MS
+    bars_by_tf = {tf: _make_closed_bars(tf, 60, now_ms) for tf in ALL_TIMEFRAMES}
+    fetch_calls: list[str] = []
+
+    def _fake_warmup_sync(
+        engine: MultiTimeframeMAEngine,
+        symbol: str,
+        *,
+        chop_monitor: ChopRegimeMonitor | None = None,
+        **_kwargs: Any,
+    ) -> WarmupReport:
+        fetch_calls.append(f"sync:{symbol}")
+        seeded: dict[str, int] = {}
+        for tf in ALL_TIMEFRAMES:
+            seeded[tf] = engine.seed_klines(tf, bars_by_tf[tf], now_ns=now_ns)
+        engine.seed_partial_htf_from_1m(now_ns)
+        if chop_monitor is not None:
+            chop_monitor.seed_bars(bars_by_tf["1m"])
+        return WarmupReport(
+            symbol=f"{symbol}USDT",
+            seeded_counts=seeded,
+            errors={},
+            elapsed_ms=1.0,
+            warm=engine.snapshot().warm,
+        )
+
+    async def _fake_warmup_async(
+        engine: MultiTimeframeMAEngine,
+        symbol: str,
+        *,
+        chop_monitor: ChopRegimeMonitor | None = None,
+        **_kwargs: Any,
+    ) -> WarmupReport:
+        fetch_calls.append(f"async:{symbol}")
+        return _fake_warmup_sync(engine, symbol, chop_monitor=chop_monitor)
+
+    monkeypatch.setattr(service_mod, "warmup_ma_engine_sync", _fake_warmup_sync)
+    monkeypatch.setattr(service_mod, "warmup_ma_engine_async", _fake_warmup_async)
+
+    reports_sync = coord.warmup_sync(now_ns=now_ns)
+    assert fetch_calls == ["sync:BTC"]
+    assert reports_sync["BTC"].warm is True
+    assert eng1.snapshot().warm is True
+    assert eng2.snapshot().warm is True
+    assert eng3.snapshot().warm is True
+    assert chop1.warm is True
+    assert chop2.warm is True
+
+    # Async path also deduplicates to 1 call
+    fetch_calls.clear()
+    eng_a1 = MultiTimeframeMAEngine.from_params(p1)
+    eng_a2 = MultiTimeframeMAEngine.from_params(p2)
+    chop_a1 = ChopRegimeMonitor(lookback_bars=30, min_bars=10)
+    coord_async = SharedWarmupCoordinator()
+    coord_async.register(p1, ma_engine=eng_a1, chop_monitor=chop_a1)
+    coord_async.register(p2, ma_engine=eng_a2)
+    reports_async = asyncio.run(coord_async.warmup_async(now_ns=now_ns))
+    assert fetch_calls == ["async:BTC", "sync:BTC"]  # async wrapper delegates once
+    assert reports_async["BTC"].warm is True
+    assert eng_a1.snapshot().warm is True
+    assert eng_a2.snapshot().warm is True
+    assert chop_a1.warm is True
+
+
+def test_btc_5m_v5_research_configs_and_multi_manifest() -> None:
+    for name in ("btc_5m_v5_live_canary.json", "btc_5m_v5_candidate.json"):
+        p = load_params(RESEARCH_DIR / name)
+        assert p.strategy_label == "v5-Chop"
+        # Negative-EV TP_LOCK disabled while SL Merge stays active
+        assert p.tp_max_opp_price == pytest.approx(0.0)
+        assert p.tp_dust_opp_price == pytest.approx(0.0)
+        assert p.tp_taker_max_ask == pytest.approx(0.0)
+        assert p.soft_sl_loss_cents > 0.0
+        assert p.hard_sl_loss_cents > 0.0
+        assert p.min_merge_shares > 0.0
+        assert p.chop_regime_enabled is True
+        assert p.cross_asset_enabled is True
+
+    manifest = load_service_manifest(LIVE_MULTI_MANIFEST)
+    assert manifest.mode == "live"
+    assert len(manifest.enabled_strategies) == 3
+    ids = [s.id for s in manifest.enabled_strategies]
+    labels = [s.label for s in manifest.enabled_strategies]
+    budgets = [s.allocated_budget_usdc for s in manifest.enabled_strategies]
+    assert ids == ["POLY-MM-BTC5M", "POLY-SNIPER-BTC15M", "POLY-SNIPER-BTC60M"]
+    assert labels == ["v5-Chop", "Sniper-15m", "Sniper-1h"]
+    assert budgets == [pytest.approx(25.0), pytest.approx(25.0), pytest.approx(25.0)]
+
+
+def test_cli_service_dry_run_live_btc_multi() -> None:
+    gc.collect()
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "service",
+            "--manifest",
+            str(LIVE_MULTI_MANIFEST),
+            "--dry-run",
+        ],
+        env={"COLUMNS": "200"},
+    )
+    assert result.exit_code == 0, result.output
+    out = result.output
+    assert "POLY-MM-BTC5M" in out
+    assert "POLY-SNIPER-BTC15M" in out
+    assert "POLY-SNIPER-BTC60M" in out
+    assert "v5-Chop" in out
+    assert "Sniper-15m" in out
+    assert "Sniper-1h" in out
+    assert "ETHUSDT.BINANCE" in out
+    assert "Chop Regime" in out
+    assert "Enabled" in out
+    assert "$25.00" in out
+    assert "total=$75.00" in out
+    assert "cid-routed (3 isolated strategies)" in out
+
+
+def test_cli_service_dry_run_paper_manifest(tmp_path: Path) -> None:
+    gc.collect()
+    paper_manifest = tmp_path / "paper_multi.json"
+    paper_manifest.write_text(
+        json.dumps(
+            {
+                "service_name": "paper-multi-test",
+                "mode": "paper",
+                "strategies": [
+                    {
+                        "id": "POLY-PAPER-BTC5M",
+                        "label": "v5-Paper",
+                        "config": str(RESEARCH_DIR / "btc_5m_v5_live_canary.json"),
+                        "allocated_budget_usdc": 50.0,
+                    },
+                    {
+                        "id": "POLY-PAPER-BTC15M",
+                        "label": "Sniper-Paper",
+                        "config": str(CONFIG_DIR / "btc_15m_mtf_sniper_paper.json"),
+                        "allocated_budget_usdc": 50.0,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        ["service", "--manifest", str(paper_manifest), "--dry-run"],
+        env={"COLUMNS": "200"},
+    )
+    assert res.exit_code == 0, res.output
+    assert "SandboxExecutionClient" in res.output
+    assert "POLY-PAPER-BTC5M" in res.output
+    assert "POLY-PAPER-BTC15M" in res.output
+    assert "total=$100.00" in res.output

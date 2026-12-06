@@ -1,0 +1,31 @@
+{
+  "service_name": "poly-mm-btc-multi",
+  "mode": "live",
+  "db_path": "/var/lib/poly-mm/trades.db",
+  "backend": "auto",
+  "log_level": "INFO",
+  "tg_summary_mins": 30,
+  "strategies": [
+    {
+      "id": "POLY-MM-BTC5M",
+      "label": "v5-Chop",
+      "config": "config/research/btc_5m_v5_live_canary.json",
+      "enabled": true,
+      "allocated_budget_usdc": 25.0
+    },
+    {
+      "id": "POLY-SNIPER-BTC15M",
+      "label": "Sniper-15m",
+      "config": "config/btc_15m_mtf_sniper_micro_live.json",
+      "enabled": true,
+      "allocated_budget_usdc": 25.0
+    },
+    {
+      "id": "POLY-SNIPER-BTC60M",
+      "label": "Sniper-1h",
+      "config": "config/btc_1h_mtf_sniper_micro_live.json",
+      "enabled": true,
+      "allocated_budget_usdc": 25.0
+    }
+  ]
+}
