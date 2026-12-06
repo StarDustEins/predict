@@ -537,8 +537,8 @@ def test_btc_5m_v5_research_configs_and_multi_manifest() -> None:
 
     manifest = load_service_manifest(LIVE_MULTI_MANIFEST)
     assert manifest.mode == "live"
-    assert manifest.tg_notify_fills is False
-    assert manifest.tg_notify_settlements is False
+    assert manifest.tg_notify_fills is True
+    assert manifest.tg_notify_settlements is True
     assert manifest.tg_notify_circuit_breakers is True
     assert manifest.tg_notify_lifecycle is True
     assert manifest.tg_notify_summary is True
