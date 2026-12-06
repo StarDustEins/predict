@@ -755,77 +755,23 @@ class WindowStateMachine:
             if self._is_taker_sl_inflight(ts_ns):
                 return actions
 
-            # Priority B0: Notional-Gated IOC Taker Dust TP_LOCK (100% Buy-Only)
-            if (
-                tau_sec >= self.params.tp_min_tau_sec - 1e-9
-                and self.params.tp_taker_max_ask > 0.0
-                and opp_book.ask > 0.0
-                and opp_book.ask <= self.params.tp_taker_max_ask + 1e-9
-            ):
-                taker_margin = 1.0 - (dom_vwap + opp_book.ask)
-                if (
-                    taker_margin >= self.params.tp_dust_min_margin_cents - 1e-9
-                    and opp_book.ask * net_qty >= self.params.tp_taker_min_notional_usdc - 1e-9
-                ):
-                    active = self.active_order
-                    inflight_same_opp = (
-                        active.size
-                        if active is not None
-                        and active.outcome == opp
-                        and active.intent in (OrderIntent.SOFT_SL, OrderIntent.TP_LOCK)
-                        else 0.0
-                    )
-                    actions.extend(self._cancel_active("tp_taker_lock"))
-                    safe_shares = net_qty - inflight_same_opp
-                    if (
-                        safe_shares >= self.params.dust_shares
-                        and opp_book.ask * safe_shares
-                        >= self.params.tp_taker_min_notional_usdc - 1e-9
-                    ):
-                        self.phase = WindowPhase.TP_LOCKING
-                        self._in_stop_loss = False
-                        actions.append(
-                            PlaceTakerBuy(
-                                outcome=opp,
-                                shares=safe_shares,
-                                max_price=min(0.99, round_up_tick(opp_book.ask, tick)),
-                                intent=OrderIntent.TP_LOCK,
-                            )
-                        )
-                        return actions
-                    if inflight_same_opp > 0.0:
-                        self.phase = WindowPhase.TP_LOCKING
-                        self._in_stop_loss = False
-                        return actions
-
             # Compute post-only safe best-bid peg on opposite side for TP_LOCK / SOFT_SL
             opp_bid_peg = self._post_only_bid_peg(opp_book)
 
-            # Priority B: Buy-Opposite Take-Profit Lock (TP_LOCK, 100% Buy-Only)
-            if opp_bid_peg is not None and tau_sec >= self.params.tp_min_tau_sec - 1e-9:
-                locked_margin = 1.0 - (dom_vwap + opp_bid_peg)
-                normal_tp = (
-                    self.params.tp_max_opp_price > 0.0
-                    and opp_bid_peg <= self.params.tp_max_opp_price + 1e-9
-                    and locked_margin >= self.params.tp_min_margin_cents - 1e-9
-                )
-                dust_tp = (
-                    opp_bid_peg <= self.params.tp_dust_opp_price + 1e-9
-                    and locked_margin >= self.params.tp_dust_min_margin_cents - 1e-9
-                )
-                if normal_tp or dust_tp:
-                    self.phase = WindowPhase.TP_LOCKING
-                    self._in_stop_loss = False
-                    actions.extend(
-                        self._reconcile_maker_order(
-                            outcome=opp,
-                            price=opp_bid_peg,
-                            size=net_qty,
-                            intent=OrderIntent.TP_LOCK,
-                            ts_ns=ts_ns,
-                        )
-                    )
-                    return actions
+            # Priority B0 (Taker Dust) & Priority B (Maker) Buy-Opposite TP_LOCK
+            if self._evaluate_tp_lock(
+                ts_ns=ts_ns,
+                tau_sec=tau_sec,
+                opp=opp,
+                net_qty=net_qty,
+                dom_vwap=dom_vwap,
+                opp_book=opp_book,
+                opp_fair=opp_fair,
+                opp_bid_peg=opp_bid_peg,
+                tick=tick,
+                actions=actions,
+            ):
+                return actions
 
             # Priority C: Stage 1 Soft Stop-Loss (Maker Bid on Opposite, gradual clip-by-clip)
             if opp_bid_peg is not None:
@@ -892,6 +838,109 @@ class WindowStateMachine:
             book_dn=book_dn,
             actions=actions,
         )
+
+    def _evaluate_tp_lock(
+        self,
+        *,
+        ts_ns: int,
+        tau_sec: float,
+        opp: Outcome,
+        net_qty: float,
+        dom_vwap: float,
+        opp_book: BookTop,
+        opp_fair: float,
+        opp_bid_peg: float | None,
+        tick: float,
+        actions: list[Action],
+    ) -> bool:
+        """Evaluate Priority B0 (Taker Dust) and Priority B (Maker) Buy-Opposite TP_LOCK.
+
+        When ``tp_require_ev_positive`` is enabled on ``self.params``, refuses to
+        pay ``opp_px`` (or ``opp_book.ask`` for taker) unless
+        ``opp_px <= p_fair_opp - tp_ev_min_edge_cents`` (records ``"tp_ev_negative"``).
+        """
+        require_ev_pos = bool(getattr(self.params, "tp_require_ev_positive", False))
+        ev_min_edge = float(getattr(self.params, "tp_ev_min_edge_cents", 0.005))
+        ev_blocked = False
+
+        # Priority B0: Notional-Gated IOC Taker Dust TP_LOCK (100% Buy-Only)
+        if (
+            tau_sec >= self.params.tp_min_tau_sec - 1e-9
+            and self.params.tp_taker_max_ask > 0.0
+            and opp_book.ask > 0.0
+            and opp_book.ask <= self.params.tp_taker_max_ask + 1e-9
+        ):
+            taker_margin = 1.0 - (dom_vwap + opp_book.ask)
+            if (
+                taker_margin >= self.params.tp_dust_min_margin_cents - 1e-9
+                and opp_book.ask * net_qty >= self.params.tp_taker_min_notional_usdc - 1e-9
+            ):
+                if require_ev_pos and opp_book.ask > (opp_fair - ev_min_edge) + 1e-9:
+                    ev_blocked = True
+                else:
+                    active = self.active_order
+                    inflight_same_opp = (
+                        active.size
+                        if active is not None
+                        and active.outcome == opp
+                        and active.intent in (OrderIntent.SOFT_SL, OrderIntent.TP_LOCK)
+                        else 0.0
+                    )
+                    actions.extend(self._cancel_active("tp_taker_lock"))
+                    safe_shares = net_qty - inflight_same_opp
+                    if (
+                        safe_shares >= self.params.dust_shares
+                        and opp_book.ask * safe_shares
+                        >= self.params.tp_taker_min_notional_usdc - 1e-9
+                    ):
+                        self.phase = WindowPhase.TP_LOCKING
+                        self._in_stop_loss = False
+                        actions.append(
+                            PlaceTakerBuy(
+                                outcome=opp,
+                                shares=safe_shares,
+                                max_price=min(0.99, round_up_tick(opp_book.ask, tick)),
+                                intent=OrderIntent.TP_LOCK,
+                            )
+                        )
+                        return True
+                    if inflight_same_opp > 0.0:
+                        self.phase = WindowPhase.TP_LOCKING
+                        self._in_stop_loss = False
+                        return True
+
+        # Priority B: Buy-Opposite Take-Profit Lock (TP_LOCK, 100% Buy-Only)
+        if opp_bid_peg is not None and tau_sec >= self.params.tp_min_tau_sec - 1e-9:
+            locked_margin = 1.0 - (dom_vwap + opp_bid_peg)
+            normal_tp = (
+                self.params.tp_max_opp_price > 0.0
+                and opp_bid_peg <= self.params.tp_max_opp_price + 1e-9
+                and locked_margin >= self.params.tp_min_margin_cents - 1e-9
+            )
+            dust_tp = (
+                opp_bid_peg <= self.params.tp_dust_opp_price + 1e-9
+                and locked_margin >= self.params.tp_dust_min_margin_cents - 1e-9
+            )
+            if normal_tp or dust_tp:
+                if require_ev_pos and opp_bid_peg > (opp_fair - ev_min_edge) + 1e-9:
+                    ev_blocked = True
+                else:
+                    self.phase = WindowPhase.TP_LOCKING
+                    self._in_stop_loss = False
+                    actions.extend(
+                        self._reconcile_maker_order(
+                            outcome=opp,
+                            price=opp_bid_peg,
+                            size=net_qty,
+                            intent=OrderIntent.TP_LOCK,
+                            ts_ns=ts_ns,
+                        )
+                    )
+                    return True
+
+        if ev_blocked:
+            self._record_blocked("tp_ev_negative")
+        return False
 
     def _evaluate_build(
         self,
