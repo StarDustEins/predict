@@ -488,3 +488,163 @@ def test_paper_200k_ticks_flat_memory_and_throttle(tmp_path: Path) -> None:
     assert len(strat._spot_twap) <= 600
     assert strat._vol_estimator.sample_count <= 60
     assert strat.ledger.spot_ticks == 200_001
+
+
+def test_telegram_notifier_noop_throttle_and_async_delivery(monkeypatch) -> None:
+    """TelegramNotifier must be O(1) no-op when unconfigured and non-blocking when enabled."""
+    from poly_mm.telegram import TelegramNotifier
+
+    disabled = TelegramNotifier.from_env(env={})
+    assert disabled.enabled is False
+    assert disabled.send("hello") is False
+    assert disabled.send_throttled("k", "hello") is False
+
+    posted: list[str] = []
+
+    class _Resp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class _FakeOpener:
+        def open(self, req, timeout=8.0):
+            _ = timeout
+            posted.append(json.loads(req.data.decode("utf-8"))["text"])
+            return _Resp()
+
+    monkeypatch.setattr(TelegramNotifier, "_build_opener", staticmethod(lambda _p: _FakeOpener()))
+    notifier = TelegramNotifier(bot_token="123:ABC", chat_id="999")
+    assert notifier.enabled is True
+    assert notifier.send("msg-1") is True
+    assert notifier.send_throttled("dup", "alert-1", min_interval_sec=60.0) is True
+    assert notifier.send_throttled("dup", "alert-2", min_interval_sec=60.0) is False
+    notifier.stop(wait_sec=2.0)
+
+    assert posted == ["msg-1", "alert-1"]
+    assert notifier.sent_count == 2
+    assert notifier.error_count == 0
+
+
+def test_sqlite_trade_store_and_emoji_tg_formatters(tmp_path: Path) -> None:
+    """TradeStore persists fills/windows/capital events via WAL and formats emoji TG alerts."""
+    from poly_mm.storage import TradeStore
+    from poly_mm.telegram import format_fill_alert, format_window_alert
+
+    db_path = tmp_path / "trades.db"
+    store = TradeStore(db_path)
+    store.record_fill(
+        mode="LIVE",
+        symbol="BTC",
+        interval_mins=5,
+        condition_id="0xWIN1",
+        order_id="O-1",
+        outcome="Up",
+        intent="BUILD",
+        liquidity="MAKER",
+        qty=5.0,
+        price=0.58,
+        fee=0.0,
+        spot_mid=43500.0,
+    )
+    store.record_capital_event(
+        mode="LIVE",
+        symbol="BTC",
+        interval_mins=5,
+        condition_id="0xWIN1",
+        event_type="MERGE",
+        amount_usdc=5.0,
+    )
+    store.record_window_result(
+        mode="LIVE",
+        symbol="BTC",
+        interval_mins=5,
+        condition_id="0xWIN1",
+        winner="Up",
+        resolution_source="instrument_close",
+        side_traded="Up",
+        spot_open=43450.0,
+        spot_close=43550.0,
+        up_shares=0.0,
+        dn_shares=0.0,
+        merged_shares=5.0,
+        total_cost=3.30,
+        total_fees=0.0,
+        payout=5.0,
+        net_pnl=1.70,
+        cumulative_pnl=1.70,
+        maker_fills=2,
+        taker_fills=0,
+        flips=0,
+    )
+    store.flush()
+    summary = TradeStore.query_summary(db_path, mode="LIVE")
+    w5, l5, pnl5 = TradeStore.query_target_stats(
+        db_path, mode="LIVE", symbol="BTC", interval_mins=5
+    )
+    w15, l15, pnl15 = TradeStore.query_target_stats(
+        db_path, mode="LIVE", symbol="BTC", interval_mins=15
+    )
+    store.close()
+
+    assert (w5, l5, pnl5) == (1, 0, 1.70)
+    assert (w15, l15, pnl15) == (0, 0, 0.0)
+    assert summary["exists"] is True
+    assert summary["fills"]["total_fills"] == 1
+    assert summary["fills"]["maker_fills"] == 1
+    assert summary["windows"]["traded_windows"] == 1
+    assert summary["windows"]["wins"] == 1
+    assert summary["windows"]["total_pnl"] == 1.70
+    assert len(summary["recent_windows"]) == 1
+
+    res = runner.invoke(app, ["stats", "--db", str(db_path), "--mode", "LIVE"])
+    assert res.exit_code == 0, res.output
+    assert "SQLite Trade Ledger" in res.output
+    assert "+1.70" in res.output
+
+    fill_msg = format_fill_alert(
+        mode="LIVE",
+        time_bj="12-06 10:45:00",
+        symbol="BTC",
+        interval_mins=5,
+        outcome="Up",
+        amount_usdc=2.90,
+        price=0.58,
+        qty=5.0,
+        intent="BUILD",
+        book_up_bid=0.58,
+        book_up_ask=0.60,
+        book_dn_bid=0.40,
+        book_dn_ask=0.42,
+    )
+    assert "⚡ 实盘开仓\n\n" in fill_msg
+    assert "🕐 10:45:00" in fill_msg
+    assert "🎯 BTC 5m · 买Up" in fill_msg
+    assert "💵 $2.90 (5股)" in fill_msg
+    assert "📈 58¢ · 1.72x" in fill_msg
+    assert "盘口" not in fill_msg
+
+    win_msg = format_window_alert(
+        mode="PAPER",
+        time_bj="12-06 10:45:05",
+        symbol="BTC",
+        interval_mins=5,
+        side_label="Up",
+        amount_usdc=23.00,
+        net_pnl=2.00,
+        cumulative_pnl=15.20,
+        wins=4,
+        losses=2,
+    )
+    assert "🟢 模拟结算\n\n" in win_msg
+    assert "🎯 BTC 5m\n" in win_msg
+    assert "Up" not in win_msg and "Down" not in win_msg
+    assert "💵 投入 $23.00" in win_msg
+    assert "💰 盈亏 +$2.00" in win_msg
+    assert "📊 累计 +$15.20" in win_msg
+    assert "🏆 胜率 66.7% (4/6)" in win_msg
+
+

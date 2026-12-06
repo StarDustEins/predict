@@ -122,6 +122,8 @@ def test_strategy_params_defaults_and_json_loading(tmp_path: Path) -> None:
     assert params.default_sigma_1m_bps == 22.0
     assert params.min_sigma_1m_bps == 10.0
     assert params.max_sigma_1m_bps == 55.0
+    assert params.min_free_balance_usdc == 0.0
+    assert params.max_session_loss_usdc == 0.0
 
     cfg_path = tmp_path / "full_size.json"
     cfg_path.write_text(
@@ -149,6 +151,12 @@ def test_strategy_params_forbids_extra_and_validates_bounds() -> None:
 
     with pytest.raises(ValidationError):
         StrategyParams(entry_min_price=0.92, entry_max_price=0.90)
+
+    with pytest.raises(ValidationError):
+        StrategyParams(min_free_balance_usdc=-1.0)
+
+    with pytest.raises(ValidationError):
+        StrategyParams(max_session_loss_usdc=-0.5)
 
 
 def test_pyo3_buy_only_mm_config_preserves_strategy_id() -> None:
@@ -1990,3 +1998,401 @@ def test_late_window_tp_lock_time_floor_holds_winners_to_expiry() -> None:
     sm_15m.on_spot_tick(100_800.0, W_START + 30 * NS_PER_SEC)
     sm_15m.on_fill("Up", 100.0, 0.62, is_taker=False, ts_ns=W_START + 30 * NS_PER_SEC)
     assert sm_15m.on_book_update(w15_end - 80 * NS_PER_SEC, book_up, book_dn) == []
+
+
+# ======================================================================
+# 6. Live Capital Circuit Breakers & Rejection Backoff Tests
+# ======================================================================
+
+
+class _RecordingNotifier:
+    """In-memory TelegramNotifier stub recording throttled alert calls."""
+
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+        self.throttled: list[tuple[str, str, float]] = []
+
+    def send(self, text: str) -> bool:
+        self.sent.append(text)
+        return True
+
+    def send_throttled(self, key: str, text: str, *, min_interval_sec: float = 300.0) -> bool:
+        self.throttled.append((key, text, min_interval_sec))
+        return True
+
+
+def _build_registered_live_strategy(
+    monkeypatch: pytest.MonkeyPatch,
+    params: StrategyParams,
+    *,
+    notifier: _RecordingNotifier | None = None,
+    strategy_cls: type[BuyOnlyFavoriteMMStrategy] = BuyOnlyFavoriteMMStrategy,
+    cond_id: str = "0xcb",
+    strategy_id_str: str = "BUY-ONLY-CB-1",
+):
+    """Register a strategy inside a real BacktestEngine and capture outbound orders/cancels."""
+    from poly_mm.strategy import _WindowContext
+
+    usdc = Currency.from_str("USDC")
+    usdt = Currency.from_str("USDT")
+    spot_inst = _build_btc_spot_instrument()
+    up_inst = _build_poly_binary_option(cond_id, "up", "Up")
+    dn_inst = _build_poly_binary_option(cond_id, "dn", "Down")
+
+    engine = BacktestEngine(
+        config=BacktestEngineConfig(
+            trader_id=TraderId("MM-CB-TEST"),
+            logging=LoggerConfig(bypass_logging=True),
+        )
+    )
+    engine.add_venue(
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.CASH,
+        starting_balances=[Money(100_000.0, usdt)],
+        book_type=BookType.L1_MBP,
+        fee_model=MakerTakerFeeModel(Decimal("0"), Decimal("0")),
+    )
+    engine.add_venue(
+        venue=POLYMARKET_VENUE,
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.CASH,
+        starting_balances=[Money(5_000.0, usdc)],
+        book_type=BookType.L1_MBP,
+        fee_model=PolymarketFeeModel(),
+    )
+    engine.add_instrument(spot_inst)
+    engine.add_instrument(up_inst)
+    engine.add_instrument(dn_inst)
+
+    cfg = BuyOnlyMMConfig(
+        spot_instrument_id=spot_inst.id,
+        up_instrument_id=up_inst.id,
+        down_instrument_id=dn_inst.id,
+        condition_id=cond_id,
+        window_start_ns=W_START,
+        window_end_ns=W_END,
+        params=params,
+        notifier=notifier,
+        strategy_id=StrategyId(strategy_id_str),
+    )
+    strat = strategy_cls(cfg)
+    engine.add_strategy(strat)
+
+    sm = WindowStateMachine(
+        cond_id,
+        W_START,
+        W_END,
+        strat.params,
+        vol_estimator=strat._vol_estimator,
+    )
+    ctx = _WindowContext(cond_id, up_inst.id, dn_inst.id, sm)
+    strat._windows[cond_id] = ctx
+    strat._inst_to_window[up_inst.id] = (cond_id, "Up")
+    strat._inst_to_window[dn_inst.id] = (cond_id, "Down")
+
+    submitted: list = []
+    canceled: list[str] = []
+    monkeypatch.setattr(strat, "submit_order", submitted.append)
+    monkeypatch.setattr(strat, "cancel_order", lambda cid: canceled.append(cid.value))
+    return engine, strat, ctx, up_inst, dn_inst, submitted, canceled
+
+
+def test_live_circuit_breaker_min_free_balance_blocks_build_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """min_free_balance_usdc blocks BUILD while preserving TP_LOCK, SOFT_SL, HARD_SL & cancels."""
+    notifier = _RecordingNotifier()
+    params = StrategyParams(min_free_balance_usdc=20.0)
+    engine, strat, ctx, _up, _dn, submitted, canceled = _build_registered_live_strategy(
+        monkeypatch, params, notifier=notifier, strategy_id_str="BUY-ONLY-BAL-1"
+    )
+    try:
+        t0 = W_START + 20 * NS_PER_SEC
+        # Free balance ($18.50) covers notional ($3.30) but breaches hard floor ($20.00)
+        monkeypatch.setattr(strat, "_free_collateral", lambda: 18.50)
+
+        strat._execute_actions(
+            ctx,
+            [PlaceMakerBid("Up", 0.65, 5.0, OrderIntent.BUILD)],
+            t0,
+        )
+        assert submitted == []
+        assert ctx.sm.active_order is None
+        assert ctx.sm.blocked_by_reason.get("circuit_breaker_balance", 0) == 1
+        assert ctx.sm.blocked_by_reason.get("insufficient_balance", 0) == 0
+        assert len(notifier.throttled) == 1
+        alert_key, alert_text, interval = notifier.throttled[0]
+        assert "circuit_breaker_balance" in alert_key
+        assert interval == 1800.0
+        assert "🛑 实盘风控熔断 · LIVE" in alert_text
+        assert "$18.50" in alert_text
+        assert "$20.00" in alert_text
+
+        # Risk-reducing exits and cancels MUST still pass through while tripped
+        strat._execute_actions(
+            ctx,
+            [
+                CancelOrder("O-OPEN-1", "cancel_on_move_500ms"),
+                PlaceMakerBid("Down", 0.04, 25.0, OrderIntent.TP_LOCK),
+                PlaceMakerBid("Down", 0.66, 25.0, OrderIntent.SOFT_SL),
+                PlaceTakerBuy("Down", 25.0, 0.72, OrderIntent.HARD_SL),
+            ],
+            t0 + NS_PER_SEC,
+        )
+        assert canceled == ["O-OPEN-1"]
+        assert len(submitted) == 3
+        assert all(order.side == OrderSide.BUY for order in submitted)
+
+        # Once free balance recovers >= floor, BUILD resumes cleanly
+        monkeypatch.setattr(strat, "_free_collateral", lambda: 25.00)
+        strat._execute_actions(
+            ctx,
+            [PlaceMakerBid("Up", 0.65, 5.0, OrderIntent.BUILD)],
+            t0 + 2 * NS_PER_SEC,
+        )
+        assert len(submitted) == 4
+        assert submitted[-1].side == OrderSide.BUY
+    finally:
+        engine.dispose()
+
+    # Subclass (paper mode) is unaffected by live balance circuit breaker
+    class _PaperSubStrategy(BuyOnlyFavoriteMMStrategy):
+        pass
+
+    p_engine, p_strat, p_ctx, _pup, _pdn, p_submitted, _p_canceled = (
+        _build_registered_live_strategy(
+            monkeypatch,
+            params,
+            strategy_cls=_PaperSubStrategy,
+            strategy_id_str="BUY-ONLY-BAL-PAPER",
+        )
+    )
+    try:
+        monkeypatch.setattr(p_strat, "_free_collateral", lambda: 18.50)
+        p_strat._execute_actions(
+            p_ctx,
+            [PlaceMakerBid("Up", 0.65, 5.0, OrderIntent.BUILD)],
+            W_START + 20 * NS_PER_SEC,
+        )
+        assert len(p_submitted) == 1
+        assert p_ctx.sm.blocked_by_reason.get("circuit_breaker_balance", 0) == 0
+    finally:
+        p_engine.dispose()
+
+
+def test_live_circuit_breaker_max_session_loss_blocks_build_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """max_session_loss_usdc blocks BUILD once _live_cumulative_pnl <= -limit."""
+    notifier = _RecordingNotifier()
+    params = StrategyParams(max_session_loss_usdc=10.0)
+    engine, strat, ctx, _up, _dn, submitted, canceled = _build_registered_live_strategy(
+        monkeypatch, params, notifier=notifier, strategy_id_str="BUY-ONLY-LOSS-1"
+    )
+    try:
+        t0 = W_START + 20 * NS_PER_SEC
+        monkeypatch.setattr(strat, "_free_collateral", lambda: 36.40)
+
+        # Just above loss limit (-9.99 > -10.00): BUILD allowed
+        strat._live_cumulative_pnl = -9.99
+        strat._execute_actions(
+            ctx,
+            [PlaceMakerBid("Up", 0.65, 5.0, OrderIntent.BUILD)],
+            t0,
+        )
+        assert len(submitted) == 1
+        assert ctx.sm.blocked_by_reason.get("circuit_breaker_loss", 0) == 0
+
+        # At loss limit (-10.00 <= -10.00): BUILD blocked + throttled urgent TG alert
+        strat._live_cumulative_pnl = -10.00
+        strat._execute_actions(
+            ctx,
+            [PlaceMakerBid("Up", 0.65, 5.0, OrderIntent.BUILD)],
+            t0 + NS_PER_SEC,
+        )
+        assert len(submitted) == 1
+        assert ctx.sm.blocked_by_reason.get("circuit_breaker_loss", 0) == 1
+        assert len(notifier.throttled) == 1
+        alert_key, alert_text, interval = notifier.throttled[0]
+        assert "circuit_breaker_loss" in alert_key
+        assert interval == 1800.0
+        assert "🛑 实盘风控熔断 · LIVE" in alert_text
+        assert "-10.00 USDC" in alert_text
+        assert "$36.40" in alert_text
+
+        # Risk-reducing TP_LOCK, SOFT_SL, HARD_SL & CancelOrder MUST still pass through
+        strat._live_cumulative_pnl = -12.50
+        strat._execute_actions(
+            ctx,
+            [
+                CancelOrder("O-OPEN-2", "cancel_on_move_500ms"),
+                PlaceMakerBid("Down", 0.04, 25.0, OrderIntent.TP_LOCK),
+                PlaceMakerBid("Down", 0.66, 25.0, OrderIntent.SOFT_SL),
+                PlaceTakerBuy("Down", 25.0, 0.72, OrderIntent.HARD_SL),
+            ],
+            t0 + 2 * NS_PER_SEC,
+        )
+        assert canceled == ["O-OPEN-2"]
+        assert len(submitted) == 4
+        assert all(order.side == OrderSide.BUY for order in submitted)
+    finally:
+        engine.dispose()
+
+
+def test_on_order_rejected_backoff_throttles_maker_without_blocking_cancel_or_hard_sl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """on_order_rejected applies tiered backoff for maker bids while never blocking cancel/taker."""
+    params = StrategyParams()
+    engine, strat, ctx, up_inst, _dn, submitted, canceled = _build_registered_live_strategy(
+        monkeypatch, params, strategy_id_str="BUY-ONLY-REJ-1"
+    )
+    try:
+        monkeypatch.setattr(strat, "_free_collateral", lambda: 100.0)
+
+        def _make_reject(
+            cid: str,
+            reason: str,
+            ts_ns: int,
+            *,
+            due_post_only: bool,
+        ) -> OrderRejected:
+            return OrderRejected(
+                trader_id=TraderId("MM-CB-TEST"),
+                strategy_id=StrategyId("BUY-ONLY-REJ-1"),
+                instrument_id=up_inst.id,
+                client_order_id=ClientOrderId(cid),
+                account_id=AccountId("POLYMARKET-001"),
+                reason=reason,
+                event_id=UUID4(),
+                ts_event=ts_ns,
+                ts_init=ts_ns,
+                reconciliation=False,
+                due_post_only=due_post_only,
+            )
+
+        # 1. Post-only reject -> adaptive backoff (150ms on 1st reject)
+        t0 = W_START + 20 * NS_PER_SEC
+        strat.on_order_rejected(
+            _make_reject("O-PO-1", "POST_ONLY_WOULD_MATCH", t0, due_post_only=True)
+        )
+        assert strat._rejected_post_only_count == 1
+        assert ctx.reject_backoff_until_ns == t0 + 150_000_000
+
+        # Immediate maker retries (BUILD and TP_LOCK) blocked; CancelOrder and HARD_SL pass through
+        strat._execute_actions(
+            ctx,
+            [
+                PlaceMakerBid("Up", 0.65, 10.0, OrderIntent.BUILD),
+                PlaceMakerBid("Down", 0.04, 10.0, OrderIntent.TP_LOCK),
+                CancelOrder("O-ACTIVE-1", "cancel_on_move_500ms"),
+                PlaceTakerBuy("Down", 10.0, 0.72, OrderIntent.HARD_SL),
+            ],
+            t0 + 149 * NS_PER_MS,
+        )
+        assert ctx.sm.blocked_by_reason.get("reject_backoff", 0) == 2
+        assert canceled == ["O-ACTIVE-1"]
+        assert len(submitted) == 1  # Only HARD_SL PlaceTakerBuy submitted
+        assert submitted[0].side == OrderSide.BUY
+
+        # Once 150ms elapses, PlaceMakerBid resumes
+        strat._execute_actions(
+            ctx,
+            [PlaceMakerBid("Up", 0.65, 10.0, OrderIntent.BUILD)],
+            t0 + 150 * NS_PER_MS,
+        )
+        assert len(submitted) == 2
+
+        # 2. Min-notional / invalid amount reject -> 5s backoff
+        t1 = t0 + 1 * NS_PER_SEC
+        strat.on_order_rejected(
+            _make_reject(
+                "O-MIN-1",
+                "invalid amount for a marketable BUY order",
+                t1,
+                due_post_only=False,
+            )
+        )
+        assert ctx.reject_backoff_until_ns == t1 + 5_000_000_000
+        strat._execute_actions(
+            ctx,
+            [PlaceMakerBid("Up", 0.65, 10.0, OrderIntent.BUILD)],
+            t1 + 4_900 * NS_PER_MS,
+        )
+        assert len(submitted) == 2
+        assert ctx.sm.blocked_by_reason.get("reject_backoff", 0) == 3
+        strat._execute_actions(
+            ctx,
+            [PlaceMakerBid("Up", 0.65, 10.0, OrderIntent.BUILD)],
+            t1 + 5_000 * NS_PER_MS,
+        )
+        assert len(submitted) == 3
+
+        # Case-insensitive "min size" also triggers 5s backoff
+        t2 = t1 + 6 * NS_PER_SEC
+        strat.on_order_rejected(
+            _make_reject("O-MIN-2", "Order below MIN SIZE", t2, due_post_only=False)
+        )
+        assert ctx.reject_backoff_until_ns == t2 + 5_000_000_000
+
+        # 3. Generic reject -> 2s backoff
+        t3 = t2 + 6 * NS_PER_SEC
+        strat.on_order_rejected(
+            _make_reject("O-GEN-1", "EXCHANGE_RATE_LIMIT", t3, due_post_only=False)
+        )
+        assert ctx.reject_backoff_until_ns == t3 + 2_000_000_000
+        strat._execute_actions(
+            ctx,
+            [PlaceMakerBid("Up", 0.65, 10.0, OrderIntent.BUILD)],
+            t3 + 1_900 * NS_PER_MS,
+        )
+        assert len(submitted) == 3
+        assert ctx.sm.blocked_by_reason.get("reject_backoff", 0) == 4
+        strat._execute_actions(
+            ctx,
+            [PlaceMakerBid("Up", 0.65, 10.0, OrderIntent.BUILD)],
+            t3 + 2_000 * NS_PER_MS,
+        )
+        assert len(submitted) == 4
+        assert all(order.side == OrderSide.BUY for order in submitted)
+    finally:
+        engine.dispose()
+
+
+def test_min_order_shares_guard_blocks_sub_minimum_orders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """min_order_shares=5.0 skips sub-5-share partial-fill remainders without submitting."""
+    params = StrategyParams(min_order_shares=5.0)
+    engine, strat, ctx, _up, _dn, submitted, _canceled = _build_registered_live_strategy(
+        monkeypatch, params, strategy_id_str="BUY-ONLY-MINSH-1"
+    )
+    try:
+        monkeypatch.setattr(strat, "_free_collateral", lambda: 50.0)
+        t0 = W_START + 20 * NS_PER_SEC
+        strat._execute_actions(
+            ctx,
+            [
+                PlaceMakerBid("Up", 0.65, 4.45, OrderIntent.BUILD),
+                PlaceMakerBid("Down", 0.04, 2.50, OrderIntent.TP_LOCK),
+                PlaceTakerBuy("Down", 4.99, 0.78, OrderIntent.HARD_SL),
+            ],
+            t0,
+        )
+        assert len(submitted) == 0
+        assert ctx.sm.blocked_by_reason.get("below_min_order_size", 0) == 3
+
+        # Orders >= 5.0 shares still submit normally
+        strat._execute_actions(
+            ctx,
+            [
+                PlaceMakerBid("Up", 0.65, 5.0, OrderIntent.BUILD),
+                PlaceTakerBuy("Down", 5.0, 0.78, OrderIntent.HARD_SL),
+            ],
+            t0 + NS_PER_SEC,
+        )
+        assert len(submitted) == 2
+        assert all(order.side == OrderSide.BUY for order in submitted)
+    finally:
+        engine.dispose()

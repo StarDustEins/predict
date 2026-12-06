@@ -556,3 +556,21 @@ Verified installed and importable on Python 3.15 (`import polymarket`):
   - `redeem_positions(...)`
   - `split_position(...)`
 - Can be used alongside (or as a fallback to) `nautilus_trader.adapters.polymarket.PolymarketPositionClient`.
+
+---
+
+## 9. Live Runtime Findings (Polymarket AccountState & Relayer Sync)
+
+Verified in production on `nautilus_trader==2.0.0rc10` (`PolymarketExecutionClient`):
+
+- **`Strategy.query_account` positional-only signature**:
+  ```python
+  # Runtime signature: (self, /, account_id, client_id=None, params=None)
+  # Pass account_id POSITIONALLY — keyword account_id=... raises TypeError.
+  acct = self.cache.account_for_venue(POLYMARKET_VENUE)
+  if acct is not None:
+      self.query_account(acct.id)
+  ```
+- **Out-of-band Relayer cash inflows**: Gasless CTF `merge_positions` / `redeem_positions_batch` and Polymarket v2 auto-settlements (`~67–107s` post-expiry) do not emit CLOB fill events, so `PolymarketExecutionClient`'s cached `AccountState` can remain stale across subsequent order submit/cancel cycles until either a new fill occurs or `Strategy.query_account(acct.id)` is dispatched explicitly.
+- **V2 redemption API**: Polymarket v2 markets reject v1-only `redeem_positions()`; prefer `redeem_positions_batch(condition_ids)` and apply a post-expiry grace delay (`~120s`) before invoking manual redemption so automatic v2 settlements finish cleanly without noisy HTTP 423 retries.
+- **PyO3 `Cache` immutability in tests**: `strategy.cache.account_for_venue` is a read-only PyO3 method and cannot be monkeypatched directly; wrap account lookup in a small strategy helper method (e.g., `_live_account_id()`) for deterministic unit testing.

@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import math
 import random
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import StrEnum
@@ -52,6 +53,12 @@ from nautilus_trader.model import (
 )
 
 from poly_mm.config import BuyOnlyMMConfig, StrategyParams
+from poly_mm.ma_regime import (
+    ALL_TIMEFRAMES,
+    MultiTimeframeMAEngine,
+    OHLCBar,
+    Timeframe,
+)
 from poly_mm.pricing import binary_fair_prob_up, round_down_tick
 from poly_mm.strategy import BuyOnlyFavoriteMMStrategy
 
@@ -59,6 +66,14 @@ NS_PER_SEC = 1_000_000_000
 NS_PER_MS = 1_000_000
 BINANCE_VENUE = Venue("BINANCE")
 BASE_EPOCH_SEC = 1_735_689_600  # 2025-01-01T00:00:00Z
+
+_DEFAULT_SYNTHETIC_ANCHOR: dict[str, float] = {
+    "BTC": 100_000.0,
+    "ETH": 2_500.0,
+    "SOL": 150.0,
+    "XRP": 2.0,
+    "DOGE": 0.25,
+}
 
 
 class MarketRegime(StrEnum):
@@ -120,6 +135,12 @@ class WindowBacktestResult:
     net_pnl: float
     flips: int
     cancels_by_reason: dict[str, int] = field(default_factory=dict)
+    blocked_by_reason: dict[str, int] = field(default_factory=dict)
+    equity_before: float | None = None
+    equity_after: float | None = None
+    eff_clip_shares: float | None = None
+    eff_max_net_shares: float | None = None
+    sizing_reason: str | None = None
 
 
 @dataclass(slots=True)
@@ -163,8 +184,13 @@ class BacktestSummary:
     cash_recycled: float
     total_flips: int
     cancels_by_reason: dict[str, int] = field(default_factory=dict)
+    blocked_by_reason: dict[str, int] = field(default_factory=dict)
     regime_breakdown: dict[str, RegimeStats] = field(default_factory=dict)
     windows: list[WindowBacktestResult] = field(default_factory=list)
+    initial_bankroll_usdc: float | None = None
+    final_equity_usdc: float | None = None
+    peak_equity_usdc: float | None = None
+    max_drawdown_pct: float | None = None
 
 
 # ----------------------------------------------------------------------
@@ -201,6 +227,13 @@ def _make_binary_option(
     interval_mins: int = 5,
 ) -> BinaryOption:
     usdc = Currency.from_str("USDC")
+    clean = symbol.strip().upper().removesuffix("USDT")
+    slug_tf = (
+        f"{interval_mins // 60}h"
+        if interval_mins >= 60 and interval_mins % 60 == 0
+        else f"{interval_mins}m"
+    )
+    market_slug = f"{clean.lower()}-updown-{slug_tf}-{activation_ns // NS_PER_SEC}"
     sym = f"{condition_id}-{token_suffix}"
     return BinaryOption(
         instrument_id=InstrumentId(Symbol(sym), POLYMARKET_VENUE),
@@ -216,13 +249,13 @@ def _make_binary_option(
         ts_event=0,
         ts_init=0,
         outcome=outcome,
-        description=f"{symbol.upper()} Up or Down {interval_mins}m ({outcome})",
-        info={"condition_id": condition_id},
+        description=f"{clean} Up or Down {interval_mins}m ({outcome})",
+        info={"condition_id": condition_id, "market_slug": market_slug},
     )
 
 
 def _spot_quote(inst_id: InstrumentId, mid: float, ts_ns: int) -> QuoteTick:
-    half_spread = 0.05
+    half_spread = max(0.01, round(mid * 5e-7, 2))
     bid = max(0.01, round(mid - half_spread, 2))
     ask = max(bid + 0.01, round(mid + half_spread, 2))
     return QuoteTick(
@@ -328,7 +361,7 @@ def _build_clean_trend_window(
             step_bps = direction * (drift_per_step_bps * 2.2) + rng.gauss(0.0, 0.6)
         else:
             step_bps = direction * drift_per_step_bps + rng.gauss(0.0, 0.8)
-        spot = max(100.0, spot * (1.0 + step_bps / 10_000.0))
+        spot = max(0.01, spot * (1.0 + step_bps / 10_000.0))
 
         tau_sec = max(0.0, float(duration_sec - sec))
         p_up = binary_fair_prob_up(spot, spot_open, tau_sec, sigma_1s)
@@ -440,7 +473,7 @@ def _build_single_reversal_window(
             target_bps = -direction * rev_bps * (1.0 - u) + direction * 18.0 * u
 
         noise_bps = rng.gauss(0.0, 0.5)
-        spot = max(100.0, spot_open * (1.0 + (target_bps + noise_bps) / 10_000.0))
+        spot = max(0.01, spot_open * (1.0 + (target_bps + noise_bps) / 10_000.0))
 
         tau_sec = max(0.0, float(duration_sec - sec))
         p_up = binary_fair_prob_up(spot, spot_open, tau_sec, sigma_1s)
@@ -512,7 +545,7 @@ def _build_multi_flip_whipsaw_window(
         # Sinusoidal whipsaw crossing spot_open 5 times across the window
         wave = math.sin(frac * math.pi * n_half_cycles)
         target_bps = phase_sign * amplitude_bps * wave + rng.gauss(0.0, 0.7)
-        spot = max(100.0, spot_open * (1.0 + target_bps / 10_000.0))
+        spot = max(0.01, spot_open * (1.0 + target_bps / 10_000.0))
 
         tau_sec = max(0.0, float(duration_sec - sec))
         p_up = binary_fair_prob_up(spot, spot_open, tau_sec, sigma_1s)
@@ -605,7 +638,7 @@ def _build_toxic_spot_shock_window(
             # Calm build-up in direction `d` (no retail fills before the toxic shock!)
             ramp = min(1.0, sec / max(1.0, shock_sec * 0.45))
             bps = direction * setup_bps * ramp + rng.gauss(0.0, 0.3)
-            spot = max(100.0, spot_open * (1.0 + bps / 10_000.0))
+            spot = max(0.01, spot_open * (1.0 + bps / 10_000.0))
             p_up = binary_fair_prob_up(spot, spot_open, tau_sec, sigma_1s)
             # Wider bid discount (0.06) so resting bid sits below fair_cap even after initial 14bp
             # impulse when Cancel-on-Move is disabled — isolating the velocity shock guard!
@@ -623,7 +656,7 @@ def _build_toxic_spot_shock_window(
             ticks.append(_spot_quote(spot_inst.id, spot, t_ns - 400 * NS_PER_MS))
 
             # 1. t_shock + 0ms: sudden 12-17bp adverse Binance spot shock!
-            spot = max(100.0, spot_open * (1.0 + direction * post_shock_bps / 10_000.0))
+            spot = max(0.01, spot_open * (1.0 + direction * post_shock_bps / 10_000.0))
             ticks.append(_spot_quote(spot_inst.id, spot, t_ns))
 
             # 2. t_shock + 100ms: Polymarket book is STILL stale at pre-shock quote
@@ -663,14 +696,14 @@ def _build_toxic_spot_shock_window(
                 )
 
             # 4. t_shock + 600ms: immediate follow-through drop in spot across spot_open
-            spot = max(100.0, spot_open * (1.0 + direction * (-8.0) / 10_000.0))
+            spot = max(0.01, spot_open * (1.0 + direction * (-8.0) / 10_000.0))
             ticks.append(_spot_quote(spot_inst.id, spot, t_ns + 600 * NS_PER_MS))
 
         else:
             # Post-shock cascade: spot dumps across spot_open and finishes strongly opposite!
             u = min(1.0, (sec - shock_sec) / max(1.0, duration_sec * 0.35))
             bps = direction * (-8.0 * (1.0 - u) + cascade_final_bps * u) + rng.gauss(0.0, 0.5)
-            spot = max(100.0, spot_open * (1.0 + bps / 10_000.0))
+            spot = max(0.01, spot_open * (1.0 + bps / 10_000.0))
             p_up = binary_fair_prob_up(spot, spot_open, tau_sec, sigma_1s)
             up_pair, dn_pair = _book_from_fair(p_up, spread=0.02, bid_discount=0.02)
 
@@ -719,7 +752,8 @@ def generate_multi_regime_windows(
     spot_inst = _make_spot_instrument(symbol)
 
     windows: list[MarketWindow] = []
-    spot_anchor = 100_000.0
+    clean = symbol.strip().upper().removesuffix("USDT")
+    spot_anchor = _DEFAULT_SYNTHETIC_ANCHOR.get(clean, 1_000.0)
 
     for idx in range(n_windows):
         regime = _SYNTHETIC_REGIMES[idx % len(_SYNTHETIC_REGIMES)]
@@ -736,7 +770,7 @@ def generate_multi_regime_windows(
         )
 
         win_rng = random.Random(seed * 10_003 + idx * 97)
-        spot_open = round(spot_anchor + win_rng.uniform(-400.0, 400.0), 2)
+        spot_open = round(spot_anchor + spot_anchor * win_rng.uniform(-0.004, 0.004), 2)
 
         if regime == MarketRegime.CLEAN_TREND:
             win = _build_clean_trend_window(
@@ -954,6 +988,44 @@ def load_spot_file_windows(
     return windows
 
 
+def build_causal_seed_bars_from_1s(
+    bars_1s: Sequence[tuple[int, float]],
+    cutoff_ns: int,
+    *,
+    params: StrategyParams | None = None,
+) -> dict[Timeframe, list[OHLCBar]]:
+    """Build strictly closed ``1m/5m/15m/1h`` bars from 1s spot history ending at ``cutoff_ns``."""
+    engine = (
+        MultiTimeframeMAEngine.from_params(params)
+        if params is not None
+        else MultiTimeframeMAEngine()
+    )
+    for ts_sec, close_px in bars_1s:
+        ts_ns = ts_sec * NS_PER_SEC
+        if ts_ns >= cutoff_ns:
+            break
+        engine.on_spot_tick(close_px, ts_ns)
+
+    out: dict[Timeframe, list[OHLCBar]] = {}
+    for tf in ALL_TIMEFRAMES:
+        tf_state = engine._tf_states[tf]
+        bars = [b for b in tf_state.closed_bars if b.close_ns <= cutoff_ns]
+        live = tf_state.live_bar
+        if live is not None and live.close_ns <= cutoff_ns:
+            bars.append(
+                OHLCBar(
+                    open_ns=live.open_ns,
+                    close_ns=live.close_ns,
+                    open=live.open,
+                    high=live.high,
+                    low=live.low,
+                    close=live.close,
+                )
+            )
+        out[tf] = bars
+    return out
+
+
 # ----------------------------------------------------------------------
 # Single-Window NautilusTrader 2.0 BacktestEngine Runner
 # ----------------------------------------------------------------------
@@ -966,6 +1038,9 @@ def _run_window(
     cancel_latency_ms: int,
     base_latency_ms: int,
     use_polymarket_fee_model: bool = False,
+    ma_engine: MultiTimeframeMAEngine | None = None,
+    bankroll_equity_usdc: float | None = None,
+    bankroll_peak_equity_usdc: float | None = None,
 ) -> WindowBacktestResult:
     """Execute one binary market window inside a genuine NautilusTrader 2.0 BacktestEngine."""
     usdc = Currency.from_str("USDC")
@@ -1001,7 +1076,12 @@ def _run_window(
         update_latency_nanos=0,
         cancel_latency_nanos=max(0, cancel_latency_ms) * NS_PER_MS,
     )
-    starting_usdc = max(50_000.0, params.max_net_shares * 20.0)
+    max_cap = (
+        max(params.max_net_shares, params.dynamic_max_net_shares_cap)
+        if params.dynamic_sizing_enabled
+        else params.max_net_shares
+    )
+    starting_usdc = max(50_000.0, max_cap * 20.0)
     engine.add_venue(
         venue=POLYMARKET_VENUE,
         oms_type=OmsType.NETTING,
@@ -1031,6 +1111,9 @@ def _run_window(
         window_end_ns=window.end_ns,
         params=params,
         merge_callback=_on_merge,
+        ma_engine=ma_engine,
+        initial_equity_usdc=bankroll_equity_usdc,
+        initial_peak_equity_usdc=bankroll_peak_equity_usdc,
         strategy_id=StrategyId(f"POLY-MM-{window.window_idx:03d}"),
     )
     strategy = BuyOnlyFavoriteMMStrategy(cfg)
@@ -1088,6 +1171,26 @@ def _run_window(
     total_cost = up_spent + dn_spent + total_fees
     net_pnl = (cash_recycled + settlement_payout) - total_cost
 
+    eq_before = bankroll_equity_usdc if params.dynamic_sizing_enabled else None
+    eq_after = (
+        max(0.0, bankroll_equity_usdc + net_pnl)
+        if (params.dynamic_sizing_enabled and bankroll_equity_usdc is not None)
+        else None
+    )
+    eff_clip = (
+        float(win_metrics["effective_clip_shares"])
+        if (params.dynamic_sizing_enabled and "effective_clip_shares" in win_metrics)
+        else None
+    )
+    eff_max_net = (
+        float(win_metrics["effective_max_net_shares"])
+        if (params.dynamic_sizing_enabled and "effective_max_net_shares" in win_metrics)
+        else None
+    )
+    sizing_reason = (
+        win_metrics.get("sizing_reason") if params.dynamic_sizing_enabled else None
+    )
+
     result = WindowBacktestResult(
         window_idx=window.window_idx,
         condition_id=window.condition_id,
@@ -1109,6 +1212,12 @@ def _run_window(
         net_pnl=net_pnl,
         flips=int(win_metrics.get("flips", 0)),
         cancels_by_reason=dict(metrics["cancels_by_reason"]),
+        blocked_by_reason=dict(metrics["blocked_by_reason"]),
+        equity_before=eq_before,
+        equity_after=eq_after,
+        eff_clip_shares=eff_clip,
+        eff_max_net_shares=eff_max_net,
+        sizing_reason=sizing_reason,
     )
     engine.dispose()
     return result
@@ -1137,6 +1246,7 @@ def _aggregate_summary(
     cash_recycled = 0.0
     total_flips = 0
     cancels_by_reason: dict[str, int] = {}
+    blocked_by_reason: dict[str, int] = {}
     regime_map: dict[str, RegimeStats] = {}
 
     for r in results:
@@ -1163,6 +1273,8 @@ def _aggregate_summary(
 
         for reason, cnt in r.cancels_by_reason.items():
             cancels_by_reason[reason] = cancels_by_reason.get(reason, 0) + cnt
+        for reason, cnt in r.blocked_by_reason.items():
+            blocked_by_reason[reason] = blocked_by_reason.get(reason, 0) + cnt
 
         rs = regime_map.setdefault(r.regime, RegimeStats(regime=r.regime))
         rs.windows += 1
@@ -1208,6 +1320,7 @@ def _aggregate_summary(
         cash_recycled=cash_recycled,
         total_flips=total_flips,
         cancels_by_reason=cancels_by_reason,
+        blocked_by_reason=blocked_by_reason,
         regime_breakdown=regime_map,
         windows=results,
     )
@@ -1226,7 +1339,61 @@ def _run_on_windows(
     cancel_latency_ms: int,
     base_latency_ms: int,
     use_polymarket_fee_model: bool = False,
+    ma_seed_bars: dict[Timeframe, Sequence[OHLCBar]] | None = None,
+    ma_engine: MultiTimeframeMAEngine | None = None,
+    initial_bankroll_usdc: float | None = None,
 ) -> BacktestSummary:
+    rolling_ma = ma_engine
+    if params.ma_enabled and rolling_ma is None:
+        rolling_ma = MultiTimeframeMAEngine.from_params(params)
+        if ma_seed_bars is not None and windows:
+            cutoff_ns = windows[0].start_ns
+            for tf in ALL_TIMEFRAMES:
+                bars = ma_seed_bars.get(tf)
+                if bars:
+                    rolling_ma.seed_klines(tf, bars, now_ns=cutoff_ns)
+            rolling_ma.seed_partial_htf_from_1m(cutoff_ns)
+    elif not params.ma_enabled:
+        rolling_ma = None
+
+    if params.dynamic_sizing_enabled:
+        init_eq = float(
+            initial_bankroll_usdc
+            if initial_bankroll_usdc is not None
+            else params.paper_initial_bankroll_usdc
+        )
+        running_eq = init_eq
+        running_peak = init_eq
+        max_dd_pct = 0.0
+        results: list[WindowBacktestResult] = []
+        for w in windows:
+            res = _run_window(
+                w,
+                params,
+                cancel_latency_ms=cancel_latency_ms,
+                base_latency_ms=base_latency_ms,
+                use_polymarket_fee_model=use_polymarket_fee_model,
+                ma_engine=rolling_ma,
+                bankroll_equity_usdc=running_eq,
+                bankroll_peak_equity_usdc=running_peak,
+            )
+            results.append(res)
+            running_eq = max(0.0, running_eq + res.net_pnl)
+            running_peak = max(running_peak, running_eq)
+            if running_peak > 1e-9:
+                max_dd_pct = max(max_dd_pct, (running_peak - running_eq) / running_peak)
+        summary = _aggregate_summary(
+            name=name,
+            results=results,
+            cancel_latency_ms=cancel_latency_ms,
+            base_latency_ms=base_latency_ms,
+        )
+        summary.initial_bankroll_usdc = init_eq
+        summary.final_equity_usdc = running_eq
+        summary.peak_equity_usdc = running_peak
+        summary.max_drawdown_pct = max_dd_pct
+        return summary
+
     results = [
         _run_window(
             w,
@@ -1234,6 +1401,7 @@ def _run_on_windows(
             cancel_latency_ms=cancel_latency_ms,
             base_latency_ms=base_latency_ms,
             use_polymarket_fee_model=use_polymarket_fee_model,
+            ma_engine=rolling_ma,
         )
         for w in windows
     ]
@@ -1255,6 +1423,8 @@ def run_backtest(
     spot_file: str | None = None,
     name: str = "backtest",
     use_polymarket_fee_model: bool = False,
+    ma_seed_bars: dict[Timeframe, Sequence[OHLCBar]] | None = None,
+    initial_bankroll_usdc: float | None = None,
 ) -> BacktestSummary:
     """Run a genuine NautilusTrader 2.0 multi-window backtest for ``params``."""
     if spot_file is not None:
@@ -1282,6 +1452,8 @@ def run_backtest(
         cancel_latency_ms=cancel_latency_ms,
         base_latency_ms=base_latency_ms,
         use_polymarket_fee_model=use_polymarket_fee_model,
+        ma_seed_bars=ma_seed_bars,
+        initial_bankroll_usdc=initial_bankroll_usdc,
     )
 
 
@@ -1292,6 +1464,7 @@ def run_ablation_suite(
     seed: int = 42,
     spot_file: str | None = None,
     base_latency_ms: int = 20,
+    ma_seed_bars: dict[Timeframe, Sequence[OHLCBar]] | None = None,
 ) -> list[BacktestSummary]:
     """Run 4 apples-to-apples latency & risk-guard ablation scenarios on identical windows.
 
@@ -1370,6 +1543,17 @@ def run_ablation_suite(
         ),
     ]
 
+    base_ma_engine: MultiTimeframeMAEngine | None = None
+    if base_params.ma_enabled:
+        base_ma_engine = MultiTimeframeMAEngine.from_params(base_params)
+        if ma_seed_bars is not None and windows:
+            cutoff_ns = windows[0].start_ns
+            for tf in ALL_TIMEFRAMES:
+                bars = ma_seed_bars.get(tf)
+                if bars:
+                    base_ma_engine.seed_klines(tf, bars, now_ns=cutoff_ns)
+            base_ma_engine.seed_partial_htf_from_1m(cutoff_ns)
+
     return [
         _run_on_windows(
             windows,
@@ -1377,6 +1561,11 @@ def run_ablation_suite(
             name=scenario_name,
             cancel_latency_ms=cancel_ms,
             base_latency_ms=base_latency_ms,
+            ma_engine=(
+                base_ma_engine.clone_seeded()
+                if (base_ma_engine is not None and scenario_params.ma_enabled)
+                else None
+            ),
         )
         for scenario_name, cancel_ms, scenario_params in scenarios
     ]
@@ -1388,6 +1577,7 @@ __all__ = [
     "MarketWindow",
     "RegimeStats",
     "WindowBacktestResult",
+    "build_causal_seed_bars_from_1s",
     "generate_multi_regime_windows",
     "load_spot_file_windows",
     "run_ablation_suite",

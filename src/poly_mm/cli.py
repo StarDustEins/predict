@@ -21,6 +21,8 @@ from rich.table import Table
 from poly_mm import __version__
 from poly_mm.backtest import BacktestSummary, run_ablation_suite, run_backtest
 from poly_mm.config import BuyOnlyMMConfig, StrategyParams, load_params
+from poly_mm.ma_regime import MultiTimeframeMAEngine
+from poly_mm.ma_warmup import warmup_ma_engine_async, warmup_ma_engine_sync
 from poly_mm.merge_worker import (
     BatchMergeRedeemWorker,
     DryRunRelayerBackend,
@@ -36,7 +38,9 @@ from poly_mm.node import (
     check_live_readiness,
 )
 from poly_mm.paper import PaperBuyOnlyMMStrategy
+from poly_mm.storage import TradeStore
 from poly_mm.strategy import BuyOnlyFavoriteMMStrategy
+from poly_mm.telegram import TelegramNotifier
 
 app = typer.Typer(
     name="poly-mm",
@@ -162,6 +166,17 @@ def _render_backtest_summary(summary: BacktestSummary) -> None:
     table.add_row("Total PnL (USDC)", f"[{pnl_style}]{summary.total_pnl:+.2f}[/{pnl_style}]")
     table.add_row("Avg Window PnL (USDC)", f"{summary.avg_window_pnl:+.2f}")
     table.add_row("Max Drawdown (USDC)", f"{summary.max_drawdown:.2f}")
+    if (
+        summary.initial_bankroll_usdc is not None
+        and summary.final_equity_usdc is not None
+        and summary.peak_equity_usdc is not None
+        and summary.max_drawdown_pct is not None
+    ):
+        table.add_row(
+            "Compounded Equity (USDC)",
+            f"${summary.initial_bankroll_usdc:.2f} -> ${summary.final_equity_usdc:.2f} "
+            f"(peak ${summary.peak_equity_usdc:.2f}, maxDD {summary.max_drawdown_pct:.1%})",
+        )
     table.add_row(
         "Window Win Rate",
         f"{summary.win_rate:.1%} "
@@ -389,11 +404,18 @@ def doctor() -> None:
     for path in json_files:
         try:
             params: StrategyParams = load_params(path)
+            dyn_part = (
+                f" | dyn=on(max={params.dynamic_max_clip_shares:.0f}/"
+                f"{params.dynamic_max_net_shares_cap:.0f})"
+                if params.dynamic_sizing_enabled
+                else ""
+            )
             summary = (
                 f"{params.symbol} {params.interval_mins}m | "
                 f"clip={params.clip_shares:.0f}/{params.max_net_shares:.0f} | "
                 f"theta={params.taker_fee_theta} | max_flips={params.max_flips} | "
-                f"pyramid<={params.max_pyramid_cents:.2f}"
+                f"pyramid<={params.max_pyramid_cents:.2f} | "
+                f"ma={'on' if params.ma_enabled else 'off'}{dyn_part}"
             )
             cfg_table.add_row(path.name, "[green]OK[/green]", summary)
         except Exception as exc:
@@ -450,6 +472,14 @@ def backtest(
             help="Optional path to Binance 1s JSON bars ({ts: [o, h, l, c, v]}).",
         ),
     ] = None,
+    initial_bankroll: Annotated[
+        float | None,
+        typer.Option(
+            "--initial-bankroll",
+            min=1.0,
+            help="Optional starting bankroll (USDC) override when dynamic sizing is enabled.",
+        ),
+    ] = None,
 ) -> None:
     """Run NautilusTrader 2.0 BacktestEngine simulation or 4-scenario latency ablation suite."""
     params = load_params(config)
@@ -473,6 +503,7 @@ def backtest(
             seed=seed,
             spot_file=spot_path_str,
             name=config.stem,
+            initial_bankroll_usdc=initial_bankroll,
         )
         _render_backtest_summary(summary)
 
@@ -511,10 +542,26 @@ def paper(
         str,
         typer.Option("--log-level", help="NautilusTrader stdout log level."),
     ] = "INFO",
+    tg: Annotated[
+        bool,
+        typer.Option("--tg/--no-tg", help="Enable Telegram push alerts (requires TG env vars)."),
+    ] = True,
+    tg_summary_mins: Annotated[
+        int,
+        typer.Option("--tg-summary-mins", min=5, help="Interval (mins) between TG summary pushes."),
+    ] = 30,
     dry_run: Annotated[
         bool,
         typer.Option("--dry-run", help="Build and validate data-only LiveNode without connecting."),
     ] = False,
+    initial_bankroll: Annotated[
+        float | None,
+        typer.Option(
+            "--initial-bankroll",
+            min=1.0,
+            help="Optional starting paper bankroll (USDC) override when dynamic sizing is enabled.",
+        ),
+    ] = None,
 ) -> None:
     """Run real-time paper trading against live Binance + Polymarket feeds (zero real orders)."""
     params = load_params(config)
@@ -522,11 +569,32 @@ def paper(
     if proxy:
         creds = replace(creds, binance_proxy_url=proxy, polymarket_proxy_url=proxy)
 
+    notifier = TelegramNotifier.from_env(
+        proxy_url=creds.polymarket_proxy_url,
+        enabled=(tg and not dry_run),
+    )
+
     spot_id = _spot_instrument_id(params.symbol)
-    strategy_id = StrategyId(f"POLY-PAPER-{params.symbol.upper()}-{params.interval_mins}M")
+    sym = params.symbol.strip().upper().removesuffix("USDT")
+    strategy_id = StrategyId(f"POLY-PAPER-{sym}{params.interval_mins}M")
+    ma_engine: MultiTimeframeMAEngine | None = (
+        MultiTimeframeMAEngine.from_params(params) if params.ma_enabled else None
+    )
+    if ma_engine is not None and not dry_run:
+        warmup_ma_engine_sync(
+            ma_engine,
+            symbol=params.symbol,
+            limit=params.ma_warmup_limit,
+            proxy_url=creds.binance_proxy_url,
+            timeout_sec=params.ma_warmup_timeout_sec,
+            logger=console,
+        )
     strategy_cfg = BuyOnlyMMConfig(
         spot_instrument_id=spot_id,
         params=params,
+        notifier=notifier if notifier.enabled else None,
+        tg_summary_mins=tg_summary_mins,
+        ma_engine=ma_engine,
         strategy_id=strategy_id,
     )
     strategy = PaperBuyOnlyMMStrategy(
@@ -536,6 +604,7 @@ def paper(
         merge_delay_sec=params.merge_poll_sec,
         data_dir=data_dir,
         heartbeat_sec=heartbeat_sec,
+        initial_bankroll_usdc=initial_bankroll,
     )
     sandbox_exec_cfg = build_sandbox_exec_config(
         taker_fee_theta=params.taker_fee_theta,
@@ -550,7 +619,7 @@ def paper(
         credentials=creds,
         strategy=strategy,
         node_name=f"poly-mm-paper-{params.symbol.lower()}-{params.interval_mins}m",
-        trader_id=f"POLY-PAPER-{params.interval_mins}M",
+        trader_id=f"POLY-PAPER-{sym}-{params.interval_mins}M",
         reconciliation=False,
         log_level=log_level,
         bypass_logging=dry_run,
@@ -573,6 +642,21 @@ def paper(
         table.add_row("Spot Feed", f"{spot_id} (Binance Spot JSON public)")
         table.add_row("Proxy URL", creds.polymarket_proxy_url or "(direct)")
         table.add_row("Sim Latency", f"base={base_latency_ms}ms | cancel={cancel_latency_ms}ms")
+        table.add_row(
+            "MA Regime",
+            "Enabled (warmup skipped in dry-run)" if params.ma_enabled else "Disabled",
+        )
+        table.add_row(
+            "Dynamic Sizing",
+            (
+                f"Enabled (risk={params.dynamic_max_risk_pct:.1%}, "
+                f"cap={params.dynamic_max_clip_shares:.0f}/"
+                f"{params.dynamic_max_net_shares_cap:.0f}, "
+                f"bankroll=${strategy._paper_initial_bankroll_usdc:.2f})"
+                if params.dynamic_sizing_enabled
+                else "Disabled (static clip/max_net)"
+            ),
+        )
         table.add_row("Data Dir", str(data_dir))
         console.print(table)
         node = None
@@ -605,6 +689,22 @@ def live(
         RelayerBackendChoice,
         typer.Option("--backend", help="Gasless Relayer backend for Merge/Redeem worker."),
     ] = RelayerBackendChoice.AUTO,
+    proxy: Annotated[
+        str | None,
+        typer.Option("--proxy", help="HTTP/SOCKS proxy URL for both Binance and Polymarket feeds."),
+    ] = None,
+    tg: Annotated[
+        bool,
+        typer.Option("--tg/--no-tg", help="Enable Telegram push alerts (requires TG env vars)."),
+    ] = True,
+    tg_summary_mins: Annotated[
+        int,
+        typer.Option("--tg-summary-mins", min=5, help="Interval (mins) between TG summary pushes."),
+    ] = 30,
+    db_path: Annotated[
+        Path,
+        typer.Option("--db-path", help="SQLite database path for live fills & window PnL."),
+    ] = Path("data/live/trades.db"),
     log_level: Annotated[
         str,
         typer.Option("--log-level", help="NautilusTrader stdout log level."),
@@ -613,6 +713,8 @@ def live(
     """Wire and launch (or dry-run validate) the NautilusTrader 2.0 LiveNode."""
     params = load_params(config)
     creds = LiveCredentials.from_env()
+    if proxy:
+        creds = replace(creds, binance_proxy_url=proxy, polymarket_proxy_url=proxy)
     missing = creds.missing_live_fields()
 
     if not dry_run and missing:
@@ -621,6 +723,12 @@ def live(
         )
         raise typer.Exit(code=1)
 
+    notifier = TelegramNotifier.from_env(
+        proxy_url=creds.polymarket_proxy_url,
+        enabled=(tg and not dry_run),
+    )
+    store = None if dry_run else TradeStore(db_path)
+
     relayer_backend, backend_label = _select_relayer_backend(backend, creds, dry_run=dry_run)
     worker = BatchMergeRedeemWorker(
         backend=relayer_backend,
@@ -628,18 +736,31 @@ def live(
         merge_poll_sec=params.merge_poll_sec,
         redeem_poll_sec=params.redeem_poll_sec,
         min_redeem_usdc=params.min_redeem_usdc,
+        merge_settle_debounce_sec=params.merge_settle_debounce_sec,
+        redeem_grace_sec=params.redeem_grace_sec,
     )
 
     spot_id = _spot_instrument_id(params.symbol)
-    strategy_id = StrategyId(f"POLY-MM-{params.symbol.upper()}-{params.interval_mins}M")
+    sym = params.symbol.strip().upper().removesuffix("USDT")
+    strategy_id = StrategyId(f"POLY-MM-{sym}{params.interval_mins}M")
+    ma_engine: MultiTimeframeMAEngine | None = (
+        MultiTimeframeMAEngine.from_params(params) if params.ma_enabled else None
+    )
     strategy_cfg = BuyOnlyMMConfig(
         spot_instrument_id=spot_id,
         params=params,
         merge_callback=worker.enqueue_merge,
+        redeem_callback=worker.enqueue_redeem,
+        notifier=notifier if notifier.enabled else None,
+        tg_summary_mins=tg_summary_mins,
+        store=store,
+        ma_engine=ma_engine,
         strategy_id=strategy_id,
     )
     strategy = BuyOnlyFavoriteMMStrategy(strategy_cfg)
     worker.on_merge_confirmed = strategy.confirm_merge
+    worker.on_redeem_confirmed = strategy.confirm_redeem
+    worker.on_redeem_dropped = strategy.clear_pending_redeem
 
     include_exec = (not dry_run) or (len(missing) == 0)
     node = build_live_node(
@@ -677,12 +798,31 @@ def live(
         table.add_row(
             "Merge/Redeem Worker",
             f"{backend_label} | min_merge={params.min_merge_shares} | "
-            f"merge_poll={params.merge_poll_sec}s | redeem_poll={params.redeem_poll_sec}s",
+            f"merge_poll={params.merge_poll_sec}s "
+            f"(debounce={params.merge_settle_debounce_sec}s) | "
+            f"redeem_poll={params.redeem_poll_sec}s "
+            f"(grace={params.redeem_grace_sec}s)",
         )
         table.add_row(
             "Callback Wiring",
             "strategy.merge_callback -> worker.enqueue_merge; "
             "worker.on_merge_confirmed -> strategy.confirm_merge",
+        )
+        table.add_row(
+            "MA Regime",
+            "Enabled (warmup skipped in dry-run)" if params.ma_enabled else "Disabled",
+        )
+        table.add_row(
+            "Dynamic Sizing",
+            (
+                f"Enabled (risk={params.dynamic_max_risk_pct:.1%}, "
+                f"cap={params.dynamic_max_clip_shares:.0f}/"
+                f"{params.dynamic_max_net_shares_cap:.0f}, "
+                f"reserve={params.dynamic_min_free_reserve_pct:.0%}, "
+                f"dd_stop={params.dynamic_max_drawdown_stop_pct:.0%})"
+                if params.dynamic_sizing_enabled
+                else "Disabled (static clip/max_net)"
+            ),
         )
         console.print(table)
 
@@ -692,6 +832,15 @@ def live(
         return
 
     async def _run_live(live_node: object) -> None:
+        if ma_engine is not None:
+            await warmup_ma_engine_async(
+                ma_engine,
+                symbol=params.symbol,
+                limit=params.ma_warmup_limit,
+                proxy_url=creds.binance_proxy_url,
+                timeout_sec=params.ma_warmup_timeout_sec,
+                logger=console,
+            )
         await worker.start()
         try:
             await live_node.run_async()  # type: ignore[attr-defined]
@@ -757,3 +906,147 @@ def test_merge(
 
     if merged_markets < 1:
         raise typer.Exit(code=1)
+
+
+@app.command("test-tg")
+def test_tg(
+    message: Annotated[
+        str,
+        typer.Option("--message", "-m", help="Test message text to send via Telegram."),
+    ] = "🤖 [poly-mm] Telegram 推送通道测试成功！",
+    proxy: Annotated[
+        str | None,
+        typer.Option("--proxy", help="Optional HTTP/SOCKS proxy URL."),
+    ] = None,
+) -> None:
+    """Send a single synchronous test push to Telegram using TELEGRAM_BOT_TOKEN/CHAT_ID."""
+    creds = LiveCredentials.from_env()
+    notifier = TelegramNotifier.from_env(proxy_url=proxy or creds.polymarket_proxy_url)
+    if not notifier.enabled:
+        console.print("[red]TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set in environment.[/red]")
+        raise typer.Exit(code=1)
+    ok = notifier.send_sync(message)
+    notifier.stop()
+    if not ok:
+        console.print("[red]Telegram push failed (check token/chat_id/proxy).[/red]")
+        raise typer.Exit(code=1)
+    console.print("[green]Telegram test message sent successfully.[/green]")
+
+
+@app.command("stats")
+def stats(
+    db: Annotated[
+        Path,
+        typer.Option("--db", help="Path to SQLite trades.db file."),
+    ] = Path("data/live/trades.db"),
+    mode: Annotated[
+        str | None,
+        typer.Option("--mode", help="Optional mode filter (LIVE or PAPER)."),
+    ] = None,
+    symbol: Annotated[
+        str | None,
+        typer.Option("--symbol", help="Optional symbol filter (e.g. BTC, ETH)."),
+    ] = None,
+) -> None:
+    """Query SQLite trade history and window PnL summary (safe while bot is running)."""
+    res = TradeStore.query_summary(db, mode=mode, symbol=symbol)
+    if not res.get("exists"):
+        console.print(f"[red]SQLite database not found:[/red] {db}")
+        raise typer.Exit(code=1)
+
+    w = res["windows"]
+    f = res["fills"]
+    traded = int(w.get("traded_windows") or 0)
+    wins = int(w.get("wins") or 0)
+    losses = int(w.get("losses") or 0)
+    wr = (wins / traded * 100.0) if traded else 0.0
+    vol = float(w.get("total_volume") or 0.0)
+    pnl = float(w.get("total_pnl") or 0.0)
+    roi = (pnl / vol * 100.0) if vol > 0 else 0.0
+    tot_fills = int(f.get("total_fills") or 0)
+    maker_fills = int(f.get("maker_fills") or 0)
+    maker_pct = (maker_fills / tot_fills * 100.0) if tot_fills else 0.0
+
+    filter_parts = [
+        p
+        for p in (mode.upper() if mode else None, symbol.upper() if symbol else None)
+        if p
+    ]
+    title_suffix = f" [{' '.join(filter_parts)}]" if filter_parts else ""
+    table = Table(
+        title=f"SQLite Trade Ledger ({db}){title_suffix}",
+        show_header=True,
+        header_style="bold cyan",
+    )
+    table.add_column("Metric", style="bold")
+    table.add_column("Value", justify="right")
+    pnl_color = "green" if pnl >= 0 else "red"
+    table.add_row("Net PnL (USDC)", f"[{pnl_color}]{pnl:+.2f}[/{pnl_color}]")
+    table.add_row("ROI / Volume", f"{roi:+.2f}% / ${vol:.2f}")
+    table.add_row("Traded Windows (W/L)", f"{traded} ({wins}W / {losses}L · {wr:.1f}% WR)")
+    table.add_row("Fills (Maker %)", f"{tot_fills} ({maker_pct:.1f}% Maker)")
+    merged_sh = float(w.get("merged_shares") or 0.0)
+    tot_fees = float(w.get("total_fees") or 0.0)
+    table.add_row("Merged / Fees", f"{merged_sh:.1f} sh / ${tot_fees:.4f}")
+    console.print(table)
+
+    by_symbol = res.get("by_symbol") or []
+    if symbol is None and len(by_symbol) > 1:
+        st_table = Table(
+            title="Per-Symbol Breakdown",
+            show_header=True,
+            header_style="bold blue",
+        )
+        st_table.add_column("Mode")
+        st_table.add_column("Symbol", style="bold")
+        st_table.add_column("Interval", justify="right")
+        st_table.add_column("Traded (W/L · WR)", justify="right")
+        st_table.add_column("Volume", justify="right")
+        st_table.add_column("Net PnL", justify="right")
+        st_table.add_column("ROI", justify="right")
+        st_table.add_column("Fills (Maker %)", justify="right")
+        st_table.add_column("Merged", justify="right")
+        for row in by_symbol:
+            s_traded = int(row.get("traded_windows") or 0)
+            s_wins = int(row.get("wins") or 0)
+            s_losses = int(row.get("losses") or 0)
+            s_wr = (s_wins / s_traded * 100.0) if s_traded else 0.0
+            s_vol = float(row.get("total_volume") or 0.0)
+            s_pnl = float(row.get("total_pnl") or 0.0)
+            s_roi = (s_pnl / s_vol * 100.0) if s_vol > 0 else 0.0
+            s_fills = int(row.get("total_fills") or 0)
+            s_maker = int(row.get("maker_fills") or 0)
+            s_maker_pct = (s_maker / s_fills * 100.0) if s_fills else 0.0
+            s_merged = float(row.get("merged_shares") or 0.0)
+            s_color = "green" if s_pnl >= 0 else "red"
+            st_table.add_row(
+                str(row["mode"]),
+                str(row["symbol"]),
+                f"{row['interval_mins']}m",
+                f"{s_traded} ({s_wins}W/{s_losses}L · {s_wr:.1f}%)",
+                f"${s_vol:.2f}",
+                f"[{s_color}]{s_pnl:+.2f}[/{s_color}]",
+                f"{s_roi:+.2f}%",
+                f"{s_fills} ({s_maker_pct:.1f}%)",
+                f"{s_merged:.1f} sh",
+            )
+        console.print(st_table)
+
+    recent = res.get("recent_windows") or []
+    if recent:
+        rt = Table(title="Recent Settled Windows", show_header=True, header_style="bold magenta")
+        rt.add_column("Time (BJ)")
+        rt.add_column("Target")
+        rt.add_column("Cost", justify="right")
+        rt.add_column("Net PnL", justify="right")
+        rt.add_column("Cum PnL", justify="right")
+        for r in recent:
+            st = "green" if r["net_pnl"] >= 0 else "red"
+            rt.add_row(
+                str(r["settled_at_bj"]),
+                f"{r['mode']} {r['symbol']} {r['interval_mins']}m",
+                f"${r['total_cost']:.2f}",
+                f"[{st}]{r['net_pnl']:+.2f}[/{st}]",
+                f"{r['cumulative_pnl']:+.2f}",
+            )
+        console.print(rt)

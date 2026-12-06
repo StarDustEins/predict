@@ -429,7 +429,19 @@ def test_live_credentials_from_env_and_signature_parsing() -> None:
         parse_signature_type("unknown_type")
 
 
-def test_nautilus_2_client_configs_and_live_node_builder_offline() -> None:
+def test_nautilus_2_client_configs_and_live_node_builder_offline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for key in (
+        "POLYMARKET_FUNDER",
+        "POLYMARKET_DEPOSIT_WALLET",
+        "POLYMARKET_SIGNATURE_TYPE",
+        "POLYMARKET_PRIVATE_KEY",
+        "POLYMARKET_API_KEY",
+        "POLYMARKET_API_SECRET",
+        "POLYMARKET_PASSPHRASE",
+    ):
+        monkeypatch.delenv(key, raising=False)
     creds = _dummy_live_credentials()
 
     inst_cfg = build_polymarket_instrument_config(asset="BTC", interval_mins=5, periods=3)
@@ -702,3 +714,74 @@ def test_production_json_configs_schema_and_bounds(
     assert data["merge_poll_sec"] > 0
     assert data["redeem_poll_sec"] == pytest.approx(300.0)
     assert data["min_redeem_usdc"] >= 1.0
+
+
+async def test_merge_worker_isolates_poison_pill_redeem_and_merge() -> None:
+    """One permanently empty or transiently failing condition must never block the rest."""
+
+    class PoisonPillBackend:
+        def __init__(self) -> None:
+            self.redeemed: list[str] = []
+            self.merged: list[tuple[str, float]] = []
+
+        async def merge_batch(self, requests: dict[str, float]) -> str | None:
+            if "0xempty_m" in requests:
+                raise RuntimeError(
+                    "Market positions have no balance to merge for condition 0xempty_m"
+                )
+            if "0xtransient_m" in requests:
+                raise RuntimeError("rpc 503 timeout")
+            for cid, sh in requests.items():
+                self.merged.append((cid, sh))
+            return "0xmerge-ok"
+
+        async def redeem_batch(self, condition_ids: Sequence[str]) -> str | None:
+            if "0xpoison_empty" in condition_ids:
+                raise RuntimeError(
+                    "Market positions have no balance to redeem for condition 0xpoison_empty"
+                )
+            if "0xunresolved" in condition_ids:
+                raise RuntimeError("market not yet resolved on-chain")
+            self.redeemed.extend(condition_ids)
+            return "0xredeem-ok"
+
+    backend = PoisonPillBackend()
+    confirmed_redeems: list[tuple[str, float]] = []
+    confirmed_merges: list[tuple[str, float]] = []
+
+    worker = BatchMergeRedeemWorker(
+        backend=backend,
+        min_merge_shares=1.0,
+        min_redeem_usdc=1.0,
+        max_retries=2,
+        retry_base_delay_sec=0.001,
+        retry_max_delay_sec=0.002,
+        on_merge_confirmed=lambda c, s: confirmed_merges.append((c, s)),
+        on_redeem_confirmed=lambda c, u: confirmed_redeems.append((c, u)),
+    )
+
+    # 1. Redeem batch: 1 permanent zero-balance + 1 transient unresolved + 2 healthy winners
+    worker.enqueue_redeem("0xpoison_empty", 10.0)
+    worker.enqueue_redeem("0xwin_a", 10.0)
+    worker.enqueue_redeem("0xunresolved", 5.0)
+    worker.enqueue_redeem("0xwin_b", 6.5)
+
+    n_red = await worker.flush_redeems()
+    assert n_red == 2
+    assert backend.redeemed == ["0xwin_a", "0xwin_b"]
+    assert confirmed_redeems == [("0xwin_a", 10.0), ("0xwin_b", 6.5)]
+    # Poison-pill dropped permanently; transient unresolved stays queued for next poll
+    assert worker.pending_redeems() == {"0xunresolved": 5.0}
+    assert worker.stats.empty_dropped == 1
+
+    # 2. Merge batch: 1 permanent empty + 1 transient + 1 healthy sub-5 remainder (4.7 sh)
+    worker.enqueue_merge("0xempty_m", 5.0)
+    worker.enqueue_merge("0xtransient_m", 5.0)
+    worker.enqueue_merge("0xrem_47", 4.7)
+
+    n_mrg = await worker.flush_merges()
+    assert n_mrg == 1
+    assert backend.merged == [("0xrem_47", 4.7)]
+    assert confirmed_merges == [("0xrem_47", 4.7)]
+    assert worker.pending_merges() == {"0xtransient_m": 5.0}
+    assert worker.stats.empty_dropped == 2

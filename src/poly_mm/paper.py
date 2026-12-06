@@ -38,7 +38,9 @@ from nautilus_trader.model import (
 
 from poly_mm.config import BuyOnlyMMConfig
 from poly_mm.state_machine import OrderIntent, Outcome
-from poly_mm.strategy import BuyOnlyFavoriteMMStrategy, _WindowContext
+from poly_mm.storage import TradeStore
+from poly_mm.strategy import BuyOnlyFavoriteMMStrategy, _bj_time_str, _WindowContext
+from poly_mm.telegram import format_fill_alert, format_window_alert
 
 _NS_PER_MS = 1_000_000
 _NS_PER_SEC = 1_000_000_000
@@ -190,22 +192,74 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
         merge_delay_sec: float = 15.0,
         data_dir: str | Path = "data/paper",
         heartbeat_sec: int = 60,
+        initial_bankroll_usdc: float | None = None,
     ) -> None:
         super().__init__(config)
         self._base_latency_ms = max(0, int(base_latency_ms))
         self._cancel_latency_ms = max(0, int(cancel_latency_ms))
         self._merge_delay_ns = max(0, int(merge_delay_sec * _NS_PER_SEC))
         self._heartbeat_sec = max(5, int(heartbeat_sec))
+        self._paper_initial_bankroll_usdc: float = float(
+            initial_bankroll_usdc
+            if initial_bankroll_usdc is not None
+            else self.params.paper_initial_bankroll_usdc
+        )
         self._data_dir = Path(data_dir)
         self._data_dir.mkdir(parents=True, exist_ok=True)
         self._events_path = self._data_dir / "paper_events.jsonl"
         self._status_path = self._data_dir / "paper_status.json"
+        if self._store is None:
+            self._store = TradeStore(self._data_dir / "trades.db")
 
         self._pending_merges: list[_PendingMerge] = []
         self._pending_markouts: list[_PendingMarkout] = []
         self._settled_cids: set[str] = set()
         self._window_cost: dict[str, float] = {}
+        self._window_side: dict[str, str] = {}
         self.ledger = PaperLedger()
+        if self._store is not None and hasattr(self._store, "query_target_stats"):
+            w, lo, pnl = self._store.query_target_stats(
+                self._store.db_path,
+                mode="PAPER",
+                symbol=self.params.symbol,
+                interval_mins=self.params.interval_mins,
+            )
+            self.ledger.winning_windows = w
+            self.ledger.losing_windows = lo
+            self.ledger.realized_pnl = pnl
+            self.ledger.peak_pnl = max(0.0, pnl)
+        if self.params.dynamic_sizing_enabled:
+            init_eq = max(0.0, self._paper_initial_bankroll_usdc + self.ledger.realized_pnl)
+            self._bankroll_tracker.evaluate(
+                equity_usdc=init_eq,
+                free_usdc=init_eq,
+                params=self.params,
+                sigma_1m_bps=self._vol_estimator.sigma_1m_bps,
+                is_flat=True,
+                cumulative_pnl=self.ledger.realized_pnl,
+                allow_withdrawal_rebase=False,
+            )
+
+    def _sizing_cumulative_pnl(self) -> float:
+        return self.ledger.realized_pnl
+
+    def _allow_withdrawal_rebase(self) -> bool:
+        return False
+
+    def _sizing_balances(self) -> tuple[float, float] | None:
+        base_equity = self._paper_initial_bankroll_usdc + self.ledger.realized_pnl
+        open_net_spent = 0.0
+        open_inv_value = 0.0
+        resting_locked = 0.0
+        for cid, ctx in self._windows.items():
+            spent = max(0.0, self._window_cost.get(cid, 0.0) - ctx.sm.merged_shares)
+            open_net_spent += spent
+            open_inv_value += ctx.sm.open_inventory_value_usdc()
+            if ctx.sm.active_order is not None:
+                resting_locked += ctx.sm.active_order.price * ctx.sm.active_order.size
+        paper_equity = max(0.0, base_equity - open_net_spent + open_inv_value)
+        paper_free = max(0.0, base_equity - open_net_spent - resting_locked)
+        return (paper_equity, paper_free)
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -229,14 +283,24 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                 "max_net_shares": self.params.max_net_shares,
                 "base_latency_ms": self._base_latency_ms,
                 "cancel_latency_ms": self._cancel_latency_ms,
+                "ma_enabled": self.params.ma_enabled,
+                "ma_warm": bool(
+                    self._ma_engine is not None and self._ma_engine.snapshot().warm
+                ),
+                "dynamic_sizing_enabled": self.params.dynamic_sizing_enabled,
+                "paper_initial_bankroll_usdc": self._paper_initial_bankroll_usdc,
             },
         )
         self._write_status_snapshot()
 
     def on_stop(self) -> None:
         super().on_stop()
-        self._write_status_snapshot()
-        self._emit_event("PAPER_STOPPED", self.get_paper_summary())
+        s = self._write_status_snapshot()
+        self._emit_event("PAPER_STOPPED", s)
+        if self._notifier is not None:
+            self._notifier.stop(wait_sec=2.0)
+        if self._store is not None:
+            self._store.close(wait_sec=2.0)
 
     def on_instrument(self, instrument: Any) -> None:
         before = len(self._windows)
@@ -275,15 +339,38 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
             if s["blocked_by_reason"]:
                 reason, cnt = max(s["blocked_by_reason"].items(), key=lambda kv: kv[1])
                 top_block = f" top_block={reason}:{cnt}"
+            ma_str = (
+                f" {self._ma_engine.snapshot(self._last_spot_mid).format_heartbeat()}"
+                if self._ma_engine is not None
+                else ""
+            )
+            sz_str = ""
+            if self.params.dynamic_sizing_enabled:
+                dec = self._bankroll_tracker.last_decision
+                if dec is None:
+                    bal = self._sizing_balances()
+                    if bal is not None:
+                        dec, _ = self._bankroll_tracker.evaluate(
+                            equity_usdc=bal[0],
+                            free_usdc=bal[1],
+                            params=self.params,
+                            sigma_1m_bps=self._vol_estimator.sigma_1m_bps,
+                            is_flat=self._is_flat_across_windows(),
+                            cumulative_pnl=self.ledger.realized_pnl,
+                            allow_withdrawal_rebase=False,
+                        )
+                if dec is not None:
+                    sz_str = f" {dec.format_heartbeat()}"
             self.log.info(
-                f"[PAPER] spot={s['last_spot_mid']} vol={s['sigma_1m_bps']}bp "
+                f"[PAPER {self.params.symbol.upper()} {self.params.interval_mins}m] "
+                f"spot={s['last_spot_mid']} vol={s['sigma_1m_bps']}bp "
                 f"active_win={s['active_windows']} "
                 f"settled={s['windows_settled']} ({s['winning_windows']}W/{s['losing_windows']}L) "
                 f"fills={s['maker_fills']}M/{s['taker_fills']}T "
                 f"merges={s['merged_shares']:.1f}sh "
                 f"pnl={s['realized_pnl']:+.2f} dd={s['max_drawdown']:.2f} "
                 f"mk5s={s['avg_markout_5s_bps']} rss={s['rss_mb']:.1f}MB "
-                f"phys={s['phys_footprint_mb']:.1f}MB{top_block}"
+                f"phys={s['phys_footprint_mb']:.1f}MB{top_block}{ma_str}{sz_str}"
             )
 
     # ------------------------------------------------------------------
@@ -321,6 +408,8 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
     def on_order_filled(self, event: OrderFilled) -> None:
         """Record paper fill telemetry from native ``SandboxExecutionClient`` events."""
         cid = event.client_order_id.value
+        if cid.startswith("EXPIRATION-"):
+            return
         adverse_inflight = cid in self._pending_cancel_cids
         order_meta = self._order_to_window.get(cid)
         inst_meta = self._inst_to_window.get(event.instrument_id)
@@ -341,6 +430,7 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
         ts_ns = self._now_ns(event.ts_event)
 
         self._window_cost[cond_id] = self._window_cost.get(cond_id, 0.0) + qty * price + fee
+        self._window_side.setdefault(cond_id, outcome)
         if is_taker:
             self.ledger.taker_fills += 1
         else:
@@ -365,6 +455,7 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
         self._emit_event(
             "PAPER_FILL",
             {
+                "symbol": self.params.symbol,
                 "condition_id": cond_id,
                 "order_id": cid,
                 "outcome": outcome,
@@ -376,6 +467,41 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                 "adverse_inflight": adverse_inflight,
                 "spot_mid": self._last_spot_mid,
             },
+        )
+        if self._store is not None:
+            self._store.record_fill(
+                mode="PAPER",
+                symbol=self.params.symbol,
+                interval_mins=self.params.interval_mins,
+                condition_id=cond_id,
+                order_id=cid,
+                outcome=outcome,
+                side="BUY",
+                intent=intent.value if intent is not None else "UNKNOWN",
+                liquidity="TAKER" if is_taker else "MAKER",
+                qty=qty,
+                price=price,
+                fee=fee,
+                adverse_inflight=adverse_inflight,
+                spot_mid=self._last_spot_mid,
+            )
+        ctx_p = self._windows.get(cond_id)
+        self._tg_send(
+            format_fill_alert(
+                mode="PAPER",
+                time_bj=_bj_time_str(),
+                symbol=self.params.symbol,
+                interval_mins=self.params.interval_mins,
+                outcome=outcome,
+                amount_usdc=qty * price + fee,
+                price=price,
+                qty=qty,
+                intent=intent.value if intent is not None else None,
+                book_up_bid=ctx_p.book_up.bid if (ctx_p and ctx_p.book_up) else None,
+                book_up_ask=ctx_p.book_up.ask if (ctx_p and ctx_p.book_up) else None,
+                book_dn_bid=ctx_p.book_dn.bid if (ctx_p and ctx_p.book_dn) else None,
+                book_dn_ask=ctx_p.book_dn.ask if (ctx_p and ctx_p.book_dn) else None,
+            )
         )
 
     # ------------------------------------------------------------------
@@ -397,11 +523,21 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                             self._emit_event(
                                 "PAPER_MERGE",
                                 {
+                                    "symbol": self.params.symbol,
                                     "condition_id": pm.condition_id,
                                     "merged_shares": round(actual, 4),
                                     "cash_recycled_usdc": round(actual, 4),
                                 },
                             )
+                            if self._store is not None:
+                                self._store.record_capital_event(
+                                    mode="PAPER",
+                                    symbol=self.params.symbol,
+                                    interval_mins=self.params.interval_mins,
+                                    condition_id=pm.condition_id,
+                                    event_type="MERGE",
+                                    amount_usdc=actual,
+                                )
                 else:
                     still_merges.append(pm)
             self._pending_merges = still_merges
@@ -456,6 +592,7 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
             resolution_source = "book_bid"
 
         total_cost = self._window_cost.pop(cid, 0.0)
+        first_side = self._window_side.pop(cid, None)
         unmerged_payout = sm.up_shares if winner == "Up" else sm.dn_shares
         total_payout = sm.merged_shares + unmerged_payout
         net_pnl = total_payout - total_cost
@@ -478,6 +615,26 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
         if dd > self.ledger.max_drawdown:
             self.ledger.max_drawdown = dd
 
+        if self.params.dynamic_sizing_enabled:
+            other_flat = all(
+                c.sm.up_shares <= self.params.dust_shares
+                and c.sm.dn_shares <= self.params.dust_shares
+                and c.sm.active_order is None
+                for other_cid, c in self._windows.items()
+                if other_cid != cid
+            )
+            if other_flat:
+                eq = max(0.0, self._paper_initial_bankroll_usdc + self.ledger.realized_pnl)
+                self._bankroll_tracker.evaluate(
+                    equity_usdc=eq,
+                    free_usdc=eq,
+                    params=self.params,
+                    sigma_1m_bps=self._vol_estimator.sigma_1m_bps,
+                    is_flat=True,
+                    cumulative_pnl=self.ledger.realized_pnl,
+                    allow_withdrawal_rebase=False,
+                )
+
         rec = _SettledWindowRecord(
             condition_id=cid,
             winner=winner,
@@ -497,6 +654,7 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
             settled_at=datetime.now(UTC).isoformat(),
         )
         rec_dict = {
+            "symbol": self.params.symbol,
             "condition_id": rec.condition_id,
             "winner": rec.winner,
             "resolution_source": rec.resolution_source,
@@ -519,7 +677,47 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
 
         if self._pending_merges:
             self._pending_merges = [m for m in self._pending_merges if m.condition_id != cid]
-        self._write_status_snapshot()
+        summary = self._write_status_snapshot()
+        if self._store is not None:
+            self._store.record_window_result(
+                mode="PAPER",
+                symbol=self.params.symbol,
+                interval_mins=self.params.interval_mins,
+                condition_id=cid,
+                winner=winner,
+                resolution_source=resolution_source,
+                side_traded=first_side or "",
+                spot_open=spot_open,
+                spot_close=spot_close,
+                up_shares=sm.up_shares,
+                dn_shares=sm.dn_shares,
+                merged_shares=sm.merged_shares,
+                total_cost=total_cost,
+                total_fees=sm.total_fees,
+                payout=total_payout,
+                net_pnl=net_pnl,
+                cumulative_pnl=self.ledger.realized_pnl,
+                maker_fills=sm.maker_fills,
+                taker_fills=sm.taker_fills,
+                flips=sm.flips,
+            )
+        if total_cost > 0.0 or sm.maker_fills + sm.taker_fills > 0:
+            side_label = first_side or winner
+            cum_pnl = summary["realized_pnl"]
+            self._tg_send(
+                format_window_alert(
+                    mode="PAPER",
+                    time_bj=_bj_time_str(),
+                    symbol=self.params.symbol,
+                    interval_mins=self.params.interval_mins,
+                    side_label=side_label,
+                    amount_usdc=total_cost,
+                    net_pnl=net_pnl,
+                    cumulative_pnl=cum_pnl,
+                    wins=summary["winning_windows"],
+                    losses=summary["losing_windows"],
+                )
+            )
 
     # ------------------------------------------------------------------
     # Telemetry Persistence
@@ -570,6 +768,17 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
             "phys_footprint_mb": round(phys_mb, 2),
             "cancels_by_reason": dict(metrics["cancels_by_reason"]),
             "blocked_by_reason": dict(metrics["blocked_by_reason"]),
+            "ma_regime": metrics["ma_regime"],
+            "dynamic_sizing": metrics["dynamic_sizing"],
+            **(
+                {
+                    "paper_equity_usdc": round(
+                        max(0.0, self._paper_initial_bankroll_usdc + self.ledger.realized_pnl), 4
+                    )
+                }
+                if self.params.dynamic_sizing_enabled
+                else {}
+            ),
             "active_window_snapshots": active_window_snapshots,
             "recent_settled": list(self.ledger.recent_settled)[-5:],
         }

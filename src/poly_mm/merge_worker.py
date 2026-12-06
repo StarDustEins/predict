@@ -19,6 +19,7 @@ import asyncio
 import inspect
 import logging
 import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -74,6 +75,21 @@ async def _wait_for_handle(handle: Any, *, sync_wait: bool = False) -> str | Non
     return _extract_tx_id(handle)
 
 
+_NO_BALANCE_PATTERNS = (
+    "no balance to redeem",
+    "no balance to merge",
+    "nothing to redeem",
+    "nothing to merge",
+    "no positions to redeem",
+)
+
+
+def _is_no_balance_error(exc: Exception) -> bool:
+    """Return True if an exception indicates a permanent zero-balance condition."""
+    msg = str(exc).lower()
+    return any(pat in msg for pat in _NO_BALANCE_PATTERNS)
+
+
 @dataclass
 class MergeWorkerStats:
     """Operational counters exposed by :class:`BatchMergeRedeemWorker`."""
@@ -84,6 +100,7 @@ class MergeWorkerStats:
     redeem_batches: int = 0
     redeemed_markets: int = 0
     dust_skipped: int = 0
+    empty_dropped: int = 0
     errors: int = 0
 
 
@@ -211,6 +228,23 @@ class PolymarketClientBackend:
         if not condition_ids:
             return None
 
+        # Prefer Polymarket v2 gasless collateral return planner when available
+        if hasattr(client, "plan_collateral_return") and hasattr(
+            client, "execute_collateral_return_plan"
+        ):
+            try:
+                plan = client.plan_collateral_return()
+                if getattr(plan, "operation_count", 0) > 0:
+                    handle = client.execute_collateral_return_plan(plan=plan)
+                    if self._wait_for_confirmation and callable(getattr(handle, "wait", None)):
+                        return handle.wait()
+                    return handle
+            except Exception as exc:
+                logger.warning(
+                    "plan_collateral_return failed (%s); falling back to redeem_positions",
+                    exc,
+                )
+
         if len(condition_ids) > 1 and hasattr(client, "redeem_multiple_positions"):
             try:
                 handle = client.redeem_multiple_positions(condition_ids=list(condition_ids))
@@ -294,10 +328,11 @@ class NautilusPositionBackend:
             return None
         client = self._get_client()
         ids = list(condition_ids)
-        if len(ids) == 1 and hasattr(client, "redeem_positions"):
-            tx = await _maybe_await(client.redeem_positions(ids[0]))
-        else:
+        # Polymarket V2 markets reject v1-only redeem_positions(); prefer redeem_positions_batch
+        if hasattr(client, "redeem_positions_batch"):
             tx = await _maybe_await(client.redeem_positions_batch(ids))
+        else:
+            tx = await _maybe_await(client.redeem_positions(ids[0]))
         if self._wait_for_confirmation:
             return await _wait_for_handle(tx)
         return _extract_tx_id(tx)
@@ -380,8 +415,11 @@ class BatchMergeRedeemWorker:
         merge_poll_sec: float = 12.0,
         redeem_poll_sec: float = 300.0,
         min_redeem_usdc: float = 1.50,
+        merge_settle_debounce_sec: float = 0.0,
+        redeem_grace_sec: float = 0.0,
         on_merge_confirmed: Callable[[str, float], Any] | None = None,
         on_redeem_confirmed: Callable[[str, float], Any] | None = None,
+        on_redeem_dropped: Callable[[str], Any] | None = None,
         max_retries: int = 3,
         retry_base_delay_sec: float = 0.5,
         retry_max_delay_sec: float = 10.0,
@@ -394,6 +432,10 @@ class BatchMergeRedeemWorker:
             raise ValueError("redeem_poll_sec must be positive")
         if min_redeem_usdc < 0:
             raise ValueError("min_redeem_usdc must be non-negative")
+        if merge_settle_debounce_sec < 0:
+            raise ValueError("merge_settle_debounce_sec must be non-negative")
+        if redeem_grace_sec < 0:
+            raise ValueError("redeem_grace_sec must be non-negative")
         if max_retries < 1:
             raise ValueError("max_retries must be >= 1")
 
@@ -402,8 +444,11 @@ class BatchMergeRedeemWorker:
         self.merge_poll_sec = float(merge_poll_sec)
         self.redeem_poll_sec = float(redeem_poll_sec)
         self.min_redeem_usdc = float(min_redeem_usdc)
+        self.merge_settle_debounce_sec = float(merge_settle_debounce_sec)
+        self.redeem_grace_sec = float(redeem_grace_sec)
         self.on_merge_confirmed = on_merge_confirmed
         self.on_redeem_confirmed = on_redeem_confirmed
+        self.on_redeem_dropped = on_redeem_dropped
         self.max_retries = int(max_retries)
         self.retry_base_delay_sec = float(retry_base_delay_sec)
         self.retry_max_delay_sec = float(retry_max_delay_sec)
@@ -412,13 +457,18 @@ class BatchMergeRedeemWorker:
 
         self._lock = threading.Lock()
         self._pending_merges: dict[str, float] = {}
+        self._pending_merge_updated_mono: dict[str, float] = {}
         self._pending_redeems: dict[str, float] = {}
+        self._pending_redeem_enqueued_mono: dict[str, float] = {}
 
         self._stop_event: asyncio.Event | None = None
+        self._merge_wake_event: asyncio.Event | None = None
+        self._merge_loop: asyncio.AbstractEventLoop | None = None
         self._merge_task: asyncio.Task[None] | None = None
         self._redeem_task: asyncio.Task[None] | None = None
         self._flush_merge_lock: asyncio.Lock | None = None
         self._flush_redeem_lock: asyncio.Lock | None = None
+        self._relayer_tx_lock: asyncio.Lock | None = None
         self._running = False
 
     @property
@@ -437,6 +487,7 @@ class BatchMergeRedeemWorker:
         if not condition_id:
             return
         shares = float(matched_shares)
+        should_wake = False
         with self._lock:
             if additive:
                 updated = self._pending_merges.get(condition_id, 0.0) + shares
@@ -444,8 +495,19 @@ class BatchMergeRedeemWorker:
                 updated = shares
             if updated <= _EPSILON:
                 self._pending_merges.pop(condition_id, None)
+                self._pending_merge_updated_mono.pop(condition_id, None)
             else:
                 self._pending_merges[condition_id] = updated
+                self._pending_merge_updated_mono[condition_id] = time.monotonic()
+                should_wake = updated >= self.min_merge_shares - _EPSILON
+        if should_wake:
+            loop = self._merge_loop
+            wake_event = self._merge_wake_event
+            if loop is not None and wake_event is not None and not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(wake_event.set)
+                except RuntimeError:
+                    pass
 
     def enqueue_redeem(self, condition_id: str, est_usdc: float) -> None:
         """Thread-safely register a resolved winning market for batch redemption."""
@@ -454,6 +516,7 @@ class BatchMergeRedeemWorker:
         usdc = float(est_usdc)
         with self._lock:
             self._pending_redeems[condition_id] = usdc
+            self._pending_redeem_enqueued_mono.setdefault(condition_id, time.monotonic())
 
     def pending_merges(self) -> dict[str, float]:
         """Return a thread-safe snapshot of currently queued merge requests."""
@@ -470,17 +533,44 @@ class BatchMergeRedeemWorker:
         if self._running:
             return
         self._stop_event = asyncio.Event()
+        self._merge_wake_event = asyncio.Event()
+        self._merge_loop = asyncio.get_running_loop()
         self._flush_merge_lock = asyncio.Lock()
         self._flush_redeem_lock = asyncio.Lock()
+        self._relayer_tx_lock = asyncio.Lock()
         self._running = True
         self._merge_task = asyncio.create_task(
-            self._poll_loop(self.merge_poll_sec, self.flush_merges, "merge"),
+            self._poll_loop(
+                self.merge_poll_sec,
+                self.flush_merges,
+                "merge",
+                wake_event=self._merge_wake_event,
+                wait_timeout_fn=self._next_merge_wait_sec,
+            ),
             name="poly-mm-merge-worker",
         )
         self._redeem_task = asyncio.create_task(
             self._poll_loop(self.redeem_poll_sec, self.flush_redeems, "redeem"),
             name="poly-mm-redeem-worker",
         )
+
+    def _next_merge_wait_sec(self) -> float:
+        """Compute exact merge wait timeout respecting shortest pending debounce."""
+        timeout = self.merge_poll_sec
+        if self.merge_settle_debounce_sec <= 0.0:
+            return timeout
+        now = time.monotonic()
+        min_remaining: float | None = None
+        with self._lock:
+            for cid, shares in self._pending_merges.items():
+                if shares >= self.min_merge_shares - _EPSILON and shares > _EPSILON:
+                    updated_mono = self._pending_merge_updated_mono.get(cid, 0.0)
+                    rem = max(0.0, self.merge_settle_debounce_sec - (now - updated_mono))
+                    if min_remaining is None or rem < min_remaining:
+                        min_remaining = rem
+        if min_remaining is not None:
+            return min(timeout, min_remaining + 0.05)
+        return timeout
 
     async def stop(self, *, flush: bool = False) -> None:
         """Stop background polling tasks cleanly without leaking pending tasks."""
@@ -489,6 +579,8 @@ class BatchMergeRedeemWorker:
         self._running = False
         if self._stop_event is not None:
             self._stop_event.set()
+        if self._merge_wake_event is not None:
+            self._merge_wake_event.set()
 
         tasks = [t for t in (self._merge_task, self._redeem_task) if t is not None]
         self._merge_task = None
@@ -497,23 +589,48 @@ class BatchMergeRedeemWorker:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
+        self._merge_wake_event = None
+        self._merge_loop = None
+
         if flush:
-            await self.flush_merges()
-            await self.flush_redeems()
+            await self.flush_merges(force=True)
+            await self.flush_redeems(force=True)
 
     async def _poll_loop(
         self,
         interval_sec: float,
         flush_fn: Callable[[], Any],
         label: str,
+        wake_event: asyncio.Event | None = None,
+        wait_timeout_fn: Callable[[], float] | None = None,
     ) -> None:
         assert self._stop_event is not None
         while not self._stop_event.is_set():
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=interval_sec)
-                break
-            except TimeoutError:
-                pass
+            timeout = wait_timeout_fn() if wait_timeout_fn is not None else interval_sec
+            if wake_event is not None:
+                stop_task = asyncio.create_task(self._stop_event.wait())
+                wake_task = asyncio.create_task(wake_event.wait())
+                try:
+                    done, _ = await asyncio.wait(
+                        (stop_task, wake_task),
+                        timeout=timeout,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    for task in (stop_task, wake_task):
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(stop_task, wake_task, return_exceptions=True)
+                if self._stop_event.is_set():
+                    break
+                if wake_task in done:
+                    wake_event.clear()
+            else:
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=timeout)
+                    break
+                except TimeoutError:
+                    pass
 
             try:
                 await flush_fn()
@@ -523,35 +640,47 @@ class BatchMergeRedeemWorker:
                 self.stats.errors += 1
                 logger.exception("Unexpected error in %s poll loop", label)
 
-    async def _execute_with_retry(
+    async def _execute_with_retry_status(
         self,
         op_name: str,
         fn: Callable[[], Any],
-    ) -> tuple[bool, str | None]:
-        """Run an async backend call with exponential backoff on transient failures."""
+        *,
+        max_attempts: int | None = None,
+    ) -> tuple[bool, str | None, bool]:
+        """Run an async backend call with exponential backoff.
+
+        Returns ``(ok, tx_id, permanent_no_balance)``.
+        """
+        attempts = self.max_retries if max_attempts is None else max(1, max_attempts)
         delay = self.retry_base_delay_sec
-        for attempt in range(1, self.max_retries + 1):
+        for attempt in range(1, attempts + 1):
             try:
                 tx_id = await fn()
-                return True, tx_id
+                return True, tx_id, False
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self.stats.errors += 1
-                if attempt >= self.max_retries:
+                if _is_no_balance_error(exc):
+                    if op_name.startswith("redeem"):
+                        logger.info("%s zero-balance (already auto-settled): %s", op_name, exc)
+                    else:
+                        logger.warning("%s permanent zero-balance error: %s", op_name, exc)
+                    return False, None, True
+                if attempt >= attempts:
                     logger.error(
                         "%s failed after %d attempt(s): %s",
                         op_name,
                         attempt,
                         exc,
                     )
-                    return False, None
+                    return False, None, False
                 sleep_sec = min(delay, self.retry_max_delay_sec)
                 logger.warning(
                     "%s attempt %d/%d failed (%s); retrying in %.2fs",
                     op_name,
                     attempt,
-                    self.max_retries,
+                    attempts,
                     exc,
                     sleep_sec,
                 )
@@ -559,92 +688,204 @@ class BatchMergeRedeemWorker:
                     if self._stop_event is not None:
                         try:
                             await asyncio.wait_for(self._stop_event.wait(), timeout=sleep_sec)
-                            return False, None
+                            return False, None, False
                         except TimeoutError:
                             pass
                     else:
                         await asyncio.sleep(sleep_sec)
                 delay *= 2.0
-        return False, None
+        return False, None, False
 
-    async def flush_merges(self) -> int:
+    async def _execute_with_retry(
+        self,
+        op_name: str,
+        fn: Callable[[], Any],
+    ) -> tuple[bool, str | None]:
+        """Run an async backend call with exponential backoff on transient failures."""
+        ok, tx_id, _ = await self._execute_with_retry_status(op_name, fn)
+        return ok, tx_id
+
+    async def _finalize_merges(
+        self,
+        confirmed: dict[str, float],
+        tx_id: str | None,
+    ) -> int:
+        with self._lock:
+            for cid, merged_shares in confirmed.items():
+                current = self._pending_merges.get(cid, 0.0)
+                remaining = current - merged_shares
+                if remaining <= _EPSILON:
+                    self._pending_merges.pop(cid, None)
+                    self._pending_merge_updated_mono.pop(cid, None)
+                else:
+                    self._pending_merges[cid] = remaining
+
+        self.stats.merge_batches += 1
+        self.stats.merged_markets += len(confirmed)
+        self.stats.total_merged_shares += sum(confirmed.values())
+        logger.info(
+            "Confirmed batch merge tx=%s markets=%d total_shares=%.4f",
+            tx_id,
+            len(confirmed),
+            sum(confirmed.values()),
+        )
+
+        if self.on_merge_confirmed is not None:
+            for cid, merged_shares in confirmed.items():
+                try:
+                    await _maybe_await(self.on_merge_confirmed(cid, merged_shares))
+                except Exception:
+                    self.stats.errors += 1
+                    logger.exception("on_merge_confirmed callback error for %s", cid)
+        return len(confirmed)
+
+    def _get_relayer_tx_lock(self) -> asyncio.Lock:
+        if self._relayer_tx_lock is None:
+            self._relayer_tx_lock = asyncio.Lock()
+        return self._relayer_tx_lock
+
+    async def flush_merges(self, force: bool = False) -> int:
         """Flush all pending markets meeting ``min_merge_shares`` in a single batch.
 
-        Returns the number of markets successfully merged in this flush.
+        If a multi-market batch fails, isolates per market so one permanently
+        empty or transiently failing market never blocks the rest of the batch.
         """
         lock = self._flush_merge_lock
         if lock is None:
             lock = asyncio.Lock()
             self._flush_merge_lock = lock
+        tx_lock = self._get_relayer_tx_lock()
+
+        async def _call_merge(req: dict[str, float]) -> str | None:
+            async with tx_lock:
+                return await self.backend.merge_batch(req)
 
         async with lock:
+            now = time.monotonic()
             with self._lock:
                 eligible = {
                     cid: shares
                     for cid, shares in self._pending_merges.items()
-                    if shares >= self.min_merge_shares - _EPSILON and shares > _EPSILON
+                    if shares >= self.min_merge_shares - _EPSILON
+                    and shares > _EPSILON
+                    and (
+                        force
+                        or self.merge_settle_debounce_sec <= 0.0
+                        or (now - self._pending_merge_updated_mono.get(cid, 0.0))
+                        >= self.merge_settle_debounce_sec
+                    )
                 }
 
             if not eligible:
                 return 0
 
-            ok, tx_id = await self._execute_with_retry(
+            ok, tx_id, permanent_empty = await self._execute_with_retry_status(
                 f"merge_batch({len(eligible)} markets)",
-                lambda: self.backend.merge_batch(eligible),
+                lambda: _call_merge(eligible),
             )
-            if not ok:
+            if ok:
+                return await self._finalize_merges(eligible, tx_id)
+
+            if len(eligible) == 1:
+                if permanent_empty:
+                    cid = next(iter(eligible))
+                    with self._lock:
+                        self._pending_merges.pop(cid, None)
+                        self._pending_merge_updated_mono.pop(cid, None)
+                    self.stats.empty_dropped += 1
+                    logger.info("Dropped zero-balance pending merge %s", cid)
                 return 0
 
-            with self._lock:
-                for cid, merged_shares in eligible.items():
-                    current = self._pending_merges.get(cid, 0.0)
-                    remaining = current - merged_shares
-                    if remaining <= _EPSILON:
+            # Multi-market batch failed: isolate per market to prevent poison-pill blocking
+            merged_count = 0
+            for cid, shares in eligible.items():
+                s_ok, s_tx, s_empty = await self._execute_with_retry_status(
+                    f"merge_single({cid[:12]})",
+                    lambda c=cid, sh=shares: _call_merge({c: sh}),
+                    max_attempts=1,
+                )
+                if s_ok:
+                    merged_count += await self._finalize_merges({cid: shares}, s_tx)
+                elif s_empty:
+                    with self._lock:
                         self._pending_merges.pop(cid, None)
-                    else:
-                        self._pending_merges[cid] = remaining
+                        self._pending_merge_updated_mono.pop(cid, None)
+                    self.stats.empty_dropped += 1
+                    logger.info("Dropped zero-balance pending merge %s", cid)
+            return merged_count
 
-            self.stats.merge_batches += 1
-            self.stats.merged_markets += len(eligible)
-            self.stats.total_merged_shares += sum(eligible.values())
-            logger.info(
-                "Confirmed batch merge tx=%s markets=%d total_shares=%.4f",
-                tx_id,
-                len(eligible),
-                sum(eligible.values()),
-            )
+    async def _finalize_redeems(
+        self,
+        confirmed: dict[str, float],
+        tx_id: str | None,
+    ) -> int:
+        with self._lock:
+            for cid in confirmed:
+                self._pending_redeems.pop(cid, None)
+                self._pending_redeem_enqueued_mono.pop(cid, None)
 
-            if self.on_merge_confirmed is not None:
-                for cid, merged_shares in eligible.items():
-                    try:
-                        await _maybe_await(self.on_merge_confirmed(cid, merged_shares))
-                    except Exception:
-                        self.stats.errors += 1
-                        logger.exception("on_merge_confirmed callback error for %s", cid)
+        self.stats.redeem_batches += 1
+        self.stats.redeemed_markets += len(confirmed)
+        logger.info(
+            "Confirmed batch redeem tx=%s markets=%d est_usdc=%.2f",
+            tx_id,
+            len(confirmed),
+            sum(confirmed.values()),
+        )
 
-            return len(eligible)
+        if self.on_redeem_confirmed is not None:
+            for cid, est_usdc in confirmed.items():
+                try:
+                    await _maybe_await(self.on_redeem_confirmed(cid, est_usdc))
+                except Exception:
+                    self.stats.errors += 1
+                    logger.exception("on_redeem_confirmed callback error for %s", cid)
+        return len(confirmed)
 
-    async def flush_redeems(self) -> int:
+    async def _notify_redeem_dropped(self, cid: str) -> None:
+        if self.on_redeem_dropped is None:
+            return
+        try:
+            await _maybe_await(self.on_redeem_dropped(cid))
+        except Exception:
+            self.stats.errors += 1
+            logger.exception("on_redeem_dropped callback error for %s", cid)
+
+    async def flush_redeems(self, force: bool = False) -> int:
         """Filter sub-dust markets and batch-redeem eligible resolved winners.
 
-        Returns the number of markets successfully redeemed in this flush.
+        If a multi-market batch fails (e.g., one already-settled or unresolved
+        market poisons the batch), falls back to per-market isolation and drops
+        any condition permanently reporting zero redeemable balance.
         """
         lock = self._flush_redeem_lock
         if lock is None:
             lock = asyncio.Lock()
             self._flush_redeem_lock = lock
+        tx_lock = self._get_relayer_tx_lock()
+
+        async def _call_redeem(cids: Sequence[str]) -> str | None:
+            async with tx_lock:
+                return await self.backend.redeem_batch(cids)
 
         async with lock:
             eligible: dict[str, float] = {}
             dust_ids: list[str] = []
+            now = time.monotonic()
             with self._lock:
                 for cid, est_usdc in self._pending_redeems.items():
                     if est_usdc < self.min_redeem_usdc - _EPSILON:
                         dust_ids.append(cid)
-                    else:
+                    elif (
+                        force
+                        or self.redeem_grace_sec <= 0.0
+                        or (now - self._pending_redeem_enqueued_mono.get(cid, 0.0))
+                        >= self.redeem_grace_sec
+                    ):
                         eligible[cid] = est_usdc
                 for cid in dust_ids:
                     self._pending_redeems.pop(cid, None)
+                    self._pending_redeem_enqueued_mono.pop(cid, None)
 
             if dust_ids:
                 self.stats.dust_skipped += len(dust_ids)
@@ -659,35 +900,42 @@ class BatchMergeRedeemWorker:
                 return 0
 
             eligible_ids = list(eligible.keys())
-            ok, tx_id = await self._execute_with_retry(
+            ok, tx_id, permanent_empty = await self._execute_with_retry_status(
                 f"redeem_batch({len(eligible_ids)} markets)",
-                lambda: self.backend.redeem_batch(eligible_ids),
+                lambda: _call_redeem(eligible_ids),
             )
-            if not ok:
+            if ok:
+                return await self._finalize_redeems(eligible, tx_id)
+
+            if len(eligible_ids) == 1:
+                if permanent_empty:
+                    cid = eligible_ids[0]
+                    with self._lock:
+                        self._pending_redeems.pop(cid, None)
+                        self._pending_redeem_enqueued_mono.pop(cid, None)
+                    self.stats.empty_dropped += 1
+                    logger.info("Dropped zero-balance pending redeem %s", cid)
+                    await self._notify_redeem_dropped(cid)
                 return 0
 
-            with self._lock:
-                for cid in eligible_ids:
-                    self._pending_redeems.pop(cid, None)
-
-            self.stats.redeem_batches += 1
-            self.stats.redeemed_markets += len(eligible_ids)
-            logger.info(
-                "Confirmed batch redeem tx=%s markets=%d est_usdc=%.2f",
-                tx_id,
-                len(eligible_ids),
-                sum(eligible.values()),
-            )
-
-            if self.on_redeem_confirmed is not None:
-                for cid, est_usdc in eligible.items():
-                    try:
-                        await _maybe_await(self.on_redeem_confirmed(cid, est_usdc))
-                    except Exception:
-                        self.stats.errors += 1
-                        logger.exception("on_redeem_confirmed callback error for %s", cid)
-
-            return len(eligible_ids)
+            # Multi-market batch failed: isolate per market so one poison-pill never stalls others
+            redeemed_count = 0
+            for cid, est_usdc in eligible.items():
+                s_ok, s_tx, s_empty = await self._execute_with_retry_status(
+                    f"redeem_single({cid[:12]})",
+                    lambda c=cid: _call_redeem([c]),
+                    max_attempts=1,
+                )
+                if s_ok:
+                    redeemed_count += await self._finalize_redeems({cid: est_usdc}, s_tx)
+                elif s_empty:
+                    with self._lock:
+                        self._pending_redeems.pop(cid, None)
+                        self._pending_redeem_enqueued_mono.pop(cid, None)
+                    self.stats.empty_dropped += 1
+                    logger.info("Dropped zero-balance pending redeem %s", cid)
+                    await self._notify_redeem_dropped(cid)
+            return redeemed_count
 
 
 __all__ = [

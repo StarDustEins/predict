@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.trading import StrategyConfig
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class StrategyParams(BaseModel):
@@ -25,6 +26,7 @@ class StrategyParams(BaseModel):
     clip_shares: float = Field(default=25.0, gt=0.0)
     max_net_shares: float = Field(default=100.0, gt=0.0)
     dust_shares: float = Field(default=1.0, ge=0.0)
+    min_order_shares: float = Field(default=0.0, ge=0.0)
 
     # Time-normalized window bounds (zero Pre-Open)
     min_open_sec: float = Field(default=8.0, ge=0.0)
@@ -38,6 +40,8 @@ class StrategyParams(BaseModel):
     maker_entry_edge: float = Field(default=0.025, ge=0.0)
     maker_add_edge: float = Field(default=0.020, ge=0.0)
     max_fair_overpay: float = Field(default=0.00, ge=-0.50, le=0.50)
+    high_fair_prob_thresh: float = Field(default=0.0, ge=0.0, le=0.99)
+    high_fair_max_overpay: float = Field(default=-0.005, ge=-0.50, le=0.50)
     max_delta_cents_per_bp: float = Field(default=1.35, ge=0.0)
     max_pyramid_cents: float = Field(default=0.12, ge=0.0, le=1.0)
     add_cooldown_sec: float = Field(default=6.0, ge=0.0)
@@ -49,11 +53,19 @@ class StrategyParams(BaseModel):
     early_ramp_sec: float = Field(default=60.0, ge=0.0)
     early_ramp_max_inv_pct: float = Field(default=0.25, gt=0.0, le=1.0)
     early_ramp_override_fair_prob: float = Field(default=0.72, ge=0.0, le=1.0)
+    # Early-window conviction floor (opt-in; 0.0 = disabled)
+    early_min_fair_sec: float = Field(default=0.0, ge=0.0)
+    early_min_fair_prob: float = Field(default=0.0, ge=0.0, le=1.0)
     pullback_throttle_inv_pct: float = Field(default=0.25, ge=0.0, le=1.0)
     pullback_throttle_30s_bps: float = Field(default=4.0, ge=0.0)
+    # Anti-falling-knife 30s signed momentum floor for all BUILD/ADD entries (None = disabled)
+    entry_min_signed_30s_bps: float | None = Field(default=None, ge=-100.0, le=100.0)
+    # Submit-vs-cancel hysteresis deadband on entry_min_signed_30s_bps (opt-in; 0.0 = disabled)
+    entry_signed_30s_cancel_hyst_bps: float = Field(default=0.0, ge=0.0, le=50.0)
 
     # Low-latency Cancel-on-Move anti-toxic guard
     cancel_on_move_enabled: bool = True
+    spot_shock_pre_submit_guard: bool = False
     spot_shock_500ms_bps: float = Field(default=3.5, gt=0.0)
     spot_shock_1500ms_bps: float = Field(default=5.0, gt=0.0)
     spot_shock_3000ms_bps: float = Field(default=3.0, ge=0.0)
@@ -68,6 +80,9 @@ class StrategyParams(BaseModel):
     tp_dust_opp_price: float = Field(default=0.04, ge=0.0, le=1.0)
     tp_dust_min_margin_cents: float = Field(default=0.04, ge=0.0, le=1.0)
     tp_min_tau_sec: float = Field(default=30.0, ge=0.0)
+    # Notional-gated IOC taker dust TP_LOCK (opt-in; 0.0 = disabled)
+    tp_taker_max_ask: float = Field(default=0.0, ge=0.0, le=0.25)
+    tp_taker_min_notional_usdc: float = Field(default=1.02, ge=0.0)
     max_tp_cycles: int = Field(default=1, ge=1)
     post_tp_min_tau_sec: float = Field(default=240.0, ge=0.0)
     post_tp_max_price: float = Field(default=0.85, ge=0.01, le=0.99)
@@ -103,8 +118,111 @@ class StrategyParams(BaseModel):
     sigma_ewma_alpha: float = Field(default=0.15, gt=0.0, le=1.0)
     min_merge_shares: float = Field(default=10.0, gt=0.0)
     merge_poll_sec: float = Field(default=12.0, gt=0.0)
+    merge_settle_debounce_sec: float = Field(default=2.5, ge=0.0, le=30.0)
     redeem_poll_sec: float = Field(default=300.0, gt=0.0)
+    redeem_grace_sec: float = Field(default=120.0, ge=0.0, le=600.0)
     min_redeem_usdc: float = Field(default=1.50, ge=0.0)
+
+    # Live Capital Protection Circuit Breakers (0.0 = disabled)
+    min_free_balance_usdc: float = Field(default=0.0, ge=0.0)
+    max_session_loss_usdc: float = Field(default=0.0, ge=0.0)
+
+    # Dynamic Fractional-Kelly & Buffett CPPI Compounding Sizer (opt-in; default disabled)
+    dynamic_sizing_enabled: bool = False
+    dynamic_max_risk_pct: float = Field(default=0.10, gt=0.0, le=0.50)
+    dynamic_alpha_high_eq_pct: float = Field(default=0.0, ge=0.0, le=0.50)
+    dynamic_alpha_taper_start_usdc: float = Field(default=250.0, gt=0.0)
+    dynamic_alpha_taper_end_usdc: float = Field(default=500.0, gt=0.0)
+    dynamic_clip_ratio: float = Field(default=0.50, gt=0.0, le=1.0)
+    dynamic_ref_entry_price: float = Field(default=0.674, ge=0.50, le=0.95)
+    dynamic_min_clip_shares: float = Field(default=5.0, gt=0.0)
+    dynamic_max_clip_shares: float = Field(default=75.0, gt=0.0)
+    dynamic_max_net_shares_cap: float = Field(default=150.0, gt=0.0)
+    dynamic_share_step: float = Field(default=1.0, gt=0.0)
+    # 3-Tier CPPI Asymmetric Drawdown Brake (from HWM; 0.0 = tier disabled)
+    dynamic_dd_brake_1_pct: float = Field(default=0.08, ge=0.0, lt=1.0)
+    dynamic_dd_brake_1_mult: float = Field(default=0.70, gt=0.0, le=1.0)
+    dynamic_dd_brake_2_pct: float = Field(default=0.14, ge=0.0, lt=1.0)
+    dynamic_dd_brake_2_mult: float = Field(default=0.45, gt=0.0, le=1.0)
+    dynamic_dd_brake_3_pct: float = Field(default=0.20, ge=0.0, lt=1.0)
+    dynamic_dd_brake_3_mult: float = Field(default=0.25, gt=0.0, le=1.0)
+    # 2-Tier Causal Volatility Throttle (sigma_1m_bps; 0.0 = tier disabled)
+    dynamic_vol_throttle_1_bps: float = Field(default=28.0, ge=0.0, le=200.0)
+    dynamic_vol_throttle_1_mult: float = Field(default=0.60, gt=0.0, le=1.0)
+    dynamic_vol_throttle_2_bps: float = Field(default=38.0, ge=0.0, le=200.0)
+    dynamic_vol_throttle_2_mult: float = Field(default=0.40, gt=0.0, le=1.0)
+    # Profit-Ratchet Reserve & Catastrophe Stop (0.0 = off; BUILD only)
+    dynamic_min_free_reserve_pct: float = Field(default=0.25, ge=0.0, lt=0.90)
+    dynamic_max_drawdown_stop_pct: float = Field(default=0.35, ge=0.0, lt=0.95)
+    # Paper / Backtest Compounding Start Bankroll
+    paper_initial_bankroll_usdc: float = Field(default=100.0, gt=0.0)
+
+    # Multi-Timeframe Causal MA Regime & Timing System (opt-in; default disabled)
+    ma_enabled: bool = False
+    ma_max_bars: int = Field(default=300, ge=50, le=1000)
+    ma_atr_period: int = Field(default=14, ge=2, le=100)
+    ma_min_warmup_1m_bars: int = Field(default=20, ge=5, le=300)
+    ma_wall_specs: tuple[str, ...] = (
+        "5m_ema50",
+        "15m_ema20",
+        "5m_sma99",
+        "5m_sma220",
+        "15m_sma99",
+        "15m_sma220",
+        "1h_sma99",
+        "1h_sma220",
+        "1h_sma200",
+        "1h_sma250",
+    )
+
+    # Module 1 (A4b): HTF MA Wall-Rejection SL Tightening (0.0 = off)
+    ma_wall_sl_touch_atr: float = Field(default=0.60, ge=0.0, le=10.0)
+    ma_wall_sl_tighten: float = Field(default=0.00, ge=0.0, le=0.25)
+
+    # Module 2 (A4a): Open-Air & Support-Bounce Tailwind (0.0 = off)
+    ma_open_air_atr: float = Field(default=1.25, ge=0.0, le=20.0)
+    ma_tailwind_support_atr: float = Field(default=0.40, ge=0.0, le=10.0)
+    ma_tailwind_overpay_bonus: float = Field(default=0.00, ge=0.0, le=0.03)
+    ma_flip_require_open_air: bool = False
+
+    # Module 3 (A1b/A1a/A1c): Structural S/R Wall Guard & Soft Penalty (0.0 = off)
+    ma_wall_block_atr: float = Field(default=0.0, ge=0.0, le=10.0)
+    ma_wall_confluence_min_count: int = Field(default=2, ge=2, le=20)
+    ma_wall_confluence_block_atr: float = Field(default=0.0, ge=0.0, le=10.0)
+    ma_wall_confluence_band_atr: float = Field(default=0.50, gt=0.0, le=5.0)
+    ma_wall_caution_atr: float = Field(default=0.60, ge=0.0, le=10.0)
+    ma_caution_overpay_penalty: float = Field(default=0.00, ge=0.0, le=0.10)
+    ma_wall_caution_cap_single_clip: bool = False
+
+    # Module 4 (A2): Vol-Gated MA5 Overextension Guard (0.0 = off)
+    ma_stretch_period: int = Field(default=5, ge=2, le=50)
+    ma_stretch_kind: Literal["sma", "ema"] = "sma"
+    ma5_1m_max_stretch_atr: float = Field(default=0.0, ge=0.0, le=15.0)
+    ma5_5m_max_stretch_atr: float = Field(default=0.0, ge=0.0, le=15.0)
+    ma5_stretch_min_sigma_1m_bps: float = Field(default=15.0, ge=0.0, le=200.0)
+
+    # Module 5 (A3): Closed-Bar 15m MA Chop / Hugging Filter (disabled by default)
+    ma_chop_enabled: bool = False
+    ma_chop_lookback_bars: int = Field(default=15, ge=5, le=60)
+    ma_chop_ribbon_width_atr: float = Field(default=0.75, gt=0.0, le=10.0)
+    ma_chop_anchor_dist_atr: float = Field(default=0.50, gt=0.0, le=10.0)
+    ma_chop_min_crosses: int = Field(default=3, ge=1, le=30)
+    ma_chop_max_range_ratio: float = Field(default=1.10, gt=0.0, le=10.0)
+
+    # Historical Binance REST warmup settings
+    ma_warmup_limit: int = Field(default=300, ge=50, le=1000)
+    ma_warmup_timeout_sec: float = Field(default=5.0, gt=0.0, le=30.0)
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _normalize_symbol(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            cleaned = v.strip().upper().removesuffix("USDT")
+            if not cleaned:
+                msg = "symbol must be a non-empty string"
+                raise ValueError(msg)
+            return cleaned
+        return v
 
     @model_validator(mode="after")
     def _validate_bounds(self) -> StrategyParams:
@@ -120,6 +238,168 @@ class StrategyParams(BaseModel):
                 f"<= max_sigma_1m_bps ({self.max_sigma_1m_bps})"
             )
             raise ValueError(msg)
+        spec_re = re.compile(r"^(1m|5m|15m|1h)_(sma|ema)(\d+)$")
+        for spec in self.ma_wall_specs:
+            match = spec_re.fullmatch(spec)
+            if match is None:
+                msg = (
+                    f"Invalid ma_wall_specs entry {spec!r}: expected "
+                    f"'<1m|5m|15m|1h>_<sma|ema><period>'"
+                )
+                raise ValueError(msg)
+            period = int(match.group(3))
+            if period < 2 or period > self.ma_max_bars:
+                msg = (
+                    f"Invalid period {period} in ma_wall_specs entry {spec!r}: "
+                    f"must satisfy 2 <= period <= ma_max_bars ({self.ma_max_bars})"
+                )
+                raise ValueError(msg)
+        if self.ma_stretch_period > self.ma_max_bars:
+            msg = (
+                f"ma_stretch_period ({self.ma_stretch_period}) must be "
+                f"<= ma_max_bars ({self.ma_max_bars})"
+            )
+            raise ValueError(msg)
+        if (
+            self.ma_wall_caution_atr > 0.0
+            and self.ma_wall_caution_atr < self.ma_wall_block_atr
+        ):
+            msg = (
+                f"ma_wall_caution_atr ({self.ma_wall_caution_atr}) must be 0.0 or "
+                f">= ma_wall_block_atr ({self.ma_wall_block_atr})"
+            )
+            raise ValueError(msg)
+        if (
+            self.ma_wall_confluence_block_atr > 0.0
+            and self.ma_wall_confluence_block_atr < self.ma_wall_block_atr
+        ):
+            msg = (
+                f"ma_wall_confluence_block_atr ({self.ma_wall_confluence_block_atr}) must be 0.0 "
+                f"or >= ma_wall_block_atr ({self.ma_wall_block_atr})"
+            )
+            raise ValueError(msg)
+        if self.dynamic_min_clip_shares > self.dynamic_max_clip_shares:
+            msg = (
+                f"dynamic_min_clip_shares ({self.dynamic_min_clip_shares}) must be "
+                f"<= dynamic_max_clip_shares ({self.dynamic_max_clip_shares})"
+            )
+            raise ValueError(msg)
+        if self.dynamic_max_clip_shares > self.dynamic_max_net_shares_cap:
+            msg = (
+                f"dynamic_max_clip_shares ({self.dynamic_max_clip_shares}) must be "
+                f"<= dynamic_max_net_shares_cap ({self.dynamic_max_net_shares_cap})"
+            )
+            raise ValueError(msg)
+        if (
+            self.dynamic_sizing_enabled
+            and self.min_order_shares > 0.0
+            and self.dynamic_max_clip_shares < self.min_order_shares
+        ):
+            msg = (
+                f"dynamic_max_clip_shares ({self.dynamic_max_clip_shares}) must be "
+                f">= min_order_shares ({self.min_order_shares}) when dynamic_sizing_enabled=True"
+            )
+            raise ValueError(msg)
+        if (
+            self.dynamic_dd_brake_1_pct > 0.0
+            and self.dynamic_dd_brake_2_pct > 0.0
+            and self.dynamic_dd_brake_2_pct < self.dynamic_dd_brake_1_pct
+        ):
+            msg = (
+                f"dynamic_dd_brake_2_pct ({self.dynamic_dd_brake_2_pct}) must be "
+                f">= dynamic_dd_brake_1_pct ({self.dynamic_dd_brake_1_pct})"
+            )
+            raise ValueError(msg)
+        if (
+            self.dynamic_dd_brake_2_pct > 0.0
+            and self.dynamic_dd_brake_3_pct > 0.0
+            and self.dynamic_dd_brake_3_pct < self.dynamic_dd_brake_2_pct
+        ):
+            msg = (
+                f"dynamic_dd_brake_3_pct ({self.dynamic_dd_brake_3_pct}) must be "
+                f">= dynamic_dd_brake_2_pct ({self.dynamic_dd_brake_2_pct})"
+            )
+            raise ValueError(msg)
+        if (
+            self.dynamic_dd_brake_1_pct > 0.0
+            and self.dynamic_dd_brake_3_pct > 0.0
+            and self.dynamic_dd_brake_3_pct < self.dynamic_dd_brake_1_pct
+        ):
+            msg = (
+                f"dynamic_dd_brake_3_pct ({self.dynamic_dd_brake_3_pct}) must be "
+                f">= dynamic_dd_brake_1_pct ({self.dynamic_dd_brake_1_pct})"
+            )
+            raise ValueError(msg)
+        if self.dynamic_dd_brake_2_mult > self.dynamic_dd_brake_1_mult:
+            msg = (
+                f"dynamic_dd_brake_2_mult ({self.dynamic_dd_brake_2_mult}) must be "
+                f"<= dynamic_dd_brake_1_mult ({self.dynamic_dd_brake_1_mult})"
+            )
+            raise ValueError(msg)
+        if self.dynamic_dd_brake_3_mult > self.dynamic_dd_brake_2_mult:
+            msg = (
+                f"dynamic_dd_brake_3_mult ({self.dynamic_dd_brake_3_mult}) must be "
+                f"<= dynamic_dd_brake_2_mult ({self.dynamic_dd_brake_2_mult})"
+            )
+            raise ValueError(msg)
+        if self.dynamic_max_drawdown_stop_pct > 0.0:
+            max_brake = max(
+                self.dynamic_dd_brake_1_pct,
+                self.dynamic_dd_brake_2_pct,
+                self.dynamic_dd_brake_3_pct,
+            )
+            if self.dynamic_max_drawdown_stop_pct < max_brake:
+                msg = (
+                    f"dynamic_max_drawdown_stop_pct ({self.dynamic_max_drawdown_stop_pct}) "
+                    f"must be >= max drawdown brake tier ({max_brake})"
+                )
+                raise ValueError(msg)
+        if (
+            self.dynamic_vol_throttle_1_bps > 0.0
+            and self.dynamic_vol_throttle_2_bps > 0.0
+            and self.dynamic_vol_throttle_2_bps < self.dynamic_vol_throttle_1_bps
+        ):
+            msg = (
+                f"dynamic_vol_throttle_2_bps ({self.dynamic_vol_throttle_2_bps}) must be "
+                f">= dynamic_vol_throttle_1_bps ({self.dynamic_vol_throttle_1_bps})"
+            )
+            raise ValueError(msg)
+        if self.dynamic_vol_throttle_2_mult > self.dynamic_vol_throttle_1_mult:
+            msg = (
+                f"dynamic_vol_throttle_2_mult ({self.dynamic_vol_throttle_2_mult}) must be "
+                f"<= dynamic_vol_throttle_1_mult ({self.dynamic_vol_throttle_1_mult})"
+            )
+            raise ValueError(msg)
+        if self.dynamic_max_risk_pct + self.dynamic_min_free_reserve_pct > 1.0 + 1e-9:
+            msg = (
+                f"dynamic_max_risk_pct ({self.dynamic_max_risk_pct}) + "
+                f"dynamic_min_free_reserve_pct ({self.dynamic_min_free_reserve_pct}) "
+                "must be <= 1.0"
+            )
+            raise ValueError(msg)
+        if self.high_fair_prob_thresh != 0.0 and not (0.5 <= self.high_fair_prob_thresh <= 0.99):
+            msg = (
+                f"high_fair_prob_thresh ({self.high_fair_prob_thresh}) must be 0.0 (disabled) "
+                "or in [0.5, 0.99]"
+            )
+            raise ValueError(msg)
+        if self.dynamic_alpha_high_eq_pct > 0.0:
+            if not (
+                self.dynamic_alpha_taper_end_usdc > self.dynamic_alpha_taper_start_usdc > 0.0
+            ):
+                msg = (
+                    f"dynamic_alpha_taper_end_usdc ({self.dynamic_alpha_taper_end_usdc}) must be "
+                    f"> dynamic_alpha_taper_start_usdc ({self.dynamic_alpha_taper_start_usdc}) "
+                    "> 0.0 when dynamic_alpha_high_eq_pct > 0.0"
+                )
+                raise ValueError(msg)
+            if self.dynamic_alpha_high_eq_pct + self.dynamic_min_free_reserve_pct > 1.0 + 1e-9:
+                msg = (
+                    f"dynamic_alpha_high_eq_pct ({self.dynamic_alpha_high_eq_pct}) + "
+                    f"dynamic_min_free_reserve_pct ({self.dynamic_min_free_reserve_pct}) "
+                    "must be <= 1.0"
+                )
+                raise ValueError(msg)
         return self
 
     @property
@@ -149,6 +429,13 @@ class BuyOnlyMMConfig(StrategyConfig):
     window_end_ns: int | None
     params: StrategyParams
     merge_callback: Callable[[str, float], None] | None
+    redeem_callback: Callable[[str, float], None] | None
+    notifier: Any | None
+    tg_summary_mins: int
+    store: Any | None
+    ma_engine: Any | None
+    initial_equity_usdc: float | None
+    initial_peak_equity_usdc: float | None
 
     def __new__(
         cls,
@@ -160,6 +447,13 @@ class BuyOnlyMMConfig(StrategyConfig):
         window_end_ns: int | None = None,
         params: StrategyParams | None = None,
         merge_callback: Callable[[str, float], None] | None = None,
+        redeem_callback: Callable[[str, float], None] | None = None,
+        notifier: Any | None = None,
+        tg_summary_mins: int = 30,
+        store: Any | None = None,
+        ma_engine: Any | None = None,
+        initial_equity_usdc: float | None = None,
+        initial_peak_equity_usdc: float | None = None,
         **kwargs: Any,
     ) -> BuyOnlyMMConfig:
         inst = super().__new__(cls, **kwargs)
@@ -171,4 +465,11 @@ class BuyOnlyMMConfig(StrategyConfig):
         inst.window_end_ns = window_end_ns
         inst.params = params if params is not None else StrategyParams()
         inst.merge_callback = merge_callback
+        inst.redeem_callback = redeem_callback
+        inst.notifier = notifier
+        inst.tg_summary_mins = max(5, int(tg_summary_mins))
+        inst.store = store
+        inst.ma_engine = ma_engine
+        inst.initial_equity_usdc = initial_equity_usdc
+        inst.initial_peak_equity_usdc = initial_peak_equity_usdc
         return inst

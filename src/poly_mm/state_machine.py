@@ -7,6 +7,7 @@ from enum import StrEnum
 from typing import Any, Literal
 
 from poly_mm.config import StrategyParams
+from poly_mm.ma_regime import MADecision, MARegimeSnapshot, MultiTimeframeMAEngine
 from poly_mm.pricing import (
     RollingSubsampledVolEstimator,
     SpotShockMonitor,
@@ -18,6 +19,7 @@ from poly_mm.pricing import (
     twap_binary_delta_cents_per_bp,
     twap_binary_fair_prob_up,
 )
+from poly_mm.sizing import SizingDecision
 
 Outcome = Literal["Up", "Down"]
 
@@ -128,6 +130,7 @@ class WindowStateMachine:
         vol_estimator: VolEstimator | None = None,
         shock_monitor: SpotShockMonitor | None = None,
         twap_tracker: SpotTwapTracker | None = None,
+        ma_engine: MultiTimeframeMAEngine | None = None,
     ) -> None:
         self.condition_id = condition_id
         self.window_start_ns = window_start_ns
@@ -155,6 +158,18 @@ class WindowStateMachine:
             if twap_tracker is not None
             else SpotTwapTracker(window_sec=max(1.0, params.twap_window_sec))
         )
+        self.ma_engine: MultiTimeframeMAEngine | None = ma_engine
+        self.last_ma_snapshot: MARegimeSnapshot | None = None
+        self.last_ma_decision: MADecision | None = None
+        self._ma_wall_touched_side: Outcome | None = None
+        self.ma_wall_sl_activations: int = 0
+
+        # Per-window effective sizing (equals static params when dynamic_sizing_enabled=False;
+        # frozen atomically on first BUILD submission / fill when dynamic_sizing_enabled=True)
+        self.effective_clip_shares: float = params.clip_shares
+        self.effective_max_net_shares: float = params.max_net_shares
+        self.sizing_frozen: bool = False
+        self.sizing_decision: SizingDecision | None = None
 
         self.phase: WindowPhase = WindowPhase.IDLE
         self.spot_open: float | None = None
@@ -185,6 +200,7 @@ class WindowStateMachine:
         self._pending_cancel_id: str | None = None
         self._pending_taker_sl_id: str | None = None
         self._pending_taker_sl_ns: int = 0
+        self._pending_taker_sl_remaining: float = 0.0
         self._in_stop_loss: bool = False
 
         # Telemetry counters & latest pricing snapshot
@@ -245,6 +261,42 @@ class WindowStateMachine:
     @property
     def matched_shares(self) -> float:
         return min(self.up_shares, self.dn_shares)
+
+    def open_inventory_value_usdc(self) -> float:
+        """Continuous liquidation/cost valuation of open shares (matched pairs = $1.00/sh)."""
+        matched = self.matched_shares
+        rem_up = max(0.0, self.up_shares - matched)
+        rem_dn = max(0.0, self.dn_shares - matched)
+        rem_up_cost = rem_up * (self.up_cost / self.up_shares) if self.up_shares > 1e-9 else 0.0
+        rem_dn_cost = rem_dn * (self.dn_cost / self.dn_shares) if self.dn_shares > 1e-9 else 0.0
+        return matched + rem_up_cost + rem_dn_cost
+
+    def set_unfrozen_sizing(self, decision: SizingDecision) -> bool:
+        """Refresh per-window sizing while the window is strictly flat and unfrozen."""
+        if (
+            self.sizing_frozen
+            or self.up_shares > 1e-9
+            or self.dn_shares > 1e-9
+            or self.active_order is not None
+            or self.maker_fills > 0
+            or self.taker_fills > 0
+        ):
+            return False
+        self.effective_clip_shares = decision.clip_shares
+        self.effective_max_net_shares = decision.max_net_shares
+        self.sizing_decision = decision
+        return True
+
+    def freeze_sizing(self) -> None:
+        """Atomically lock effective clip/max_net for the remainder of the window."""
+        self.sizing_frozen = True
+
+    def apply_window_sizing(self, decision: SizingDecision) -> bool:
+        """Apply and immediately freeze a SizingDecision if the window is still flat."""
+        if not self.set_unfrozen_sizing(decision):
+            return False
+        self.freeze_sizing()
+        return True
 
     def set_spot_open(self, spot_open: float) -> None:
         """Anchor window open reference price (e.g. 60s TWAP ending at window_start)."""
@@ -310,12 +362,52 @@ class WindowStateMachine:
             locked_twap_sec=locked_sec,
         )
 
+    def _effective_max_fair_overpay(self, p_fair: float) -> float:
+        if (
+            self.params.high_fair_prob_thresh > 0.0
+            and p_fair >= self.params.high_fair_prob_thresh - 1e-9
+        ):
+            return self.params.high_fair_max_overpay
+        return self.params.max_fair_overpay
+
+    def _is_taker_sl_inflight(self, ts_ns: int) -> bool:
+        return (
+            self._pending_taker_sl_id is not None
+            and (ts_ns - self._pending_taker_sl_ns) < 5_000_000_000
+        )
+
     def _record_blocked(self, reason: str) -> None:
         self.blocked_by_reason[reason] = self.blocked_by_reason.get(reason, 0) + 1
 
+    def _update_ma_wall_touch(self, ts_ns: int) -> None:
+        """Track causal HTF opposing wall touch for active dominant inventory (A4b)."""
+        dom = self.dominant_side
+        if dom is None or (
+            self._ma_wall_touched_side is not None and self._ma_wall_touched_side != dom
+        ):
+            self._ma_wall_touched_side = None
+        if (
+            not self.params.ma_enabled
+            or self.ma_engine is None
+            or self.params.ma_wall_sl_tighten <= 0.0
+            or self.params.ma_wall_sl_touch_atr <= 0.0
+            or dom is None
+            or self.last_spot is None
+        ):
+            return
+        ma_snap = self.ma_engine.snapshot(spot=self.last_spot, ts_ns=ts_ns)
+        self.last_ma_snapshot = ma_snap
+        if not ma_snap.warm:
+            return
+        opp_atr, _, _, _ = ma_snap.opposing_wall(dom)
+        if opp_atr is not None and opp_atr <= self.params.ma_wall_sl_touch_atr + 1e-9:
+            if self._ma_wall_touched_side != dom:
+                self._ma_wall_touched_side = dom
+                self.ma_wall_sl_activations += 1
+
     def pricing_snapshot(self) -> dict[str, Any]:
         """Return compact per-window pricing and guard telemetry snapshot."""
-        return {
+        snap: dict[str, Any] = {
             "spot_twap_open": round(self.spot_open, 2) if self.spot_open is not None else None,
             "sigma_1m_bps": round(self.vol_estimator.sigma_1m_bps, 2),
             "p_twap_bs_up": (
@@ -332,7 +424,26 @@ class WindowStateMachine:
             "open_crosses": self.shock_monitor.open_crosses,
             "flips": self.flips,
             "tp_cycles": self.tp_cycles,
+            "ma_regime": (
+                self.last_ma_snapshot.format_heartbeat()
+                if self.last_ma_snapshot is not None
+                else None
+            ),
+            "ma_wall_sl_active": (
+                self.params.ma_enabled
+                and self.dominant_side is not None
+                and self._ma_wall_touched_side == self.dominant_side
+            ),
+            "ma_wall_sl_activations": self.ma_wall_sl_activations,
         }
+        if self.params.dynamic_sizing_enabled:
+            snap["effective_clip_shares"] = round(self.effective_clip_shares, 4)
+            snap["effective_max_net_shares"] = round(self.effective_max_net_shares, 4)
+            snap["sizing_frozen"] = self.sizing_frozen
+            snap["sizing_reason"] = (
+                self.sizing_decision.reason if self.sizing_decision is not None else None
+            )
+        return snap
 
     def _record_cancel(self, order: ActiveOrder, reason: str) -> CancelOrder:
         self._pending_cancel_id = order.client_order_id
@@ -352,7 +463,8 @@ class WindowStateMachine:
         unrequested = matched - self.pending_merge_shares
         poll_ns = int(self.params.merge_poll_sec * 1e9)
         poll_due = self.pending_merge_shares > 0.0 and (ts_ns - self.last_merge_req_ns) >= poll_ns
-        if unrequested >= self.params.min_merge_shares or poll_due:
+        coalesce_tail = self.pending_merge_shares > 0.0 and unrequested > 1e-6
+        if unrequested >= self.params.min_merge_shares or coalesce_tail or poll_due:
             self.pending_merge_shares = matched
             self.last_merge_req_ns = ts_ns
             self.merge_requests += 1
@@ -399,6 +511,9 @@ class WindowStateMachine:
         self._anchor_spot_open_if_needed(spot_mid, ts_ns)
 
         self.vol_estimator.update(spot_mid, ts_ms)
+        if self.ma_engine is not None:
+            self.ma_engine.on_spot_tick(spot_mid, ts_ns)
+        self._update_ma_wall_touch(ts_ns)
         t_rel = (ts_ns - self.window_start_ns) / 1e9
         self.shock_monitor.update(
             spot_mid,
@@ -442,9 +557,22 @@ class WindowStateMachine:
                 p_fair = p_up if order.outcome == "Up" else p_dn
                 # Aligned with max_fair_overpay so valid CLOB-anchored bids do not self-cancel:
                 # only breach when order.price exceeds p_fair by max_fair_overpay + hysteresis.
-                breach_buffer = self.params.max_fair_overpay + max(
-                    self.params.cancel_min_edge,
-                    0.02,
+                ma_pos_adj = (
+                    self.last_ma_decision.overpay_adjust
+                    if (
+                        self.params.ma_enabled
+                        and self.last_ma_decision is not None
+                        and self.last_ma_decision.overpay_adjust > 0.0
+                    )
+                    else 0.0
+                )
+                breach_buffer = (
+                    self._effective_max_fair_overpay(p_fair)
+                    + ma_pos_adj
+                    + max(
+                        self.params.cancel_min_edge,
+                        0.02,
+                    )
                 )
                 if order.price - p_fair > breach_buffer + 1e-9:
                     cancel_reason = "fair_value_breach"
@@ -520,6 +648,8 @@ class WindowStateMachine:
         dom_vwap = self.dominant_vwap
         tick = self.params.tick_size
 
+        self._update_ma_wall_touch(ts_ns)
+
         # --------------------------------------------------------------
         # Risk-reducing paths (always evaluated ahead of cooldown/BUILD)
         # --------------------------------------------------------------
@@ -527,13 +657,29 @@ class WindowStateMachine:
             opp_book = book_dn if opp == "Down" else book_up
             opp_fair = p_dn if opp == "Down" else p_up
 
+            sl_tighten = (
+                self.params.ma_wall_sl_tighten
+                if (self.params.ma_enabled and self._ma_wall_touched_side == dom)
+                else 0.0
+            )
+            if sl_tighten > 0.0:
+                eff_hard_sl_opp_price = max(0.50, self.params.hard_sl_opp_price - sl_tighten)
+                eff_hard_sl_loss_cents = max(0.05, self.params.hard_sl_loss_cents - sl_tighten)
+                eff_soft_sl_opp_price = max(0.50, self.params.soft_sl_opp_price - sl_tighten)
+                eff_soft_sl_loss_cents = max(0.05, self.params.soft_sl_loss_cents - sl_tighten)
+            else:
+                eff_hard_sl_opp_price = self.params.hard_sl_opp_price
+                eff_hard_sl_loss_cents = self.params.hard_sl_loss_cents
+                eff_soft_sl_opp_price = self.params.soft_sl_opp_price
+                eff_soft_sl_loss_cents = self.params.soft_sl_loss_cents
+
             # Priority A: Stage 2 Hard Stop-Loss (Taker IOC Buy-Opposite 1.00x)
             if opp_book.ask > 0.0:
                 eff_opp_ask = effective_taker_price(opp_book.ask, self.params.taker_fee_theta)
                 hard_loss = eff_opp_ask + dom_vwap - 1.0
                 if (
-                    hard_loss >= self.params.hard_sl_loss_cents - 1e-9
-                    and opp_book.ask >= self.params.hard_sl_opp_price - 1e-9
+                    hard_loss >= eff_hard_sl_loss_cents - 1e-9
+                    and opp_book.ask >= eff_hard_sl_opp_price - 1e-9
                     and opp_fair >= self.params.hard_sl_fair_prob - 1e-9
                 ):
                     self.phase = WindowPhase.HARD_SL
@@ -551,11 +697,10 @@ class WindowStateMachine:
                     actions.extend(self._cancel_active("hard_sl_override"))
 
                     safe_shares = net_qty - inflight_same_opp
-                    taker_inflight = (
-                        self._pending_taker_sl_id is not None
-                        and (ts_ns - self._pending_taker_sl_ns) < 1_000_000_000
-                    )
-                    if not taker_inflight and safe_shares >= self.params.dust_shares:
+                    if (
+                        not self._is_taker_sl_inflight(ts_ns)
+                        and safe_shares >= self.params.dust_shares
+                    ):
                         max_px = min(
                             0.99,
                             round_up_tick(opp_book.ask + self.params.taker_slip_cap, tick),
@@ -570,6 +715,54 @@ class WindowStateMachine:
                         )
                     return actions
 
+            # Never emit TP_LOCK or SOFT_SL (e.g. after canceling a resting maker order)
+            # while a HARD_SL IOC is still in flight.
+            if self._is_taker_sl_inflight(ts_ns):
+                return actions
+
+            # Priority B0: Notional-Gated IOC Taker Dust TP_LOCK (100% Buy-Only)
+            if (
+                tau_sec >= self.params.tp_min_tau_sec - 1e-9
+                and self.params.tp_taker_max_ask > 0.0
+                and opp_book.ask > 0.0
+                and opp_book.ask <= self.params.tp_taker_max_ask + 1e-9
+            ):
+                taker_margin = 1.0 - (dom_vwap + opp_book.ask)
+                if (
+                    taker_margin >= self.params.tp_dust_min_margin_cents - 1e-9
+                    and opp_book.ask * net_qty >= self.params.tp_taker_min_notional_usdc - 1e-9
+                ):
+                    active = self.active_order
+                    inflight_same_opp = (
+                        active.size
+                        if active is not None
+                        and active.outcome == opp
+                        and active.intent in (OrderIntent.SOFT_SL, OrderIntent.TP_LOCK)
+                        else 0.0
+                    )
+                    actions.extend(self._cancel_active("tp_taker_lock"))
+                    safe_shares = net_qty - inflight_same_opp
+                    if (
+                        safe_shares >= self.params.dust_shares
+                        and opp_book.ask * safe_shares
+                        >= self.params.tp_taker_min_notional_usdc - 1e-9
+                    ):
+                        self.phase = WindowPhase.TP_LOCKING
+                        self._in_stop_loss = False
+                        actions.append(
+                            PlaceTakerBuy(
+                                outcome=opp,
+                                shares=safe_shares,
+                                max_price=min(0.99, round_up_tick(opp_book.ask, tick)),
+                                intent=OrderIntent.TP_LOCK,
+                            )
+                        )
+                        return actions
+                    if inflight_same_opp > 0.0:
+                        self.phase = WindowPhase.TP_LOCKING
+                        self._in_stop_loss = False
+                        return actions
+
             # Compute post-only safe best-bid peg on opposite side for TP_LOCK / SOFT_SL
             opp_bid_peg = self._post_only_bid_peg(opp_book)
 
@@ -577,7 +770,8 @@ class WindowStateMachine:
             if opp_bid_peg is not None and tau_sec >= self.params.tp_min_tau_sec - 1e-9:
                 locked_margin = 1.0 - (dom_vwap + opp_bid_peg)
                 normal_tp = (
-                    opp_bid_peg <= self.params.tp_max_opp_price + 1e-9
+                    self.params.tp_max_opp_price > 0.0
+                    and opp_bid_peg <= self.params.tp_max_opp_price + 1e-9
                     and locked_margin >= self.params.tp_min_margin_cents - 1e-9
                 )
                 dust_tp = (
@@ -602,8 +796,8 @@ class WindowStateMachine:
             if opp_bid_peg is not None:
                 soft_loss = opp_bid_peg + dom_vwap - 1.0
                 if (
-                    opp_bid_peg >= self.params.soft_sl_opp_price - 1e-9
-                    and soft_loss >= self.params.soft_sl_loss_cents - 1e-9
+                    opp_bid_peg >= eff_soft_sl_opp_price - 1e-9
+                    and soft_loss >= eff_soft_sl_loss_cents - 1e-9
                     and opp_fair >= self.params.soft_sl_fair_prob - 1e-9
                 ):
                     self.phase = WindowPhase.SOFT_SL
@@ -618,8 +812,13 @@ class WindowStateMachine:
                         actions.extend(self._cancel_active("soft_sl_cooldown"))
                         return actions
 
-                    clip_cap = self.params.clip_shares * self.params.soft_sl_clip_multiple
-                    if net_qty - clip_cap < self.params.dust_shares:
+                    clip_cap = self.effective_clip_shares * self.params.soft_sl_clip_multiple
+                    min_tail = (
+                        max(self.params.dust_shares, self.params.min_order_shares)
+                        if self.params.dynamic_sizing_enabled
+                        else self.params.dust_shares
+                    )
+                    if net_qty - clip_cap < min_tail - 1e-9:
                         soft_size = net_qty
                     else:
                         soft_size = min(net_qty, clip_cap)
@@ -746,7 +945,7 @@ class WindowStateMachine:
             actions.extend(self._cancel_active("chop_filter"))
             return actions
 
-        # Fair probability conviction floor (stricter after a prior SL exit)
+        # Fair probability conviction floor (stricter after a prior SL exit or early in window)
         if self.sl_exits > 0:
             req_fair = max(self.params.min_fair_prob, self.params.post_flip_min_fair_prob)
             if p_fair < req_fair - 1e-9:
@@ -754,11 +953,23 @@ class WindowStateMachine:
                 self._record_blocked("post_flip_fair_low")
                 actions.extend(self._cancel_active("post_flip_fair_low"))
                 return actions
-        elif p_fair < self.params.min_fair_prob - 1e-9:
-            self.phase = WindowPhase.IDLE
-            self._record_blocked("fair_prob_low")
-            actions.extend(self._cancel_active("fair_prob_low"))
-            return actions
+        else:
+            eff_min_fair = self.params.min_fair_prob
+            if (
+                self.params.early_min_fair_sec > 0.0
+                and self.params.early_min_fair_prob > eff_min_fair
+                and t_rel < self.params.early_min_fair_sec - 1e-9
+            ):
+                eff_min_fair = self.params.early_min_fair_prob
+            if p_fair < eff_min_fair - 1e-9:
+                self.phase = WindowPhase.IDLE
+                self._record_blocked(
+                    "early_fair_prob_low"
+                    if eff_min_fair > self.params.min_fair_prob
+                    else "fair_prob_low"
+                )
+                actions.extend(self._cancel_active("fair_prob_low"))
+                return actions
 
         # Analytical binary Delta cap (blocks high-gamma/high-delta pin-zone exposure)
         if (
@@ -769,6 +980,67 @@ class WindowStateMachine:
             self._record_blocked("delta_cap")
             actions.extend(self._cancel_active("delta_cap"))
             return actions
+
+        # Pre-submit active spot-shock guard (opt-in, new orders only; stops 0.8ms submit->cancel)
+        if (
+            self.active_order is None
+            and self.params.cancel_on_move_enabled
+            and self.params.spot_shock_pre_submit_guard
+            and self.last_spot_ts_ns > 0
+        ):
+            dt_spot_ms = (ts_ns - self.last_spot_ts_ns) / 1e6
+            adv_500 = (
+                -self.shock_monitor.ret_500ms_bps
+                if side == "Up"
+                else self.shock_monitor.ret_500ms_bps
+            )
+            adv_1500 = (
+                -self.shock_monitor.ret_1500ms_bps
+                if side == "Up"
+                else self.shock_monitor.ret_1500ms_bps
+            )
+            adv_3000 = (
+                -self.shock_monitor.ret_3000ms_bps
+                if side == "Up"
+                else self.shock_monitor.ret_3000ms_bps
+            )
+            if (
+                (dt_spot_ms <= 500.0 and adv_500 >= self.params.spot_shock_500ms_bps)
+                or (dt_spot_ms <= 1500.0 and adv_1500 >= self.params.spot_shock_1500ms_bps)
+                or (
+                    dt_spot_ms <= 1500.0
+                    and self.params.spot_shock_3000ms_bps > 0.0
+                    and adv_3000 >= self.params.spot_shock_3000ms_bps
+                )
+            ):
+                self.phase = WindowPhase.IDLE
+                self._record_blocked("spot_shock_active")
+                return actions
+
+        # Anti-falling-knife 30s momentum guard (blocks catching falling knives on 1st/2nd clips)
+        if self.params.entry_min_signed_30s_bps is not None:
+            ret_30s = self.shock_monitor.ret_30s_bps
+            signed_30s = ret_30s if side == "Up" else -ret_30s
+            resting_same = (
+                self.active_order is not None
+                and self.active_order.intent == OrderIntent.BUILD
+                and self.active_order.outcome == side
+            )
+            if resting_same:
+                cancel_floor = (
+                    self.params.entry_min_signed_30s_bps
+                    - self.params.entry_signed_30s_cancel_hyst_bps
+                )
+                if signed_30s < cancel_floor - 1e-9:
+                    self.phase = WindowPhase.IDLE
+                    self._record_blocked("anti_falling_knife")
+                    actions.extend(self._cancel_active("anti_falling_knife"))
+                    return actions
+            elif signed_30s < self.params.entry_min_signed_30s_bps - 1e-9:
+                self.phase = WindowPhase.IDLE
+                self._record_blocked("anti_falling_knife")
+                actions.extend(self._cancel_active("anti_falling_knife"))
+                return actions
 
         # Quote-activity burst toxicity guard (only blocks on adverse drift for candidate side)
         if self.params.activity_burst_ratio_cap > 0.0:
@@ -786,27 +1058,70 @@ class WindowStateMachine:
                 actions.extend(self._cancel_active("activity_burst"))
                 return actions
 
+        # Multi-Timeframe Causal MA Regime & Timing Guard (BUILD / ADD only)
+        ma_overpay_adjust = 0.0
+        ma_cap_single_clip = False
+        if self.params.ma_enabled and self.ma_engine is not None:
+            ma_snap = self.ma_engine.snapshot(spot=self.last_spot, ts_ns=ts_ns)
+            self.last_ma_snapshot = ma_snap
+            if (
+                self.params.ma_flip_require_open_air
+                and dom is None
+                and self.sl_exits > 0
+                and ma_snap.warm
+                and not ma_snap.has_open_air(side, self.params.ma_open_air_atr)
+            ):
+                self.phase = WindowPhase.IDLE
+                self._record_blocked("ma_flip_wall_blocked")
+                actions.extend(self._cancel_active("ma_flip_wall_blocked"))
+                return actions
+            has_full_clip_inv = (
+                dom is not None
+                and net_qty >= self.effective_clip_shares - self.params.dust_shares - 1e-9
+            )
+            ma_dec = ma_snap.evaluate_entry(
+                favorite=side,
+                spot=self.last_spot,
+                has_inventory=has_full_clip_inv,
+                params=self.params,
+                sigma_1m_bps=self.vol_estimator.sigma_1m_bps,
+            )
+            self.last_ma_decision = ma_dec
+            if not ma_dec.allow:
+                reason = ma_dec.block_reason or "ma_blocked"
+                self.phase = WindowPhase.IDLE
+                self._record_blocked(reason)
+                actions.extend(self._cancel_active(reason))
+                return actions
+            ma_overpay_adjust = ma_dec.overpay_adjust
+            ma_cap_single_clip = ma_dec.cap_single_clip
+
         # Early-window time-scaled inventory ramp & max inventory cap
-        effective_max_net = self.params.max_net_shares
+        effective_max_net = self.effective_max_net_shares
         if (
             self.params.early_ramp_sec > 0.0
             and t_rel < self.params.early_ramp_sec
             and p_fair < self.params.early_ramp_override_fair_prob - 1e-9
         ):
             effective_max_net = min(
-                self.params.max_net_shares,
+                self.effective_max_net_shares,
                 max(
-                    self.params.clip_shares,
-                    self.params.max_net_shares * self.params.early_ramp_max_inv_pct,
+                    self.effective_clip_shares,
+                    self.effective_max_net_shares * self.params.early_ramp_max_inv_pct,
                 ),
             )
+        ma_capped = False
+        if ma_cap_single_clip and self.effective_clip_shares < effective_max_net - 1e-9:
+            effective_max_net = self.effective_clip_shares
+            ma_capped = True
         remaining_cap = effective_max_net - net_qty
         if remaining_cap < self.params.dust_shares:
-            cap_reason = (
-                "early_ramp_cap"
-                if effective_max_net < self.params.max_net_shares - 1e-9
-                else "max_inventory"
-            )
+            if ma_capped:
+                cap_reason = "ma_wall_cap_add"
+            elif effective_max_net < self.effective_max_net_shares - 1e-9:
+                cap_reason = "early_ramp_cap"
+            else:
+                cap_reason = "max_inventory"
             self.phase = WindowPhase.IDLE
             self._record_blocked(cap_reason)
             actions.extend(self._cancel_active(cap_reason))
@@ -817,7 +1132,7 @@ class WindowStateMachine:
             dom is not None
             and self.params.pullback_throttle_30s_bps > 0.0
             and net_qty
-            >= self.params.max_net_shares * self.params.pullback_throttle_inv_pct - 1e-9
+            >= self.effective_max_net_shares * self.params.pullback_throttle_inv_pct - 1e-9
         ):
             ret_30s = self.shock_monitor.ret_30s_bps
             signed_30s = ret_30s if dom == "Up" else -ret_30s
@@ -832,8 +1147,14 @@ class WindowStateMachine:
                 actions.extend(self._cancel_active("pullback_throttle"))
                 return actions
 
-        # Add cooldown check when adding to an existing dominant position
-        if dom is not None and self.last_add_ns > 0:
+        # Add cooldown check when placing a NEW clip on an existing dominant position
+        # (do not cancel remaining shares of an already-resting partial BUILD clip)
+        resting_same_build = (
+            self.active_order is not None
+            and self.active_order.intent == OrderIntent.BUILD
+            and self.active_order.outcome == side
+        )
+        if dom is not None and self.last_add_ns > 0 and not resting_same_build:
             add_cd_ns = int(self.params.add_cooldown_sec * 1e9)
             if (ts_ns - self.last_add_ns) < add_cd_ns:
                 self._record_blocked("add_cooldown")
@@ -869,7 +1190,10 @@ class WindowStateMachine:
             return actions
 
         # CLOB-anchored best-bid peg with TWAP-BS sanity ceiling (never post dead deep bids)
-        max_allowed_bid = round_down_tick(p_fair + self.params.max_fair_overpay, tick)
+        max_allowed_bid = round_down_tick(
+            p_fair + self._effective_max_fair_overpay(p_fair) + ma_overpay_adjust,
+            tick,
+        )
         if best_bid_peg > max_allowed_bid + 1e-9:
             self.phase = WindowPhase.IDLE
             self._record_blocked("overpriced_vs_fair")
@@ -883,8 +1207,16 @@ class WindowStateMachine:
             actions.extend(self._cancel_active("pyramid_guard"))
             return actions
 
-        order_size = min(self.params.clip_shares, remaining_cap)
+        order_size = min(self.effective_clip_shares, remaining_cap)
         if order_size < self.params.dust_shares:
+            return actions
+        if (
+            self.params.dynamic_sizing_enabled
+            and self.params.min_order_shares > 0.0
+            and not resting_same_build
+            and order_size < self.params.min_order_shares - 1e-9
+        ):
+            self._record_blocked("below_min_order_size")
             return actions
 
         self.phase = WindowPhase.BUILDING
@@ -977,11 +1309,12 @@ class WindowStateMachine:
         if self._pending_cancel_id == client_order_id:
             self._pending_cancel_id = None
 
-    def on_taker_submitted(self, client_order_id: str, ts_ns: int) -> None:
+    def on_taker_submitted(self, client_order_id: str, ts_ns: int, shares: float = 0.0) -> None:
         """Record an in-flight IOC taker stop-loss order to prevent duplicate bursts."""
         ts_ns = self._monotonic_ts(ts_ns)
         self._pending_taker_sl_id = client_order_id
         self._pending_taker_sl_ns = ts_ns
+        self._pending_taker_sl_remaining = max(0.0, shares)
 
     def on_order_canceled(self, client_order_id: str | None = None) -> None:
         """Clear active or in-flight order state after cancel, reject, deny, or expiry."""
@@ -993,6 +1326,7 @@ class WindowStateMachine:
             self._pending_cancel_id = None
         if client_order_id is None or self._pending_taker_sl_id == client_order_id:
             self._pending_taker_sl_id = None
+            self._pending_taker_sl_remaining = 0.0
 
     def on_fill(
         self,
@@ -1004,6 +1338,7 @@ class WindowStateMachine:
         fee: float = 0.0,
         client_order_id: str | None = None,
         intent: OrderIntent | None = None,
+        order_closed: bool = True,
     ) -> None:
         """Update inventory, VWAP, fill counters, active order state, and flip count."""
         if qty <= 0.0:
@@ -1018,6 +1353,8 @@ class WindowStateMachine:
         else:
             self.dn_shares += qty
             self.dn_cost += qty * price
+
+        self.freeze_sizing()
 
         self.total_fees += max(0.0, fee)
         if is_taker:
@@ -1039,10 +1376,18 @@ class WindowStateMachine:
             else:
                 self.active_order.size = remaining
 
-        if is_taker or (
-            client_order_id is not None and self._pending_taker_sl_id == client_order_id
+        if (client_order_id is not None and self._pending_taker_sl_id == client_order_id) or (
+            is_taker and client_order_id is None
         ):
-            self._pending_taker_sl_id = None
+            had_tracked_shares = self._pending_taker_sl_remaining > 0.0
+            if had_tracked_shares:
+                self._pending_taker_sl_remaining = max(0.0, self._pending_taker_sl_remaining - qty)
+            if order_closed or (
+                had_tracked_shares
+                and self._pending_taker_sl_remaining <= max(1e-6, self.params.dust_shares * 0.1)
+            ):
+                self._pending_taker_sl_id = None
+                self._pending_taker_sl_remaining = 0.0
 
         # Track opening of a post-SL reversal entry from flat
         if prev_dom is None and self.sl_exits > 0 and self.dominant_side is not None:
@@ -1074,6 +1419,9 @@ class WindowStateMachine:
                 elif is_tp:
                     self.tp_cycles += 1
                 self.phase = WindowPhase.IDLE
+
+        if self.dominant_side is None or self.dominant_side != self._ma_wall_touched_side:
+            self._ma_wall_touched_side = None
 
     def on_merge_confirmed(self, merged_shares: float) -> None:
         """Confirm on-chain/relayer merge of matched Up+Down shares into USDC."""
