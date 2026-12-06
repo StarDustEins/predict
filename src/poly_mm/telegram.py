@@ -243,6 +243,7 @@ def format_fill_alert(
     book_up_ask: float | None = None,
     book_dn_bid: float | None = None,
     book_dn_ask: float | None = None,
+    strategy_label: str | None = None,
 ) -> str:
     """Format a clean multi-line mobile-friendly Telegram alert for an executed fill."""
     _ = (book_up_bid, book_up_ask, book_dn_bid, book_dn_ask)
@@ -256,11 +257,16 @@ def format_fill_alert(
     if qty is not None and qty > 0.0:
         amt = f"{amt} ({_fmt_num(qty, 1)}股)"
 
+    target_str = (
+        f"{symbol.upper()} {interval_mins}m [{strategy_label}]"
+        if strategy_label
+        else f"{symbol.upper()} {interval_mins}m"
+    )
     lines = [
         f"{icon} {prefix}{action}",
         "",
         f"🕐 {t_str}",
-        f"🎯 {symbol.upper()} {interval_mins}m · 买{outcome}",
+        f"🎯 {target_str} · 买{outcome}",
         f"💵 {amt}",
     ]
     if price is not None and price > 0.0:
@@ -280,13 +286,18 @@ def format_window_alert(
     cumulative_pnl: float | None = None,
     wins: int | None = None,
     losses: int | None = None,
+    strategy_label: str | None = None,
 ) -> str:
     """Format a clean multi-line mobile-friendly Telegram alert for a settled window."""
     _ = side_label  # Aggregate stats pushes strictly by asset+interval (no Up/Down split)
     is_live = mode.upper() == "LIVE"
     prefix = "实盘" if is_live else "模拟"
     t_str = _short_time(time_bj)
-    target = f"{symbol.upper()} {interval_mins}m"
+    target = (
+        f"{symbol.upper()} {interval_mins}m [{strategy_label}]"
+        if strategy_label
+        else f"{symbol.upper()} {interval_mins}m"
+    )
 
     if net_pnl > 1e-6:
         dot, pnl_icon = "🟢", "💰"

@@ -1026,6 +1026,424 @@ def build_causal_seed_bars_from_1s(
     return out
 
 
+def build_synthetic_sniper_seed_bars(
+    cutoff_ns: int,
+    end_spot: float,
+    *,
+    seed: int = 42,
+    default_sigma_1m_bps: float = 22.0,
+    max_bars: int = 300,
+    trend_bps_per_hour: float = 18.0,
+) -> dict[Timeframe, list[OHLCBar]]:
+    """Build deterministic, strictly causal pre-window 1m/5m/15m/1h bars ending at ``cutoff_ns``.
+
+    Generates 26 hours of aligned 1m bars aggregated into 5m, 15m, and 1h closed bars so all
+    multi-timeframe EMA9/EMA21 and ATR indicators are warmed up on window 0 without lookahead.
+    """
+    if end_spot <= 0.0:
+        end_spot = 100_000.0
+    rng = random.Random(seed ^ 0x51F3E7)
+    ns_1m = 60 * NS_PER_SEC
+    end_1m_ns = (cutoff_ns // ns_1m) * ns_1m
+    n_1m = 26 * 60  # 26 hours -> 26 1h bars, 104 15m bars, 312 5m bars, 1560 1m bars
+
+    drift_1m = (trend_bps_per_hour / 60.0) / 10_000.0
+    vol_1m = (max(5.0, default_sigma_1m_bps) / 10_000.0) * 0.40
+
+    raw_closes: list[float] = [1.0]
+    px = 1.0
+    for _ in range(n_1m):
+        ret = drift_1m + rng.gauss(0.0, vol_1m)
+        px = max(0.05, px * (1.0 + ret))
+        raw_closes.append(px)
+
+    scale = end_spot / raw_closes[-1]
+    scaled = [c * scale for c in raw_closes]
+
+    bars_1m: list[OHLCBar] = []
+    wick_frac = max(2.0, default_sigma_1m_bps) / 10_000.0 * 0.35
+    for idx in range(n_1m):
+        open_ns = end_1m_ns - (n_1m - idx) * ns_1m
+        close_ns = open_ns + ns_1m
+        if close_ns > cutoff_ns:
+            continue
+        o_px = scaled[idx]
+        c_px = scaled[idx + 1]
+        hi = max(o_px, c_px) * (1.0 + abs(rng.gauss(0.0, wick_frac)))
+        lo = max(0.01, min(o_px, c_px) * (1.0 - abs(rng.gauss(0.0, wick_frac))))
+        bars_1m.append(
+            OHLCBar(
+                open_ns=open_ns,
+                close_ns=close_ns,
+                open=round(o_px, 2),
+                high=round(hi, 2),
+                low=round(lo, 2),
+                close=round(c_px, 2),
+            )
+        )
+
+    def _aggregate(tf_sec: int) -> list[OHLCBar]:
+        tf_ns = tf_sec * NS_PER_SEC
+        buckets: dict[int, list[OHLCBar]] = {}
+        for bar in bars_1m:
+            b_open = (bar.open_ns // tf_ns) * tf_ns
+            buckets.setdefault(b_open, []).append(bar)
+        agg: list[OHLCBar] = []
+        for b_open in sorted(buckets):
+            b_close = b_open + tf_ns
+            if b_close > cutoff_ns:
+                continue
+            grp = buckets[b_open]
+            agg.append(
+                OHLCBar(
+                    open_ns=b_open,
+                    close_ns=b_close,
+                    open=grp[0].open,
+                    high=max(b.high for b in grp),
+                    low=min(b.low for b in grp),
+                    close=grp[-1].close,
+                )
+            )
+        return agg[-max_bars:]
+
+    return {
+        "1m": bars_1m[-max_bars:],
+        "5m": _aggregate(300),
+        "15m": _aggregate(900),
+        "1h": _aggregate(3_600),
+    }
+
+
+def _build_sniper_trend_dip_window(
+    window_idx: int,
+    start_ns: int,
+    duration_sec: int,
+    spot_open: float,
+    spot_inst: CurrencyPair,
+    up_inst: BinaryOption,
+    dn_inst: BinaryOption,
+    rng: random.Random,
+    sigma_1s: float,
+) -> MarketWindow:
+    """Bullish macro continuation with a calm intraday 1m/5m dip and lagging CLOB panic."""
+    ticks: list[QuoteTick] = []
+    spot = spot_open
+    ticks.append(_spot_quote(spot_inst.id, spot_open, start_ns))
+    ticks.append(_poly_quote(up_inst.id, 0.49, 0.51, start_ns + 10 * NS_PER_MS))
+    ticks.append(_poly_quote(dn_inst.id, 0.49, 0.51, start_ns + 20 * NS_PER_MS))
+
+    dip_start = int(duration_sec * 0.25)
+    dip_bottom = int(duration_sec * 0.34)
+    dip_end = int(duration_sec * 0.46)
+    step_sec = 5 if duration_sec <= 1_200 else 15
+    book_sigma_1s = sigma_1s * 0.80
+
+    sec = 0
+    while sec < duration_sec:
+        dt = 2 if (duration_sec - sec) <= 90 else step_sec
+        sec = min(duration_sec, sec + dt)
+        t_ns = start_ns + sec * NS_PER_SEC
+        tau_sec = max(0.0, float(duration_sec - sec))
+
+        if sec < dip_start:
+            # Build bullish lead above open (+30..+45 bps)
+            step_bps = 1.4 + rng.gauss(0.0, 2.2)
+        elif sec <= dip_bottom:
+            # Gradual 1m/5m dip (-32 bps total, calm per-step -> no SpotShock)
+            n_dip_steps = max(1, (dip_bottom - dip_start) // step_sec)
+            step_bps = -(32.0 / n_dip_steps) + rng.gauss(0.0, 0.4)
+        elif sec <= dip_end:
+            # Recovery rally back into bullish trend
+            n_rec_steps = max(1, (dip_end - dip_bottom) // step_sec)
+            step_bps = (42.0 / n_rec_steps) + rng.gauss(0.0, 1.5)
+        else:
+            # Steady bullish continuation into settlement
+            step_bps = 0.70 + rng.gauss(0.0, 2.0)
+
+        spot = max(0.01, spot * (1.0 + step_bps / 10_000.0))
+        p_up = binary_fair_prob_up(spot, spot_open, max(tau_sec, 1.0), book_sigma_1s)
+        ticks.append(_spot_quote(spot_inst.id, spot, t_ns))
+
+        # During the dip bottom, Polymarket retail panics & underprices Up by 10 cents
+        if dip_start + step_sec <= sec <= dip_bottom + 2 * step_sec:
+            lag_p_up = max(0.15, p_up - 0.10)
+            up_bid = max(0.02, min(0.95, round_down_tick(lag_p_up - 0.01, 0.01)))
+            up_ask = min(0.99, round(up_bid + 0.02, 2))
+            dn_bid = max(0.01, min(0.97, round_down_tick(1.0 - lag_p_up - 0.01, 0.01)))
+            dn_ask = min(0.99, round(dn_bid + 0.02, 2))
+            ticks.append(_poly_quote(up_inst.id, up_bid, up_ask, t_ns + 150 * NS_PER_MS))
+            ticks.append(_poly_quote(dn_inst.id, dn_bid, dn_ask, t_ns + 160 * NS_PER_MS))
+        else:
+            up_pair, dn_pair = _book_from_fair(p_up, spread=0.02, bid_discount=0.01)
+            ticks.append(_poly_quote(up_inst.id, up_pair[0], up_pair[1], t_ns + 150 * NS_PER_MS))
+            ticks.append(_poly_quote(dn_inst.id, dn_pair[0], dn_pair[1], t_ns + 160 * NS_PER_MS))
+
+    return MarketWindow(
+        window_idx=window_idx,
+        condition_id=up_inst.info["condition_id"],
+        regime="sniper_trend_dip",
+        start_ns=start_ns,
+        end_ns=start_ns + duration_sec * NS_PER_SEC,
+        spot_open=spot_open,
+        spot_close=spot,
+        spot_instrument=spot_inst,
+        up_instrument=up_inst,
+        down_instrument=dn_inst,
+        ticks=ticks,
+    )
+
+
+def _build_sniper_settle_lag_window(
+    window_idx: int,
+    start_ns: int,
+    duration_sec: int,
+    spot_open: float,
+    spot_inst: CurrencyPair,
+    up_inst: BinaryOption,
+    dn_inst: BinaryOption,
+    rng: random.Random,
+    sigma_1s: float,
+) -> MarketWindow:
+    """Clear late-window TWAP lock-in where Polymarket asks lag realized fair value by 5-7c."""
+    ticks: list[QuoteTick] = []
+    spot = spot_open
+    ticks.append(_spot_quote(spot_inst.id, spot_open, start_ns))
+    ticks.append(_poly_quote(up_inst.id, 0.49, 0.51, start_ns + 10 * NS_PER_MS))
+    ticks.append(_poly_quote(dn_inst.id, 0.49, 0.51, start_ns + 20 * NS_PER_MS))
+
+    step_sec = 5 if duration_sec <= 1_200 else 15
+    settle_zone = 150 if duration_sec <= 1_200 else 260
+    book_sigma_1s = sigma_1s * 0.80
+    sec = 0
+    while sec < duration_sec:
+        dt = 2 if (duration_sec - sec) <= 90 else step_sec
+        sec = min(duration_sec, sec + dt)
+        t_ns = start_ns + sec * NS_PER_SEC
+        tau_sec = max(0.0, float(duration_sec - sec))
+
+        if tau_sec > settle_zone:
+            step_bps = 0.40 + rng.gauss(0.0, 2.2)
+        else:
+            # Clean bullish acceleration into the 60s TWAP lock-in zone
+            step_bps = 0.90 + rng.gauss(0.0, 1.2)
+
+        spot = max(0.01, spot * (1.0 + step_bps / 10_000.0))
+        p_up = binary_fair_prob_up(spot, spot_open, max(tau_sec, 1.0), book_sigma_1s)
+        ticks.append(_spot_quote(spot_inst.id, spot, t_ns))
+
+        # Inside final settlement countdown, CLOB lags true TWAP-BS by 6 cents
+        if 12.0 <= tau_sec <= 90.0 and p_up >= 0.82:
+            lag_ask = max(0.60, min(0.90, round_down_tick(p_up - 0.06, 0.01)))
+            lag_bid = max(0.58, round(lag_ask - 0.02, 2))
+            dn_bid = max(0.01, min(0.40, round_down_tick(1.0 - lag_ask - 0.01, 0.01)))
+            dn_ask = min(0.99, round(dn_bid + 0.02, 2))
+            ticks.append(_poly_quote(up_inst.id, lag_bid, lag_ask, t_ns + 200 * NS_PER_MS))
+            ticks.append(_poly_quote(dn_inst.id, dn_bid, dn_ask, t_ns + 210 * NS_PER_MS))
+        else:
+            up_pair, dn_pair = _book_from_fair(p_up, spread=0.02, bid_discount=0.01)
+            ticks.append(_poly_quote(up_inst.id, up_pair[0], up_pair[1], t_ns + 150 * NS_PER_MS))
+            ticks.append(_poly_quote(dn_inst.id, dn_pair[0], dn_pair[1], t_ns + 160 * NS_PER_MS))
+
+    return MarketWindow(
+        window_idx=window_idx,
+        condition_id=up_inst.info["condition_id"],
+        regime="sniper_settle_lag",
+        start_ns=start_ns,
+        end_ns=start_ns + duration_sec * NS_PER_SEC,
+        spot_open=spot_open,
+        spot_close=spot,
+        spot_instrument=spot_inst,
+        up_instrument=up_inst,
+        down_instrument=dn_inst,
+        ticks=ticks,
+    )
+
+
+def _build_sniper_chop_window(
+    window_idx: int,
+    start_ns: int,
+    duration_sec: int,
+    spot_open: float,
+    spot_inst: CurrencyPair,
+    up_inst: BinaryOption,
+    dn_inst: BinaryOption,
+    rng: random.Random,
+    sigma_1s: float,
+) -> MarketWindow:
+    """Mean-reverting chop with efficient quotes (tests sniper discipline & zero overtrading)."""
+    ticks: list[QuoteTick] = []
+    spot = spot_open
+    ticks.append(_spot_quote(spot_inst.id, spot_open, start_ns))
+    ticks.append(_poly_quote(up_inst.id, 0.49, 0.51, start_ns + 10 * NS_PER_MS))
+    ticks.append(_poly_quote(dn_inst.id, 0.49, 0.51, start_ns + 20 * NS_PER_MS))
+
+    step_sec = 5 if duration_sec <= 1_200 else 15
+    book_sigma_1s = sigma_1s * 0.80
+    for sec in range(step_sec, duration_sec + 1, step_sec):
+        t_ns = start_ns + sec * NS_PER_SEC
+        tau_sec = max(0.0, float(duration_sec - sec))
+        wave_bps = 8.0 * math.sin(2.0 * math.pi * (sec / max(120.0, duration_sec / 4.0)))
+        spot = max(0.01, spot_open * (1.0 + (wave_bps + rng.gauss(0.0, 3.0)) / 10_000.0))
+        p_up = binary_fair_prob_up(spot, spot_open, max(tau_sec, 1.0), book_sigma_1s)
+        # Efficient zero-lag CLOB in chop (no artificial stale-book edge)
+        up_bid = max(0.01, min(0.95, round_down_tick(p_up - 0.01, 0.01)))
+        up_ask = min(0.99, round(up_bid + 0.04, 2))
+        dn_bid = max(0.01, min(0.95, round_down_tick((1.0 - p_up) - 0.01, 0.01)))
+        dn_ask = min(0.99, round(dn_bid + 0.04, 2))
+        ticks.append(_poly_quote(up_inst.id, up_bid, up_ask, t_ns))
+        ticks.append(_poly_quote(dn_inst.id, dn_bid, dn_ask, t_ns))
+        ticks.append(_spot_quote(spot_inst.id, spot, t_ns + 5 * NS_PER_MS))
+
+    return MarketWindow(
+        window_idx=window_idx,
+        condition_id=up_inst.info["condition_id"],
+        regime="sniper_chop_whipsaw",
+        start_ns=start_ns,
+        end_ns=start_ns + duration_sec * NS_PER_SEC,
+        spot_open=spot_open,
+        spot_close=spot,
+        spot_instrument=spot_inst,
+        up_instrument=up_inst,
+        down_instrument=dn_inst,
+        ticks=ticks,
+    )
+
+
+def _build_sniper_toxic_shock_window(
+    window_idx: int,
+    start_ns: int,
+    duration_sec: int,
+    spot_open: float,
+    spot_inst: CurrencyPair,
+    up_inst: BinaryOption,
+    dn_inst: BinaryOption,
+    rng: random.Random,
+    sigma_1s: float,
+) -> MarketWindow:
+    """Sharp 500ms-1500ms flash crash reversal to verify SpotShock anti-knife defense."""
+    ticks: list[QuoteTick] = []
+    spot = spot_open
+    ticks.append(_spot_quote(spot_inst.id, spot_open, start_ns))
+    ticks.append(_poly_quote(up_inst.id, 0.49, 0.51, start_ns + 10 * NS_PER_MS))
+    ticks.append(_poly_quote(dn_inst.id, 0.49, 0.51, start_ns + 20 * NS_PER_MS))
+
+    shock_sec = int(duration_sec * 0.45)
+    step_sec = 5 if duration_sec <= 1_200 else 15
+    book_sigma_1s = sigma_1s * 0.80
+    for sec in range(step_sec, duration_sec + 1, step_sec):
+        t_ns = start_ns + sec * NS_PER_SEC
+        tau_sec = max(0.0, float(duration_sec - sec))
+
+        if sec < shock_sec:
+            spot = max(0.01, spot * (1.0 + (0.20 + rng.gauss(0.0, 2.5)) / 10_000.0))
+            p_up = binary_fair_prob_up(spot, spot_open, max(tau_sec, 1.0), book_sigma_1s)
+            ticks.append(_spot_quote(spot_inst.id, spot, t_ns))
+            up_bid = max(0.01, min(0.95, round_down_tick(p_up - 0.01, 0.01)))
+            up_ask = min(0.99, round(up_bid + 0.04, 2))
+            dn_bid = max(0.01, min(0.95, round_down_tick((1.0 - p_up) - 0.01, 0.01)))
+            dn_ask = min(0.99, round(dn_bid + 0.04, 2))
+            ticks.append(_poly_quote(up_inst.id, up_bid, up_ask, t_ns + 20 * NS_PER_MS))
+            ticks.append(_poly_quote(dn_inst.id, dn_bid, dn_ask, t_ns + 30 * NS_PER_MS))
+        elif sec == shock_sec:
+            # Violent 1500ms flash crash (-42 bps through spot_open in 3 sub-second bursts!)
+            stale_p_up = binary_fair_prob_up(spot, spot_open, max(tau_sec, 1.0), book_sigma_1s)
+            for ms_off, drop_bps in ((0, -14.0), (400, -14.0), (900, -14.0)):
+                spot = max(0.01, spot * (1.0 + drop_bps / 10_000.0))
+                ticks.append(_spot_quote(spot_inst.id, spot, t_ns + ms_off * NS_PER_MS))
+            # Toxic lagging Polymarket quotes right during the shock
+            up_pair, dn_pair = _book_from_fair(
+                max(0.15, stale_p_up - 0.12), spread=0.02, bid_discount=0.01
+            )
+            ticks.append(_poly_quote(up_inst.id, up_pair[0], up_pair[1], t_ns + 1000 * NS_PER_MS))
+            ticks.append(_poly_quote(dn_inst.id, dn_pair[0], dn_pair[1], t_ns + 1010 * NS_PER_MS))
+        else:
+            spot = max(0.01, spot * (1.0 + (-0.25 + rng.gauss(0.0, 2.5)) / 10_000.0))
+            p_up = binary_fair_prob_up(spot, spot_open, max(tau_sec, 1.0), book_sigma_1s)
+            ticks.append(_spot_quote(spot_inst.id, spot, t_ns))
+            up_bid = max(0.01, min(0.95, round_down_tick(p_up - 0.01, 0.01)))
+            up_ask = min(0.99, round(up_bid + 0.04, 2))
+            dn_bid = max(0.01, min(0.95, round_down_tick((1.0 - p_up) - 0.01, 0.01)))
+            dn_ask = min(0.99, round(dn_bid + 0.04, 2))
+            ticks.append(_poly_quote(up_inst.id, up_bid, up_ask, t_ns + 20 * NS_PER_MS))
+            ticks.append(_poly_quote(dn_inst.id, dn_bid, dn_ask, t_ns + 30 * NS_PER_MS))
+
+    return MarketWindow(
+        window_idx=window_idx,
+        condition_id=up_inst.info["condition_id"],
+        regime="sniper_toxic_shock",
+        start_ns=start_ns,
+        end_ns=start_ns + duration_sec * NS_PER_SEC,
+        spot_open=spot_open,
+        spot_close=spot,
+        spot_instrument=spot_inst,
+        up_instrument=up_inst,
+        down_instrument=dn_inst,
+        ticks=ticks,
+    )
+
+
+def generate_sniper_benchmark_windows(
+    n_windows: int = 12,
+    seed: int = 42,
+    interval_mins: int = 15,
+    symbol: str = "BTC",
+    default_sigma_1m_bps: float = 22.0,
+) -> list[MarketWindow]:
+    """Generate deterministic BTC 15m/1h benchmark windows tailored for ``mtf_sniper``.
+
+    Cycles across four realistic regimes without modifying ``generate_multi_regime_windows``:
+    1. ``sniper_trend_dip``: macro trend + calm intraday 1m/5m dip + lagging panic CLOB quotes
+    2. ``sniper_settle_lag``: final settlement-countdown 60s TWAP lock-in lag
+    3. ``sniper_chop_whipsaw``: efficient mean-reverting chop (tests non-overtrading)
+    4. ``sniper_toxic_shock``: sharp 500ms-1500ms flash crash reversal (tests SpotShock defense)
+    """
+    if n_windows <= 0:
+        return []
+
+    duration_sec = interval_mins * 60
+    sigma_1s = (default_sigma_1m_bps / 10_000.0) / math.sqrt(60.0)
+    spot_inst = _make_spot_instrument(symbol)
+    clean = symbol.strip().upper().removesuffix("USDT")
+    spot_anchor = _DEFAULT_SYNTHETIC_ANCHOR.get(clean, 1_000.0)
+
+    builders = (
+        _build_sniper_trend_dip_window,
+        _build_sniper_settle_lag_window,
+        _build_sniper_chop_window,
+        _build_sniper_toxic_shock_window,
+    )
+    windows: list[MarketWindow] = []
+    for idx in range(n_windows):
+        start_sec = BASE_EPOCH_SEC + idx * duration_sec
+        start_ns = start_sec * NS_PER_SEC
+        end_ns = (start_sec + duration_sec) * NS_PER_SEC
+        cond_id = f"0xsnp{seed:04d}{idx:04d}"
+
+        up_inst = _make_binary_option(
+            cond_id, "up", "Up", start_ns, end_ns, symbol=symbol, interval_mins=interval_mins
+        )
+        dn_inst = _make_binary_option(
+            cond_id, "dn", "Down", start_ns, end_ns, symbol=symbol, interval_mins=interval_mins
+        )
+        win_rng = random.Random(seed * 20_011 + idx * 131)
+        builder = builders[idx % len(builders)]
+        win = builder(
+            idx,
+            start_ns,
+            duration_sec,
+            round(spot_anchor, 2),
+            spot_inst,
+            up_inst,
+            dn_inst,
+            win_rng,
+            sigma_1s,
+        )
+        windows.append(win)
+        spot_anchor = win.spot_close
+
+    return windows
+
+
 # ----------------------------------------------------------------------
 # Single-Window NautilusTrader 2.0 BacktestEngine Runner
 # ----------------------------------------------------------------------
@@ -1344,7 +1762,7 @@ def _run_on_windows(
     initial_bankroll_usdc: float | None = None,
 ) -> BacktestSummary:
     rolling_ma = ma_engine
-    if params.ma_enabled and rolling_ma is None:
+    if params.needs_ma_engine and rolling_ma is None:
         rolling_ma = MultiTimeframeMAEngine.from_params(params)
         if ma_seed_bars is not None and windows:
             cutoff_ns = windows[0].start_ns
@@ -1353,7 +1771,7 @@ def _run_on_windows(
                 if bars:
                     rolling_ma.seed_klines(tf, bars, now_ns=cutoff_ns)
             rolling_ma.seed_partial_htf_from_1m(cutoff_ns)
-    elif not params.ma_enabled:
+    elif not params.needs_ma_engine:
         rolling_ma = None
 
     if params.dynamic_sizing_enabled:
@@ -1445,6 +1863,21 @@ def run_backtest(
             default_sigma_1m_bps=params.default_sigma_1m_bps,
         )
 
+    effective_seed_bars = ma_seed_bars
+    if (
+        spot_file is None
+        and params.strategy_type == "mtf_sniper"
+        and effective_seed_bars is None
+        and windows
+    ):
+        effective_seed_bars = build_synthetic_sniper_seed_bars(
+            cutoff_ns=windows[0].start_ns,
+            end_spot=windows[0].spot_open,
+            seed=seed,
+            default_sigma_1m_bps=params.default_sigma_1m_bps,
+            max_bars=params.ma_max_bars,
+        )
+
     return _run_on_windows(
         windows,
         params,
@@ -1452,7 +1885,7 @@ def run_backtest(
         cancel_latency_ms=cancel_latency_ms,
         base_latency_ms=base_latency_ms,
         use_polymarket_fee_model=use_polymarket_fee_model,
-        ma_seed_bars=ma_seed_bars,
+        ma_seed_bars=effective_seed_bars,
         initial_bankroll_usdc=initial_bankroll_usdc,
     )
 
@@ -1544,7 +1977,7 @@ def run_ablation_suite(
     ]
 
     base_ma_engine: MultiTimeframeMAEngine | None = None
-    if base_params.ma_enabled:
+    if base_params.needs_ma_engine:
         base_ma_engine = MultiTimeframeMAEngine.from_params(base_params)
         if ma_seed_bars is not None and windows:
             cutoff_ns = windows[0].start_ns
@@ -1563,7 +1996,7 @@ def run_ablation_suite(
             base_latency_ms=base_latency_ms,
             ma_engine=(
                 base_ma_engine.clone_seeded()
-                if (base_ma_engine is not None and scenario_params.ma_enabled)
+                if (base_ma_engine is not None and scenario_params.needs_ma_engine)
                 else None
             ),
         )
@@ -1578,7 +2011,9 @@ __all__ = [
     "RegimeStats",
     "WindowBacktestResult",
     "build_causal_seed_bars_from_1s",
+    "build_synthetic_sniper_seed_bars",
     "generate_multi_regime_windows",
+    "generate_sniper_benchmark_windows",
     "load_spot_file_windows",
     "run_ablation_suite",
     "run_backtest",

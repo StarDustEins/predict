@@ -37,9 +37,14 @@ from poly_mm.chop_regime import ChopRegimeMonitor
 from poly_mm.config import BuyOnlyMMConfig, StrategyParams
 from poly_mm.cross_asset import CrossAssetConfirmMonitor
 from poly_mm.ma_regime import MultiTimeframeMAEngine
-from poly_mm.pricing import RollingSubsampledVolEstimator, SpotTwapTracker
+from poly_mm.pricing import (
+    RollingSubsampledVolEstimator,
+    SpotTwapTracker,
+    effective_taker_price,
+)
 from poly_mm.session_regime import evaluate_session_regime
 from poly_mm.sizing import BankrollTracker, SizingDecision
+from poly_mm.sniper_state_machine import SniperWindowStateMachine
 from poly_mm.state_machine import (
     Action,
     BookTop,
@@ -123,7 +128,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             if config.ma_engine is not None
             else (
                 MultiTimeframeMAEngine.from_params(self.params)
-                if self.params.ma_enabled
+                if self.params.needs_ma_engine
                 else None
             )
         )
@@ -321,6 +326,14 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             summary["effective_max_net_shares"] = snap["effective_max_net_shares"]
             summary["sizing_frozen"] = snap["sizing_frozen"]
             summary["sizing_reason"] = snap["sizing_reason"]
+        if isinstance(sm, SniperWindowStateMachine):
+            summary["strategy_type"] = "mtf_sniper"
+            summary["p_model_up"] = snap.get("p_model_up")
+            summary["signal_track"] = snap.get("signal_track")
+            summary["entries_filled"] = snap.get("entries_filled", 0)
+            summary["entries_by_track"] = snap.get("entries_by_track", {})
+            summary["mtf_trend"] = snap.get("mtf_trend")
+            summary["settlement_timing"] = snap.get("settlement_timing")
         return summary
 
     def _account_balance_pair(self) -> tuple[float, float] | None:
@@ -391,17 +404,32 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         return sum(val for val, _ in self._pending_redeem_usdc.values())
 
     def _is_flat_across_windows(self) -> bool:
-        """Return True iff every active window has zero net/gross shares and no resting order."""
+        """Return True iff every active window has zero net/gross shares and no live orders."""
+        now_ns = self._now_ns()
         return all(
             ctx.sm.up_shares <= self.params.dust_shares
             and ctx.sm.dn_shares <= self.params.dust_shares
             and ctx.sm.active_order is None
+            and not ctx.sm._is_taker_sl_inflight(now_ns)
             for ctx in self._windows.values()
         )
 
     def _sizing_cumulative_pnl(self) -> float:
         """Cumulative realized PnL used for external withdrawal detection (overridable)."""
-        return self._live_cumulative_pnl
+        sibling_pnl = (
+            float(self.config.sibling_cumulative_pnl_fn())
+            if self.config.sibling_cumulative_pnl_fn is not None
+            else 0.0
+        )
+        return self._live_cumulative_pnl + sibling_pnl
+
+    def locked_collateral_usdc(self) -> float:
+        """Open inventory + pending redeems + provisional recycled credit owned by this strategy."""
+        open_inv = sum(ctx.sm.open_inventory_value_usdc() for ctx in self._windows.values())
+        return open_inv + self._pending_redeem_total() + max(0.0, self._recycled_cash_credit)
+
+    def _tg_strategy_label(self) -> str | None:
+        return "Sniper" if self.params.strategy_type == "mtf_sniper" else None
 
     def _allow_withdrawal_rebase(self) -> bool:
         """Allow HWM withdrawal rebasing only when live balances are settled and unencumbered."""
@@ -479,7 +507,12 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         locked = max(0.0, pair[1] - pair[0]) if pair is not None else 0.0
         open_inv = sum(ctx.sm.open_inventory_value_usdc() for ctx in self._windows.values())
         pending_redeem = self._pending_redeem_total()
-        equity = free_cash + locked + open_inv + pending_redeem
+        sibling_locked = (
+            max(0.0, float(self.config.sibling_locked_collateral_fn()))
+            if self.config.sibling_locked_collateral_fn is not None
+            else 0.0
+        )
+        equity = free_cash + locked + open_inv + pending_redeem + sibling_locked
         return (equity, free_cash)
 
     def _refresh_window_sizing(
@@ -492,9 +525,13 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             return None
         if ctx.sm.sizing_frozen:
             return ctx.sm.sizing_decision
-        t_rel = (ts_ns - ctx.sm.window_start_ns) / 1e9
-        if t_rel < self.params.min_open_sec - 1e-9 or ts_ns >= ctx.sm.window_end_ns:
-            return None
+        if self.params.strategy_type == "mtf_sniper":
+            if ts_ns < ctx.sm.window_start_ns or ts_ns >= ctx.sm.window_end_ns:
+                return None
+        else:
+            t_rel = (ts_ns - ctx.sm.window_start_ns) / 1e9
+            if t_rel < self.params.min_open_sec - 1e-9 or ts_ns >= ctx.sm.window_end_ns:
+                return None
         bal = self._sizing_balances()
         if bal is None:
             return None
@@ -584,6 +621,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                         cumulative_pnl=self._live_cumulative_pnl,
                         wins=self._live_wins,
                         losses=self._live_losses,
+                        strategy_label=self._tg_strategy_label(),
                     )
                 )
             if self._store is not None:
@@ -920,17 +958,28 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         if condition_id in self._windows:
             return self._windows[condition_id]
 
-        sm = WindowStateMachine(
-            condition_id=condition_id,
-            window_start_ns=window_start_ns,
-            window_end_ns=window_end_ns,
-            params=self.params,
-            vol_estimator=self._vol_estimator,
-            twap_tracker=self._spot_twap,
-            ma_engine=self._ma_engine,
-            cross_asset_monitor=self._cross_asset_monitor,
-            chop_monitor=self._chop_monitor,
-        )
+        if self.params.strategy_type == "mtf_sniper":
+            sm: WindowStateMachine = SniperWindowStateMachine(
+                condition_id=condition_id,
+                window_start_ns=window_start_ns,
+                window_end_ns=window_end_ns,
+                params=self.params,
+                vol_estimator=self._vol_estimator,
+                twap_tracker=self._spot_twap,
+                ma_engine=self._ma_engine,
+            )
+        else:
+            sm = WindowStateMachine(
+                condition_id=condition_id,
+                window_start_ns=window_start_ns,
+                window_end_ns=window_end_ns,
+                params=self.params,
+                vol_estimator=self._vol_estimator,
+                twap_tracker=self._spot_twap,
+                ma_engine=self._ma_engine,
+                cross_asset_monitor=self._cross_asset_monitor,
+                chop_monitor=self._chop_monitor,
+            )
         now_ns = self._now_ns()
         if now_ns >= window_start_ns and self._last_spot_mid is not None:
             anchor: float | None = None
@@ -1310,6 +1359,140 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         if self.config.merge_callback is not None:
             self.config.merge_callback(condition_id, matched_shares)
 
+    def _check_build_circuit_breakers(self, ctx: _WindowContext, required_usdc: float) -> bool:
+        """Check BUILD-only loss, drawdown, reserve, and free-cash guards.
+
+        Returns True when the BUILD order is allowed to proceed, or False after
+        recording the block reason and sending any throttled live TG alert.
+        """
+        is_live = type(self) is BuyOnlyFavoriteMMStrategy
+        if (
+            is_live
+            and self.params.max_session_loss_usdc > 0.0
+            and self._live_cumulative_pnl <= -self.params.max_session_loss_usdc
+        ):
+            ctx.sm._record_blocked("circuit_breaker_loss")
+            free_cash = self._free_collateral()
+            bal_line = f"\n💵 可用余额：${free_cash:.2f}" if free_cash is not None else ""
+            self._tg_send_throttled(
+                f"circuit_breaker_loss:{self.params.symbol}:{self.params.interval_mins}",
+                (
+                    "🛑 实盘风控熔断 · LIVE\n\n"
+                    f"🕐 时间：{_bj_time_str()}\n"
+                    f"🎯 标的：{self.params.symbol.upper()}"
+                    f" {self.params.interval_mins}m\n"
+                    "🚫 原因：累计亏损触及硬上限\n"
+                    f"📊 累计盈亏：{self._live_cumulative_pnl:+.2f} USDC"
+                    f" (上限 -{self.params.max_session_loss_usdc:.2f})"
+                    f"{bal_line}\n"
+                    "🛡️ 已暂停新开仓(BUILD)，保留止盈/止损与撤单"
+                ),
+                min_interval_sec=1800.0,
+            )
+            return False
+
+        if self.params.dynamic_sizing_enabled:
+            dec = ctx.sm.sizing_decision or self._bankroll_tracker.last_decision
+            if dec is not None and dec.pause_build and dec.reason == "dd_stop":
+                ctx.sm._record_blocked("circuit_breaker_dd_stop")
+                if is_live:
+                    self._tg_send_throttled(
+                        (
+                            f"circuit_breaker_dd_stop:{self.params.symbol}:"
+                            f"{self.params.interval_mins}"
+                        ),
+                        (
+                            "🛑 实盘风控熔断 · LIVE\n\n"
+                            f"🕐 时间：{_bj_time_str()}\n"
+                            f"🎯 标的：{self.params.symbol.upper()}"
+                            f" {self.params.interval_mins}m\n"
+                            "🚫 原因：动态回撤触及熔断上限\n"
+                            f"📉 当前权益：${dec.equity_usdc:.2f} / "
+                            f"HWM ${dec.peak_equity_usdc:.2f} "
+                            f"(DD {dec.drawdown_pct * 100.0:.1f}% >= "
+                            f"{self.params.dynamic_max_drawdown_stop_pct * 100:.0f}%"
+                            ")\n"
+                            "🛡️ 已暂停新开仓(BUILD)，保留止盈/止损与撤单"
+                        ),
+                        min_interval_sec=1800.0,
+                    )
+                return False
+
+            eff_floor = (
+                dec.eff_min_free_usdc if dec is not None else self.params.min_free_balance_usdc
+            )
+            bal = self._sizing_balances()
+            free_cash = bal[1] if bal is not None else self._free_collateral()
+            if (dec is not None and dec.pause_build and dec.reason == "below_free_reserve") or (
+                eff_floor > 0.0 and free_cash is not None and free_cash < eff_floor - 1e-9
+            ):
+                ctx.sm._record_blocked("circuit_breaker_balance")
+                if is_live:
+                    shown_free = (
+                        free_cash
+                        if free_cash is not None
+                        else (dec.free_usdc if dec is not None else 0.0)
+                    )
+                    self._tg_send_throttled(
+                        (
+                            f"circuit_breaker_balance:{self.params.symbol}:"
+                            f"{self.params.interval_mins}"
+                        ),
+                        (
+                            "🛑 实盘风控熔断 · LIVE\n\n"
+                            f"🕐 时间：{_bj_time_str()}\n"
+                            f"🎯 标的：{self.params.symbol.upper()}"
+                            f" {self.params.interval_mins}m\n"
+                            "🚫 原因：可用余额低于动态储备底线\n"
+                            f"💵 可用余额：${shown_free:.2f}"
+                            f" (底线 ${eff_floor:.2f})\n"
+                            "🛡️ 已暂停新开仓(BUILD)，保留止盈/止损与撤单"
+                        ),
+                        min_interval_sec=1800.0,
+                    )
+                return False
+
+            if (
+                dec is not None
+                and dec.pause_build
+                and dec.reason == "insufficient_affordable_cash"
+            ):
+                ctx.sm._record_blocked("insufficient_affordable_cash")
+                return False
+
+            if free_cash is not None and free_cash < required_usdc:
+                ctx.sm._record_blocked("insufficient_balance")
+                return False
+        else:
+            free_cash = self._free_collateral()
+            if (
+                is_live
+                and self.params.min_free_balance_usdc > 0.0
+                and free_cash is not None
+                and free_cash < self.params.min_free_balance_usdc
+            ):
+                ctx.sm._record_blocked("circuit_breaker_balance")
+                self._tg_send_throttled(
+                    (f"circuit_breaker_balance:{self.params.symbol}:{self.params.interval_mins}"),
+                    (
+                        "🛑 实盘风控熔断 · LIVE\n\n"
+                        f"🕐 时间：{_bj_time_str()}\n"
+                        f"🎯 标的：{self.params.symbol.upper()}"
+                        f" {self.params.interval_mins}m\n"
+                        "🚫 原因：可用余额低于硬底线\n"
+                        f"💵 可用余额：${free_cash:.2f}"
+                        f" (底线 ${self.params.min_free_balance_usdc:.2f})\n"
+                        "🛡️ 已暂停新开仓(BUILD)，保留止盈/止损与撤单"
+                    ),
+                    min_interval_sec=1800.0,
+                )
+                return False
+
+            if free_cash is not None and free_cash < required_usdc:
+                ctx.sm._record_blocked("insufficient_balance")
+                return False
+
+        return True
     _NON_ADVERSE_CANCEL_REASONS: frozenset[str] = frozenset({"requote", "stale_order"})
 
     def _is_adverse_inflight_fill(self, client_order_id: str) -> bool:
@@ -1377,148 +1560,10 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 ):
                     ctx.sm._record_blocked("below_min_order_size")
                     continue
-                if action.intent == OrderIntent.BUILD:
-                    is_live = type(self) is BuyOnlyFavoriteMMStrategy
-                    if (
-                        is_live
-                        and self.params.max_session_loss_usdc > 0.0
-                        and self._live_cumulative_pnl <= -self.params.max_session_loss_usdc
-                    ):
-                        ctx.sm._record_blocked("circuit_breaker_loss")
-                        free_cash = self._free_collateral()
-                        bal_line = (
-                            f"\n💵 可用余额：${free_cash:.2f}" if free_cash is not None else ""
-                        )
-                        self._tg_send_throttled(
-                            f"circuit_breaker_loss:{self.params.symbol}:{self.params.interval_mins}",
-                            (
-                                "🛑 实盘风控熔断 · LIVE\n\n"
-                                f"🕐 时间：{_bj_time_str()}\n"
-                                f"🎯 标的：{self.params.symbol.upper()}"
-                                f" {self.params.interval_mins}m\n"
-                                "🚫 原因：累计亏损触及硬上限\n"
-                                f"📊 累计盈亏：{self._live_cumulative_pnl:+.2f} USDC"
-                                f" (上限 -{self.params.max_session_loss_usdc:.2f})"
-                                f"{bal_line}\n"
-                                "🛡️ 已暂停新开仓(BUILD)，保留止盈/止损与撤单"
-                            ),
-                            min_interval_sec=1800.0,
-                        )
-                        continue
-
-                    if self.params.dynamic_sizing_enabled:
-                        dec = ctx.sm.sizing_decision or self._bankroll_tracker.last_decision
-                        if dec is not None and dec.pause_build and dec.reason == "dd_stop":
-                            ctx.sm._record_blocked("circuit_breaker_dd_stop")
-                            if is_live:
-                                self._tg_send_throttled(
-                                    (
-                                        f"circuit_breaker_dd_stop:{self.params.symbol}:"
-                                        f"{self.params.interval_mins}"
-                                    ),
-                                    (
-                                        "🛑 实盘风控熔断 · LIVE\n\n"
-                                        f"🕐 时间：{_bj_time_str()}\n"
-                                        f"🎯 标的：{self.params.symbol.upper()}"
-                                        f" {self.params.interval_mins}m\n"
-                                        "🚫 原因：动态回撤触及熔断上限\n"
-                                        f"📉 当前权益：${dec.equity_usdc:.2f} / "
-                                        f"HWM ${dec.peak_equity_usdc:.2f} "
-                                        f"(DD {dec.drawdown_pct * 100.0:.1f}% >= "
-                                        f"{self.params.dynamic_max_drawdown_stop_pct * 100:.0f}%"
-                                        ")\n"
-                                        "🛡️ 已暂停新开仓(BUILD)，保留止盈/止损与撤单"
-                                    ),
-                                    min_interval_sec=1800.0,
-                                )
-                            continue
-
-                        eff_floor = (
-                            dec.eff_min_free_usdc
-                            if dec is not None
-                            else self.params.min_free_balance_usdc
-                        )
-                        bal = self._sizing_balances()
-                        free_cash = bal[1] if bal is not None else self._free_collateral()
-                        if (
-                            dec is not None
-                            and dec.pause_build
-                            and dec.reason == "below_free_reserve"
-                        ) or (
-                            eff_floor > 0.0
-                            and free_cash is not None
-                            and free_cash < eff_floor - 1e-9
-                        ):
-                            ctx.sm._record_blocked("circuit_breaker_balance")
-                            if is_live:
-                                shown_free = (
-                                    free_cash
-                                    if free_cash is not None
-                                    else (dec.free_usdc if dec is not None else 0.0)
-                                )
-                                self._tg_send_throttled(
-                                    (
-                                        f"circuit_breaker_balance:{self.params.symbol}:"
-                                        f"{self.params.interval_mins}"
-                                    ),
-                                    (
-                                        "🛑 实盘风控熔断 · LIVE\n\n"
-                                        f"🕐 时间：{_bj_time_str()}\n"
-                                        f"🎯 标的：{self.params.symbol.upper()}"
-                                        f" {self.params.interval_mins}m\n"
-                                        "🚫 原因：可用余额低于动态储备底线\n"
-                                        f"💵 可用余额：${shown_free:.2f}"
-                                        f" (底线 ${eff_floor:.2f})\n"
-                                        "🛡️ 已暂停新开仓(BUILD)，保留止盈/止损与撤单"
-                                    ),
-                                    min_interval_sec=1800.0,
-                                )
-                            continue
-
-                        if (
-                            dec is not None
-                            and dec.pause_build
-                            and dec.reason == "insufficient_affordable_cash"
-                        ):
-                            ctx.sm._record_blocked("insufficient_affordable_cash")
-                            continue
-
-                        required = action.price * action.size + 0.05
-                        if free_cash is not None and free_cash < required:
-                            ctx.sm._record_blocked("insufficient_balance")
-                            continue
-                    else:
-                        free_cash = self._free_collateral()
-                        if (
-                            is_live
-                            and self.params.min_free_balance_usdc > 0.0
-                            and free_cash is not None
-                            and free_cash < self.params.min_free_balance_usdc
-                        ):
-                            ctx.sm._record_blocked("circuit_breaker_balance")
-                            self._tg_send_throttled(
-                                (
-                                    f"circuit_breaker_balance:{self.params.symbol}:"
-                                    f"{self.params.interval_mins}"
-                                ),
-                                (
-                                    "🛑 实盘风控熔断 · LIVE\n\n"
-                                    f"🕐 时间：{_bj_time_str()}\n"
-                                    f"🎯 标的：{self.params.symbol.upper()}"
-                                    f" {self.params.interval_mins}m\n"
-                                    "🚫 原因：可用余额低于硬底线\n"
-                                    f"💵 可用余额：${free_cash:.2f}"
-                                    f" (底线 ${self.params.min_free_balance_usdc:.2f})\n"
-                                    "🛡️ 已暂停新开仓(BUILD)，保留止盈/止损与撤单"
-                                ),
-                                min_interval_sec=1800.0,
-                            )
-                            continue
-
-                        required = action.price * action.size + 0.05
-                        if free_cash is not None and free_cash < required:
-                            ctx.sm._record_blocked("insufficient_balance")
-                            continue
+                if action.intent == OrderIntent.BUILD and not self._check_build_circuit_breakers(
+                    ctx, action.price * action.size + 0.05
+                ):
+                    continue
 
                 if ts_ns < ctx.reject_backoff_until_ns:
                     ctx.sm._record_blocked("reject_backoff")
@@ -1583,6 +1628,16 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 ):
                     ctx.sm._record_blocked("below_min_order_size")
                     continue
+                eff_taker_px = effective_taker_price(
+                    action.max_price, self.params.taker_fee_theta
+                )
+                if action.intent == OrderIntent.BUILD and not self._check_build_circuit_breakers(
+                    ctx, eff_taker_px * action.shares + 0.05
+                ):
+                    continue
+                if action.intent == OrderIntent.BUILD and ts_ns < ctx.reject_backoff_until_ns:
+                    ctx.sm._record_blocked("reject_backoff")
+                    continue
                 inst_id = (
                     ctx.up_instrument_id if action.outcome == "Up" else ctx.down_instrument_id
                 )
@@ -1601,7 +1656,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 self._order_to_window[cid] = (ctx.condition_id, action.intent)
                 self._order_submit_ts_ms[cid] = ts_ns // 1_000_000
                 self._order_outcome_map[cid] = action.outcome
-                ctx.sm.on_taker_submitted(cid, ts_ns, shares=qty.as_double())
+                ctx.sm.on_taker_submitted(cid, ts_ns, shares=qty.as_double(), intent=action.intent)
                 self._orders_submitted += 1
                 self._record_order_event(
                     ctx=ctx,
@@ -1615,6 +1670,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     qty=qty.as_double(),
                 )
                 self.submit_order(order)
+                if self.params.dynamic_sizing_enabled and action.intent == OrderIntent.BUILD:
+                    ctx.sm.freeze_sizing()
 
             elif isinstance(action, RequestMerge):
                 self._handle_merge_request(action.condition_id, action.matched_shares, ts_ns)
@@ -1825,6 +1882,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     book_up_ask=ctx.book_up.ask if ctx.book_up is not None else None,
                     book_dn_bid=ctx.book_dn.bid if ctx.book_dn is not None else None,
                     book_dn_ask=ctx.book_dn.ask if ctx.book_dn is not None else None,
+                    strategy_label=self._tg_strategy_label(),
                 )
             )
 

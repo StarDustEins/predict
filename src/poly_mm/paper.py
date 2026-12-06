@@ -193,6 +193,7 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
         data_dir: str | Path = "data/paper",
         heartbeat_sec: int = 60,
         initial_bankroll_usdc: float | None = None,
+        enable_store: bool = True,
     ) -> None:
         super().__init__(config)
         self._base_latency_ms = max(0, int(base_latency_ms))
@@ -205,10 +206,11 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
             else self.params.paper_initial_bankroll_usdc
         )
         self._data_dir = Path(data_dir)
-        self._data_dir.mkdir(parents=True, exist_ok=True)
+        if enable_store:
+            self._data_dir.mkdir(parents=True, exist_ok=True)
         self._events_path = self._data_dir / "paper_events.jsonl"
         self._status_path = self._data_dir / "paper_status.json"
-        if self._store is None:
+        if enable_store and self._store is None:
             self._store = TradeStore(self._data_dir / "trades.db")
 
         self._pending_merges: list[_PendingMerge] = []
@@ -279,6 +281,7 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                 "execution_engine": "SandboxExecutionClient",
                 "symbol": self.params.symbol,
                 "interval_mins": self.params.interval_mins,
+                "strategy_type": self.params.strategy_type,
                 "clip_shares": self.params.clip_shares,
                 "max_net_shares": self.params.max_net_shares,
                 "base_latency_ms": self._base_latency_ms,

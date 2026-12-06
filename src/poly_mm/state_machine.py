@@ -1481,8 +1481,15 @@ class WindowStateMachine:
         if self._pending_cancel_id == client_order_id:
             self._pending_cancel_id = None
 
-    def on_taker_submitted(self, client_order_id: str, ts_ns: int, shares: float = 0.0) -> None:
-        """Record an in-flight IOC taker stop-loss order to prevent duplicate bursts."""
+    def on_taker_submitted(
+        self,
+        client_order_id: str,
+        ts_ns: int,
+        shares: float = 0.0,
+        intent: OrderIntent | None = None,
+    ) -> None:
+        """Record an in-flight IOC taker order to prevent duplicate bursts."""
+        _ = intent
         ts_ns = self._monotonic_ts(ts_ns)
         self._pending_taker_sl_id = client_order_id
         self._pending_taker_sl_ns = ts_ns

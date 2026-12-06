@@ -184,6 +184,13 @@ class LiveCredentials:
         return bool(self.relayer_api_key and self.relayer_api_key_address)
 
 
+POLYMARKET_UPDOWN_SERIES_IDS: dict[tuple[str, int], int] = {
+    ("btc", 5): 10684,
+    ("btc", 15): 10192,
+    ("btc", 60): 10114,
+}
+
+
 def build_polymarket_instrument_config(
     *,
     asset: str = "btc",
@@ -199,6 +206,51 @@ def build_polymarket_instrument_config(
         start_offset_periods=start_offset_periods,
     )
     return PolymarketInstrumentProviderConfig(event_slug_builder=slug_cfg)
+
+
+def build_polymarket_multi_interval_instrument_config(
+    symbol_intervals: Sequence[tuple[str, int]],
+    *,
+    periods: int = 3,
+    start_offset_periods: int = 0,
+) -> PolymarketInstrumentProviderConfig:
+    """Build Polymarket instrument config supporting one or multiple Up/Down intervals.
+
+    Single-interval runs preserve the deterministic ``PolymarketUpDownEventSlugConfig``
+    builder; multi-interval runs use Gamma ``series_ids`` so one ``LiveNode`` can host
+    independent strategies (e.g. BTC 5m + 15m + 1h) cleanly under one CLOB session.
+    """
+    unique_pairs: list[tuple[str, int]] = []
+    for sym, iv in symbol_intervals:
+        key = (sym.strip().lower().removesuffix("usdt"), int(iv))
+        if key not in unique_pairs:
+            unique_pairs.append(key)
+    if not unique_pairs:
+        msg = "symbol_intervals must contain at least one (symbol, interval_mins) pair"
+        raise ValueError(msg)
+    if len(unique_pairs) == 1:
+        asset, iv = unique_pairs[0]
+        return build_polymarket_instrument_config(
+            asset=asset,
+            interval_mins=iv,
+            periods=periods,
+            start_offset_periods=start_offset_periods,
+        )
+    series_ids: list[int] = []
+    for key in unique_pairs:
+        sid = POLYMARKET_UPDOWN_SERIES_IDS.get(key)
+        if sid is None:
+            msg = (
+                f"No verified Polymarket Gamma series_id registered for {key!r}; "
+                f"supported multi-interval targets: {sorted(POLYMARKET_UPDOWN_SERIES_IDS)}"
+            )
+            raise ValueError(msg)
+        if sid not in series_ids:
+            series_ids.append(sid)
+    return PolymarketInstrumentProviderConfig(
+        series_ids=series_ids,
+        use_gamma_markets=True,
+    )
 
 
 def build_polymarket_data_config(
@@ -349,6 +401,8 @@ def build_live_node(
     periods: int = 3,
     credentials: LiveCredentials | None = None,
     strategy: Any | None = None,
+    strategies: Sequence[Any] | None = None,
+    instrument_config: PolymarketInstrumentProviderConfig | None = None,
     node_name: str = "poly-mm",
     trader_id: str | None = None,
     reconciliation: bool = True,
@@ -369,7 +423,7 @@ def build_live_node(
     resolved_trader_id = trader_id or creds.trader_id or "POLY-MM-001"
     asset = symbol.strip().upper().removesuffix("USDT").lower()
 
-    inst_cfg = build_polymarket_instrument_config(
+    inst_cfg = instrument_config or build_polymarket_instrument_config(
         asset=asset,
         interval_mins=interval_mins,
         periods=periods,
@@ -425,8 +479,13 @@ def build_live_node(
         )
 
     node = builder.build()
+    all_strategies: list[Any] = []
     if strategy is not None:
-        node.add_strategy(strategy)
+        all_strategies.append(strategy)
+    if strategies is not None:
+        all_strategies.extend(strategies)
+    for strat in all_strategies:
+        node.add_strategy(strat)
     return node
 
 

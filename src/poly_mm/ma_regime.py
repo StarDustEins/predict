@@ -765,6 +765,55 @@ class MultiTimeframeMAEngine:
         """Return shallow copies of closed bars per timeframe (useful for backtest seeding)."""
         return {tf: list(st.closed_bars) for tf, st in self._tf_states.items()}
 
+    def closed_bars(self, tf: Timeframe) -> tuple[OHLCBar, ...]:
+        """Return an immutable tuple of strictly closed bars for ``tf``."""
+        tf_state = self._tf_states.get(tf)
+        if tf_state is None:
+            msg = f"Unsupported timeframe: {tf!r}"
+            raise ValueError(msg)
+        return tuple(tf_state.closed_bars)
+
+    def closed_bar_count(self, tf: Timeframe) -> int:
+        """O(1) count of strictly closed bars currently retained for ``tf``."""
+        tf_state = self._tf_states.get(tf)
+        if tf_state is None:
+            msg = f"Unsupported timeframe: {tf!r}"
+            raise ValueError(msg)
+        return len(tf_state.closed_bars)
+
+    def latest_closed_bar(self, tf: Timeframe) -> OHLCBar | None:
+        """O(1) accessor for the most recently closed bar for ``tf``, or ``None``."""
+        tf_state = self._tf_states.get(tf)
+        if tf_state is None:
+            msg = f"Unsupported timeframe: {tf!r}"
+            raise ValueError(msg)
+        return tf_state.closed_bars[-1] if tf_state.closed_bars else None
+
+    def live_bar_ohlc(
+        self, tf: Timeframe
+    ) -> tuple[int, int, float, float, float, float] | None:
+        """Return ``(open_ns, close_ns, open, high, low, close)`` of live bar, or ``None``."""
+        tf_state = self._tf_states.get(tf)
+        if tf_state is None:
+            msg = f"Unsupported timeframe: {tf!r}"
+            raise ValueError(msg)
+        live = tf_state.live_bar
+        if live is None:
+            return None
+        return (live.open_ns, live.close_ns, live.open, live.high, live.low, live.close)
+
+    def atr_1m_metrics(self, spot: float) -> tuple[float, float, bool]:
+        """Return ``(atr_px, atr_bps, ready)`` using the same safety floor as ``snapshot()``."""
+        eff_spot = spot if (math.isfinite(spot) and spot > 0.0) else self._last_price
+        if eff_spot <= 0.0 and self._tf_states["1m"].closed_bars:
+            eff_spot = self._tf_states["1m"].closed_bars[-1].close
+        atr_ready = self._atr_state.ready
+        atr_floor = max(eff_spot * self._min_atr_rel, 1e-9) if eff_spot > 0.0 else 1e-9
+        raw_atr = self._atr_state.val if self._atr_state.val is not None else 0.0
+        atr_px = max(raw_atr, atr_floor)
+        atr_bps = (atr_px / eff_spot) * 10_000.0 if eff_spot > 0.0 else 0.0
+        return (atr_px, atr_bps, atr_ready)
+
     def _push_closed_bar(self, tf_state: _TimeframeState, bar: OHLCBar) -> None:
         tf_state.push_closed_bar(bar)
         if tf_state.tf == "1m":
