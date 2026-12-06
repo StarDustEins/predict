@@ -125,6 +125,9 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self._order_to_window: dict[str, tuple[str, OrderIntent]] = {}
         self._pending_cancel_cids: set[str] = set()
         self._cancel_reasons: dict[str, str] = {}
+        self._unaccepted_cids: set[str] = set()
+        self._deferred_emergency_cancels: dict[str, str] = {}
+        self._deferred_requote_cids: set[str] = set()
         self._pending_instruments: dict[str, dict[Outcome, BinaryOption]] = {}
         self._last_spot_mid: float | None = None
         self._monotonic_ts_ns: int = 0
@@ -241,6 +244,9 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             self._order_to_window.pop(cid, None)
             self._pending_cancel_cids.discard(cid)
             self._cancel_reasons.pop(cid, None)
+            self._unaccepted_cids.discard(cid)
+            self._deferred_emergency_cancels.pop(cid, None)
+            self._deferred_requote_cids.discard(cid)
 
     def _prune_pending_instruments(self, now_ns: int) -> None:
         if now_ns <= 0 or not self._pending_instruments:
@@ -373,7 +379,20 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
 
     def _sizing_cumulative_pnl(self) -> float:
         """Cumulative realized PnL used for external withdrawal detection (overridable)."""
-        return self._live_cumulative_pnl
+        sibling_pnl = (
+            float(self.config.sibling_cumulative_pnl_fn())
+            if self.config.sibling_cumulative_pnl_fn is not None
+            else 0.0
+        )
+        return self._live_cumulative_pnl + sibling_pnl
+
+    def locked_collateral_usdc(self) -> float:
+        """Open inventory + pending redeems + provisional recycled credit owned by this strategy."""
+        open_inv = sum(ctx.sm.open_inventory_value_usdc() for ctx in self._windows.values())
+        return open_inv + self._pending_redeem_total() + max(0.0, self._recycled_cash_credit)
+
+    def _tg_strategy_label(self) -> str | None:
+        return "Sniper" if self.params.strategy_type == "mtf_sniper" else None
 
     def _allow_withdrawal_rebase(self) -> bool:
         """Allow HWM withdrawal rebasing only when live balances are settled and unencumbered."""
@@ -451,7 +470,12 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         locked = max(0.0, pair[1] - pair[0]) if pair is not None else 0.0
         open_inv = sum(ctx.sm.open_inventory_value_usdc() for ctx in self._windows.values())
         pending_redeem = self._pending_redeem_total()
-        equity = free_cash + locked + open_inv + pending_redeem
+        sibling_locked = (
+            max(0.0, float(self.config.sibling_locked_collateral_fn()))
+            if self.config.sibling_locked_collateral_fn is not None
+            else 0.0
+        )
+        equity = free_cash + locked + open_inv + pending_redeem + sibling_locked
         return (equity, free_cash)
 
     def _refresh_window_sizing(
@@ -553,6 +577,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                         cumulative_pnl=self._live_cumulative_pnl,
                         wins=self._live_wins,
                         losses=self._live_losses,
+                        strategy_label=self._tg_strategy_label(),
                     )
                 )
             if self._store is not None:
@@ -1201,12 +1226,36 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
 
         return True
 
+    _NON_ADVERSE_CANCEL_REASONS: frozenset[str] = frozenset({"requote", "stale_order"})
+
+    def _is_adverse_inflight_fill(self, client_order_id: str) -> bool:
+        """Return True for adverse/risk cancel fills, excluding benign requotes."""
+        if client_order_id not in self._pending_cancel_cids:
+            return False
+        reason = self._cancel_reasons.get(client_order_id)
+        return reason not in self._NON_ADVERSE_CANCEL_REASONS
+
     def _execute_actions(self, ctx: _WindowContext, actions: list[Action], ts_ns: int) -> None:
         for action in actions:
             if isinstance(action, CancelOrder):
-                self._pending_cancel_cids.add(action.client_order_id)
-                self._cancel_reasons[action.client_order_id] = action.reason
-                self.cancel_order(ClientOrderId(action.client_order_id))
+                cid = action.client_order_id
+                is_benign_requote = action.reason in self._NON_ADVERSE_CANCEL_REASONS
+                if cid in self._unaccepted_cids:
+                    if is_benign_requote:
+                        self._deferred_requote_cids.add(cid)
+                        ctx.sm.clear_pending_cancel(cid)
+                    else:
+                        self._deferred_emergency_cancels[cid] = action.reason
+                        self._pending_cancel_cids.add(cid)
+                        self._cancel_reasons[cid] = action.reason
+                        self.log.info(
+                            f"Queued pre-accept cancel cid={cid} reason={action.reason}"
+                        )
+                    continue
+                self._pending_cancel_cids.add(cid)
+                self._cancel_reasons[cid] = action.reason
+                self.log.info(f"CancelOrder cid={cid} reason={action.reason}")
+                self.cancel_order(ClientOrderId(cid))
 
             elif isinstance(action, PlaceMakerBid):
                 if (
@@ -1249,6 +1298,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 )
                 cid = order.client_order_id.value
                 self._order_to_window[cid] = (ctx.condition_id, action.intent)
+                self._unaccepted_cids.add(cid)
                 ctx.sm.on_order_acked(
                     client_order_id=cid,
                     outcome=action.outcome,
@@ -1321,20 +1371,43 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
     # ------------------------------------------------------------------
 
     def on_order_accepted(self, event: OrderAccepted) -> None:
-        """Reset consecutive rejection backoff counters once the venue accepts an order."""
+        """Reset rejection backoff, flush any queued pre-accept cancel, or re-evaluate requotes."""
         cid = event.client_order_id.value
+        self._unaccepted_cids.discard(cid)
+        deferred_reason = self._deferred_emergency_cancels.pop(cid, None)
+        had_deferred_requote = cid in self._deferred_requote_cids
+        self._deferred_requote_cids.discard(cid)
+
         meta = self._order_to_window.get(cid)
         cond_id = meta[0] if meta is not None else None
         if cond_id is None:
             inst_meta = self._inst_to_window.get(event.instrument_id)
             if inst_meta is not None:
                 cond_id = inst_meta[0]
-        if cond_id is None:
-            return
-        ctx = self._windows.get(cond_id)
+        ctx = self._windows.get(cond_id) if cond_id is not None else None
         if ctx is not None:
             ctx.consecutive_po_rejects = 0
             ctx.consecutive_tp_min_size_rejects = 0
+
+        if deferred_reason is not None:
+            self._pending_cancel_cids.add(cid)
+            self._cancel_reasons[cid] = deferred_reason
+            self.log.info(f"Flush pre-accept cancel cid={cid} reason={deferred_reason}")
+            self.cancel_order(event.client_order_id)
+            return
+
+        if (
+            had_deferred_requote
+            and ctx is not None
+            and not self._stopping
+            and ctx.book_up is not None
+            and ctx.book_dn is not None
+            and ctx.sm.phase not in (WindowPhase.COOLDOWN, WindowPhase.EXPIRED)
+        ):
+            ts_ns = self._now_ns(event.ts_event)
+            actions = ctx.sm.on_book_update(ts_ns, ctx.book_up, ctx.book_dn)
+            if actions:
+                self._execute_actions(ctx, actions, ts_ns)
 
     def _is_order_closed(self, client_order_id: ClientOrderId) -> bool:
         try:
@@ -1349,7 +1422,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         # Ignore NautilusTrader synthetic expiration-settlement close fills (EXPIRATION-*)
         if cid.startswith("EXPIRATION-"):
             return
-        adverse_inflight = cid in self._pending_cancel_cids
+        adverse_inflight = self._is_adverse_inflight_fill(cid)
         order_meta = self._order_to_window.get(cid)
         inst_meta = self._inst_to_window.get(event.instrument_id)
 
@@ -1396,6 +1469,9 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             self._order_to_window.pop(cid, None)
             self._pending_cancel_cids.discard(cid)
             self._cancel_reasons.pop(cid, None)
+            self._unaccepted_cids.discard(cid)
+            self._deferred_emergency_cancels.pop(cid, None)
+            self._deferred_requote_cids.discard(cid)
 
         if type(self) is BuyOnlyFavoriteMMStrategy:
             self._live_window_cost[cond_id] = (
@@ -1434,6 +1510,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     book_up_ask=ctx.book_up.ask if ctx.book_up is not None else None,
                     book_dn_bid=ctx.book_dn.bid if ctx.book_dn is not None else None,
                     book_dn_ask=ctx.book_dn.ask if ctx.book_dn is not None else None,
+                    strategy_label=self._tg_strategy_label(),
                 )
             )
 
@@ -1524,6 +1601,9 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         meta = self._order_to_window.pop(client_order_id, None)
         self._pending_cancel_cids.discard(client_order_id)
         self._cancel_reasons.pop(client_order_id, None)
+        self._unaccepted_cids.discard(client_order_id)
+        self._deferred_emergency_cancels.pop(client_order_id, None)
+        self._deferred_requote_cids.discard(client_order_id)
         cond_id = meta[0] if meta is not None else None
         if cond_id is None:
             inst_meta = self._inst_to_window.get(instrument_id)

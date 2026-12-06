@@ -606,21 +606,23 @@ def test_per_window_atomic_sizing_freeze_prevents_mid_window_thrash() -> None:
     assert sm.set_unfrozen_sizing(d_smaller) is False
     assert (sm.effective_clip_shares, sm.effective_max_net_shares) == (17.0, 34.0)
 
-    # Early ramp (t_rel=35 < 60, early_ramp_max_inv_pct=0.5 -> 17 sh) caps Clip #2 using frozen 34
+    # Early ramp (t_rel=45 < 60, early_ramp_max_inv_pct=0.5 -> 17 sh) caps Clip #2 using frozen 34
     sm.set_spot_open(100_000.0)
-    sm.on_spot_tick(100_050.0, t0 + 35 * _NS, None, None)
+    sm.on_spot_tick(100_000.0, t0 + 15 * _NS, None, None)
+    sm.on_spot_tick(100_050.0, t0 + 45 * _NS, None, None)
     actions_early = sm.on_book_update(
-        t0 + 35 * _NS,
+        t0 + 45 * _NS,
         BookTop(bid=0.60, ask=0.61),
         BookTop(bid=0.39, ask=0.40),
     )
     assert not any(isinstance(a, PlaceMakerBid) for a in actions_early)
     assert sm.blocked_by_reason.get("early_ramp_cap", 0) >= 1
 
-    # After early_ramp (t_rel=75), Clip #2 sizes cleanly at frozen 17 sh (not 5 sh!)
-    sm.on_spot_tick(100_300.0, t0 + 75 * _NS, None, None)
+    # After early_ramp (t_rel=85), Clip #2 sizes cleanly at frozen 17 sh (not 5 sh!)
+    sm.on_spot_tick(100_250.0, t0 + 55 * _NS, None, None)
+    sm.on_spot_tick(100_300.0, t0 + 85 * _NS, None, None)
     actions_clip2 = sm.on_book_update(
-        t0 + 75 * _NS,
+        t0 + 85 * _NS,
         BookTop(bid=0.58, ask=0.59),
         BookTop(bid=0.41, ask=0.42),
     )
@@ -685,6 +687,7 @@ def test_soft_sl_sizing_and_partial_fill_tail_preservation() -> None:
     assert sm2.apply_window_sizing(dec) is True
     sm2.set_spot_open(100_000.0)
     sm2.on_fill(outcome="Up", qty=17.0, price=0.60, is_taker=False, ts_ns=t0 + 20 * _NS)
+    sm2.on_spot_tick(100_050.0, t0 + 50 * _NS, None, None)
     sm2.on_spot_tick(100_120.0, t0 + 80 * _NS, None, None)
     actions2 = sm2.on_book_update(
         t0 + 80 * _NS,

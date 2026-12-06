@@ -6,6 +6,7 @@ import asyncio
 import gc
 import importlib.metadata
 import sys
+import time
 from dataclasses import replace
 from enum import StrEnum
 from pathlib import Path
@@ -21,7 +22,7 @@ from rich.table import Table
 from poly_mm import __version__
 from poly_mm.backtest import BacktestSummary, run_ablation_suite, run_backtest
 from poly_mm.config import BuyOnlyMMConfig, StrategyParams, load_params
-from poly_mm.ma_regime import MultiTimeframeMAEngine
+from poly_mm.ma_regime import ALL_TIMEFRAMES, MultiTimeframeMAEngine
 from poly_mm.ma_warmup import warmup_ma_engine_async, warmup_ma_engine_sync
 from poly_mm.merge_worker import (
     BatchMergeRedeemWorker,
@@ -34,6 +35,7 @@ from poly_mm.node import (
     REGION_LATENCY_HINT,
     LiveCredentials,
     build_live_node,
+    build_polymarket_multi_interval_instrument_config,
     build_sandbox_exec_config,
     check_live_readiness,
 )
@@ -678,9 +680,16 @@ def paper(
 @app.command()
 def live(
     config: Annotated[
-        Path,
-        typer.Option("--config", "-c", help="Path to StrategyParams JSON config."),
-    ] = Path("config/btc_5m_small.json"),
+        list[Path] | None,
+        typer.Option(
+            "--config",
+            "-c",
+            help=(
+                "Path(s) to StrategyParams JSON config(s). Pass multiple --config flags to run "
+                "independent strategies (e.g. BTC 5m + 15m + 1h) inside one LiveNode."
+            ),
+        ),
+    ] = None,
     dry_run: Annotated[
         bool,
         typer.Option(
@@ -714,7 +723,31 @@ def live(
     ] = "INFO",
 ) -> None:
     """Wire and launch (or dry-run validate) the NautilusTrader 2.0 LiveNode."""
-    params = load_params(config)
+    config_paths = list(config) if config else [Path("config/btc_5m_small.json")]
+    params_list = [load_params(p) for p in config_paths]
+
+    # Enforce strict target separation when hosting multiple strategies in one LiveNode
+    seen_targets: set[tuple[str, int]] = set()
+    unique_symbols: set[str] = set()
+    for path_item, p in zip(config_paths, params_list, strict=True):
+        sym_norm = p.symbol.strip().upper().removesuffix("USDT")
+        key = (sym_norm, p.interval_mins)
+        if key in seen_targets:
+            console.print(
+                f"[red]Duplicate (symbol, interval_mins) target {key} in {path_item}; "
+                "each strategy in a shared LiveNode must target a distinct market interval.[/red]"
+            )
+            raise typer.Exit(code=1)
+        seen_targets.add(key)
+        unique_symbols.add(sym_norm)
+    if len(unique_symbols) > 1:
+        console.print(
+            f"[red]Multi-strategy LiveNode currently requires a shared spot symbol, "
+            f"got {sorted(unique_symbols)}.[/red]"
+        )
+        raise typer.Exit(code=1)
+
+    primary_params = params_list[0]
     creds = LiveCredentials.from_env()
     if proxy:
         creds = replace(creds, binance_proxy_url=proxy, polymarket_proxy_url=proxy)
@@ -735,51 +768,150 @@ def live(
     relayer_backend, backend_label = _select_relayer_backend(backend, creds, dry_run=dry_run)
     worker = BatchMergeRedeemWorker(
         backend=relayer_backend,
-        min_merge_shares=params.min_merge_shares,
-        merge_poll_sec=params.merge_poll_sec,
-        redeem_poll_sec=params.redeem_poll_sec,
-        min_redeem_usdc=params.min_redeem_usdc,
-        merge_settle_debounce_sec=params.merge_settle_debounce_sec,
-        redeem_grace_sec=params.redeem_grace_sec,
+        min_merge_shares=min(p.min_merge_shares for p in params_list),
+        merge_poll_sec=min(p.merge_poll_sec for p in params_list),
+        redeem_poll_sec=min(p.redeem_poll_sec for p in params_list),
+        min_redeem_usdc=min(p.min_redeem_usdc for p in params_list),
+        merge_settle_debounce_sec=min(p.merge_settle_debounce_sec for p in params_list),
+        redeem_grace_sec=min(p.redeem_grace_sec for p in params_list),
     )
 
-    spot_id = _spot_instrument_id(params.symbol)
-    sym = params.symbol.strip().upper().removesuffix("USDT")
-    strategy_id = StrategyId(f"POLY-MM-{sym}{params.interval_mins}M")
-    ma_engine: MultiTimeframeMAEngine | None = (
-        MultiTimeframeMAEngine.from_params(params) if params.needs_ma_engine else None
-    )
-    strategy_cfg = BuyOnlyMMConfig(
-        spot_instrument_id=spot_id,
-        params=params,
-        merge_callback=worker.enqueue_merge,
-        redeem_callback=worker.enqueue_redeem,
-        notifier=notifier if notifier.enabled else None,
-        tg_summary_mins=tg_summary_mins,
-        store=store,
-        ma_engine=ma_engine,
-        strategy_id=strategy_id,
-    )
-    strategy = BuyOnlyFavoriteMMStrategy(strategy_cfg)
-    worker.on_merge_confirmed = strategy.confirm_merge
-    worker.on_redeem_confirmed = strategy.confirm_redeem
-    worker.on_redeem_dropped = strategy.clear_pending_redeem
+    strategies: list[BuyOnlyFavoriteMMStrategy] = []
+    ma_engines: list[tuple[StrategyParams, MultiTimeframeMAEngine]] = []
+    cid_owner: dict[str, BuyOnlyFavoriteMMStrategy] = {}
+    multi_strategy = len(params_list) > 1
 
+    for idx, p in enumerate(params_list):
+        spot_id = _spot_instrument_id(p.symbol)
+        sym = p.symbol.strip().upper().removesuffix("USDT")
+        sid_prefix = "POLY-SNIPER" if p.strategy_type == "mtf_sniper" else "POLY-MM"
+        strategy_id = StrategyId(f"{sid_prefix}-{sym}{p.interval_mins}M")
+        ma_eng: MultiTimeframeMAEngine | None = (
+            MultiTimeframeMAEngine.from_params(p) if p.needs_ma_engine else None
+        )
+        if ma_eng is not None:
+            ma_engines.append((p, ma_eng))
+
+        if multi_strategy:
+            def _make_merge_cb(owner_idx: int):
+                def _cb(cid: str, shares: float) -> None:
+                    cid_owner[cid] = strategies[owner_idx]
+                    worker.enqueue_merge(cid, shares)
+
+                return _cb
+
+            def _make_redeem_cb(owner_idx: int):
+                def _cb(cid: str, est_usdc: float) -> None:
+                    cid_owner[cid] = strategies[owner_idx]
+                    worker.enqueue_redeem(cid, est_usdc)
+
+                return _cb
+
+            def _make_sibling_locked(owner_idx: int):
+                def _fn() -> float:
+                    return sum(
+                        s.locked_collateral_usdc()
+                        for j, s in enumerate(strategies)
+                        if j != owner_idx
+                    )
+
+                return _fn
+
+            def _make_sibling_pnl(owner_idx: int):
+                def _fn() -> float:
+                    return sum(
+                        s._live_cumulative_pnl
+                        for j, s in enumerate(strategies)
+                        if j != owner_idx
+                    )
+
+                return _fn
+
+            merge_cb = _make_merge_cb(idx)
+            redeem_cb = _make_redeem_cb(idx)
+            sib_locked_fn = _make_sibling_locked(idx)
+            sib_pnl_fn = _make_sibling_pnl(idx)
+        else:
+            merge_cb = worker.enqueue_merge
+            redeem_cb = worker.enqueue_redeem
+            sib_locked_fn = None
+            sib_pnl_fn = None
+
+        strategy_cfg = BuyOnlyMMConfig(
+            spot_instrument_id=spot_id,
+            params=p,
+            merge_callback=merge_cb,
+            redeem_callback=redeem_cb,
+            notifier=notifier if notifier.enabled else None,
+            tg_summary_mins=tg_summary_mins,
+            store=store,
+            ma_engine=ma_eng,
+            sibling_locked_collateral_fn=sib_locked_fn,
+            sibling_cumulative_pnl_fn=sib_pnl_fn,
+            strategy_id=strategy_id,
+        )
+        strategies.append(BuyOnlyFavoriteMMStrategy(strategy_cfg))
+
+    if multi_strategy:
+        def _route_merge_confirmed(cid: str, shares: float) -> None:
+            owner = cid_owner.get(cid)
+            if owner is not None:
+                owner.confirm_merge(cid, shares)
+                return
+            for s in strategies:
+                if cid in s._windows or cid in s._merge_enqueue_acct_free:
+                    s.confirm_merge(cid, shares)
+                    return
+
+        def _route_redeem_confirmed(cid: str, usdc: float) -> None:
+            owner = cid_owner.pop(cid, None)
+            if owner is not None:
+                owner.confirm_redeem(cid, usdc)
+                return
+            for s in strategies:
+                if cid in s._pending_redeem_usdc or cid in s._redeem_enqueue_acct_free:
+                    s.confirm_redeem(cid, usdc)
+                    return
+
+        def _route_redeem_dropped(cid: str) -> None:
+            owner = cid_owner.pop(cid, None)
+            if owner is not None:
+                owner.clear_pending_redeem(cid)
+                return
+            for s in strategies:
+                if cid in s._pending_redeem_usdc:
+                    s.clear_pending_redeem(cid)
+                    return
+
+        worker.on_merge_confirmed = _route_merge_confirmed
+        worker.on_redeem_confirmed = _route_redeem_confirmed
+        worker.on_redeem_dropped = _route_redeem_dropped
+    else:
+        primary_strat = strategies[0]
+        worker.on_merge_confirmed = primary_strat.confirm_merge
+        worker.on_redeem_confirmed = primary_strat.confirm_redeem
+        worker.on_redeem_dropped = primary_strat.clear_pending_redeem
+
+    inst_cfg = build_polymarket_multi_interval_instrument_config(
+        [(p.symbol, p.interval_mins) for p in params_list]
+    )
+    min_interval = min(p.interval_mins for p in params_list)
     include_exec = (not dry_run) or (len(missing) == 0)
     node = build_live_node(
-        symbol=params.symbol,
-        interval_mins=params.interval_mins,
+        symbol=primary_params.symbol,
+        interval_mins=min_interval,
         credentials=creds,
-        strategy=strategy,
+        strategies=strategies,
+        instrument_config=inst_cfg,
         log_level=log_level,
         bypass_logging=dry_run,
         include_exec_client=include_exec,
     )
 
     if dry_run:
-        # Validate full bidirectional strategy <-> merge worker wiring
-        assert strategy.config.merge_callback == worker.enqueue_merge
-        assert worker.on_merge_confirmed == strategy.confirm_merge
+        if not multi_strategy:
+            assert strategies[0].config.merge_callback == worker.enqueue_merge
+            assert worker.on_merge_confirmed == strategies[0].confirm_merge
 
         table = Table(
             title="LiveNode Dry-Run Validation (No Network / No Orders)",
@@ -788,11 +920,27 @@ def live(
         )
         table.add_column("Component", style="bold")
         table.add_column("Status / Configuration")
-        table.add_row("Config", f"{config} ({params.symbol} {params.interval_mins}m)")
+        table.add_row(
+            "Config(s)",
+            ", ".join(
+                f"{cfg_p} ({p.symbol} {p.interval_mins}m/{p.strategy_type})"
+                for cfg_p, p in zip(config_paths, params_list, strict=True)
+            ),
+        )
         table.add_row("LiveNode TraderId", str(node.trader_id))
-        table.add_row("Strategy", f"{strategy.__class__.__name__} ({strategy.strategy_id})")
-        table.add_row("Strategy Type", params.strategy_type)
-        table.add_row("Spot Feed", f"{spot_id} (Binance Spot JSON public mode)")
+        table.add_row(
+            "Strategy" if not multi_strategy else "Strategies",
+            (
+                f"{strategies[0].__class__.__name__} ({strategies[0].strategy_id})"
+                if not multi_strategy
+                else " | ".join(f"{s.strategy_id} ({s.params.strategy_type})" for s in strategies)
+            ),
+        )
+        table.add_row("Strategy Type", ", ".join(p.strategy_type for p in params_list))
+        table.add_row(
+            "Spot Feed",
+            f"{_spot_instrument_id(primary_params.symbol)} (Binance Spot JSON public mode)",
+        )
         table.add_row(
             "Polymarket Exec Client",
             "Wired (heartbeat_enabled=True)"
@@ -801,31 +949,42 @@ def live(
         )
         table.add_row(
             "Merge/Redeem Worker",
-            f"{backend_label} | min_merge={params.min_merge_shares} | "
-            f"merge_poll={params.merge_poll_sec}s "
-            f"(debounce={params.merge_settle_debounce_sec}s) | "
-            f"redeem_poll={params.redeem_poll_sec}s "
-            f"(grace={params.redeem_grace_sec}s)",
+            f"{backend_label} | min_merge={worker.min_merge_shares} | "
+            f"merge_poll={worker.merge_poll_sec}s "
+            f"(debounce={worker.merge_settle_debounce_sec}s) | "
+            f"redeem_poll={worker.redeem_poll_sec}s "
+            f"(grace={worker.redeem_grace_sec}s)",
         )
         table.add_row(
             "Callback Wiring",
-            "strategy.merge_callback -> worker.enqueue_merge; "
-            "worker.on_merge_confirmed -> strategy.confirm_merge",
+            (
+                f"cid-routed ({len(strategies)} isolated strategies) <-> BatchMergeRedeemWorker"
+                if multi_strategy
+                else "strategy.merge_callback -> worker.enqueue_merge; "
+                "worker.on_merge_confirmed -> strategy.confirm_merge"
+            ),
         )
         table.add_row(
             "MA Regime",
-            "Enabled (warmup skipped in dry-run)" if params.needs_ma_engine else "Disabled",
+            (
+                "Enabled (warmup skipped in dry-run)"
+                if not multi_strategy
+                else f"Enabled on {len(ma_engines)}/{len(strategies)} strategy(ies) "
+                "(warmup skipped in dry-run)"
+            )
+            if ma_engines
+            else "Disabled",
         )
         table.add_row(
             "Dynamic Sizing",
-            (
-                f"Enabled (risk={params.dynamic_max_risk_pct:.1%}, "
-                f"cap={params.dynamic_max_clip_shares:.0f}/"
-                f"{params.dynamic_max_net_shares_cap:.0f}, "
-                f"reserve={params.dynamic_min_free_reserve_pct:.0%}, "
-                f"dd_stop={params.dynamic_max_drawdown_stop_pct:.0%})"
-                if params.dynamic_sizing_enabled
-                else "Disabled (static clip/max_net)"
+            " | ".join(
+                (
+                    f"{p.interval_mins}m: dyn({p.dynamic_max_risk_pct:.1%}, "
+                    f"cap={p.dynamic_max_clip_shares:.0f}/{p.dynamic_max_net_shares_cap:.0f})"
+                    if p.dynamic_sizing_enabled
+                    else f"{p.interval_mins}m: static({p.clip_shares:.0f}/{p.max_net_shares:.0f})"
+                )
+                for p in params_list
             ),
         )
         console.print(table)
@@ -836,15 +995,27 @@ def live(
         return
 
     async def _run_live(live_node: object) -> None:
-        if ma_engine is not None:
+        if ma_engines:
+            first_params, first_eng = ma_engines[0]
+            max_limit = max(p.ma_warmup_limit for p, _ in ma_engines)
+            max_timeout = max(p.ma_warmup_timeout_sec for p, _ in ma_engines)
             await warmup_ma_engine_async(
-                ma_engine,
-                symbol=params.symbol,
-                limit=params.ma_warmup_limit,
+                first_eng,
+                symbol=first_params.symbol,
+                limit=max_limit,
                 proxy_url=creds.binance_proxy_url,
-                timeout_sec=params.ma_warmup_timeout_sec,
+                timeout_sec=max_timeout,
                 logger=console,
             )
+            if len(ma_engines) > 1:
+                bars_by_tf = first_eng.closed_bars_by_tf()
+                now_ns = time.time_ns()
+                for _, eng in ma_engines[1:]:
+                    for tf in ALL_TIMEFRAMES:
+                        tf_bars = bars_by_tf.get(tf)
+                        if tf_bars:
+                            eng.seed_klines(tf, tf_bars, now_ns=now_ns)
+                    eng.seed_partial_htf_from_1m(now_ns)
         await worker.start()
         try:
             await live_node.run_async()  # type: ignore[attr-defined]
@@ -995,7 +1166,7 @@ def stats(
     console.print(table)
 
     by_symbol = res.get("by_symbol") or []
-    if symbol is None and len(by_symbol) > 1:
+    if len(by_symbol) > 1:
         st_table = Table(
             title="Per-Symbol Breakdown",
             show_header=True,

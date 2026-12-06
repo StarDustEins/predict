@@ -207,6 +207,7 @@ class MARegimeSnapshot:
         params: StrategyParams,
         *,
         sigma_1m_bps: float | None = None,
+        p_fair: float | None = None,
     ) -> MADecision:
         """Deterministic BUILD/ADD gating and pricing adjustment.
 
@@ -228,6 +229,22 @@ class MARegimeSnapshot:
                 allow=False,
                 block_reason="ma_chop_hugging",
                 summary=f"chop(rib={rib_s},x15={self.cross_count_15m},rng={rng_s})",
+            )
+
+        # 1b. Causal 1m MA Ribbon Cross-Pinch No-Trade Zone (opt-in; 0.0 = off)
+        if (
+            params.ma_cross_pinch_ribbon_atr > 0.0
+            and params.ma_cross_pinch_anchor_atr > 0.0
+            and self.ribbon_width_atr is not None
+            and self.anchor_dist_atr is not None
+            and self.ribbon_width_atr <= params.ma_cross_pinch_ribbon_atr + 1e-9
+            and self.anchor_dist_atr <= params.ma_cross_pinch_anchor_atr + 1e-9
+            and (p_fair is None or p_fair < params.ma_cross_pinch_max_fair_prob - 1e-9)
+        ):
+            return MADecision(
+                allow=False,
+                block_reason="ma_cross_pinch",
+                summary=f"pinch(rib={self.ribbon_width_atr:.2f}A,anc={self.anchor_dist_atr:.2f}A)",
             )
 
         # 2. Opposing Structural Wall Guard (Resistance for Up, Support for Down)

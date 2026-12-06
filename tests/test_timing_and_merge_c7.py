@@ -523,7 +523,7 @@ def test_c7_production_btc_config_and_zero_regression_static_configs() -> None:
     assert btc.tp_max_opp_price == pytest.approx(0.0)
     assert btc.tp_dust_opp_price == pytest.approx(0.02)
     assert btc.tp_dust_min_margin_cents == pytest.approx(0.04)
-    assert btc.tp_min_tau_sec == pytest.approx(30.0)
+    assert btc.tp_min_tau_sec == pytest.approx(90.0)
     assert btc.tp_taker_max_ask == pytest.approx(0.02)
     assert btc.tp_taker_min_notional_usdc == pytest.approx(1.02)
     assert btc.merge_settle_debounce_sec == pytest.approx(2.5)

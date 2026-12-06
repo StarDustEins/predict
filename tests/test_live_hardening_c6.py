@@ -733,7 +733,9 @@ def test_eqband_12_to_10_taper_and_production_config() -> None:
     assert btc.high_fair_max_overpay == pytest.approx(-0.005)
     assert btc.add_cooldown_sec == pytest.approx(10.0)
     assert btc.activity_burst_min_adverse_bps == pytest.approx(1.0)
-    assert btc.entry_min_signed_30s_bps == pytest.approx(0.0)
+    assert btc.entry_min_signed_30s_bps == pytest.approx(1.5)
+    assert btc.add_min_signed_30s_bps == pytest.approx(3.5)
+    assert btc.entry_max_fav_10s_bps == pytest.approx(22.0)
     assert btc.spot_shock_pre_submit_guard is True
     assert btc.soft_sl_cooldown_sec == pytest.approx(0.0)
     assert btc.soft_sl_clip_multiple == pytest.approx(2.0)
