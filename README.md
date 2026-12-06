@@ -87,7 +87,7 @@ flowchart LR
 | **2. 多周期 MA 体制（`MA Regime`）** | 监控 `5m_ema50`、`15m_ema20`、`5m/15m/1h` `sma99/200/220/250` 阻力墙与支撑位：靠近阻力墙（`<= 0.6 ATR`）叠加折价惩罚 `-0.04` 并收紧止损；顺风支撑给予 `+0.01` 报价奖励；过度拉伸（`> 3.0 ATR`）阻断追高。 | 严格因果（仅消费已收盘 Bar），过滤逆大级别均线阻力硬顶的单边死扛。 |
 | **3. `C7` 盘中择时与反接飞刀防线** | `min_open_sec = 12s` 避开开盘噪点；前 30s 要求高确信地板 `early_min_fair_prob = 0.65`；`entry_cutoff_sec = 30s`（`entry_cutoff_pct = 0.90`）在低 Gamma 尾盘捕捉确定性收益；**反接飞刀**（`entry_min_signed_30s_bps = 0.0` + `0.5bp` 挂撤滞回死区）、**提交前 Spot Shock 预检**（`spot_shock_pre_submit_guard = true`）与 `add_cooldown_sec = 10s`。 | 彻底消除开局 `0.8ms` 发单即撤自激风暴，避免在高延迟下逆 30s 动量接飞刀，420 窗口双延迟（`120ms/600ms`）收益与 Calmar 同步大幅抬升。 |
 | **4. 极尾 `<= 0.02` 锁盈（Notional-Gated IOC）** | 关闭普通 `0.05–0.08` 价位 `TP_LOCK`（`tp_max_opp_price = 0.0`），仅在对手盘 `<= 0.02` 触发极尾锁盈：小资金（`< $300`，名义金额 `< $1.02`）用零费 Maker 被动挂单；资金成长至 `$300+`（`>= 51 sh`）自动升级为 `< 0.1¢` 手续费 IOC Taker 瞬时扫尾回笼。 | 实盘与 420w 消融证明 `0.05–0.08` 锁盈为仅 `2.5%` 的反转风险支付了 **2.5×–3.2× 溢价保险费**；极尾 `<= 0.02` 兼顾近 91% 合并周转率与复利中位净值最大化。 |
-| **5. Buffett-Kelly 动态复利（`EQBAND_12_to_10`）** | 按真实净值动态计算每窗口 `clip / max_net`：风险预算在 `$250 → $500` 间由 `12%` 平滑收敛至 `10%`，配合 `25%` 现金保留、三档回撤刹车（`8%/14%/20% → 0.70x/0.45x/0.25x`）、高波节流与 `40%` 熔断止损。 | 在控制破产/熔断风险下实现自动复利增长，且仅以真实已结算资金更新 HWM。 |
+| **5. Buffett-Kelly 动态复利（`EQBAND_8_to_7`）** | 按真实净值动态计算每窗口 `clip / max_net`：风险预算在 `$250 → $500` 间由 `8%` 平滑收敛至 `7%`（配合 `entry_max_price = 0.82` 切掉 600ms 最毒高价负偏态尾），以及 `25%` 现金保留、三档回撤刹车（`8%/14%/20% → 0.70x/0.45x/0.25x`）、高波节流与 `40%` 熔断止损。 | 在真实 600ms CLOB 延迟与 Harsh 毒流压测下，将 40% 熔断爆仓率从 `7.6%` 降至 `0.0%`，14 天 Harsh 复利中位净值反升 `+26%`，且仅以真实已结算资金更新 HWM。 |
 | **6. 实盘执行与资金记账加固（`FIX-1..4` + `M3-BUG-1..4` + `QueryAccount`）** | `HARD_SL` 5s 在途锁 + `taker_slip_cap = 0.02` 防 4× 过冲；`_unsettled_fill_spend` 消除止损合并虚增信用；尾单自动并入在途合并防粉尘滞留；按 `condition_id` `2.5s` 合并防抖 + 到期 `120s` 赎回宽限 + `on_redeem_dropped` 自动结算清理；**原生 `query_account(account_id)`** 在合并/赎回/空仓心跳主动刷新 CLOB 余额，并由 `_allow_hwm_update()` 统一拦截临时在途桥接虚高 HWM。 | 根除实盘 Relayer 链上回款后 Nautilus `AccountState` 停滞 8 分钟引发的“盈利反被误判回撤缩仓”故障，以及 v2 自动结算与 `pending_redeem` 的临时双算风险。 |
 
 ---
@@ -126,7 +126,7 @@ flowchart LR
 
 | 配置文件 | 标的 / 周期 | 动态复利 (`risk / cap`) | 择时 (`open / cutoff / early_p`) | 分层折价 (`base / hi>=p`) | `TP_LOCK` 模式 | MA 体制 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **[`btc_5m_compounding_ma_merge.json`](config/btc_5m_compounding_ma_merge.json)** *(主力实盘 C7)* | `BTC 5m` | `12%→10%` (`$250→$500`), 上限 `75/150 sh` | `12s / 30s (90%) / 0.65` | `-0.035 / -0.005 (>=0.81)` | 仅 `<= 0.02`（`>= $1.02` IOC） | 开启 |
+| **[`btc_5m_compounding_ma_merge.json`](config/btc_5m_compounding_ma_merge.json)** *(主力实盘 C7)* | `BTC 5m` | `8%→7%` (`$250→$500`), 上限 `75/150 sh` | `12s / 30s (90%) / 0.65` (`<=0.82`) | `-0.035 / -0.005 (>=0.81)` | 仅 `<= 0.02`（`>= $1.02` IOC） | 开启 |
 | [`eth_5m_compounding_ma_merge.json`](config/eth_5m_compounding_ma_merge.json) | `ETH 5m` | `6.5%`, 上限 `15/30 sh` | `8s / 60s (80%) / —` | `-0.030` | `<= 0.08`（dust `0.04`） | 开启 |
 | [`eth_5m_paper_ma.json`](config/eth_5m_paper_ma.json) | `ETH 5m` | 静态 `10/15 sh`（Paper） | `8s / 60s (80%) / —` | `-0.030` | `<= 0.08` | 开启 |
 | [`btc_5m_paper_ma.json`](config/btc_5m_paper_ma.json) | `BTC 5m` | 静态 `10/15 sh`（Paper） | `8s / 60s (80%) / —` | `-0.030` | `<= 0.08` | 开启 |

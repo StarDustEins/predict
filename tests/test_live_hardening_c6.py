@@ -739,24 +739,25 @@ def test_eqband_12_to_10_taper_and_production_config() -> None:
     assert btc.soft_sl_clip_multiple == pytest.approx(2.0)
     assert btc.taker_slip_cap == pytest.approx(0.02)
     assert btc.merge_poll_sec == pytest.approx(3.0)
-    assert btc.dynamic_max_risk_pct == pytest.approx(0.12)
-    assert btc.dynamic_alpha_high_eq_pct == pytest.approx(0.10)
+    assert btc.entry_max_price == pytest.approx(0.82)
+    assert btc.dynamic_max_risk_pct == pytest.approx(0.08)
+    assert btc.dynamic_alpha_high_eq_pct == pytest.approx(0.07)
     assert btc.dynamic_alpha_taper_start_usdc == pytest.approx(250.0)
     assert btc.dynamic_alpha_taper_end_usdc == pytest.approx(500.0)
     assert btc.dynamic_max_drawdown_stop_pct == pytest.approx(0.40)
 
-    # Verify exact effective alpha points:
-    # $100 -> 0.12 -> floor(100*0.12/0.674)=17 -> 8/16
-    # $250 -> 0.12 -> floor(250*0.12/0.674)=44 -> 22/44
-    # $375 -> 0.11 -> floor(375*0.11/0.674)=61 -> 30/60
-    # $500 -> 0.10 -> floor(500*0.10/0.674)=74 -> 37/74
-    # $800 -> 0.10 -> floor(800*0.10/0.674)=118 -> 59/118
+    # Verify exact effective alpha points (8% -> 7% taper across $250 -> $500):
+    # $100 -> 0.08  -> floor(100*0.08/0.674)=11  -> 5/10
+    # $250 -> 0.08  -> floor(250*0.08/0.674)=29  -> 14/28
+    # $375 -> 0.075 -> floor(375*0.075/0.674)=41 -> 20/40
+    # $500 -> 0.07  -> floor(500*0.07/0.674)=51  -> 25/50
+    # $800 -> 0.07  -> floor(800*0.07/0.674)=83  -> 41/82
     expected = [
-        (100.0, 8.0, 16.0),
-        (250.0, 22.0, 44.0),
-        (375.0, 30.0, 60.0),
-        (500.0, 37.0, 74.0),
-        (800.0, 59.0, 118.0),
+        (100.0, 5.0, 10.0),
+        (250.0, 14.0, 28.0),
+        (375.0, 20.0, 40.0),
+        (500.0, 25.0, 50.0),
+        (800.0, 41.0, 82.0),
     ]
     for eq, exp_clip, exp_max in expected:
         dec = compute_dynamic_sizing(
@@ -772,16 +773,16 @@ def test_eqband_12_to_10_taper_and_production_config() -> None:
         )
 
     # Disabled taper (dynamic_alpha_high_eq_pct=0.0) keeps flat dynamic_max_risk_pct
-    flat_12 = btc.model_copy(update={"dynamic_alpha_high_eq_pct": 0.0})
+    flat_08 = btc.model_copy(update={"dynamic_alpha_high_eq_pct": 0.0})
     dec_flat_500 = compute_dynamic_sizing(
         equity_usdc=500.0,
         free_usdc=500.0,
         peak_equity_usdc=500.0,
-        params=flat_12,
+        params=flat_08,
         sigma_1m_bps=20.0,
     )
-    # floor(500*0.12/0.674) = 89 -> 44/88
-    assert (dec_flat_500.clip_shares, dec_flat_500.max_net_shares) == (44.0, 88.0)
+    # floor(500*0.08/0.674) = 59 -> 29/58
+    assert (dec_flat_500.clip_shares, dec_flat_500.max_net_shares) == (29.0, 58.0)
 
 
 def test_anti_falling_knife_and_pre_submit_spot_shock_guards() -> None:

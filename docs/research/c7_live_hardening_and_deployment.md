@@ -78,3 +78,14 @@
 3. **无中断切机规程**：
    - 新机先通过 `UV_PYTHON_INSTALL_DIR=/opt/poly-mm/python` 完成依赖安装与 `sudo -u polymm ... poly-mm live --dry-run` 校验；
    - 在整点 `:00/:05` 窗口 `0–12s`（`pre_open` 零成交静默期）先 `stop + disable` 旧机服务，确认零持仓与零新成交后再同步 `trades.db*`（`PRAGMA wal_checkpoint(TRUNCATE)`）并拉起新机，杜绝同私钥双开与孤儿仓。
+
+### 5.1 瑞士实盘延迟与多所行情源对比实测
+
+- **CLOB 撮合延迟真相**：瑞士机房 `QueryAccount` 纯网络 RTT 仅 `31ms`，但美盘活跃期 Polymarket CLOB 服务器端 `SubmitOrder → OrderAccepted` 中位数达 **`592ms`**、`CancelOrder → OrderCanceled` 中位数达 **`628ms`**。因此实盘参数必须按 **`600ms + Harsh 600ms`** 校准：
+  - 将 `entry_max_price` 从 `0.85` 收紧至 **`0.82`**（`600ms` MaxDD `-24.5%`，Calmar `7.05 → 9.29`，`Harsh 600ms` 收益 `+79.17 → +98.62`）；
+  - 将 `dynamic_max_risk_pct` 从 `12% → 10%` 降档至 **`8% → 7%`**（14 天 Harsh 复利中位净值 `+26%`，40% 熔断率从 `7.6%` 降至 `0.0%`）。
+- **现货行情源实测（从瑞士 `europe-west6` 实测单程事件到达延迟与 4 秒 tick 密度）**：
+  - `Deribit Perp`：`53.6ms`（仅 `14 ticks/4s`，且价格发现滞后 Binance 约 `~1,000ms`）；
+  - `Coinbase USD`：`69.8ms`（`453 ticks/4s`，原生 USD 零 USDT 基差，适合作为未来双源辅助，但不宜单源替换）；
+  - **`Binance Spot`（保留主源）**：`126.6ms`（**`1,508 ticks/4s`**，流动性与价格发现领先全球 `~500–1,000ms`，且当前主要延迟瓶颈在 Polymarket `600ms` 撮合队列而非 Binance `126ms`）；
+  - `Bybit Spot`（`131.2ms`）与 `OKX Spot`（`198.7ms`）均慢于 Binance。

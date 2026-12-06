@@ -174,15 +174,15 @@ def test_dynamic_sizing_disabled_bit_for_bit_passthrough() -> None:
 def test_btc_and_eth_sizing_schedule_and_liquidity_caps() -> None:
     btc = _btc_compounding_params()
     expected_btc = [
-        (40.0, 7.0, 7.0, False),
-        (60.0, 5.0, 10.0, False),
-        (80.0, 7.0, 14.0, False),
-        (100.0, 8.0, 16.0, False),
-        (150.0, 13.0, 26.0, False),
-        (250.0, 22.0, 44.0, False),
-        (300.0, 25.0, 50.0, False),
-        (500.0, 37.0, 74.0, False),
-        (1000.0, 74.0, 148.0, False),
+        (40.0, 5.0, 5.0, False),
+        (60.0, 7.0, 7.0, False),
+        (80.0, 9.0, 9.0, False),
+        (100.0, 5.0, 10.0, False),
+        (150.0, 8.0, 16.0, False),
+        (250.0, 14.0, 28.0, False),
+        (300.0, 17.0, 34.0, False),
+        (500.0, 25.0, 50.0, False),
+        (1000.0, 51.0, 102.0, False),
         (2000.0, 75.0, 150.0, True),
     ]
     for eq, exp_clip, exp_max, exp_liq in expected_btc:
@@ -228,7 +228,7 @@ def test_three_tier_cppi_drawdown_brake_and_smooth_hwm_recovery() -> None:
     )
     assert d0.dd_mult == 1.0
     assert d0.brake_active is False
-    assert (d0.clip_shares, d0.max_net_shares) == (25.0, 50.0)
+    assert (d0.clip_shares, d0.max_net_shares) == (17.0, 34.0)
 
     # Tier 1 (>= 8% DD -> 0.70x)
     d1 = compute_dynamic_sizing(
@@ -287,14 +287,14 @@ def test_two_tier_causal_vol_throttle() -> None:
         equity_usdc=300.0, free_usdc=300.0, peak_equity_usdc=300.0, params=btc, sigma_1m_bps=22.0
     )
     assert d_calm.vol_mult == 1.0
-    assert (d_calm.clip_shares, d_calm.max_net_shares) == (25.0, 50.0)
+    assert (d_calm.clip_shares, d_calm.max_net_shares) == (17.0, 34.0)
 
     d_v1 = compute_dynamic_sizing(
         equity_usdc=300.0, free_usdc=300.0, peak_equity_usdc=300.0, params=btc, sigma_1m_bps=28.0
     )
     assert d_v1.vol_mult == pytest.approx(0.60)
     assert d_v1.reason == "vol_thr_1"
-    assert (d_v1.clip_shares, d_v1.max_net_shares) == (15.0, 30.0)
+    assert (d_v1.clip_shares, d_v1.max_net_shares) == (10.0, 20.0)
     assert "vol=0.60x" in d_v1.format_heartbeat()
 
     d_v2 = compute_dynamic_sizing(
@@ -302,7 +302,7 @@ def test_two_tier_causal_vol_throttle() -> None:
     )
     assert d_v2.vol_mult == pytest.approx(0.40)
     assert d_v2.reason == "vol_thr_2"
-    assert (d_v2.clip_shares, d_v2.max_net_shares) == (10.0, 20.0)
+    assert (d_v2.clip_shares, d_v2.max_net_shares) == (6.0, 12.0)
 
     # Multiplicative combination with CPPI DD brake
     d_both = compute_dynamic_sizing(
@@ -591,12 +591,12 @@ def test_per_window_atomic_sizing_freeze_prevents_mid_window_thrash() -> None:
     d_initial = compute_dynamic_sizing(
         equity_usdc=300.0, free_usdc=300.0, peak_equity_usdc=300.0, params=params, sigma_1m_bps=20.0
     )
-    assert (d_initial.clip_shares, d_initial.max_net_shares) == (25.0, 50.0)
+    assert (d_initial.clip_shares, d_initial.max_net_shares) == (17.0, 34.0)
     assert sm.set_unfrozen_sizing(d_initial) is True
-    assert (sm.effective_clip_shares, sm.effective_max_net_shares) == (25.0, 50.0)
+    assert (sm.effective_clip_shares, sm.effective_max_net_shares) == (17.0, 34.0)
 
     # First fill defensively freezes sizing even if freeze_sizing wasn't called yet
-    sm.on_fill(outcome="Up", qty=25.0, price=0.65, is_taker=False, ts_ns=t0 + 15 * _NS)
+    sm.on_fill(outcome="Up", qty=17.0, price=0.65, is_taker=False, ts_ns=t0 + 15 * _NS)
     assert sm.sizing_frozen is True
 
     # Mid-window cash drop must NOT alter frozen clip/max_net
@@ -604,9 +604,9 @@ def test_per_window_atomic_sizing_freeze_prevents_mid_window_thrash() -> None:
         equity_usdc=80.0, free_usdc=40.0, peak_equity_usdc=300.0, params=params, sigma_1m_bps=20.0
     )
     assert sm.set_unfrozen_sizing(d_smaller) is False
-    assert (sm.effective_clip_shares, sm.effective_max_net_shares) == (25.0, 50.0)
+    assert (sm.effective_clip_shares, sm.effective_max_net_shares) == (17.0, 34.0)
 
-    # Early ramp (t_rel=35 < 60, early_ramp_max_inv_pct=0.5 -> 25 sh) caps Clip #2 using frozen 50
+    # Early ramp (t_rel=35 < 60, early_ramp_max_inv_pct=0.5 -> 17 sh) caps Clip #2 using frozen 34
     sm.set_spot_open(100_000.0)
     sm.on_spot_tick(100_050.0, t0 + 35 * _NS, None, None)
     actions_early = sm.on_book_update(
@@ -617,7 +617,7 @@ def test_per_window_atomic_sizing_freeze_prevents_mid_window_thrash() -> None:
     assert not any(isinstance(a, PlaceMakerBid) for a in actions_early)
     assert sm.blocked_by_reason.get("early_ramp_cap", 0) >= 1
 
-    # After early_ramp (t_rel=75), Clip #2 sizes cleanly at frozen 25 sh (not 5 sh!)
+    # After early_ramp (t_rel=75), Clip #2 sizes cleanly at frozen 17 sh (not 5 sh!)
     sm.on_spot_tick(100_300.0, t0 + 75 * _NS, None, None)
     actions_clip2 = sm.on_book_update(
         t0 + 75 * _NS,
@@ -626,7 +626,7 @@ def test_per_window_atomic_sizing_freeze_prevents_mid_window_thrash() -> None:
     )
     bids = [a for a in actions_clip2 if isinstance(a, PlaceMakerBid)]
     assert len(bids) == 1
-    assert bids[0].size == pytest.approx(25.0)
+    assert bids[0].size == pytest.approx(17.0)
 
 
 # ======================================================================
@@ -851,9 +851,9 @@ def test_paper_mode_dynamic_sizing_and_heartbeat_telemetry(tmp_path: Path) -> No
     assert bal == (100.0, 100.0)
     dec0 = paper_on._bankroll_tracker.last_decision
     assert dec0 is not None
-    assert (dec0.clip_shares, dec0.max_net_shares) == (8.0, 16.0)
+    assert (dec0.clip_shares, dec0.max_net_shares) == (5.0, 10.0)
 
-    # Simulate winning settlement (+$50 -> equity $150 -> sizing compounds to 13/26!)
+    # Simulate winning settlement (+$50 -> equity $150 -> sizing compounds to 8/16!)
     t0 = 1_700_000_000 * _NS
     up_inst = _make_binary_option("0xPWIN", "UP", "Up", t0, t0 + 300 * _NS, symbol="BTC")
     dn_inst = _make_binary_option("0xPWIN", "DN", "Down", t0, t0 + 300 * _NS, symbol="BTC")
@@ -870,16 +870,16 @@ def test_paper_mode_dynamic_sizing_and_heartbeat_telemetry(tmp_path: Path) -> No
     assert paper_on._bankroll_tracker.peak_equity_usdc == pytest.approx(150.0)
     dec1 = paper_on._bankroll_tracker.last_decision
     assert dec1 is not None
-    assert (dec1.clip_shares, dec1.max_net_shares) == (13.0, 26.0)
+    assert (dec1.clip_shares, dec1.max_net_shares) == (8.0, 16.0)
 
     summary_on = paper_on.get_paper_summary()
     assert summary_on["paper_equity_usdc"] == pytest.approx(150.0)
-    assert summary_on["dynamic_sizing"]["clip_shares"] == 13.0
+    assert summary_on["dynamic_sizing"]["clip_shares"] == 8.0
 
     # Heartbeat appends sz=... ONLY when enabled
     hb_event = SimpleNamespace(name="paper_heartbeat", ts_event=t0 + 310 * _NS)
     paper_on.on_time_event(hb_event)  # type: ignore[arg-type]
-    assert any("sz=13/26 hwm=150.0 dd=0.0%" in msg for msg in paper_on.captured_logs)
+    assert any("sz=8/16 hwm=150.0 dd=0.0%" in msg for msg in paper_on.captured_logs)
 
     # Disabled paper mode emits zero sz= tag and dynamic_sizing=None
     params_off = load_params(CONFIG_DIR / "btc_5m_36u_ma_merge.json")
