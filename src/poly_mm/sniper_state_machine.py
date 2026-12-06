@@ -118,9 +118,10 @@ class SniperWindowStateMachine(WindowStateMachine):
             ts_ns=ts_ns,
             sigma_1m_bps=self.vol_estimator.sigma_1m_bps,
         )
+        effective_macro_score = mtf_snap.macro_score if mtf_snap.macro_ready else 0.0
         p_model_up = trend_adjusted_fair_prob_up(
             base_p_up,
-            mtf_snap.macro_score,
+            effective_macro_score,
             timing.tau_sec,
             self.duration_sec,
             twap_window_sec=self.params.twap_window_sec,
@@ -133,7 +134,10 @@ class SniperWindowStateMachine(WindowStateMachine):
         self.last_p_model_up = p_model_up
         return (timing, p_model_up, p_model_dn, mtf_snap)
 
-    def _has_adverse_spot_shock(self, outcome: Outcome) -> bool:
+    def _has_adverse_spot_shock(self, outcome: Outcome, ts_ns: int) -> bool:
+        if self.last_spot_ts_ns <= 0:
+            return False
+        dt_spot_ms = max(0.0, (ts_ns - self.last_spot_ts_ns) / 1e6)
         ret_500 = self.shock_monitor.ret_500ms_bps
         ret_1500 = self.shock_monitor.ret_1500ms_bps
         ret_3000 = self.shock_monitor.ret_3000ms_bps
@@ -141,17 +145,19 @@ class SniperWindowStateMachine(WindowStateMachine):
         adverse_1500 = -ret_1500 if outcome == "Up" else ret_1500
         adverse_3000 = -ret_3000 if outcome == "Up" else ret_3000
 
-        if adverse_500 >= self.params.spot_shock_500ms_bps:
+        if dt_spot_ms <= 500.0 and adverse_500 >= self.params.spot_shock_500ms_bps:
             return True
-        if adverse_1500 >= self.params.spot_shock_1500ms_bps:
+        if dt_spot_ms <= 1500.0 and adverse_1500 >= self.params.spot_shock_1500ms_bps:
             return True
         if (
-            self.params.spot_shock_3000ms_bps > 0.0
+            dt_spot_ms <= 3000.0
+            and self.params.spot_shock_3000ms_bps > 0.0
             and adverse_3000 >= self.params.spot_shock_3000ms_bps
         ):
             return True
         return bool(
-            self.params.activity_burst_ratio_cap > 0.0
+            dt_spot_ms <= 3000.0
+            and self.params.activity_burst_ratio_cap > 0.0
             and self.shock_monitor.activity_burst_ratio >= self.params.activity_burst_ratio_cap
             and max(adverse_1500, adverse_3000) >= self.params.activity_burst_min_adverse_bps
         )
@@ -162,7 +168,7 @@ class SniperWindowStateMachine(WindowStateMachine):
         timing: SettlementTiming,
         mtf_snap: MultiTimeframeTrendSnapshot,
     ) -> float:
-        if not (timing.aligns_1h_close or timing.aligns_15m_close):
+        if not mtf_snap.macro_ready or not (timing.aligns_1h_close or timing.aligns_15m_close):
             return 0.0
         aligned = (side == "Up" and mtf_snap.macro_dir == 1) or (
             side == "Down" and mtf_snap.macro_dir == -1
@@ -206,6 +212,22 @@ class SniperWindowStateMachine(WindowStateMachine):
             return 0.0
         return round(sized, 2)
 
+    def _valid_taker_ask(self, book: BookTop) -> float | None:
+        """Validate book ask/bid finiteness & non-crossedness and return tick-aligned max_price."""
+        if (
+            not math.isfinite(book.ask)
+            or not math.isfinite(book.bid)
+            or book.bid < 0.0
+            or not (0.0 < book.ask < 1.0)
+        ):
+            return None
+        if book.bid > 0.0 and book.ask <= book.bid:
+            return None
+        max_px = min(0.99, round_up_tick(book.ask, self.params.tick_size))
+        if not (0.0 < max_px < 1.0):
+            return None
+        return max_px
+
     def _post_only_target_bid(
         self,
         book: BookTop,
@@ -214,14 +236,19 @@ class SniperWindowStateMachine(WindowStateMachine):
         max_price: float,
     ) -> float | None:
         tick = self.params.tick_size
-        if book.bid > 0.0:
-            p_bid = min(round_down_tick(book.bid, tick), p_target)
-        else:
-            p_bid = p_target
-        if book.ask > 0.0:
-            post_only_cap = round_down_tick(book.ask - tick, tick)
-            p_bid = min(p_bid, post_only_cap)
-        p_bid = round_down_tick(p_bid, tick)
+        if (
+            not math.isfinite(book.bid)
+            or not math.isfinite(book.ask)
+            or not math.isfinite(p_target)
+            or book.bid <= 0.0
+            or book.ask <= tick
+            or book.ask >= 1.0
+            or book.ask <= book.bid
+        ):
+            return None
+        p_bid = min(round_down_tick(book.bid, tick), p_target)
+        post_only_cap = round_down_tick(book.ask - tick, tick)
+        p_bid = round_down_tick(min(p_bid, post_only_cap), tick)
         if p_bid < tick - 1e-9:
             return None
         if p_bid < min_price - 1e-9 or p_bid > max_price + 1e-9:
@@ -307,7 +334,9 @@ class SniperWindowStateMachine(WindowStateMachine):
             if timing.tau_sec <= 0.0:
                 self.phase = WindowPhase.EXPIRED
                 return [self._record_cancel(order, "window_expired")]
-            if self.params.cancel_on_move_enabled and self._has_adverse_spot_shock(order.outcome):
+            if self.params.cancel_on_move_enabled and self._has_adverse_spot_shock(
+                order.outcome, ts_ns
+            ):
                 self.cancel_cooldown_until_ns = ts_ns + self.params.cancel_cooldown_ms * 1_000_000
                 self.phase = WindowPhase.COOLDOWN
                 return [self._record_cancel(order, "spot_shock_com")]
@@ -366,18 +395,18 @@ class SniperWindowStateMachine(WindowStateMachine):
             return False
 
         opp_book = book_dn if opp == "Down" else book_up
-        tick = self.params.tick_size
 
         # 1a. Notional-gated IOC taker sweep (<= tp_taker_max_ask)
+        tp_ask = self._valid_taker_ask(opp_book)
         if (
             self.params.tp_taker_max_ask > 0.0
-            and opp_book.ask > 0.0
-            and opp_book.ask <= self.params.tp_taker_max_ask + 1e-9
+            and tp_ask is not None
+            and tp_ask <= self.params.tp_taker_max_ask + 1e-9
         ):
-            taker_margin = 1.0 - (dom_vwap + opp_book.ask)
+            taker_margin = 1.0 - (dom_vwap + tp_ask)
             if (
                 taker_margin >= self.params.tp_dust_min_margin_cents - 1e-9
-                and opp_book.ask * net_qty >= self.params.tp_taker_min_notional_usdc - 1e-9
+                and tp_ask * net_qty >= self.params.tp_taker_min_notional_usdc - 1e-9
             ):
                 active = self.active_order
                 inflight_same_opp = (
@@ -392,7 +421,7 @@ class SniperWindowStateMachine(WindowStateMachine):
                 if (
                     not self._is_taker_inflight(ts_ns)
                     and safe_shares >= self.params.dust_shares
-                    and opp_book.ask * safe_shares
+                    and tp_ask * safe_shares
                     >= self.params.tp_taker_min_notional_usdc - 1e-9
                 ):
                     self.phase = WindowPhase.TP_LOCKING
@@ -402,7 +431,7 @@ class SniperWindowStateMachine(WindowStateMachine):
                         PlaceTakerBuy(
                             outcome=opp,
                             shares=safe_shares,
-                            max_price=min(0.99, round_up_tick(opp_book.ask, tick)),
+                            max_price=tp_ask,
                             intent=OrderIntent.TP_LOCK,
                         )
                     )
@@ -416,7 +445,15 @@ class SniperWindowStateMachine(WindowStateMachine):
             return False
 
         # 1b. Zero-fee Maker TP_LOCK (<= tp_dust_opp_price or <= tp_max_opp_price)
-        opp_bid_peg = self._post_only_bid_peg(opp_book)
+        opp_bid_peg = (
+            self._post_only_bid_peg(opp_book)
+            if (
+                math.isfinite(opp_book.bid)
+                and math.isfinite(opp_book.ask)
+                and opp_book.ask > opp_book.bid
+            )
+            else None
+        )
         if opp_bid_peg is not None:
             locked_margin = 1.0 - (dom_vwap + opp_bid_peg)
             normal_tp = (
@@ -485,7 +522,7 @@ class SniperWindowStateMachine(WindowStateMachine):
             eff_soft_sl_loss_cents = self.params.soft_sl_loss_cents
 
         # Stage 2 Hard SL (Taker IOC Buy-Opposite)
-        if opp_book.ask > 0.0:
+        if math.isfinite(opp_book.ask) and opp_book.ask > 0.0:
             eff_opp_ask = effective_taker_price(opp_book.ask, self.params.taker_fee_theta)
             hard_loss = eff_opp_ask + dom_vwap - 1.0
             if (
@@ -528,7 +565,15 @@ class SniperWindowStateMachine(WindowStateMachine):
             return False
 
         # Stage 1 Soft SL (Maker Buy-Opposite)
-        opp_bid_peg = self._post_only_bid_peg(opp_book)
+        opp_bid_peg = (
+            self._post_only_bid_peg(opp_book)
+            if (
+                math.isfinite(opp_book.bid)
+                and math.isfinite(opp_book.ask)
+                and opp_book.ask > opp_book.bid
+            )
+            else None
+        )
         if opp_bid_peg is not None:
             soft_loss = opp_bid_peg + dom_vwap - 1.0
             if (
@@ -613,22 +658,26 @@ class SniperWindowStateMachine(WindowStateMachine):
             self._record_blocked("settle_adverse_1m_mom")
             return False
 
-        if self.params.spot_shock_pre_submit_guard and self._has_adverse_spot_shock(side):
+        if self.params.spot_shock_pre_submit_guard and self._has_adverse_spot_shock(side, ts_ns):
             self._record_blocked("settle_spot_shock")
             return False
 
         book = book_up if side == "Up" else book_dn
         ev_discount = self._htf_ev_discount(side, timing, mtf_snap)
+        eff_max_price = (
+            min(self.params.sniper_settle_max_price, self.params.post_tp_max_price)
+            if (dom is None and self.tp_cycles > 0)
+            else self.params.sniper_settle_max_price
+        )
 
         # Taker IOC first (catches lagging asks in the final countdown & 60s TWAP lock-in)
+        taker_px = self._valid_taker_ask(book)
         if (
             self.params.sniper_allow_taker
-            and book.ask > 0.0
-            and self.params.sniper_settle_min_price - 1e-9
-            <= book.ask
-            <= self.params.sniper_settle_max_price + 1e-9
+            and taker_px is not None
+            and self.params.sniper_settle_min_price - 1e-9 <= taker_px <= eff_max_price + 1e-9
         ):
-            p_eff = effective_taker_price(book.ask, self.params.taker_fee_theta)
+            p_eff = effective_taker_price(taker_px, self.params.taker_fee_theta)
             ev_taker = p_side - p_eff
             min_taker_ev = max(0.005, self.params.sniper_settle_min_taker_ev - ev_discount)
             if ev_taker >= min_taker_ev - 1e-9:
@@ -640,12 +689,12 @@ class SniperWindowStateMachine(WindowStateMachine):
                     self.phase = WindowPhase.BUILDING
                     self.last_signal_track = "sniper_settle_taker"
                     self._pending_taker_track = "sniper_settle_taker"
-                    self.last_best_bid_peg = book.ask
+                    self.last_best_bid_peg = taker_px
                     actions.append(
                         PlaceTakerBuy(
                             outcome=side,
                             shares=size,
-                            max_price=min(0.99, round(book.ask, 4)),
+                            max_price=taker_px,
                             intent=OrderIntent.BUILD,
                         )
                     )
@@ -662,7 +711,7 @@ class SniperWindowStateMachine(WindowStateMachine):
                 book,
                 p_target,
                 self.params.sniper_settle_min_price,
-                self.params.sniper_settle_max_price,
+                eff_max_price,
             )
             if p_bid is not None and (p_side - p_bid) >= min_maker_ev - 1e-9:
                 size = self._compute_sniper_size(p_side, p_bid)
@@ -739,23 +788,27 @@ class SniperWindowStateMachine(WindowStateMachine):
                     return False
 
         # Wait for flash-crash SpotShock to settle before catching a dip
-        if self.params.spot_shock_pre_submit_guard and self._has_adverse_spot_shock(side):
+        if self.params.spot_shock_pre_submit_guard and self._has_adverse_spot_shock(side, ts_ns):
             self._record_blocked("dip_spot_shock")
             return False
 
         p_side = p_model_up if side == "Up" else p_model_dn
         book = book_up if side == "Up" else book_dn
         ev_discount = self._htf_ev_discount(side, timing, mtf_snap)
+        eff_max_price = (
+            min(self.params.sniper_dip_max_price, self.params.post_tp_max_price)
+            if (dom is None and self.tp_cycles > 0)
+            else self.params.sniper_dip_max_price
+        )
 
         # Taker IOC for deep panic mispricing
+        taker_px = self._valid_taker_ask(book)
         if (
             self.params.sniper_allow_taker
-            and book.ask > 0.0
-            and self.params.sniper_dip_min_price - 1e-9
-            <= book.ask
-            <= self.params.sniper_dip_max_price + 1e-9
+            and taker_px is not None
+            and self.params.sniper_dip_min_price - 1e-9 <= taker_px <= eff_max_price + 1e-9
         ):
-            p_eff = effective_taker_price(book.ask, self.params.taker_fee_theta)
+            p_eff = effective_taker_price(taker_px, self.params.taker_fee_theta)
             ev_taker = p_side - p_eff
             min_taker_ev = max(0.005, self.params.sniper_dip_min_taker_ev - ev_discount)
             if ev_taker >= min_taker_ev - 1e-9:
@@ -767,12 +820,12 @@ class SniperWindowStateMachine(WindowStateMachine):
                     self.phase = WindowPhase.BUILDING
                     self.last_signal_track = "sniper_dip_taker"
                     self._pending_taker_track = "sniper_dip_taker"
-                    self.last_best_bid_peg = book.ask
+                    self.last_best_bid_peg = taker_px
                     actions.append(
                         PlaceTakerBuy(
                             outcome=side,
                             shares=size,
-                            max_price=min(0.99, round(book.ask, 4)),
+                            max_price=taker_px,
                             intent=OrderIntent.BUILD,
                         )
                     )
@@ -786,7 +839,7 @@ class SniperWindowStateMachine(WindowStateMachine):
                 book,
                 p_target,
                 self.params.sniper_dip_min_price,
-                self.params.sniper_dip_max_price,
+                eff_max_price,
             )
             if p_bid is not None and (p_side - p_bid) >= min_maker_ev - 1e-9:
                 size = self._compute_sniper_size(p_side, p_bid)
@@ -910,7 +963,9 @@ class SniperWindowStateMachine(WindowStateMachine):
             if (p_model_ord - active.price) < self.params.cancel_min_edge - 1e-9:
                 actions.extend(self._cancel_active("ev_decay"))
                 return actions
-            if self.params.cancel_on_move_enabled and self._has_adverse_spot_shock(active.outcome):
+            if self.params.cancel_on_move_enabled and self._has_adverse_spot_shock(
+                active.outcome, ts_ns
+            ):
                 self.cancel_cooldown_until_ns = ts_ns + self.params.cancel_cooldown_ms * 1_000_000
                 self.phase = WindowPhase.COOLDOWN
                 actions.extend(self._cancel_active("spot_shock_com"))
@@ -927,7 +982,28 @@ class SniperWindowStateMachine(WindowStateMachine):
             self._record_blocked("taker_inflight")
             return actions
 
+        # Post-TP cycle & re-entry discipline (when flat after TP_LOCK + Merge)
+        if dom is None and self.tp_cycles > 0:
+            if self.tp_cycles >= self.params.max_tp_cycles:
+                self.phase = WindowPhase.IDLE
+                self._record_blocked("max_tp_cycles")
+                actions.extend(self._cancel_active("max_tp_cycles"))
+                return actions
+            if timing.tau_sec < self.params.post_tp_min_tau_sec - 1e-9:
+                self.phase = WindowPhase.IDLE
+                self._record_blocked("post_tp_guard")
+                actions.extend(self._cancel_active("post_tp_guard"))
+                return actions
+
+        resting_partial_build = (
+            self.active_order is not None
+            and self.active_order.intent == OrderIntent.BUILD
+            and self.active_order.client_order_id in self._counted_entry_order_ids
+        )
+
         if self.entries_filled >= self.params.sniper_max_entries_per_window:
+            if resting_partial_build:
+                return actions
             self.phase = WindowPhase.IDLE
             self._record_blocked("max_entries_reached")
             actions.extend(self._cancel_active("max_entries_reached"))
@@ -936,6 +1012,8 @@ class SniperWindowStateMachine(WindowStateMachine):
         min_req = max(self.params.min_order_shares, self.params.dust_shares)
         remaining_cap = max(0.0, self.effective_max_net_shares - net_qty)
         if remaining_cap < min_req - 1e-9:
+            if resting_partial_build and remaining_cap >= self.params.dust_shares - 1e-9:
+                return actions
             self.phase = WindowPhase.IDLE
             self._record_blocked("max_inventory")
             actions.extend(self._cancel_active("max_inventory"))
@@ -947,6 +1025,8 @@ class SniperWindowStateMachine(WindowStateMachine):
             and entry_cd_ns > 0
             and (ts_ns - self.last_entry_ns) < entry_cd_ns
         ):
+            if resting_partial_build:
+                return actions
             self.phase = WindowPhase.IDLE
             self._record_blocked("entry_cooldown")
             actions.extend(self._cancel_active("entry_cooldown"))

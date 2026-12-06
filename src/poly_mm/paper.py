@@ -279,6 +279,7 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                 "execution_engine": "SandboxExecutionClient",
                 "symbol": self.params.symbol,
                 "interval_mins": self.params.interval_mins,
+                "strategy_type": self.params.strategy_type,
                 "clip_shares": self.params.clip_shares,
                 "max_net_shares": self.params.max_net_shares,
                 "base_latency_ms": self._base_latency_ms,

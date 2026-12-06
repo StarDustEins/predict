@@ -35,7 +35,11 @@ from nautilus_trader.trading import Strategy
 
 from poly_mm.config import BuyOnlyMMConfig, StrategyParams
 from poly_mm.ma_regime import MultiTimeframeMAEngine
-from poly_mm.pricing import RollingSubsampledVolEstimator, SpotTwapTracker
+from poly_mm.pricing import (
+    RollingSubsampledVolEstimator,
+    SpotTwapTracker,
+    effective_taker_price,
+)
 from poly_mm.sizing import BankrollTracker, SizingDecision
 from poly_mm.sniper_state_machine import SniperWindowStateMachine
 from poly_mm.state_machine import (
@@ -357,11 +361,13 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         return sum(val for val, _ in self._pending_redeem_usdc.values())
 
     def _is_flat_across_windows(self) -> bool:
-        """Return True iff every active window has zero net/gross shares and no resting order."""
+        """Return True iff every active window has zero net/gross shares and no live orders."""
+        now_ns = self._now_ns()
         return all(
             ctx.sm.up_shares <= self.params.dust_shares
             and ctx.sm.dn_shares <= self.params.dust_shares
             and ctx.sm.active_order is None
+            and not ctx.sm._is_taker_sl_inflight(now_ns)
             for ctx in self._windows.values()
         )
 
@@ -458,9 +464,13 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             return None
         if ctx.sm.sizing_frozen:
             return ctx.sm.sizing_decision
-        t_rel = (ts_ns - ctx.sm.window_start_ns) / 1e9
-        if t_rel < self.params.min_open_sec - 1e-9 or ts_ns >= ctx.sm.window_end_ns:
-            return None
+        if self.params.strategy_type == "mtf_sniper":
+            if ts_ns < ctx.sm.window_start_ns or ts_ns >= ctx.sm.window_end_ns:
+                return None
+        else:
+            t_rel = (ts_ns - ctx.sm.window_start_ns) / 1e9
+            if t_rel < self.params.min_open_sec - 1e-9 or ts_ns >= ctx.sm.window_end_ns:
+                return None
         bal = self._sizing_balances()
         if bal is None:
             return None
@@ -1259,8 +1269,11 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 ):
                     ctx.sm._record_blocked("below_min_order_size")
                     continue
+                eff_taker_px = effective_taker_price(
+                    action.max_price, self.params.taker_fee_theta
+                )
                 if action.intent == OrderIntent.BUILD and not self._check_build_circuit_breakers(
-                    ctx, action.max_price * action.shares + 0.05
+                    ctx, eff_taker_px * action.shares + 0.05
                 ):
                     continue
                 if action.intent == OrderIntent.BUILD and ts_ns < ctx.reject_backoff_until_ns:

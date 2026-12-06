@@ -2,19 +2,38 @@
 
 from __future__ import annotations
 
+import math
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from nautilus_trader.adapters.polymarket import POLYMARKET_VENUE
+from nautilus_trader.backtest import BacktestEngine, BacktestEngineConfig
+from nautilus_trader.common import LoggerConfig
+from nautilus_trader.execution import MakerTakerFeeModel
+from nautilus_trader.model import (
+    AccountType,
+    BookType,
+    Currency,
+    Money,
+    OmsType,
+    StrategyId,
+    TraderId,
+)
 
 from poly_mm.backtest import (
     BASE_EPOCH_SEC,
+    BINANCE_VENUE,
+    _make_binary_option,
+    _make_spot_instrument,
     _run_on_windows,
     build_synthetic_sniper_seed_bars,
     generate_sniper_benchmark_windows,
     run_backtest,
 )
-from poly_mm.config import StrategyParams, load_params
+from poly_mm.config import BuyOnlyMMConfig, StrategyParams, load_params
 from poly_mm.ma_regime import ALL_TIMEFRAMES, MultiTimeframeMAEngine, OHLCBar
+from poly_mm.paper import PaperBuyOnlyMMStrategy
 from poly_mm.pricing import effective_taker_price
 from poly_mm.sniper_state_machine import SniperWindowStateMachine
 from poly_mm.state_machine import (
@@ -26,6 +45,7 @@ from poly_mm.state_machine import (
     RequestMerge,
     WindowPhase,
 )
+from poly_mm.strategy import BuyOnlyFavoriteMMStrategy, _WindowContext
 
 CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
 NS_PER_SEC = 1_000_000_000
@@ -790,3 +810,491 @@ def test_nautilus_backtest_sniper_benchmark_btc_15m_positive_pnl() -> None:
     assert summary.regime_breakdown["sniper_trend_dip"].net_pnl > 0.0
     assert summary.regime_breakdown["sniper_settle_lag"].net_pnl > 0.0
     assert summary.blocked_by_reason.get("dip_spot_shock", 0) > 0
+
+
+# ======================================================================
+# 8. Adversarial Review Regression Tests (P1-1..P1-4, P2-1..P2-4)
+# ======================================================================
+
+
+def test_p1_1_partial_fill_resting_maker_build_does_not_self_cancel() -> None:
+    base = load_params(CONFIG_DIR / "btc_15m_mtf_sniper_paper.json")
+    params = base.model_copy(
+        update={
+            "sniper_max_entries_per_window": 1,
+            "sniper_entry_cooldown_sec": 30.0,
+            "clip_shares": 10.0,
+            "max_net_shares": 10.0,
+            "min_order_shares": 5.0,
+            "sniper_allow_taker": False,
+        }
+    )
+    ma = _seed_directional_ma(params, W_START, end_spot=100_000.0, trend_bps_per_hour=55.0)
+    sm = SniperWindowStateMachine("0xPARTIAL", W_START, W_END_15M, params, ma_engine=ma)
+
+    _feed_calm_spot_path(
+        sm,
+        W_START,
+        [
+            (0, 100_000.0),
+            (60, 100_120.0),
+            (120, 100_240.0),
+            (180, 100_320.0),
+            (200, 100_200.0),
+            (220, 100_080.0),
+        ],
+    )
+    t_eval = W_START + 225 * NS_PER_SEC
+    sm.on_spot_tick(100_080.0, t_eval)
+
+    acts = sm.on_book_update(t_eval, BookTop(bid=0.52, ask=0.58), BookTop(bid=0.41, ask=0.47))
+    assert len(acts) == 1 and isinstance(acts[0], PlaceMakerBid)
+    sm.on_order_acked("MK-P1", "Up", acts[0].price, 10.0, OrderIntent.BUILD, t_eval)
+
+    # Partial fill of 6/10 shares -> remaining 4 shares < min_order_shares,
+    # entries_filled == 1 == max_entries, and inside 30s entry cooldown!
+    t_fill = t_eval + 2 * NS_PER_SEC
+    sm.on_fill(
+        "Up",
+        6.0,
+        acts[0].price,
+        is_taker=False,
+        ts_ns=t_fill,
+        client_order_id="MK-P1",
+        intent=OrderIntent.BUILD,
+        order_closed=False,
+    )
+    assert sm.entries_filled == 1
+    assert sm.active_order is not None
+    assert sm.active_order.size == pytest.approx(4.0)
+
+    # Subsequent book update must NOT self-cancel the remaining 4 resting shares
+    acts_next = sm.on_book_update(
+        t_fill + 1 * NS_PER_SEC,
+        BookTop(bid=0.52, ask=0.58),
+        BookTop(bid=0.41, ask=0.47),
+    )
+    assert acts_next == []
+    assert sm.active_order is not None
+    assert sm.cancels_by_reason == {}
+
+    # Safety cancels (e.g. EV decay) must STILL protect that partially-filled resting order
+    acts_ev = sm.on_spot_tick(99_700.0, t_fill + 10 * NS_PER_SEC)
+    assert len(acts_ev) == 1
+    assert isinstance(acts_ev[0], CancelOrder)
+    assert acts_ev[0].client_order_id == "MK-P1"
+    assert acts_ev[0].reason in ("ev_decay", "spot_shock_com")
+
+
+def test_p1_2_degenerate_and_non_finite_books_emit_zero_orders() -> None:
+    params = load_params(CONFIG_DIR / "btc_15m_mtf_sniper_paper.json")
+    ma = _seed_directional_ma(params, W_START, end_spot=100_000.0, trend_bps_per_hour=55.0)
+    sm = SniperWindowStateMachine("0xDEGEN", W_START, W_END_15M, params, ma_engine=ma)
+
+    # Set up Track A dip state
+    _feed_calm_spot_path(
+        sm,
+        W_START,
+        [
+            (0, 100_000.0),
+            (60, 100_120.0),
+            (120, 100_240.0),
+            (180, 100_320.0),
+            (220, 100_080.0),
+        ],
+    )
+    t_dip = W_START + 225 * NS_PER_SEC
+    sm.on_spot_tick(100_080.0, t_dip)
+
+    bad_books = [
+        BookTop(bid=0.0, ask=0.0),
+        BookTop(bid=0.50, ask=0.0),
+        BookTop(bid=0.0, ask=0.45),
+        BookTop(bid=0.60, ask=0.55),  # crossed
+        BookTop(bid=0.55, ask=0.55),  # locked
+        BookTop(bid=math.nan, ask=0.45),
+        BookTop(bid=0.40, ask=math.nan),
+        BookTop(bid=0.40, ask=math.inf),
+        BookTop(bid=-0.10, ask=0.45),
+        BookTop(bid=0.40, ask=1.05),
+    ]
+    normal_dn = BookTop(bid=0.40, ask=0.45)
+
+    for idx, bad in enumerate(bad_books):
+        # Track A (dip): Maker-only check for one-sided ask-only book, full check for all bad books
+        acts_a = sm.on_book_update(t_dip + idx * NS_PER_MS, bad, normal_dn)
+        if bad.bid == 0.0 and 0.0 < bad.ask < 1.0:
+            # One-sided ask-only book is allowed for taker only if valid, never for maker
+            assert not any(isinstance(a, PlaceMakerBid) for a in acts_a)
+        else:
+            assert acts_a == [], f"Track A emitted order on degenerate book {bad}: {acts_a}"
+
+    # Track B (settlement countdown): verify degenerate books emit zero orders and never raise
+    _feed_calm_spot_path(sm, W_START, [(s, 100_420.0) for s in range(300, 880, 30)])
+    t_settle = W_END_15M - 25 * NS_PER_SEC
+    sm.on_spot_tick(100_420.0, t_settle)
+    for idx, bad in enumerate(bad_books):
+        acts_b = sm.on_book_update(t_settle + idx * NS_PER_MS, bad, BookTop(bid=0.10, ask=0.15))
+        if bad.bid == 0.0 and 0.0 < bad.ask < 1.0:
+            assert not any(isinstance(a, PlaceMakerBid) for a in acts_b)
+        else:
+            assert acts_b == [], f"Track B emitted order on degenerate book {bad}: {acts_b}"
+
+
+def test_p1_3_max_tp_cycles_and_post_tp_guards_enforced() -> None:
+    base = load_params(CONFIG_DIR / "btc_15m_mtf_sniper_paper.json")
+
+    # 1. max_tp_cycles=1 blocks re-entry even when entries_filled (1) < max_entries (3)
+    params_cap1 = base.model_copy(
+        update={
+            "max_tp_cycles": 1,
+            "sniper_max_entries_per_window": 3,
+        }
+    )
+    ma1 = _seed_directional_ma(params_cap1, W_START, end_spot=100_000.0, trend_bps_per_hour=45.0)
+    sm1 = SniperWindowStateMachine("0xTP_CAP1", W_START, W_END_15M, params_cap1, ma_engine=ma1)
+    sm1.on_spot_tick(100_000.0, W_START)
+    t0 = W_START + 200 * NS_PER_SEC
+    sm1.on_spot_tick(100_600.0, t0)
+
+    sm1.on_fill(
+        "Up",
+        10.0,
+        0.55,
+        is_taker=True,
+        ts_ns=t0,
+        client_order_id="E1",
+        intent=OrderIntent.BUILD,
+    )
+    sm1.on_fill(
+        "Down",
+        10.0,
+        0.01,
+        is_taker=False,
+        ts_ns=t0 + 10 * NS_PER_SEC,
+        client_order_id="TP1",
+        intent=OrderIntent.TP_LOCK,
+    )
+    sm1.on_merge_confirmed(10.0)
+    assert sm1.tp_cycles == 1
+    assert sm1.entries_filled == 1
+    assert sm1.dominant_side is None
+
+    # Late-window Track B opportunity -> blocked by max_tp_cycles!
+    t_late = W_END_15M - 40 * NS_PER_SEC
+    sm1.on_spot_tick(100_600.0, t_late)
+    acts_blocked = sm1.on_book_update(
+        t_late,
+        BookTop(bid=0.80, ask=0.82),
+        BookTop(bid=0.17, ask=0.19),
+    )
+    assert acts_blocked == []
+    assert sm1.blocked_by_reason.get("max_tp_cycles", 0) == 1
+
+    # 2. max_tp_cycles=2 enforces post_tp_min_tau_sec and post_tp_max_price
+    params_cap2 = base.model_copy(
+        update={
+            "max_tp_cycles": 2,
+            "sniper_max_entries_per_window": 3,
+            "post_tp_min_tau_sec": 120.0,
+            "post_tp_max_price": 0.70,
+            "sniper_settle_max_tau_sec": 180.0,
+        }
+    )
+    ma2 = _seed_directional_ma(params_cap2, W_START, end_spot=100_000.0, trend_bps_per_hour=45.0)
+    sm2 = SniperWindowStateMachine("0xTP_CAP2", W_START, W_END_15M, params_cap2, ma_engine=ma2)
+    sm2.on_spot_tick(100_000.0, W_START)
+    sm2.on_spot_tick(100_600.0, t0)
+    sm2.on_fill(
+        "Up",
+        10.0,
+        0.55,
+        is_taker=True,
+        ts_ns=t0,
+        client_order_id="E1",
+        intent=OrderIntent.BUILD,
+    )
+    sm2.on_fill(
+        "Down",
+        10.0,
+        0.01,
+        is_taker=False,
+        ts_ns=t0 + 10 * NS_PER_SEC,
+        client_order_id="TP1",
+        intent=OrderIntent.TP_LOCK,
+    )
+    sm2.on_merge_confirmed(10.0)
+    assert sm2.tp_cycles == 1
+
+    # At tau=150s (>= post_tp_min_tau_sec=120s), ask=0.75 > post_tp_max_price=0.70 -> blocked!
+    t_tau150 = W_END_15M - 150 * NS_PER_SEC
+    sm2.on_spot_tick(100_600.0, t_tau150)
+    acts_hi_px = sm2.on_book_update(
+        t_tau150,
+        BookTop(bid=0.73, ask=0.75),
+        BookTop(bid=0.24, ask=0.26),
+    )
+    assert acts_hi_px == []
+
+    # At tau=150s, ask=0.68 <= post_tp_max_price=0.70 -> allowed!
+    acts_ok_px = sm2.on_book_update(
+        t_tau150 + NS_PER_SEC,
+        BookTop(bid=0.66, ask=0.68),
+        BookTop(bid=0.31, ask=0.33),
+    )
+    assert len(acts_ok_px) == 1 and isinstance(acts_ok_px[0], PlaceTakerBuy)
+    assert acts_ok_px[0].max_price == pytest.approx(0.68)
+
+    # At tau=60s (< post_tp_min_tau_sec=120s) -> blocked by post_tp_guard!
+    t_tau60 = W_END_15M - 60 * NS_PER_SEC
+    sm2.on_spot_tick(100_600.0, t_tau60)
+    acts_tau = sm2.on_book_update(
+        t_tau60,
+        BookTop(bid=0.66, ask=0.68),
+        BookTop(bid=0.31, ask=0.33),
+    )
+    assert acts_tau == []
+    assert sm2.blocked_by_reason.get("post_tp_guard", 0) >= 1
+
+
+def test_p1_4_and_p2_1_dynamic_sizing_refresh_fee_cash_and_flatness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = load_params(CONFIG_DIR / "btc_15m_mtf_sniper_compounding.json")
+    params = base.model_copy(
+        update={
+            "min_open_sec": 120.0,
+            "sniper_dip_min_open_sec": 30.0,
+            "min_free_balance_usdc": 0.0,
+            "dynamic_min_free_reserve_pct": 0.0,
+        }
+    )
+    engine = BacktestEngine(
+        config=BacktestEngineConfig(
+            trader_id=TraderId("SNIPER-P14-TEST"),
+            logging=LoggerConfig(bypass_logging=True),
+        )
+    )
+    usdc = Currency.from_str("USDC")
+    usdt = Currency.from_str("USDT")
+    engine.add_venue(
+        venue=BINANCE_VENUE,
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.CASH,
+        starting_balances=[Money(100_000.0, usdt)],
+        book_type=BookType.L1_MBP,
+        fee_model=MakerTakerFeeModel(Decimal("0"), Decimal("0")),
+    )
+    engine.add_venue(
+        venue=POLYMARKET_VENUE,
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.CASH,
+        starting_balances=[Money(1000.0, usdc)],
+        book_type=BookType.L1_MBP,
+        fee_model=MakerTakerFeeModel(Decimal("0"), Decimal("0")),
+    )
+    cond_id = "0xSNIPER_P14"
+    spot_inst = _make_spot_instrument("BTC")
+    up_inst = _make_binary_option(cond_id, "up", "Up", W_START, W_END_15M, interval_mins=15)
+    dn_inst = _make_binary_option(cond_id, "dn", "Down", W_START, W_END_15M, interval_mins=15)
+    engine.add_instrument(spot_inst)
+    engine.add_instrument(up_inst)
+    engine.add_instrument(dn_inst)
+
+    cfg = BuyOnlyMMConfig(
+        spot_instrument_id=spot_inst.id,
+        params=params,
+        strategy_id=StrategyId("SNIPER-P14-STRAT"),
+    )
+    strat = BuyOnlyFavoriteMMStrategy(cfg)
+    engine.add_strategy(strat)
+
+    try:
+        sm = SniperWindowStateMachine(
+            condition_id=cond_id,
+            window_start_ns=W_START,
+            window_end_ns=W_END_15M,
+            params=params,
+            vol_estimator=strat._vol_estimator,
+            ma_engine=strat._ma_engine,
+        )
+        ctx = _WindowContext(cond_id, up_inst.id, dn_inst.id, sm)
+        strat._windows[cond_id] = ctx
+        strat._inst_to_window[up_inst.id] = (cond_id, "Up")
+        strat._inst_to_window[dn_inst.id] = (cond_id, "Down")
+
+        submitted: list[object] = []
+        monkeypatch.setattr(strat, "submit_order", submitted.append)
+        monkeypatch.setattr(strat, "_sizing_balances", lambda: (200.0, 200.0))
+
+        # P1-4: Before window_start_ns -> None; at window_start_ns + 10s (< min_open_sec=120s) -> OK
+        assert strat._refresh_window_sizing(ctx, W_START - NS_PER_SEC) is None
+        dec = strat._refresh_window_sizing(ctx, W_START + 10 * NS_PER_SEC)
+        assert dec is not None
+        assert ctx.sm.sizing_decision is dec
+
+        # P2-1: Fee-inclusive cash check for PlaceTakerBuy(BUILD)
+        # Raw = 0.65 * 10 + 0.05 = 6.55; Fee-inclusive (theta=0.05) = 6.66375
+        t_sub = W_START + 100 * NS_PER_SEC
+        monkeypatch.setattr(strat, "_sizing_balances", lambda: (6.60, 6.60))
+        monkeypatch.setattr(strat, "_free_collateral", lambda: 6.60)
+        strat._execute_actions(
+            ctx,
+            [PlaceTakerBuy("Up", 10.0, 0.65, OrderIntent.BUILD)],
+            t_sub,
+        )
+        assert submitted == []
+        assert ctx.sm.blocked_by_reason.get("insufficient_balance", 0) == 1
+
+        # With $6.70 free cash (> 6.66375), taker BUILD passes cleanly
+        monkeypatch.setattr(strat, "_sizing_balances", lambda: (6.70, 6.70))
+        monkeypatch.setattr(strat, "_free_collateral", lambda: 6.70)
+        strat._execute_actions(
+            ctx,
+            [PlaceTakerBuy("Up", 10.0, 0.65, OrderIntent.BUILD)],
+            t_sub + NS_PER_SEC,
+        )
+        assert len(submitted) == 1
+
+        # P2-4 flatness check: in-flight taker order => NOT flat across windows
+        assert strat._is_flat_across_windows() is False
+        ctx.sm.on_order_canceled()
+        assert strat._is_flat_across_windows() is True
+    finally:
+        engine.dispose()
+
+
+def test_p2_2_cold_startup_macro_not_ready_no_drift_or_htf_discount() -> None:
+    params = load_params(CONFIG_DIR / "btc_15m_mtf_sniper_paper.json")
+    # Seed ONLY 1m and 5m bars (strong uptrend), ZERO 15m or 1h bars -> macro_ready=False
+    ma = MultiTimeframeMAEngine.from_params(params)
+    all_bars = build_synthetic_sniper_seed_bars(
+        cutoff_ns=W_START,
+        end_spot=100_000.0,
+        seed=11,
+        default_sigma_1m_bps=params.default_sigma_1m_bps,
+        max_bars=params.ma_max_bars,
+        trend_bps_per_hour=60.0,
+    )
+    ma.seed_klines("1m", all_bars["1m"], now_ns=W_START)
+    ma.seed_klines("5m", all_bars["5m"], now_ns=W_START)
+
+    sm = SniperWindowStateMachine("0xCOLD", W_START, W_END_15M, params, ma_engine=ma)
+    sm.on_spot_tick(100_000.0, W_START)
+    t_eval = W_END_15M - 120 * NS_PER_SEC
+    sm.on_spot_tick(100_120.0, t_eval)
+
+    timing, p_model_up, _, mtf_snap = sm._compute_signals(t_eval)
+    base_p_up, _ = sm._fair_probs(t_eval)
+    assert timing.aligns_15m_close is True
+    assert mtf_snap.by_tf["5m"].ready is True
+    assert mtf_snap.macro_ready is False
+    assert mtf_snap.macro_score == 0.0
+    assert mtf_snap.macro_dir == 0
+    assert p_model_up == pytest.approx(base_p_up, abs=1e-12)
+    assert sm._htf_ev_discount("Up", timing, mtf_snap) == 0.0
+
+
+def test_p2_3_stale_spot_shock_expires_on_paused_feed() -> None:
+    params = load_params(CONFIG_DIR / "btc_15m_mtf_sniper_paper.json")
+    ma = _seed_directional_ma(params, W_START, end_spot=100_000.0, trend_bps_per_hour=55.0)
+    sm = SniperWindowStateMachine("0xSTALE_SHOCK", W_START, W_END_15M, params, ma_engine=ma)
+
+    _feed_calm_spot_path(
+        sm,
+        W_START,
+        [(0, 100_000.0), (60, 100_150.0), (120, 100_250.0), (180, 100_320.0)],
+    )
+    t_shock = W_START + 200 * NS_PER_SEC
+    sm.on_spot_tick(100_320.0, t_shock)
+    sm.on_spot_tick(100_100.0, t_shock + 400 * NS_PER_MS)  # -22 bps shock
+
+    # 200ms after shock: still active -> blocks Track A
+    assert sm._has_adverse_spot_shock("Up", t_shock + 600 * NS_PER_MS) is True
+    acts_fresh = sm.on_book_update(
+        t_shock + 600 * NS_PER_MS,
+        BookTop(bid=0.40, ask=0.43),
+        BookTop(bid=0.56, ask=0.59),
+    )
+    assert acts_fresh == []
+    assert sm.blocked_by_reason.get("dip_spot_shock", 0) >= 1
+
+    # 3500ms after last spot tick (feed paused > 3000ms): stale shock must NOT stay latched
+    t_later = t_shock + 3900 * NS_PER_MS
+    assert sm._has_adverse_spot_shock("Up", t_later) is False
+    acts_later = sm.on_book_update(
+        t_later,
+        BookTop(bid=0.40, ask=0.43),
+        BookTop(bid=0.56, ask=0.59),
+    )
+    assert len(acts_later) == 1
+    assert isinstance(acts_later[0], PlaceTakerBuy)
+    assert acts_later[0].outcome == "Up"
+
+
+def test_p2_4_taker_max_price_tick_aligned_and_paper_started_strategy_type(
+    tmp_path: Path,
+) -> None:
+    params = load_params(CONFIG_DIR / "btc_15m_mtf_sniper_paper.json")
+    ma = _seed_directional_ma(params, W_START, end_spot=100_000.0, trend_bps_per_hour=35.0)
+    sm = SniperWindowStateMachine("0xTICK_ALIGN", W_START, W_END_15M, params, ma_engine=ma)
+
+    ticks = [(0, 100_000.0)] + [(s, 100_420.0) for s in range(60, 885, 10)]
+    _feed_calm_spot_path(sm, W_START, ticks)
+    t_tau20 = W_END_15M - 20 * NS_PER_SEC
+    sm.on_spot_tick(100_420.0, t_tau20)
+
+    # Sub-tick ask 0.853 rounds UP to 0.86 tick boundary
+    acts = sm.on_book_update(
+        t_tau20,
+        BookTop(bid=0.84, ask=0.853),
+        BookTop(bid=0.13, ask=0.15),
+    )
+    assert len(acts) == 1
+    assert isinstance(acts[0], PlaceTakerBuy)
+    assert acts[0].max_price == pytest.approx(0.86)
+
+    # Verify PAPER_STARTED event payload includes strategy_type
+    events: list[tuple[str, dict[str, object]]] = []
+    spot_inst = _make_spot_instrument("BTC")
+    pcfg = BuyOnlyMMConfig(
+        spot_instrument_id=spot_inst.id,
+        params=params,
+        strategy_id=StrategyId("PAPER-SNIPER-TELEM"),
+    )
+    pstrat = PaperBuyOnlyMMStrategy(pcfg, data_dir=tmp_path)
+    engine = BacktestEngine(
+        config=BacktestEngineConfig(
+            trader_id=TraderId("PAPER-TELEM-TEST"),
+            logging=LoggerConfig(bypass_logging=True),
+        )
+    )
+    usdc = Currency.from_str("USDC")
+    usdt = Currency.from_str("USDT")
+    engine.add_venue(
+        venue=BINANCE_VENUE,
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.CASH,
+        starting_balances=[Money(100_000.0, usdt)],
+        book_type=BookType.L1_MBP,
+        fee_model=MakerTakerFeeModel(Decimal("0"), Decimal("0")),
+    )
+    engine.add_venue(
+        venue=POLYMARKET_VENUE,
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.CASH,
+        starting_balances=[Money(1000.0, usdc)],
+        book_type=BookType.L1_MBP,
+        fee_model=MakerTakerFeeModel(Decimal("0"), Decimal("0")),
+    )
+    engine.add_instrument(spot_inst)
+    pstrat._emit_event = lambda ev, data: events.append((ev, data))  # type: ignore[method-assign]
+    engine.add_strategy(pstrat)
+    try:
+        engine.run()
+    finally:
+        engine.dispose()
+
+    started = [data for ev, data in events if ev == "PAPER_STARTED"]
+    assert len(started) == 1
+    assert started[0]["strategy_type"] == "mtf_sniper"

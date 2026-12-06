@@ -584,15 +584,18 @@ class MultiTimeframeTrendEngine:
         warm = by_tf["1m"].ready and by_tf["5m"].ready
         macro_ready = by_tf["15m"].ready or by_tf["1h"].ready
 
-        # Macro score: 15m (0.50), 1h (0.35), 5m confirmation (0.15), renormalized over ready TFs
-        macro_num = 0.0
-        macro_den = 0.0
-        for tf, w in _MACRO_WEIGHTS:
-            m = by_tf[tf]
-            if m.ready:
-                macro_num += w * m.trend_score
-                macro_den += w
-        macro_score = _clamp(macro_num / macro_den, -1.0, 1.0) if macro_den > 0.0 else 0.0
+        # Macro score: 15m (0.50), 1h (0.35), 5m confirmation (0.15), gated on macro_ready
+        macro_score = 0.0
+        if macro_ready:
+            macro_num = 0.0
+            macro_den = 0.0
+            for tf, w in _MACRO_WEIGHTS:
+                m = by_tf[tf]
+                if m.ready:
+                    macro_num += w * m.trend_score
+                    macro_den += w
+            if macro_den > 0.0:
+                macro_score = _clamp(macro_num / macro_den, -1.0, 1.0)
 
         if macro_score >= _MACRO_DIR_THRESHOLD:
             macro_dir = 1
