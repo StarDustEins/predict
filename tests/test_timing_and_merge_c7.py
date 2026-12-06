@@ -514,7 +514,9 @@ def test_c7_production_btc_config_and_zero_regression_static_configs() -> None:
     assert btc.min_open_sec == pytest.approx(12.0)
     assert btc.entry_cutoff_sec == pytest.approx(30.0)
     assert btc.entry_cutoff_pct == pytest.approx(0.9)
-    assert btc.early_ramp_override_fair_prob == pytest.approx(0.8)
+    assert btc.early_ramp_override_fair_prob == pytest.approx(1.0)
+    assert btc.ma_wall_caution_atr == pytest.approx(0.0)
+    assert btc.ma5_5m_max_counter_trend_atr == pytest.approx(2.5)
     assert btc.early_min_fair_sec == pytest.approx(30.0)
     assert btc.early_min_fair_prob == pytest.approx(0.65)
     assert btc.entry_signed_30s_cancel_hyst_bps == pytest.approx(0.5)
@@ -539,3 +541,4 @@ def test_c7_production_btc_config_and_zero_regression_static_configs() -> None:
         assert p.early_min_fair_prob == 0.0, cfg_path.name
         assert p.entry_signed_30s_cancel_hyst_bps == 0.0, cfg_path.name
         assert p.tp_taker_max_ask == 0.0, cfg_path.name
+        assert p.ma5_5m_max_counter_trend_atr == 0.0, cfg_path.name

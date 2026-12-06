@@ -1045,3 +1045,39 @@ def test_ma_flip_require_open_air_gates_post_sl_reversal() -> None:
     assert c75.clip_shares == pytest.approx(10.0)
     assert c75.max_net_shares == pytest.approx(15.0)
     assert c75.min_free_balance_usdc == pytest.approx(30.0)
+
+
+def test_ma5_5m_counter_trend_stretch_guard() -> None:
+    """Block counter-trend entries during parabolic 5m stretch even when vol lags."""
+    params = StrategyParams(
+        ma_enabled=True,
+        ma_wall_caution_atr=0.0,
+        ma5_5m_max_stretch_atr=2.5,
+        ma5_5m_max_counter_trend_atr=2.5,
+        ma5_stretch_min_sigma_1m_bps=15.0,
+    )
+    # Parabolic bull breakout: st5 = +3.2A, while lagging 15m vol is still only 11 bp (< 15 bp)
+    bull_snap = _make_snapshot(ma5_5m_stretch_atr=3.2)
+    dec_dn = bull_snap.evaluate_entry("Down", 46_000.0, False, params, sigma_1m_bps=11.0)
+    assert dec_dn.allow is False
+    assert dec_dn.block_reason == "ma5_counter_trend"
+
+    # Once vol >= 15 bp, BOTH Up (overextended) and Down (counter_trend) are blocked
+    dec_up_hi_vol = bull_snap.evaluate_entry("Up", 46_000.0, False, params, sigma_1m_bps=20.0)
+    assert dec_up_hi_vol.allow is False
+    assert dec_up_hi_vol.block_reason == "ma5_overextended"
+
+    # Parabolic bear crash: st5 = -3.1A blocks counter-trend Up even at low lagging vol
+    bear_snap = _make_snapshot(ma5_5m_stretch_atr=-3.1)
+    dec_up_bear = bear_snap.evaluate_entry("Up", 44_000.0, False, params, sigma_1m_bps=10.0)
+    assert dec_up_bear.allow is False
+    assert dec_up_bear.block_reason == "ma5_counter_trend"
+
+    # Normal stretch (+1.5A) allows both directions
+    mild_snap = _make_snapshot(ma5_5m_stretch_atr=1.5)
+    assert mild_snap.evaluate_entry("Up", 45_000.0, False, params, sigma_1m_bps=20.0).allow
+    assert mild_snap.evaluate_entry("Down", 45_000.0, False, params, sigma_1m_bps=20.0).allow
+
+    # Disabled (0.0) preserves legacy behavior
+    params_off = params.model_copy(update={"ma5_5m_max_counter_trend_atr": 0.0})
+    assert bull_snap.evaluate_entry("Down", 46_000.0, False, params_off, sigma_1m_bps=11.0).allow

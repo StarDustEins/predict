@@ -25,7 +25,7 @@
   "tick_size": 0.01,
   "early_ramp_sec": 60.0,
   "early_ramp_max_inv_pct": 0.5,
-  "early_ramp_override_fair_prob": 0.8,
+  "early_ramp_override_fair_prob": 1.0,
   "early_min_fair_sec": 30.0,
   "early_min_fair_prob": 0.65,
   "pullback_throttle_inv_pct": 0.25,
@@ -126,11 +126,12 @@
   "ma_flip_require_open_air": true,
   "ma_wall_block_atr": 0.0,
   "ma_wall_confluence_block_atr": 0.0,
-  "ma_wall_caution_atr": 0.6,
+  "ma_wall_caution_atr": 0.0,
   "ma_caution_overpay_penalty": 0.04,
   "ma_wall_caution_cap_single_clip": false,
   "ma5_1m_max_stretch_atr": 0.0,
   "ma5_5m_max_stretch_atr": 2.5,
+  "ma5_5m_max_counter_trend_atr": 2.5,
   "ma5_stretch_min_sigma_1m_bps": 15.0,
   "ma_chop_enabled": false
 }

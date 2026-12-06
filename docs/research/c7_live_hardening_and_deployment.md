@@ -83,7 +83,8 @@
 
 - **CLOB 撮合延迟真相**：瑞士机房 `QueryAccount` 纯网络 RTT 仅 `31ms`，但美盘活跃期 Polymarket CLOB 服务器端 `SubmitOrder → OrderAccepted` 中位数达 **`592ms`**、`CancelOrder → OrderCanceled` 中位数达 **`628ms`**。因此实盘参数必须按 **`600ms + Harsh 600ms`** 校准：
   - 将 `entry_max_price` 从 `0.85` 收紧至 **`0.82`**（`600ms` MaxDD `-24.5%`，Calmar `7.05 → 9.29`，`Harsh 600ms` 收益 `+79.17 → +98.62`）；
-  - 将 `dynamic_max_risk_pct` 从 `12% → 10%` 降档至 **`8% → 7%`**（14 天 Harsh 复利中位净值 `+26%`，40% 熔断率从 `7.6%` 降至 `0.0%`）。
+  - 将 `dynamic_max_risk_pct` 从 `12% → 10%` 降档至 **`8% → 7%`**（14 天 Harsh 复利中位净值 `+26%`，40% 熔断率从 `7.6%` 降至 `0.0%`）；
+  - 修复极端单边行情（`|st5| >= 2.5A`）单向封顺势却放行逆势抄顶的缺陷：新增 `ma5_5m_max_counter_trend_atr = 2.5`（不受滞后波动率门控约束）、设 `early_ramp_override_fair_prob = 1.0`（前 60 秒严禁双倍满仓，`DD600` 再降至 `$13.11`，`Calmar` 达 `11.30`）、关闭冗余 `ma_wall_caution_atr = 0.0`（`600ms` `+156.19`、`Harsh 600ms` `+108.26`）。
 - **现货行情源实测（从瑞士 `europe-west6` 实测单程事件到达延迟与 4 秒 tick 密度）**：
   - `Deribit Perp`：`53.6ms`（仅 `14 ticks/4s`，且价格发现滞后 Binance 约 `~1,000ms`）；
   - `Coinbase USD`：`69.8ms`（`453 ticks/4s`，原生 USD 零 USDT 基差，适合作为未来双源辅助，但不宜单源替换）；

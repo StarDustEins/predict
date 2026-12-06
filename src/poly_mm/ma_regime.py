@@ -294,6 +294,23 @@ class MARegimeSnapshot:
                     summary=f"stretch5m={self.ma5_5m_stretch_atr:+.2f}A",
                 )
 
+        # 3b. Counter-Trend Parabolic Stretch Guard (independent of lagging vol):
+        # never short a parabolic bull breakout (st5 >= +X) or long a crash (st5 <= -X)
+        if (
+            params.ma5_5m_max_counter_trend_atr > 0.0
+            and self.ma5_5m_stretch_atr is not None
+        ):
+            dir_sign = 1.0 if favorite == "Up" else -1.0
+            if (
+                (-dir_sign * self.ma5_5m_stretch_atr)
+                >= params.ma5_5m_max_counter_trend_atr - 1e-9
+            ):
+                return MADecision(
+                    allow=False,
+                    block_reason="ma5_counter_trend",
+                    summary=f"ct5m={self.ma5_5m_stretch_atr:+.2f}A",
+                )
+
         # 4. Open-Air + Behind-Price Support-Bounce Tailwind Bonus
         if not in_caution and params.ma_tailwind_overpay_bonus > 0.0:
             if self.has_open_air(favorite, params.ma_open_air_atr):

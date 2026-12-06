@@ -199,6 +199,7 @@ class StrategyParams(BaseModel):
     ma_stretch_kind: Literal["sma", "ema"] = "sma"
     ma5_1m_max_stretch_atr: float = Field(default=0.0, ge=0.0, le=15.0)
     ma5_5m_max_stretch_atr: float = Field(default=0.0, ge=0.0, le=15.0)
+    ma5_5m_max_counter_trend_atr: float = Field(default=0.0, ge=0.0, le=15.0)
     ma5_stretch_min_sigma_1m_bps: float = Field(default=15.0, ge=0.0, le=200.0)
 
     # Module 5 (A3): Closed-Bar 15m MA Chop / Hugging Filter (disabled by default)
