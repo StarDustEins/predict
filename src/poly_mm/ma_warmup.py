@@ -19,6 +19,7 @@ from typing import Any
 
 import httpx
 
+from poly_mm.chop_regime import ChopRegimeMonitor
 from poly_mm.ma_regime import (
     ALL_TIMEFRAMES,
     NS_PER_MS,
@@ -253,6 +254,7 @@ def _seed_engine_from_fetched(
     fetched: dict[Timeframe, list[OHLCBar]],
     *,
     now_ns: int,
+    chop_monitor: ChopRegimeMonitor | None = None,
 ) -> dict[str, int]:
     seeded_counts: dict[str, int] = {}
     for tf in ALL_TIMEFRAMES:
@@ -263,6 +265,8 @@ def _seed_engine_from_fetched(
             seeded_counts[tf] = 0
     if seeded_counts.get("1m", 0) > 0:
         engine.seed_partial_htf_from_1m(now_ns)
+    if chop_monitor is not None and fetched.get("1m"):
+        chop_monitor.seed_bars(fetched["1m"])
     return seeded_counts
 
 
@@ -276,6 +280,7 @@ def warmup_ma_engine_sync(
     now_ns: int | None = None,
     logger: Any | None = None,
     base_urls: Sequence[str] = DEFAULT_BINANCE_REST_BASES,
+    chop_monitor: ChopRegimeMonitor | None = None,
 ) -> WarmupReport:
     """Fail-safe synchronous REST warmup into ``engine``; logs at most one warning."""
     t0 = time.monotonic()
@@ -292,7 +297,9 @@ def warmup_ma_engine_sync(
         now_ms=eff_now_ms,
         base_urls=base_urls,
     )
-    seeded_counts = _seed_engine_from_fetched(engine, fetched, now_ns=eff_now_ns)
+    seeded_counts = _seed_engine_from_fetched(
+        engine, fetched, now_ns=eff_now_ns, chop_monitor=chop_monitor
+    )
     warm = engine.snapshot().warm
     elapsed_ms = (time.monotonic() - t0) * 1000.0
 
@@ -322,6 +329,7 @@ async def warmup_ma_engine_async(
     now_ns: int | None = None,
     logger: Any | None = None,
     base_urls: Sequence[str] = DEFAULT_BINANCE_REST_BASES,
+    chop_monitor: ChopRegimeMonitor | None = None,
 ) -> WarmupReport:
     """Fail-safe asynchronous REST warmup into ``engine``; logs at most one warning."""
     t0 = time.monotonic()
@@ -338,7 +346,9 @@ async def warmup_ma_engine_async(
         now_ms=eff_now_ms,
         base_urls=base_urls,
     )
-    seeded_counts = _seed_engine_from_fetched(engine, fetched, now_ns=eff_now_ns)
+    seeded_counts = _seed_engine_from_fetched(
+        engine, fetched, now_ns=eff_now_ns, chop_monitor=chop_monitor
+    )
     warm = engine.snapshot().warm
     elapsed_ms = (time.monotonic() - t0) * 1000.0
 
@@ -358,12 +368,100 @@ async def warmup_ma_engine_async(
     )
 
 
+def warmup_chop_monitor_sync(
+    monitor: ChopRegimeMonitor,
+    symbol: str,
+    *,
+    limit: int = 60,
+    proxy_url: str | None = None,
+    timeout_sec: float = 5.0,
+    now_ns: int | None = None,
+    logger: Any | None = None,
+    base_urls: Sequence[str] = DEFAULT_BINANCE_REST_BASES,
+) -> WarmupReport:
+    """Fail-safe synchronous 1m REST warmup for standalone ``ChopRegimeMonitor``."""
+    t0 = time.monotonic()
+    eff_now_ns = now_ns if now_ns is not None else time.time_ns()
+    eff_now_ms = eff_now_ns // NS_PER_MS
+    rest_symbol = _normalize_binance_symbol(symbol)
+
+    fetched, errors = fetch_binance_klines_sync(
+        rest_symbol,
+        ("1m",),
+        limit=limit,
+        proxy_url=proxy_url,
+        timeout_sec=timeout_sec,
+        now_ms=eff_now_ms,
+        base_urls=base_urls,
+    )
+    seeded = monitor.seed_bars(fetched.get("1m", []))
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    if errors:
+        failed_str = ", ".join(f"{tf}({err})" for tf, err in errors.items())
+        _emit_warning(
+            logger,
+            f"Chop 1m REST warmup degraded for {rest_symbol} (warm={monitor.warm}): {failed_str}",
+        )
+    return WarmupReport(
+        symbol=rest_symbol,
+        seeded_counts={"1m": seeded},
+        errors=dict(errors),
+        elapsed_ms=round(elapsed_ms, 2),
+        warm=monitor.warm,
+    )
+
+
+async def warmup_chop_monitor_async(
+    monitor: ChopRegimeMonitor,
+    symbol: str,
+    *,
+    limit: int = 60,
+    proxy_url: str | None = None,
+    timeout_sec: float = 5.0,
+    now_ns: int | None = None,
+    logger: Any | None = None,
+    base_urls: Sequence[str] = DEFAULT_BINANCE_REST_BASES,
+) -> WarmupReport:
+    """Fail-safe asynchronous 1m REST warmup for standalone ``ChopRegimeMonitor``."""
+    t0 = time.monotonic()
+    eff_now_ns = now_ns if now_ns is not None else time.time_ns()
+    eff_now_ms = eff_now_ns // NS_PER_MS
+    rest_symbol = _normalize_binance_symbol(symbol)
+
+    fetched, errors = await fetch_binance_klines_async(
+        rest_symbol,
+        ("1m",),
+        limit=limit,
+        proxy_url=proxy_url,
+        timeout_sec=timeout_sec,
+        now_ms=eff_now_ms,
+        base_urls=base_urls,
+    )
+    seeded = monitor.seed_bars(fetched.get("1m", []))
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    if errors:
+        failed_str = ", ".join(f"{tf}({err})" for tf, err in errors.items())
+        _emit_warning(
+            logger,
+            f"Chop 1m REST warmup degraded for {rest_symbol} (warm={monitor.warm}): {failed_str}",
+        )
+    return WarmupReport(
+        symbol=rest_symbol,
+        seeded_counts={"1m": seeded},
+        errors=dict(errors),
+        elapsed_ms=round(elapsed_ms, 2),
+        warm=monitor.warm,
+    )
+
+
 __all__ = [
     "DEFAULT_BINANCE_REST_BASES",
     "WarmupReport",
     "fetch_binance_klines_async",
     "fetch_binance_klines_sync",
     "parse_binance_klines",
+    "warmup_chop_monitor_async",
+    "warmup_chop_monitor_sync",
     "warmup_ma_engine_async",
     "warmup_ma_engine_sync",
 ]

@@ -76,6 +76,7 @@ def compute_dynamic_sizing(
     peak_equity_usdc: float,
     params: StrategyParams,
     sigma_1m_bps: float | None = None,
+    session_risk_mult: float = 1.0,
 ) -> SizingDecision:
     """Deterministically compute per-window (clip_shares, max_net_shares) and BUILD guards.
 
@@ -186,7 +187,8 @@ def compute_dynamic_sizing(
             eff_alpha = params.dynamic_max_risk_pct + frac * (
                 params.dynamic_alpha_high_eq_pct - params.dynamic_max_risk_pct
             )
-    eff_risk_pct = eff_alpha * dd_mult * vol_mult
+    eff_session_mult = min(1.0, max(0.0, float(session_risk_mult)))
+    eff_risk_pct = eff_alpha * dd_mult * vol_mult * eff_session_mult
     raw_max_shares = (eq * eff_risk_pct) / params.dynamic_ref_entry_price
     risk_max_shares = max(min_clip, _floor_step(raw_max_shares, step))
 
@@ -271,6 +273,8 @@ def compute_dynamic_sizing(
         if eff_clip > liq_clip_cap + 1e-9:
             eff_clip = liq_clip_cap
             capped_by_liquidity = True
+            if params.dynamic_clip_ratio >= 1.0 - 1e-9:
+                eff_max_net = eff_clip
         rem = round(
             eff_max_net - math.floor((eff_max_net + 1e-9) / eff_clip) * eff_clip,
             6,
@@ -290,6 +294,8 @@ def compute_dynamic_sizing(
         parts.append(brake_tag)
     if vol_tag:
         parts.append(vol_tag)
+    if eff_session_mult < 1.0 - 1e-9:
+        parts.append("session_scale")
     if capped_by_liquidity:
         parts.append("liquidity_cap")
     if capped_by_cash:
@@ -386,6 +392,7 @@ class BankrollTracker:
         cumulative_pnl: float = 0.0,
         allow_withdrawal_rebase: bool = True,
         allow_hwm_update: bool = True,
+        session_risk_mult: float = 1.0,
     ) -> tuple[SizingDecision, bool]:
         """Observe balances, update HWM when flat, and compute SizingDecision."""
         eq = max(0.0, float(equity_usdc))
@@ -407,6 +414,7 @@ class BankrollTracker:
             peak_equity_usdc=peak,
             params=params,
             sigma_1m_bps=sigma_1m_bps,
+            session_risk_mult=session_risk_mult,
         )
         self.last_equity_usdc = eq
         self.last_free_usdc = free

@@ -94,6 +94,69 @@ CREATE TABLE IF NOT EXISTS capital_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_capital_mode_ts ON capital_events(mode, ts_utc);
+
+CREATE TABLE IF NOT EXISTS market_tape (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms INTEGER NOT NULL,
+    ts_bj TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    interval_mins INTEGER NOT NULL,
+    condition_id TEXT NOT NULL,
+    window_start_sec INTEGER NOT NULL,
+    window_end_sec INTEGER NOT NULL,
+    t_rel REAL NOT NULL,
+    btc_mid REAL,
+    eth_mid REAL,
+    spot_open REAL,
+    up_bid REAL,
+    up_ask REAL,
+    dn_bid REAL,
+    dn_ask REAL,
+    sigma_1m_bps REAL,
+    p_fair_up REAL,
+    session TEXT,
+    eth_ready INTEGER NOT NULL DEFAULT 0,
+    btc_ret_60s_bps REAL,
+    eth_ret_60s_bps REAL,
+    eth_rel_up_bps REAL,
+    phase TEXT,
+    up_shares REAL NOT NULL DEFAULT 0.0,
+    dn_shares REAL NOT NULL DEFAULT 0.0
+);
+
+CREATE INDEX IF NOT EXISTS idx_tape_cond_ts ON market_tape(condition_id, ts_ms);
+CREATE INDEX IF NOT EXISTS idx_tape_ts ON market_tape(ts_ms);
+
+CREATE TABLE IF NOT EXISTS order_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms INTEGER NOT NULL,
+    ts_bj TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    interval_mins INTEGER NOT NULL,
+    condition_id TEXT NOT NULL,
+    order_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    outcome TEXT,
+    intent TEXT,
+    price REAL,
+    qty REAL,
+    reason TEXT,
+    latency_ms REAL,
+    adverse_inflight INTEGER NOT NULL DEFAULT 0,
+    btc_mid REAL,
+    eth_mid REAL,
+    up_bid REAL,
+    up_ask REAL,
+    dn_bid REAL,
+    dn_ask REAL,
+    p_fair_up REAL,
+    sigma_1m_bps REAL,
+    session TEXT,
+    eth_rel_bps REAL
+);
+
+CREATE INDEX IF NOT EXISTS idx_oe_cond_ts ON order_events(condition_id, ts_ms);
+CREATE INDEX IF NOT EXISTS idx_oe_order ON order_events(order_id);
 """
 
 _INSERT_FILL_SQL = """
@@ -119,6 +182,24 @@ INSERT INTO capital_events (
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 """
 
+_INSERT_TAPE_SQL = """
+INSERT INTO market_tape (
+    ts_ms, ts_bj, symbol, interval_mins, condition_id, window_start_sec, window_end_sec,
+    t_rel, btc_mid, eth_mid, spot_open, up_bid, up_ask, dn_bid, dn_ask,
+    sigma_1m_bps, p_fair_up, session, eth_ready, btc_ret_60s_bps, eth_ret_60s_bps,
+    eth_rel_up_bps, phase, up_shares, dn_shares
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
+
+_INSERT_ORDER_EVENT_SQL = """
+INSERT INTO order_events (
+    ts_ms, ts_bj, symbol, interval_mins, condition_id, order_id, event_type,
+    outcome, intent, price, qty, reason, latency_ms, adverse_inflight,
+    btc_mid, eth_mid, up_bid, up_ask, dn_bid, dn_ask, p_fair_up,
+    sigma_1m_bps, session, eth_rel_bps
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
+
 
 def _now_timestamps() -> tuple[str, str]:
     now_utc = datetime.now(UTC)
@@ -126,10 +207,19 @@ def _now_timestamps() -> tuple[str, str]:
     return (now_utc.isoformat(), now_bj.strftime("%Y-%m-%d %H:%M:%S"))
 
 
+def _bj_ts_from_ms(ts_ms: int) -> str:
+    safe_ms = max(0, int(ts_ms))
+    return datetime.fromtimestamp(safe_ms / 1000.0, _BJ_TZ).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
+def _opt_round(val: float | None, digits: int) -> float | None:
+    return round(float(val), digits) if val is not None else None
+
+
 class TradeStore:
     """Thread-safe, non-blocking SQLite store for trade fills and window PnL results."""
 
-    def __init__(self, db_path: str | Path, *, max_queue: int = 1024) -> None:
+    def __init__(self, db_path: str | Path, *, max_queue: int = 4096) -> None:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._queue: queue.Queue[tuple[str, tuple[Any, ...]] | None] = queue.Queue(
@@ -139,6 +229,7 @@ class TradeStore:
         self._closed = False
         self._writes_committed = 0
         self._write_errors = 0
+        self._tape_dropped = 0
 
         # Initialize schema synchronously so readers can query immediately
         conn = sqlite3.connect(self._db_path)
@@ -167,13 +258,23 @@ class TradeStore:
     def write_errors(self) -> int:
         return self._write_errors
 
-    def _enqueue(self, sql: str, params: tuple[Any, ...]) -> bool:
+    @property
+    def tape_dropped(self) -> int:
+        return self._tape_dropped
+
+    def _enqueue(self, sql: str, params: tuple[Any, ...], *, droppable: bool = False) -> bool:
         if self._closed:
+            return False
+        if droppable and self._queue.qsize() >= int(self._queue.maxsize * 0.75):
+            self._tape_dropped += 1
             return False
         try:
             self._queue.put_nowait((sql, params))
             return True
         except queue.Full:
+            if droppable:
+                self._tape_dropped += 1
+                return False
             self._write_errors += 1
             logger.warning("TradeStore queue full; dropping write to %s", self._db_path)
             return False
@@ -302,6 +403,128 @@ class TradeStore:
             ),
         )
 
+    def record_market_tape(
+        self,
+        *,
+        ts_ms: int,
+        symbol: str,
+        interval_mins: int,
+        condition_id: str,
+        window_start_sec: int,
+        window_end_sec: int,
+        t_rel: float,
+        btc_mid: float | None = None,
+        eth_mid: float | None = None,
+        spot_open: float | None = None,
+        up_bid: float | None = None,
+        up_ask: float | None = None,
+        dn_bid: float | None = None,
+        dn_ask: float | None = None,
+        sigma_1m_bps: float | None = None,
+        p_fair_up: float | None = None,
+        session: str | None = None,
+        eth_ready: bool = False,
+        btc_ret_60s_bps: float | None = None,
+        eth_ret_60s_bps: float | None = None,
+        eth_rel_up_bps: float | None = None,
+        phase: str | None = None,
+        up_shares: float = 0.0,
+        dn_shares: float = 0.0,
+    ) -> bool:
+        """Non-blockingly enqueue a synchronized 1Hz spot+CLOB telemetry snapshot."""
+        ts_i = int(ts_ms)
+        return self._enqueue(
+            _INSERT_TAPE_SQL,
+            (
+                ts_i,
+                _bj_ts_from_ms(ts_i),
+                symbol.upper(),
+                int(interval_mins),
+                condition_id,
+                int(window_start_sec),
+                int(window_end_sec),
+                round(float(t_rel), 3),
+                _opt_round(btc_mid, 4),
+                _opt_round(eth_mid, 4),
+                _opt_round(spot_open, 4),
+                _opt_round(up_bid, 4),
+                _opt_round(up_ask, 4),
+                _opt_round(dn_bid, 4),
+                _opt_round(dn_ask, 4),
+                _opt_round(sigma_1m_bps, 3),
+                _opt_round(p_fair_up, 5),
+                session,
+                1 if eth_ready else 0,
+                _opt_round(btc_ret_60s_bps, 3),
+                _opt_round(eth_ret_60s_bps, 3),
+                _opt_round(eth_rel_up_bps, 3),
+                phase,
+                round(float(up_shares), 4),
+                round(float(dn_shares), 4),
+            ),
+            droppable=True,
+        )
+
+    def record_order_event(
+        self,
+        *,
+        ts_ms: int,
+        symbol: str,
+        interval_mins: int,
+        condition_id: str,
+        order_id: str,
+        event_type: str,
+        outcome: str | None = None,
+        intent: str | None = None,
+        price: float | None = None,
+        qty: float | None = None,
+        reason: str | None = None,
+        latency_ms: float | None = None,
+        adverse_inflight: bool = False,
+        btc_mid: float | None = None,
+        eth_mid: float | None = None,
+        up_bid: float | None = None,
+        up_ask: float | None = None,
+        dn_bid: float | None = None,
+        dn_ask: float | None = None,
+        p_fair_up: float | None = None,
+        sigma_1m_bps: float | None = None,
+        session: str | None = None,
+        eth_rel_bps: float | None = None,
+    ) -> bool:
+        """Non-blockingly enqueue a lifecycle order telemetry record."""
+        ts_i = int(ts_ms)
+        return self._enqueue(
+            _INSERT_ORDER_EVENT_SQL,
+            (
+                ts_i,
+                _bj_ts_from_ms(ts_i),
+                symbol.upper(),
+                int(interval_mins),
+                condition_id,
+                order_id,
+                event_type.upper(),
+                outcome,
+                intent,
+                _opt_round(price, 6),
+                _opt_round(qty, 6),
+                reason,
+                _opt_round(latency_ms, 2),
+                1 if adverse_inflight else 0,
+                _opt_round(btc_mid, 4),
+                _opt_round(eth_mid, 4),
+                _opt_round(up_bid, 4),
+                _opt_round(up_ask, 4),
+                _opt_round(dn_bid, 4),
+                _opt_round(dn_ask, 4),
+                _opt_round(p_fair_up, 5),
+                _opt_round(sigma_1m_bps, 3),
+                session,
+                _opt_round(eth_rel_bps, 3),
+            ),
+            droppable=False,
+        )
+
     def flush(self, *, timeout_sec: float = 3.0) -> None:
         """Wait until all currently enqueued writes are committed to SQLite."""
         if self._closed:
@@ -340,29 +563,67 @@ class TradeStore:
                     continue
                 if item is None:
                     break
-                sql, params = item
-                if sql == "__FLUSH__":
-                    conn.commit()
-                    params[0].set()
-                    continue
-                for attempt in range(2):
-                    try:
-                        conn.execute(sql, params)
-                        conn.commit()
-                        self._writes_committed += 1
-                        break
-                    except sqlite3.OperationalError as exc:
-                        err_msg = str(exc).lower()
-                        if attempt == 0 and ("locked" in err_msg or "busy" in err_msg):
-                            time.sleep(0.1)
-                            continue
-                        self._write_errors += 1
-                        logger.warning("SQLite write error (%s): %s", self._db_path, exc)
-                        break
-                    except sqlite3.Error as exc:
-                        self._write_errors += 1
-                        logger.warning("SQLite write error (%s): %s", self._db_path, exc)
-                        break
+                batch: list[tuple[str, tuple[Any, ...]]] = [item]
+                stop_after_batch = False
+                if item[0] != "__FLUSH__":
+                    while len(batch) < 64:
+                        try:
+                            nxt = self._queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        if nxt is None:
+                            stop_after_batch = True
+                            break
+                        batch.append(nxt)
+                        if nxt[0] == "__FLUSH__":
+                            break
+
+                flush_events: list[threading.Event] = []
+                batch_committed = 0
+                for sql, params in batch:
+                    if sql == "__FLUSH__":
+                        flush_events.append(params[0])
+                        continue
+                    for attempt in range(2):
+                        try:
+                            conn.execute(sql, params)
+                            batch_committed += 1
+                            break
+                        except sqlite3.OperationalError as exc:
+                            err_msg = str(exc).lower()
+                            if attempt == 0 and ("locked" in err_msg or "busy" in err_msg):
+                                time.sleep(0.1)
+                                continue
+                            self._write_errors += 1
+                            logger.warning("SQLite write error (%s): %s", self._db_path, exc)
+                            break
+                        except sqlite3.Error as exc:
+                            self._write_errors += 1
+                            logger.warning("SQLite write error (%s): %s", self._db_path, exc)
+                            break
+
+                if batch_committed > 0 or flush_events:
+                    for attempt in range(2):
+                        try:
+                            conn.commit()
+                            self._writes_committed += batch_committed
+                            break
+                        except sqlite3.OperationalError as exc:
+                            err_msg = str(exc).lower()
+                            if attempt == 0 and ("locked" in err_msg or "busy" in err_msg):
+                                time.sleep(0.1)
+                                continue
+                            self._write_errors += 1
+                            logger.warning("SQLite commit error (%s): %s", self._db_path, exc)
+                            break
+                        except sqlite3.Error as exc:
+                            self._write_errors += 1
+                            logger.warning("SQLite commit error (%s): %s", self._db_path, exc)
+                            break
+                for evt in flush_events:
+                    evt.set()
+                if stop_after_batch:
+                    break
         finally:
             conn.commit()
             conn.close()

@@ -384,11 +384,13 @@ class RollingSubsampledVolEstimator:
         iv_scale: float = 0.80,
         min_sigma_1m_bps: float = 10.0,
         max_sigma_1m_bps: float = 55.0,
+        fast_lookback_sec: float = 0.0,
     ) -> None:
         self._default_sigma_1s = (default_sigma_1m_bps / 10_000.0) / _SQRT_60
         self._min_sigma_1s = (min_sigma_1m_bps / 10_000.0) / _SQRT_60
         self._max_sigma_1s = (max_sigma_1m_bps / 10_000.0) / _SQRT_60
         self._lookback_ms = max(1_000, int(round(lookback_sec * 1000.0)))
+        self._fast_lookback_ms = max(0, int(round(fast_lookback_sec * 1000.0)))
         self._sample_ms = max(1_000, int(round(sample_sec * 1000.0)))
         self._max_samples = max(2, int(math.ceil(lookback_sec / sample_sec)))
         self._iv_scale = iv_scale
@@ -418,9 +420,24 @@ class RollingSubsampledVolEstimator:
             obs_var = sum_r2 / sum_dt if sum_dt > 0.0 else prior_var
             if n < self._min_warmup_samples:
                 w_obs = n / float(self._min_warmup_samples)
-                var_1s = (1.0 - w_obs) * prior_var + w_obs * obs_var
+                slow_var_1s = (1.0 - w_obs) * prior_var + w_obs * obs_var
             else:
-                var_1s = obs_var
+                slow_var_1s = obs_var
+
+            var_1s = slow_var_1s
+            if self._fast_lookback_ms > 0 and n >= 4:
+                fast_cutoff = self._returns[-1][0] - self._fast_lookback_ms
+                fast_r2 = 0.0
+                fast_dt = 0.0
+                fast_n = 0
+                for ts_ms, r2, dt_sec in self._returns:
+                    if ts_ms >= fast_cutoff:
+                        fast_r2 += r2
+                        fast_dt += dt_sec
+                        fast_n += 1
+                if fast_n >= 4 and fast_dt > 0.0:
+                    fast_var_1s = fast_r2 / fast_dt
+                    var_1s = max(slow_var_1s, fast_var_1s)
 
         val = math.sqrt(max(var_1s, 0.0))
         if val < self._min_sigma_1s:

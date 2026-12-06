@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Literal
 
+from poly_mm.chop_regime import ChopRegimeMonitor, ChopRegimeSnapshot
 from poly_mm.config import StrategyParams
+from poly_mm.cross_asset import CrossAssetConfirmMonitor, CrossAssetSnapshot
 from poly_mm.ma_regime import MADecision, MARegimeSnapshot, MultiTimeframeMAEngine
 from poly_mm.pricing import (
     RollingSubsampledVolEstimator,
@@ -19,6 +22,7 @@ from poly_mm.pricing import (
     twap_binary_delta_cents_per_bp,
     twap_binary_fair_prob_up,
 )
+from poly_mm.session_regime import SessionProfile, evaluate_session_regime
 from poly_mm.sizing import SizingDecision
 
 Outcome = Literal["Up", "Down"]
@@ -131,6 +135,8 @@ class WindowStateMachine:
         shock_monitor: SpotShockMonitor | None = None,
         twap_tracker: SpotTwapTracker | None = None,
         ma_engine: MultiTimeframeMAEngine | None = None,
+        cross_asset_monitor: CrossAssetConfirmMonitor | None = None,
+        chop_monitor: ChopRegimeMonitor | None = None,
     ) -> None:
         self.condition_id = condition_id
         self.window_start_ns = window_start_ns
@@ -146,6 +152,7 @@ class WindowStateMachine:
                 iv_scale=params.vol_iv_scale,
                 min_sigma_1m_bps=params.min_sigma_1m_bps,
                 max_sigma_1m_bps=params.max_sigma_1m_bps,
+                fast_lookback_sec=params.vol_fast_lookback_sec,
             )
         )
         self.shock_monitor = (
@@ -161,6 +168,11 @@ class WindowStateMachine:
         self.ma_engine: MultiTimeframeMAEngine | None = ma_engine
         self.last_ma_snapshot: MARegimeSnapshot | None = None
         self.last_ma_decision: MADecision | None = None
+        self.cross_asset_monitor: CrossAssetConfirmMonitor | None = cross_asset_monitor
+        self.chop_monitor: ChopRegimeMonitor | None = chop_monitor
+        self.last_session_profile: SessionProfile | None = None
+        self.last_cross_asset_snapshot: CrossAssetSnapshot | None = None
+        self.last_chop_snapshot: ChopRegimeSnapshot | None = None
         self._ma_wall_touched_side: Outcome | None = None
         self.ma_wall_sl_activations: int = 0
 
@@ -332,6 +344,24 @@ class WindowStateMachine:
                 locked_sec = lsec
         return (tau_sec, locked_sum, locked_sec)
 
+    def _effective_sigma_1s(self, ts_ns: int) -> float:
+        sigma_1s = self.vol_estimator.sigma_1s
+        if self.params.session_regime_enabled:
+            sess = evaluate_session_regime(ts_ns, self.params)
+            self.last_session_profile = sess
+            if sess.min_sigma_1m_bps > 0.0:
+                floor_1s = (sess.min_sigma_1m_bps / 10_000.0) / math.sqrt(60.0)
+                if floor_1s > sigma_1s:
+                    sigma_1s = floor_1s
+        if self.params.chop_regime_enabled and self.chop_monitor is not None:
+            chop = self.chop_monitor.evaluate(self.params)
+            self.last_chop_snapshot = chop
+            if chop.min_sigma_1m_bps > 0.0:
+                floor_1s = (chop.min_sigma_1m_bps / 10_000.0) / math.sqrt(60.0)
+                if floor_1s > sigma_1s:
+                    sigma_1s = floor_1s
+        return sigma_1s
+
     def _fair_probs(self, ts_ns: int) -> tuple[float, float]:
         if self.last_spot is None or self.spot_open is None:
             return (0.5, 0.5)
@@ -340,7 +370,7 @@ class WindowStateMachine:
             self.last_spot,
             self.spot_open,
             tau_sec,
-            self.vol_estimator.sigma_1s,
+            self._effective_sigma_1s(ts_ns),
             twap_window_sec=self.params.twap_window_sec,
             locked_twap_sum=locked_sum,
             locked_twap_sec=locked_sec,
@@ -356,7 +386,7 @@ class WindowStateMachine:
             self.last_spot,
             self.spot_open,
             tau_sec,
-            self.vol_estimator.sigma_1s,
+            self._effective_sigma_1s(ts_ns),
             twap_window_sec=self.params.twap_window_sec,
             locked_twap_sum=locked_sum,
             locked_twap_sec=locked_sec,
@@ -435,6 +465,11 @@ class WindowStateMachine:
                 and self._ma_wall_touched_side == self.dominant_side
             ),
             "ma_wall_sl_activations": self.ma_wall_sl_activations,
+            "chop_regime": (
+                self.last_chop_snapshot.format_heartbeat()
+                if self.last_chop_snapshot is not None
+                else None
+            ),
         }
         if self.params.dynamic_sizing_enabled:
             snap["effective_clip_shares"] = round(self.effective_clip_shares, 4)
@@ -900,6 +935,65 @@ class WindowStateMachine:
             actions.extend(self._cancel_active("entry_cutoff"))
             return actions
 
+        # Intraday Session Regime guard (BUILD only; never blocks TP/SL/Merge)
+        sess = evaluate_session_regime(ts_ns, self.params)
+        self.last_session_profile = sess
+        if sess.pause_build:
+            self.phase = WindowPhase.IDLE
+            self._record_blocked("session_pause")
+            actions.extend(self._cancel_active("session_pause"))
+            return actions
+
+        # Causal Volatility x Reversal Chop Regime guard (BUILD only; never blocks TP/SL/Merge)
+        chop: ChopRegimeSnapshot | None = (
+            self.chop_monitor.evaluate(self.params) if self.chop_monitor is not None else None
+        )
+        self.last_chop_snapshot = chop
+        chop_overpay_adjust = 0.0
+        chop_risk_mult = 1.0
+        chop_block_eth_opp = False
+        chop_min_eth_rel: float | None = None
+        if self.params.chop_regime_enabled and chop is not None:
+            if chop.pause_build:
+                reason = "chop_dead_stand_down" if chop.ready else "chop_unwarmed"
+                self.phase = WindowPhase.IDLE
+                self._record_blocked(reason)
+                actions.extend(self._cancel_active(reason))
+                return actions
+            if chop.min_open_sec > 0.0 and t_rel < chop.min_open_sec - 1e-9:
+                self.phase = WindowPhase.IDLE
+                self._record_blocked("chop_wide_early_delay")
+                actions.extend(self._cancel_active("chop_wide_early_delay"))
+                return actions
+            chop_overpay_adjust = chop.overpay_adjust
+            chop_risk_mult = chop.risk_mult
+            chop_block_eth_opp = chop.block_eth_opposite
+            chop_min_eth_rel = chop.min_eth_rel_bps
+
+        eff_risk_mult = sess.risk_mult * chop_risk_mult
+        if (
+            (self.params.session_regime_enabled or self.params.chop_regime_enabled)
+            and not self.params.dynamic_sizing_enabled
+            and not self.sizing_frozen
+            and dom is None
+            and self.active_order is None
+            and self.maker_fills == 0
+            and self.taker_fills == 0
+        ):
+            if eff_risk_mult < 1.0 - 1e-9:
+                min_sh = max(self.params.min_order_shares, self.params.dust_shares, 1.0)
+                self.effective_clip_shares = max(
+                    min_sh,
+                    float(int(round(self.params.clip_shares * eff_risk_mult))),
+                )
+                self.effective_max_net_shares = max(
+                    self.effective_clip_shares,
+                    float(int(round(self.params.max_net_shares * eff_risk_mult))),
+                )
+            else:
+                self.effective_clip_shares = self.params.clip_shares
+                self.effective_max_net_shares = self.params.max_net_shares
+
         # Max flips (post-SL reversal) guard: max_flips=1 allows 1 reversal after 1st SL
         max_flips_hit = self.params.max_flips >= 0 and (
             self.flips > self.params.max_flips
@@ -1082,6 +1176,40 @@ class WindowStateMachine:
                 actions.extend(self._cancel_active("activity_burst"))
                 return actions
 
+        # Real-time Cross-Asset Confirmation guard (e.g. ETH vs BTC, BUILD only)
+        if self.params.cross_asset_enabled and self.cross_asset_monitor is not None:
+            ca = self.cross_asset_monitor.snapshot(ts_ns // 1_000_000)
+            self.last_cross_asset_snapshot = ca
+            if not ca.ready:
+                if self.params.cross_asset_fail_closed:
+                    self.phase = WindowPhase.IDLE
+                    self._record_blocked("cross_asset_unready")
+                    actions.extend(self._cancel_active("cross_asset_unready"))
+                    return actions
+            else:
+                hyst = self.params.cross_asset_cancel_hyst_bps if resting_same else 0.0
+                if (sess.block_eth_opposite or chop_block_eth_opp) and ca.is_opposite(
+                    side,
+                    deadband_bps=self.params.cross_asset_opposite_deadband_bps + hyst,
+                ):
+                    self.phase = WindowPhase.IDLE
+                    self._record_blocked("eth_opposite")
+                    actions.extend(self._cancel_active("eth_opposite"))
+                    return actions
+                req_rel = sess.min_eth_rel_bps
+                if chop_min_eth_rel is not None:
+                    req_rel = (
+                        max(req_rel, chop_min_eth_rel)
+                        if req_rel is not None
+                        else chop_min_eth_rel
+                    )
+                if req_rel is not None and ca.relative_lead_bps(side) < (req_rel - hyst) - 1e-9:
+                    reason = "eth_lag_night" if sess.name == "night" else "eth_lag"
+                    self.phase = WindowPhase.IDLE
+                    self._record_blocked(reason)
+                    actions.extend(self._cancel_active(reason))
+                    return actions
+
         # Multi-Timeframe Causal MA Regime & Timing Guard (BUILD / ADD only)
         ma_overpay_adjust = 0.0
         ma_cap_single_clip = False
@@ -1216,10 +1344,22 @@ class WindowStateMachine:
 
         # CLOB-anchored best-bid peg with TWAP-BS sanity ceiling (never post dead deep bids)
         max_allowed_bid = round_down_tick(
-            p_fair + self._effective_max_fair_overpay(p_fair) + ma_overpay_adjust,
+            p_fair
+            + self._effective_max_fair_overpay(p_fair)
+            + ma_overpay_adjust
+            + sess.max_fair_overpay_adjust
+            + chop_overpay_adjust,
             tick,
         )
         if best_bid_peg > max_allowed_bid + 1e-9:
+            if (
+                self.params.keep_cheap_resting_bid
+                and resting_same_build
+                and self.active_order is not None
+                and self.active_order.price <= max_allowed_bid + 1e-9
+            ):
+                self.phase = WindowPhase.BUILDING
+                return actions
             self.phase = WindowPhase.IDLE
             self._record_blocked("overpriced_vs_fair")
             actions.extend(self._cancel_active("overpriced_vs_fair"))
@@ -1301,6 +1441,13 @@ class WindowStateMachine:
         if (
             abs(price - active.price) <= max_drift
             and age_sec < self.params.lazy_requote_max_age_sec
+        ):
+            return []
+
+        if (
+            age_sec < self.params.lazy_requote_max_age_sec
+            and self.params.min_order_rest_sec > 0.0
+            and age_sec < self.params.min_order_rest_sec - 1e-9
         ):
             return []
 

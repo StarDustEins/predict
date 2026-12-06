@@ -33,9 +33,12 @@ from nautilus_trader.model import (
 )
 from nautilus_trader.trading import Strategy
 
+from poly_mm.chop_regime import ChopRegimeMonitor
 from poly_mm.config import BuyOnlyMMConfig, StrategyParams
+from poly_mm.cross_asset import CrossAssetConfirmMonitor
 from poly_mm.ma_regime import MultiTimeframeMAEngine
 from poly_mm.pricing import RollingSubsampledVolEstimator, SpotTwapTracker
+from poly_mm.session_regime import evaluate_session_regime
 from poly_mm.sizing import BankrollTracker, SizingDecision
 from poly_mm.state_machine import (
     Action,
@@ -104,14 +107,35 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             iv_scale=self.params.vol_iv_scale,
             min_sigma_1m_bps=self.params.min_sigma_1m_bps,
             max_sigma_1m_bps=self.params.max_sigma_1m_bps,
+            fast_lookback_sec=self.params.vol_fast_lookback_sec,
         )
         self._spot_twap = SpotTwapTracker(window_sec=max(1.0, self.params.twap_window_sec))
+        self._cross_asset_monitor: CrossAssetConfirmMonitor | None = (
+            CrossAssetConfirmMonitor(
+                lookback_sec=self.params.cross_asset_lookback_sec,
+                max_stale_ms=self.params.cross_asset_max_stale_ms,
+            )
+            if self.params.cross_asset_enabled
+            else None
+        )
         self._ma_engine: MultiTimeframeMAEngine | None = (
             config.ma_engine
             if config.ma_engine is not None
             else (
                 MultiTimeframeMAEngine.from_params(self.params)
                 if self.params.ma_enabled
+                else None
+            )
+        )
+        self._chop_monitor: ChopRegimeMonitor | None = (
+            config.chop_monitor
+            if config.chop_monitor is not None
+            else (
+                ChopRegimeMonitor(
+                    lookback_bars=self.params.chop_lookback_bars,
+                    min_bars=self.params.chop_min_bars,
+                )
+                if self.params.chop_regime_enabled
                 else None
             )
         )
@@ -125,6 +149,11 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self._deferred_requote_cids: set[str] = set()
         self._pending_instruments: dict[str, dict[Outcome, BinaryOption]] = {}
         self._last_spot_mid: float | None = None
+        self._last_eth_mid: float | None = None
+        self._order_submit_ts_ms: dict[str, int] = {}
+        self._order_cancel_ts_ms: dict[str, int] = {}
+        self._order_outcome_map: dict[str, str] = {}
+        self._last_tape_ts_ms: dict[str, int] = {}
         self._monotonic_ts_ns: int = 0
         self._orders_submitted: int = 0
         self._rejected_post_only_count: int = 0
@@ -175,14 +204,18 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self._archived_windows: deque[tuple[str, dict[str, Any]]] = deque(maxlen=32)
 
     def _update_shared_spot_trackers(self, mid: float, ts_ns: int) -> None:
-        """Continuously warm strategy-level 60s TWAP and 15s/15m vol estimators."""
+        """Continuously warm strategy-level 60s TWAP, 15s/15m vol, and cross-asset trackers."""
         self._last_spot_mid = mid
         ts_ms = ts_ns // 1_000_000
         if self.params.twap_window_sec > 0.0:
             self._spot_twap.update(mid, ts_ms)
         self._vol_estimator.update(mid, ts_ms)
+        if self._cross_asset_monitor is not None:
+            self._cross_asset_monitor.update_primary(mid, ts_ms)
         if self._ma_engine is not None:
             self._ma_engine.on_spot_tick(mid, ts_ns)
+        if self._chop_monitor is not None:
+            self._chop_monitor.on_spot_tick(mid, ts_ns)
 
     def _now_ns(self, fallback_ts_ns: int = 0) -> int:
         """Return a single strictly monotonic timestamp across all venues.
@@ -242,6 +275,10 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             self._unaccepted_cids.discard(cid)
             self._deferred_emergency_cancels.pop(cid, None)
             self._deferred_requote_cids.discard(cid)
+            self._order_submit_ts_ms.pop(cid, None)
+            self._order_cancel_ts_ms.pop(cid, None)
+            self._order_outcome_map.pop(cid, None)
+        self._last_tape_ts_ms.pop(condition_id, None)
 
     def _prune_pending_instruments(self, now_ns: int) -> None:
         if now_ns <= 0 or not self._pending_instruments:
@@ -463,6 +500,12 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             return None
         equity_usdc, free_usdc = bal
         is_flat = self._is_flat_across_windows()
+        sess = evaluate_session_regime(ts_ns, self.params)
+        chop_mult = 1.0
+        if self.params.chop_regime_enabled and self._chop_monitor is not None:
+            chop_snap = self._chop_monitor.evaluate(self.params)
+            if not chop_snap.pause_build and chop_snap.risk_mult > 0.0:
+                chop_mult = chop_snap.risk_mult
         decision, rebased = self._bankroll_tracker.evaluate(
             equity_usdc=equity_usdc,
             free_usdc=free_usdc,
@@ -472,6 +515,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             cumulative_pnl=self._sizing_cumulative_pnl(),
             allow_withdrawal_rebase=self._allow_withdrawal_rebase(),
             allow_hwm_update=self._allow_hwm_update(),
+            session_risk_mult=sess.risk_mult * chop_mult,
         )
         if rebased and self._bankroll_tracker.peak_equity_usdc is not None:
             self.log.warning(
@@ -655,6 +699,11 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         """Subscribe to spot feed, native housekeeping timer, and Polymarket windows."""
         self._stopping = False
         self.subscribe_quotes(self.config.spot_instrument_id)
+        if (
+            self.config.cross_asset_instrument_id is not None
+            and self.config.cross_asset_instrument_id != self.config.spot_instrument_id
+        ):
+            self.subscribe_quotes(self.config.cross_asset_instrument_id)
         self.clock.set_timer(
             name="window_housekeeping",
             interval=timedelta(seconds=5),
@@ -708,52 +757,86 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         if event.name == "window_housekeeping":
             self._prune_expired_windows(self._now_ns(event.ts_event))
         elif event.name == "live_heartbeat":
-            is_flat = self._is_flat_across_windows()
+            now_ns = self._now_ns(event.ts_event)
+            self.log.info(self.format_live_heartbeat_line(now_ns))
+
+    def format_live_heartbeat_line(self, now_ns: int) -> str:
+        """Build the formatted [LIVE ...] heartbeat string and refresh idle balances."""
+        is_flat = self._is_flat_across_windows()
+        if (
+            self._recycled_cash_credit > 0.01
+            or self._pending_redeem_total() > 0.01
+            or is_flat
+        ):
+            self._request_live_account_refresh(min_interval_sec=30.0)
+        m = self.get_metrics()
+        free = self._free_collateral()
+        free_str = f"{free:.2f}" if free is not None else "n/a"
+        top_block = ""
+        if m["blocked_by_reason"]:
+            reason, cnt = max(m["blocked_by_reason"].items(), key=lambda kv: kv[1])
+            top_block = f" top_block={reason}:{cnt}"
+        ma_str = (
+            f" {self._ma_engine.snapshot(self._last_spot_mid).format_heartbeat()}"
+            if self._ma_engine is not None
+            else ""
+        )
+        sess_prof = (
+            evaluate_session_regime(now_ns, self.params)
+            if self.params.session_regime_enabled
+            else None
+        )
+        sess_str = f" sess={sess_prof.name}" if sess_prof is not None else ""
+        chop_str = ""
+        chop_mult = 1.0
+        if self._chop_monitor is not None:
+            chop_snap = self._chop_monitor.evaluate(self.params)
+            chop_str = f" chop={chop_snap.format_heartbeat()}"
             if (
-                self._recycled_cash_credit > 0.01
-                or self._pending_redeem_total() > 0.01
-                or is_flat
+                self.params.chop_regime_enabled
+                and not chop_snap.pause_build
+                and chop_snap.risk_mult > 0.0
             ):
-                self._request_live_account_refresh(min_interval_sec=30.0)
-            m = self.get_metrics()
-            free = self._free_collateral()
-            free_str = f"{free:.2f}" if free is not None else "n/a"
-            top_block = ""
-            if m["blocked_by_reason"]:
-                reason, cnt = max(m["blocked_by_reason"].items(), key=lambda kv: kv[1])
-                top_block = f" top_block={reason}:{cnt}"
-            ma_str = (
-                f" {self._ma_engine.snapshot(self._last_spot_mid).format_heartbeat()}"
-                if self._ma_engine is not None
-                else ""
-            )
-            sz_str = ""
-            if self.params.dynamic_sizing_enabled:
-                dec = self._bankroll_tracker.last_decision
-                if dec is None or is_flat:
-                    bal = self._sizing_balances()
-                    if bal is not None:
-                        dec, _ = self._bankroll_tracker.evaluate(
-                            equity_usdc=bal[0],
-                            free_usdc=bal[1],
-                            params=self.params,
-                            sigma_1m_bps=self._vol_estimator.sigma_1m_bps,
-                            is_flat=is_flat,
-                            cumulative_pnl=self._sizing_cumulative_pnl(),
-                            allow_withdrawal_rebase=self._allow_withdrawal_rebase(),
-                            allow_hwm_update=self._allow_hwm_update(),
-                        )
-                if dec is not None:
-                    sz_str = f" {dec.format_heartbeat()}"
-            self.log.info(
-                f"[LIVE {self.params.symbol.upper()} {self.params.interval_mins}m] "
-                f"spot={round(self._last_spot_mid, 2) if self._last_spot_mid else None} "
-                f"vol={m['sigma_1m_bps']}bp free_pusd={free_str} "
-                f"active_win={len(self._windows)} orders={m['orders_submitted']} "
-                f"fills={m['maker_fills']}M/{m['taker_fills']}T "
-                f"merges={m['merged_shares']:.1f}sh fees=${m['total_fees']:.4f}"
-                f"{top_block}{ma_str}{sz_str}"
-            )
+                chop_mult = chop_snap.risk_mult
+        eth_str = ""
+        if self._cross_asset_monitor is not None:
+            ca = self._cross_asset_monitor.snapshot(now_ns // 1_000_000)
+            if ca.ready and self._last_eth_mid is not None:
+                eth_str = f" eth={self._last_eth_mid:.2f}({ca.relative_lead_bps('Up'):+.1f}bp)"
+            else:
+                status = "stale" if ca.stale else "unready"
+                eth_px = round(self._last_eth_mid, 2) if self._last_eth_mid else None
+                eth_str = f" eth={eth_px}({status})"
+        sz_str = ""
+        if self.params.dynamic_sizing_enabled:
+            dec = self._bankroll_tracker.last_decision
+            if dec is None or is_flat:
+                bal = self._sizing_balances()
+                if bal is not None:
+                    dec, _ = self._bankroll_tracker.evaluate(
+                        equity_usdc=bal[0],
+                        free_usdc=bal[1],
+                        params=self.params,
+                        sigma_1m_bps=self._vol_estimator.sigma_1m_bps,
+                        is_flat=is_flat,
+                        cumulative_pnl=self._sizing_cumulative_pnl(),
+                        allow_withdrawal_rebase=self._allow_withdrawal_rebase(),
+                        allow_hwm_update=self._allow_hwm_update(),
+                        session_risk_mult=(
+                            (sess_prof.risk_mult if sess_prof is not None else 1.0) * chop_mult
+                        ),
+                    )
+            if dec is not None:
+                sz_str = f" {dec.format_heartbeat()}"
+        return (
+            f"[LIVE {self.params.symbol.upper()} {self.params.interval_mins}m] "
+            f"spot={round(self._last_spot_mid, 2) if self._last_spot_mid else None} "
+            f"vol={m['sigma_1m_bps']}bp free_pusd={free_str} "
+            f"active_win={len(self._windows)} orders={m['orders_submitted']} "
+            f"fills={m['maker_fills']}M/{m['taker_fills']}T "
+            f"merges={m['merged_shares']:.1f}sh fees=${m['total_fees']:.4f}"
+            f"{sess_str}{chop_str}{eth_str}{top_block}{ma_str}{sz_str}"
+        )
 
     def on_instrument_close(self, close: InstrumentClose) -> None:
         """Consume native Polymarket resolution events (``resolve_poll_enabled=True``)."""
@@ -845,6 +928,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             vol_estimator=self._vol_estimator,
             twap_tracker=self._spot_twap,
             ma_engine=self._ma_engine,
+            cross_asset_monitor=self._cross_asset_monitor,
+            chop_monitor=self._chop_monitor,
         )
         now_ns = self._now_ns()
         if now_ns >= window_start_ns and self._last_spot_mid is not None:
@@ -992,6 +1077,17 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     self._execute_actions(ctx, actions, ts_ns)
             return
 
+        if (
+            self.config.cross_asset_instrument_id is not None
+            and quote.instrument_id == self.config.cross_asset_instrument_id
+        ):
+            mid = 0.5 * (quote.bid_price.as_double() + quote.ask_price.as_double())
+            if mid > 0.0:
+                self._last_eth_mid = mid
+                if self._cross_asset_monitor is not None:
+                    self._cross_asset_monitor.update_reference(mid, ts_ns // 1_000_000)
+            return
+
         mapping = self._inst_to_window.get(quote.instrument_id)
         if mapping is None:
             return
@@ -1017,6 +1113,172 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             actions = ctx.sm.on_book_update(ts_ns, ctx.book_up, ctx.book_dn)
             if actions:
                 self._execute_actions(ctx, actions, ts_ns)
+            self._maybe_record_market_tape(ctx, ts_ns)
+
+    def _live_telemetry_context(
+        self,
+        ctx: _WindowContext | None,
+        ts_ns: int,
+    ) -> tuple[
+        float | None,
+        float | None,
+        float | None,
+        float | None,
+        float | None,
+        float | None,
+        float | None,
+        float,
+        str,
+        Any | None,
+    ]:
+        up_bid = ctx.book_up.bid if (ctx is not None and ctx.book_up is not None) else None
+        up_ask = ctx.book_up.ask if (ctx is not None and ctx.book_up is not None) else None
+        dn_bid = ctx.book_dn.bid if (ctx is not None and ctx.book_dn is not None) else None
+        dn_ask = ctx.book_dn.ask if (ctx is not None and ctx.book_dn is not None) else None
+        p_fair_up = ctx.sm.last_p_twap_bs_up if ctx is not None else None
+        sigma_1m = self._vol_estimator.sigma_1m_bps
+        sess_name = (
+            evaluate_session_regime(ts_ns, self.params).name
+            if self.params.session_regime_enabled
+            else "day"
+        )
+        ca_snap = (
+            self._cross_asset_monitor.snapshot(ts_ns // 1_000_000)
+            if self._cross_asset_monitor is not None
+            else None
+        )
+        return (
+            self._last_spot_mid,
+            self._last_eth_mid,
+            up_bid,
+            up_ask,
+            dn_bid,
+            dn_ask,
+            p_fair_up,
+            sigma_1m,
+            sess_name,
+            ca_snap,
+        )
+
+    def _maybe_record_market_tape(self, ctx: _WindowContext, ts_ns: int) -> None:
+        if (
+            type(self) is not BuyOnlyFavoriteMMStrategy
+            or self._store is None
+            or not self.params.record_market_tape
+            or ctx.book_up is None
+            or ctx.book_dn is None
+        ):
+            return
+        if ts_ns < ctx.sm.window_start_ns or ts_ns > ctx.sm.window_end_ns:
+            return
+        ts_ms = ts_ns // 1_000_000
+        last_ms = self._last_tape_ts_ms.get(ctx.condition_id)
+        if last_ms is not None and (ts_ms - last_ms) < self.params.record_market_tape_interval_ms:
+            return
+        self._last_tape_ts_ms[ctx.condition_id] = ts_ms
+        (
+            btc_mid,
+            eth_mid,
+            up_bid,
+            up_ask,
+            dn_bid,
+            dn_ask,
+            p_fair_up,
+            sigma_1m,
+            sess_name,
+            ca_snap,
+        ) = self._live_telemetry_context(ctx, ts_ns)
+        eth_ready = bool(ca_snap is not None and ca_snap.ready)
+        self._store.record_market_tape(
+            ts_ms=ts_ms,
+            symbol=self.params.symbol,
+            interval_mins=self.params.interval_mins,
+            condition_id=ctx.condition_id,
+            window_start_sec=ctx.sm.window_start_ns // 1_000_000_000,
+            window_end_sec=ctx.sm.window_end_ns // 1_000_000_000,
+            t_rel=(ts_ns - ctx.sm.window_start_ns) / 1e9,
+            btc_mid=btc_mid,
+            eth_mid=eth_mid,
+            spot_open=ctx.sm.spot_open,
+            up_bid=up_bid,
+            up_ask=up_ask,
+            dn_bid=dn_bid,
+            dn_ask=dn_ask,
+            sigma_1m_bps=sigma_1m,
+            p_fair_up=p_fair_up,
+            session=sess_name,
+            eth_ready=eth_ready,
+            btc_ret_60s_bps=ca_snap.primary_ret_bps if eth_ready else None,
+            eth_ret_60s_bps=ca_snap.ref_ret_bps if eth_ready else None,
+            eth_rel_up_bps=ca_snap.relative_lead_bps("Up") if eth_ready else None,
+            phase=ctx.sm.phase.value,
+            up_shares=ctx.sm.up_shares,
+            dn_shares=ctx.sm.dn_shares,
+        )
+
+    def _record_order_event(
+        self,
+        *,
+        ctx: _WindowContext | None,
+        condition_id: str,
+        order_id: str,
+        event_type: str,
+        ts_ns: int,
+        outcome: str | None = None,
+        intent: str | None = None,
+        price: float | None = None,
+        qty: float | None = None,
+        reason: str | None = None,
+        latency_ms: float | None = None,
+        adverse_inflight: bool = False,
+    ) -> None:
+        if (
+            type(self) is not BuyOnlyFavoriteMMStrategy
+            or self._store is None
+            or not self.params.record_market_tape
+        ):
+            return
+        (
+            btc_mid,
+            eth_mid,
+            up_bid,
+            up_ask,
+            dn_bid,
+            dn_ask,
+            p_fair_up,
+            sigma_1m,
+            sess_name,
+            ca_snap,
+        ) = self._live_telemetry_context(ctx, ts_ns)
+        eth_rel_bps: float | None = None
+        if ca_snap is not None and ca_snap.ready:
+            ref_side: Outcome = "Down" if outcome == "Down" else "Up"
+            eth_rel_bps = ca_snap.relative_lead_bps(ref_side)
+        self._store.record_order_event(
+            ts_ms=ts_ns // 1_000_000,
+            symbol=self.params.symbol,
+            interval_mins=self.params.interval_mins,
+            condition_id=condition_id,
+            order_id=order_id,
+            event_type=event_type,
+            outcome=outcome,
+            intent=intent,
+            price=price,
+            qty=qty,
+            reason=reason,
+            latency_ms=latency_ms,
+            adverse_inflight=adverse_inflight,
+            btc_mid=btc_mid,
+            eth_mid=eth_mid,
+            up_bid=up_bid,
+            up_ask=up_ask,
+            dn_bid=dn_bid,
+            dn_ask=dn_ask,
+            p_fair_up=p_fair_up,
+            sigma_1m_bps=sigma_1m,
+            session=sess_name,
+            eth_rel_bps=eth_rel_bps,
+        )
 
     # ------------------------------------------------------------------
     # Order Execution
@@ -1077,10 +1339,35 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                         self.log.info(
                             f"Queued pre-accept cancel cid={cid} reason={action.reason}"
                         )
+                        self._record_order_event(
+                            ctx=ctx,
+                            condition_id=ctx.condition_id,
+                            order_id=cid,
+                            event_type="CANCEL_QUEUED",
+                            ts_ns=ts_ns,
+                            outcome=self._order_outcome_map.get(cid),
+                            intent=self._order_to_window[cid][1].value
+                            if cid in self._order_to_window
+                            else None,
+                            reason=action.reason,
+                        )
                     continue
                 self._pending_cancel_cids.add(cid)
                 self._cancel_reasons[cid] = action.reason
+                self._order_cancel_ts_ms[cid] = ts_ns // 1_000_000
                 self.log.info(f"CancelOrder cid={cid} reason={action.reason}")
+                self._record_order_event(
+                    ctx=ctx,
+                    condition_id=ctx.condition_id,
+                    order_id=cid,
+                    event_type="CANCEL_SENT",
+                    ts_ns=ts_ns,
+                    outcome=self._order_outcome_map.get(cid),
+                    intent=self._order_to_window[cid][1].value
+                    if cid in self._order_to_window
+                    else None,
+                    reason=action.reason,
+                )
                 self.cancel_order(ClientOrderId(cid))
 
             elif isinstance(action, PlaceMakerBid):
@@ -1262,6 +1549,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 )
                 cid = order.client_order_id.value
                 self._order_to_window[cid] = (ctx.condition_id, action.intent)
+                self._order_submit_ts_ms[cid] = ts_ns // 1_000_000
+                self._order_outcome_map[cid] = action.outcome
                 self._unaccepted_cids.add(cid)
                 ctx.sm.on_order_acked(
                     client_order_id=cid,
@@ -1272,6 +1561,17 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     ts_ns=ts_ns,
                 )
                 self._orders_submitted += 1
+                self._record_order_event(
+                    ctx=ctx,
+                    condition_id=ctx.condition_id,
+                    order_id=cid,
+                    event_type="SUBMIT_MAKER",
+                    ts_ns=ts_ns,
+                    outcome=action.outcome,
+                    intent=action.intent.value,
+                    price=px.as_double(),
+                    qty=qty.as_double(),
+                )
                 self.submit_order(order)
                 if self.params.dynamic_sizing_enabled and action.intent == OrderIntent.BUILD:
                     ctx.sm.freeze_sizing()
@@ -1299,8 +1599,21 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 )
                 cid = order.client_order_id.value
                 self._order_to_window[cid] = (ctx.condition_id, action.intent)
+                self._order_submit_ts_ms[cid] = ts_ns // 1_000_000
+                self._order_outcome_map[cid] = action.outcome
                 ctx.sm.on_taker_submitted(cid, ts_ns, shares=qty.as_double())
                 self._orders_submitted += 1
+                self._record_order_event(
+                    ctx=ctx,
+                    condition_id=ctx.condition_id,
+                    order_id=cid,
+                    event_type="SUBMIT_TAKER",
+                    ts_ns=ts_ns,
+                    outcome=action.outcome,
+                    intent=action.intent.value,
+                    price=px.as_double(),
+                    qty=qty.as_double(),
+                )
                 self.submit_order(order)
 
             elif isinstance(action, RequestMerge):
@@ -1341,10 +1654,38 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             ctx.consecutive_po_rejects = 0
             ctx.consecutive_tp_min_size_rejects = 0
 
+        acc_ts_ns = self._now_ns(event.ts_event)
+        acc_ts_ms = acc_ts_ns // 1_000_000
+        sub_ts_ms = self._order_submit_ts_ms.get(cid)
+        acc_lat = float(acc_ts_ms - sub_ts_ms) if sub_ts_ms is not None else None
+        if cond_id is not None:
+            self._record_order_event(
+                ctx=ctx,
+                condition_id=cond_id,
+                order_id=cid,
+                event_type="ACCEPTED",
+                ts_ns=acc_ts_ns,
+                outcome=self._order_outcome_map.get(cid),
+                intent=meta[1].value if meta is not None else None,
+                latency_ms=acc_lat,
+            )
+
         if deferred_reason is not None:
             self._pending_cancel_cids.add(cid)
             self._cancel_reasons[cid] = deferred_reason
+            self._order_cancel_ts_ms[cid] = acc_ts_ms
             self.log.info(f"Flush pre-accept cancel cid={cid} reason={deferred_reason}")
+            if cond_id is not None:
+                self._record_order_event(
+                    ctx=ctx,
+                    condition_id=cond_id,
+                    order_id=cid,
+                    event_type="CANCEL_SENT",
+                    ts_ns=acc_ts_ns,
+                    outcome=self._order_outcome_map.get(cid),
+                    intent=meta[1].value if meta is not None else None,
+                    reason=deferred_reason,
+                )
             self.cancel_order(event.client_order_id)
             return
 
@@ -1413,6 +1754,11 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             order_closed=order_closed,
         )
 
+        ts_ms = ts_ns // 1_000_000
+        sub_ts_ms = self._order_submit_ts_ms.get(cid)
+        fill_lat = float(ts_ms - sub_ts_ms) if sub_ts_ms is not None else None
+        cancel_reason = self._cancel_reasons.get(cid)
+
         # Clean order tracking once active or in-flight taker order is fully filled
         if (
             (ctx.sm.active_order is None or ctx.sm.active_order.client_order_id != cid)
@@ -1424,8 +1770,25 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             self._unaccepted_cids.discard(cid)
             self._deferred_emergency_cancels.pop(cid, None)
             self._deferred_requote_cids.discard(cid)
+            self._order_submit_ts_ms.pop(cid, None)
+            self._order_cancel_ts_ms.pop(cid, None)
+            self._order_outcome_map.pop(cid, None)
 
         if type(self) is BuyOnlyFavoriteMMStrategy:
+            self._record_order_event(
+                ctx=ctx,
+                condition_id=cond_id,
+                order_id=cid,
+                event_type="FILLED",
+                ts_ns=ts_ns,
+                outcome=outcome,
+                intent=intent.value if intent is not None else "UNKNOWN",
+                price=px_val,
+                qty=qty_val,
+                reason=cancel_reason,
+                latency_ms=fill_lat,
+                adverse_inflight=adverse_inflight,
+            )
             self._live_window_cost[cond_id] = (
                 self._live_window_cost.get(cond_id, 0.0) + fill_notional
             )
@@ -1476,7 +1839,26 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
     def on_order_canceled(self, event: OrderCanceled) -> None:
         """Clear canceled order state and immediately re-evaluate if not in cooldown."""
         cid = event.client_order_id.value
+        ts_ns = self._now_ns(event.ts_event)
+        ts_ms = ts_ns // 1_000_000
+        meta = self._order_to_window.get(cid)
+        cancel_ts_ms = self._order_cancel_ts_ms.get(cid)
+        cancel_reason = self._cancel_reasons.get(cid)
+        outcome = self._order_outcome_map.get(cid)
         ctx = self._clear_order_state(cid, event.instrument_id)
+        if ctx is not None:
+            can_lat = float(ts_ms - cancel_ts_ms) if cancel_ts_ms is not None else None
+            self._record_order_event(
+                ctx=ctx,
+                condition_id=ctx.condition_id,
+                order_id=cid,
+                event_type="CANCELED",
+                ts_ns=ts_ns,
+                outcome=outcome,
+                intent=meta[1].value if meta is not None else None,
+                reason=cancel_reason,
+                latency_ms=can_lat,
+            )
         if (
             ctx is not None
             and not self._stopping
@@ -1484,7 +1866,6 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             and ctx.book_dn is not None
             and ctx.sm.phase not in (WindowPhase.COOLDOWN, WindowPhase.EXPIRED)
         ):
-            ts_ns = self._now_ns(event.ts_event)
             actions = ctx.sm.on_book_update(ts_ns, ctx.book_up, ctx.book_dn)
             if actions:
                 self._execute_actions(ctx, actions, ts_ns)
@@ -1492,14 +1873,28 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
     def on_order_rejected(self, event: OrderRejected) -> None:
         """Cleanly clear rejected order (including post-only rejections) and apply backoff."""
         cid = event.client_order_id.value
+        now_ns = self._now_ns(event.ts_event)
+        now_ms = now_ns // 1_000_000
         order_meta = self._order_to_window.get(cid)
         rejected_intent = order_meta[1] if order_meta is not None else None
+        sub_ts_ms = self._order_submit_ts_ms.get(cid)
+        outcome = self._order_outcome_map.get(cid)
         if event.due_post_only:
             self._rejected_post_only_count += 1
         ctx = self._clear_order_state(cid, event.instrument_id)
         if ctx is None:
             return
-        now_ns = self._now_ns(event.ts_event)
+        self._record_order_event(
+            ctx=ctx,
+            condition_id=ctx.condition_id,
+            order_id=cid,
+            event_type="REJECTED",
+            ts_ns=now_ns,
+            outcome=outcome,
+            intent=rejected_intent.value if rejected_intent is not None else None,
+            reason=event.reason,
+            latency_ms=float(now_ms - sub_ts_ms) if sub_ts_ms is not None else None,
+        )
         reason_lower = (event.reason or "").lower()
         if event.due_post_only:
             if rejected_intent == OrderIntent.SOFT_SL:
@@ -1538,11 +1933,44 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
 
     def on_order_expired(self, event: OrderExpired) -> None:
         """Cleanly clear expired order (e.g., unfilled IOC Hard SL)."""
-        self._clear_order_state(event.client_order_id.value, event.instrument_id)
+        cid = event.client_order_id.value
+        ts_ns = self._now_ns(event.ts_event)
+        meta = self._order_to_window.get(cid)
+        sub_ts_ms = self._order_submit_ts_ms.get(cid)
+        outcome = self._order_outcome_map.get(cid)
+        ctx = self._clear_order_state(cid, event.instrument_id)
+        if ctx is not None:
+            self._record_order_event(
+                ctx=ctx,
+                condition_id=ctx.condition_id,
+                order_id=cid,
+                event_type="EXPIRED",
+                ts_ns=ts_ns,
+                outcome=outcome,
+                intent=meta[1].value if meta is not None else None,
+                latency_ms=float((ts_ns // 1_000_000) - sub_ts_ms)
+                if sub_ts_ms is not None
+                else None,
+            )
 
     def on_order_denied(self, event: OrderDenied) -> None:
         """Cleanly clear risk-engine denied order."""
-        self._clear_order_state(event.client_order_id.value, event.instrument_id)
+        cid = event.client_order_id.value
+        ts_ns = self._now_ns(event.ts_event)
+        meta = self._order_to_window.get(cid)
+        outcome = self._order_outcome_map.get(cid)
+        ctx = self._clear_order_state(cid, event.instrument_id)
+        if ctx is not None:
+            self._record_order_event(
+                ctx=ctx,
+                condition_id=ctx.condition_id,
+                order_id=cid,
+                event_type="DENIED",
+                ts_ns=ts_ns,
+                outcome=outcome,
+                intent=meta[1].value if meta is not None else None,
+                reason=getattr(event, "reason", None),
+            )
 
     def _clear_order_state(
         self,
@@ -1555,6 +1983,9 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self._unaccepted_cids.discard(client_order_id)
         self._deferred_emergency_cancels.pop(client_order_id, None)
         self._deferred_requote_cids.discard(client_order_id)
+        self._order_submit_ts_ms.pop(client_order_id, None)
+        self._order_cancel_ts_ms.pop(client_order_id, None)
+        self._order_outcome_map.pop(client_order_id, None)
         cond_id = meta[0] if meta is not None else None
         if cond_id is None:
             inst_meta = self._inst_to_window.get(instrument_id)

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -259,9 +259,17 @@ def build_polymarket_exec_config(
     )
 
 
+def _format_binance_spot_id(symbol: str) -> str:
+    clean_symbol = symbol.strip().upper()
+    if clean_symbol.endswith("USDT"):
+        return f"{clean_symbol}.BINANCE"
+    return f"{clean_symbol}USDT.BINANCE"
+
+
 def build_binance_data_config(
     *,
     symbol: str = "BTC",
+    extra_symbols: Sequence[str] = (),
     credentials: LiveCredentials | None = None,
 ) -> BinanceDataClientConfig:
     """Build public unauthenticated Binance Spot ``BinanceDataClientConfig``.
@@ -269,11 +277,12 @@ def build_binance_data_config(
     Explicitly sets ``spot_market_data_mode=BinanceSpotMarketDataMode.Json`` so
     public Spot ``bookTicker`` feeds work without Ed25519 API keys.
     """
-    clean_symbol = symbol.strip().upper()
-    if clean_symbol.endswith("USDT"):
-        instrument_id = f"{clean_symbol}.BINANCE"
-    else:
-        instrument_id = f"{clean_symbol}USDT.BINANCE"
+    load_ids: list[str] = []
+    for sym in (symbol, *extra_symbols):
+        if sym and sym.strip():
+            inst_id = _format_binance_spot_id(sym)
+            if inst_id not in load_ids:
+                load_ids.append(inst_id)
 
     return BinanceDataClientConfig(
         product_type=BinanceProductType.SPOT,
@@ -281,7 +290,7 @@ def build_binance_data_config(
         spot_market_data_mode=BinanceSpotMarketDataMode.Json,
         instrument_provider=BinanceInstrumentProviderConfig(
             load_all=False,
-            load_ids=[instrument_id],
+            load_ids=load_ids,
         ),
         proxy_url=credentials.binance_proxy_url if credentials else None,
     )
@@ -335,6 +344,7 @@ def build_cache_config(
 def build_live_node(
     *,
     symbol: str = "BTC",
+    extra_spot_symbols: Sequence[str] = (),
     interval_mins: int = 5,
     periods: int = 3,
     credentials: LiveCredentials | None = None,
@@ -373,6 +383,7 @@ def build_live_node(
     )
     binance_data_cfg = build_binance_data_config(
         symbol=symbol,
+        extra_symbols=extra_spot_symbols,
         credentials=creds,
     )
 

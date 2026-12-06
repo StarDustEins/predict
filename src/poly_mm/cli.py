@@ -20,9 +20,15 @@ from rich.table import Table
 
 from poly_mm import __version__
 from poly_mm.backtest import BacktestSummary, run_ablation_suite, run_backtest
+from poly_mm.chop_regime import ChopRegimeMonitor
 from poly_mm.config import BuyOnlyMMConfig, StrategyParams, load_params
 from poly_mm.ma_regime import MultiTimeframeMAEngine
-from poly_mm.ma_warmup import warmup_ma_engine_async, warmup_ma_engine_sync
+from poly_mm.ma_warmup import (
+    warmup_chop_monitor_async,
+    warmup_chop_monitor_sync,
+    warmup_ma_engine_async,
+    warmup_ma_engine_sync,
+)
 from poly_mm.merge_worker import (
     BatchMergeRedeemWorker,
     DryRunRelayerBackend,
@@ -575,26 +581,55 @@ def paper(
     )
 
     spot_id = _spot_instrument_id(params.symbol)
+    cross_id = (
+        _spot_instrument_id(params.cross_asset_symbol)
+        if params.cross_asset_enabled
+        else None
+    )
+    if cross_id == spot_id:
+        cross_id = None
+    extra_spots = (params.cross_asset_symbol,) if cross_id is not None else ()
     sym = params.symbol.strip().upper().removesuffix("USDT")
     strategy_id = StrategyId(f"POLY-PAPER-{sym}{params.interval_mins}M")
     ma_engine: MultiTimeframeMAEngine | None = (
         MultiTimeframeMAEngine.from_params(params) if params.ma_enabled else None
     )
-    if ma_engine is not None and not dry_run:
-        warmup_ma_engine_sync(
-            ma_engine,
-            symbol=params.symbol,
-            limit=params.ma_warmup_limit,
-            proxy_url=creds.binance_proxy_url,
-            timeout_sec=params.ma_warmup_timeout_sec,
-            logger=console,
+    chop_monitor: ChopRegimeMonitor | None = (
+        ChopRegimeMonitor(
+            lookback_bars=params.chop_lookback_bars,
+            min_bars=params.chop_min_bars,
         )
+        if params.chop_regime_enabled
+        else None
+    )
+    if not dry_run:
+        if ma_engine is not None:
+            warmup_ma_engine_sync(
+                ma_engine,
+                symbol=params.symbol,
+                limit=params.ma_warmup_limit,
+                proxy_url=creds.binance_proxy_url,
+                timeout_sec=params.ma_warmup_timeout_sec,
+                logger=console,
+                chop_monitor=chop_monitor,
+            )
+        elif chop_monitor is not None:
+            warmup_chop_monitor_sync(
+                chop_monitor,
+                symbol=params.symbol,
+                limit=max(60, params.chop_lookback_bars + 10),
+                proxy_url=creds.binance_proxy_url,
+                timeout_sec=params.ma_warmup_timeout_sec,
+                logger=console,
+            )
     strategy_cfg = BuyOnlyMMConfig(
         spot_instrument_id=spot_id,
+        cross_asset_instrument_id=cross_id,
         params=params,
         notifier=notifier if notifier.enabled else None,
         tg_summary_mins=tg_summary_mins,
         ma_engine=ma_engine,
+        chop_monitor=chop_monitor,
         strategy_id=strategy_id,
     )
     strategy = PaperBuyOnlyMMStrategy(
@@ -614,6 +649,7 @@ def paper(
 
     node = build_live_node(
         symbol=params.symbol,
+        extra_spot_symbols=extra_spots,
         interval_mins=params.interval_mins,
         periods=periods,
         credentials=creds,
@@ -640,6 +676,39 @@ def paper(
         table.add_row("Strategy", f"{strategy.__class__.__name__} ({strategy.strategy_id})")
         table.add_row("Execution Engine", "NautilusTrader 2.0 SandboxExecutionClient (pUSD + USDC)")
         table.add_row("Spot Feed", f"{spot_id} (Binance Spot JSON public)")
+        table.add_row(
+            "Cross-Asset Feed",
+            f"{cross_id} (lookback={params.cross_asset_lookback_sec:.0f}s)"
+            if cross_id is not None
+            else "Disabled",
+        )
+        table.add_row(
+            "Session Regime",
+            (
+                f"Enabled (night_utc={list(params.session_night_utc_hours)}, "
+                f"risk={params.session_night_risk_mult:.2f}x, "
+                f"min_sig={params.session_night_min_sigma_1m_bps:.0f}bp)"
+                if params.session_regime_enabled
+                else "Disabled"
+            ),
+        )
+        table.add_row(
+            "Chop Regime",
+            (
+                f"Enabled (wick>={params.chop_wick_ratio_thresh:.2f}, "
+                f"dead_rv<{params.chop_dead_rv_max_bps:.1f}bp "
+                f"pause={params.chop_dead_pause_build}, "
+                f"wide_risk={params.chop_wide_risk_mult:.2f}x)"
+                if params.chop_regime_enabled
+                else "Disabled"
+            ),
+        )
+        table.add_row(
+            "Market Tape",
+            f"Enabled ({params.record_market_tape_interval_ms}ms SQLite WAL)"
+            if params.record_market_tape
+            else "Disabled",
+        )
         table.add_row("Proxy URL", creds.polymarket_proxy_url or "(direct)")
         table.add_row("Sim Latency", f"base={base_latency_ms}ms | cancel={cancel_latency_ms}ms")
         table.add_row(
@@ -741,13 +810,30 @@ def live(
     )
 
     spot_id = _spot_instrument_id(params.symbol)
+    cross_id = (
+        _spot_instrument_id(params.cross_asset_symbol)
+        if params.cross_asset_enabled
+        else None
+    )
+    if cross_id == spot_id:
+        cross_id = None
+    extra_spots = (params.cross_asset_symbol,) if cross_id is not None else ()
     sym = params.symbol.strip().upper().removesuffix("USDT")
     strategy_id = StrategyId(f"POLY-MM-{sym}{params.interval_mins}M")
     ma_engine: MultiTimeframeMAEngine | None = (
         MultiTimeframeMAEngine.from_params(params) if params.ma_enabled else None
     )
+    chop_monitor: ChopRegimeMonitor | None = (
+        ChopRegimeMonitor(
+            lookback_bars=params.chop_lookback_bars,
+            min_bars=params.chop_min_bars,
+        )
+        if params.chop_regime_enabled
+        else None
+    )
     strategy_cfg = BuyOnlyMMConfig(
         spot_instrument_id=spot_id,
+        cross_asset_instrument_id=cross_id,
         params=params,
         merge_callback=worker.enqueue_merge,
         redeem_callback=worker.enqueue_redeem,
@@ -755,6 +841,7 @@ def live(
         tg_summary_mins=tg_summary_mins,
         store=store,
         ma_engine=ma_engine,
+        chop_monitor=chop_monitor,
         strategy_id=strategy_id,
     )
     strategy = BuyOnlyFavoriteMMStrategy(strategy_cfg)
@@ -765,6 +852,7 @@ def live(
     include_exec = (not dry_run) or (len(missing) == 0)
     node = build_live_node(
         symbol=params.symbol,
+        extra_spot_symbols=extra_spots,
         interval_mins=params.interval_mins,
         credentials=creds,
         strategy=strategy,
@@ -789,6 +877,39 @@ def live(
         table.add_row("LiveNode TraderId", str(node.trader_id))
         table.add_row("Strategy", f"{strategy.__class__.__name__} ({strategy.strategy_id})")
         table.add_row("Spot Feed", f"{spot_id} (Binance Spot JSON public mode)")
+        table.add_row(
+            "Cross-Asset Feed",
+            f"{cross_id} (lookback={params.cross_asset_lookback_sec:.0f}s)"
+            if cross_id is not None
+            else "Disabled",
+        )
+        table.add_row(
+            "Session Regime",
+            (
+                f"Enabled (night_utc={list(params.session_night_utc_hours)}, "
+                f"risk={params.session_night_risk_mult:.2f}x, "
+                f"min_sig={params.session_night_min_sigma_1m_bps:.0f}bp)"
+                if params.session_regime_enabled
+                else "Disabled"
+            ),
+        )
+        table.add_row(
+            "Chop Regime",
+            (
+                f"Enabled (wick>={params.chop_wick_ratio_thresh:.2f}, "
+                f"dead_rv<{params.chop_dead_rv_max_bps:.1f}bp "
+                f"pause={params.chop_dead_pause_build}, "
+                f"wide_risk={params.chop_wide_risk_mult:.2f}x)"
+                if params.chop_regime_enabled
+                else "Disabled"
+            ),
+        )
+        table.add_row(
+            "Market Tape",
+            f"Enabled ({params.record_market_tape_interval_ms}ms SQLite WAL)"
+            if params.record_market_tape
+            else "Disabled",
+        )
         table.add_row(
             "Polymarket Exec Client",
             "Wired (heartbeat_enabled=True)"
@@ -837,6 +958,16 @@ def live(
                 ma_engine,
                 symbol=params.symbol,
                 limit=params.ma_warmup_limit,
+                proxy_url=creds.binance_proxy_url,
+                timeout_sec=params.ma_warmup_timeout_sec,
+                logger=console,
+                chop_monitor=chop_monitor,
+            )
+        elif chop_monitor is not None:
+            await warmup_chop_monitor_async(
+                chop_monitor,
+                symbol=params.symbol,
+                limit=max(60, params.chop_lookback_bars + 10),
                 proxy_url=creds.binance_proxy_url,
                 timeout_sec=params.ma_warmup_timeout_sec,
                 logger=console,

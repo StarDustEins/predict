@@ -47,6 +47,8 @@ class StrategyParams(BaseModel):
     add_cooldown_sec: float = Field(default=6.0, ge=0.0)
     lazy_requote_max_ticks: int = Field(default=1, ge=0)
     lazy_requote_max_age_sec: float = Field(default=30.0, ge=0.0)
+    min_order_rest_sec: float = Field(default=0.0, ge=0.0, le=30.0)
+    keep_cheap_resting_bid: bool = False
     tick_size: float = Field(default=0.01, gt=0.0, lt=1.0)
 
     # Early-window inventory ramp & pullback add-throttling
@@ -114,6 +116,7 @@ class StrategyParams(BaseModel):
     # 60s TWAP Settlement, Volatility & Merge thresholds
     twap_window_sec: float = Field(default=60.0, ge=0.0)
     vol_lookback_sec: float = Field(default=900.0, gt=0.0)
+    vol_fast_lookback_sec: float = Field(default=0.0, ge=0.0, le=900.0)
     vol_sample_sec: float = Field(default=15.0, gt=0.0)
     vol_iv_scale: float = Field(default=0.80, gt=0.0, le=2.0)
     default_sigma_1m_bps: float = Field(default=22.0, gt=0.0)
@@ -223,7 +226,52 @@ class StrategyParams(BaseModel):
     ma_warmup_limit: int = Field(default=300, ge=50, le=1000)
     ma_warmup_timeout_sec: float = Field(default=5.0, gt=0.0, le=30.0)
 
-    @field_validator("symbol", mode="before")
+    # Intraday Session Regime Scheduler (opt-in; UTC-based, default disabled)
+    session_regime_enabled: bool = False
+    session_night_utc_hours: tuple[int, ...] = (13, 14, 15, 16)
+    session_night_risk_mult: float = Field(default=0.50, gt=0.0, le=1.0)
+    session_late_night_risk_mult: float = Field(default=1.0, gt=0.0, le=1.0)
+    session_night_min_sigma_1m_bps: float = Field(default=0.0, ge=0.0, le=100.0)
+    session_night_overpay_adjust: float = Field(default=0.0, ge=-0.10, le=0.05)
+    session_night_min_eth_rel_bps: float | None = Field(default=None, ge=-50.0, le=50.0)
+    session_pause_utc_ranges: tuple[tuple[int, int], ...] = ()
+
+    # Real-Time Cross-Asset Confirmation (e.g. ETH vs BTC, opt-in; default disabled)
+    cross_asset_enabled: bool = False
+    cross_asset_symbol: str = "ETH"
+    cross_asset_lookback_sec: float = Field(default=60.0, gt=0.0, le=300.0)
+    cross_asset_max_stale_ms: int = Field(default=5000, ge=500, le=60000)
+    cross_asset_block_opposite: bool = True
+    cross_asset_opposite_deadband_bps: float = Field(default=0.5, ge=0.0, le=20.0)
+    cross_asset_min_rel_bps: float | None = Field(default=None, ge=-50.0, le=50.0)
+    cross_asset_cancel_hyst_bps: float = Field(default=1.5, ge=0.0, le=20.0)
+    cross_asset_fail_closed: bool = False
+
+    # Live High-Frequency Telemetry Recording (opt-in; non-blocking SQLite WAL)
+    record_market_tape: bool = False
+    record_market_tape_interval_ms: int = Field(default=1000, ge=200, le=60000)
+
+    # Causal Volatility x Reversal Chop Regime Strategy (opt-in; default disabled)
+    chop_regime_enabled: bool = False
+    chop_lookback_bars: int = Field(default=30, ge=5, le=60)
+    chop_min_bars: int = Field(default=10, ge=5, le=60)
+    chop_wick_ratio_thresh: float = Field(default=1.65, ge=1.0, le=5.0)
+    chop_dead_rv_max_bps: float = Field(default=6.0, ge=0.0, le=50.0)
+    chop_calm_rv_max_bps: float = Field(default=4.5, ge=0.0, le=50.0)
+    chop_dead_pause_build: bool = True
+    chop_dead_risk_mult: float = Field(default=0.50, gt=0.0, le=1.0)
+    chop_dead_overpay_adjust: float = Field(default=-0.015, ge=-0.10, le=0.05)
+    chop_wide_risk_mult: float = Field(default=1.0, gt=0.0, le=1.0)
+    chop_wide_overpay_adjust: float = Field(default=0.0, ge=-0.10, le=0.05)
+    chop_wide_min_open_sec: float = Field(default=0.0, ge=0.0, le=240.0)
+    chop_wide_block_eth_opposite: bool = True
+    chop_wide_min_eth_rel_bps: float | None = Field(default=None, ge=-50.0, le=50.0)
+    chop_calm_risk_mult: float = Field(default=1.0, gt=0.0, le=1.0)
+    chop_calm_overpay_adjust: float = Field(default=0.0, ge=-0.10, le=0.05)
+    chop_use_parkinson_vol_floor: bool = False
+    chop_regime_fail_closed: bool = False
+
+    @field_validator("symbol", "cross_asset_symbol", mode="before")
     @classmethod
     def _normalize_symbol(cls, v: Any) -> Any:
         if isinstance(v, str):
@@ -410,6 +458,17 @@ class StrategyParams(BaseModel):
                     "must be <= 1.0"
                 )
                 raise ValueError(msg)
+        for h in self.session_night_utc_hours:
+            if not (0 <= h <= 23):
+                msg = f"session_night_utc_hours entry ({h}) must be in [0, 23]"
+                raise ValueError(msg)
+        for start_min, end_min in self.session_pause_utc_ranges:
+            if not (0 <= start_min < end_min <= 1440):
+                msg = (
+                    f"session_pause_utc_ranges entry ({start_min}, {end_min}) must satisfy "
+                    "0 <= start_min < end_min <= 1440"
+                )
+                raise ValueError(msg)
         return self
 
     @property
@@ -432,6 +491,7 @@ class BuyOnlyMMConfig(StrategyConfig):
     """NautilusTrader 2.0 PyO3-compatible StrategyConfig for BuyOnlyFavoriteMMStrategy."""
 
     spot_instrument_id: InstrumentId
+    cross_asset_instrument_id: InstrumentId | None
     up_instrument_id: InstrumentId | None
     down_instrument_id: InstrumentId | None
     condition_id: str | None
@@ -444,6 +504,7 @@ class BuyOnlyMMConfig(StrategyConfig):
     tg_summary_mins: int
     store: Any | None
     ma_engine: Any | None
+    chop_monitor: Any | None
     initial_equity_usdc: float | None
     initial_peak_equity_usdc: float | None
 
@@ -464,10 +525,13 @@ class BuyOnlyMMConfig(StrategyConfig):
         ma_engine: Any | None = None,
         initial_equity_usdc: float | None = None,
         initial_peak_equity_usdc: float | None = None,
+        cross_asset_instrument_id: InstrumentId | None = None,
+        chop_monitor: Any | None = None,
         **kwargs: Any,
     ) -> BuyOnlyMMConfig:
         inst = super().__new__(cls, **kwargs)
         inst.spot_instrument_id = spot_instrument_id
+        inst.cross_asset_instrument_id = cross_asset_instrument_id
         inst.up_instrument_id = up_instrument_id
         inst.down_instrument_id = down_instrument_id
         inst.condition_id = condition_id
@@ -480,6 +544,7 @@ class BuyOnlyMMConfig(StrategyConfig):
         inst.tg_summary_mins = max(5, int(tg_summary_mins))
         inst.store = store
         inst.ma_engine = ma_engine
+        inst.chop_monitor = chop_monitor
         inst.initial_equity_usdc = initial_equity_usdc
         inst.initial_peak_equity_usdc = initial_peak_equity_usdc
         return inst
