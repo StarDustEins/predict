@@ -1,6 +1,6 @@
 [project]
 name = "poly-mm"
-version = "0.1.0"
+version = "1.0.0"
 description = "Polymarket market-making system built on NautilusTrader 2.0"
 requires-python = ">=3.15,<3.16"
 dependencies = [
@@ -12,6 +12,8 @@ dependencies = [
     "python-dotenv>=1.1",
     "typer>=0.15",
     "rich>=14.0",
+    "fastapi>=0.115",
+    "uvicorn>=0.34",
 ]
 
 [project.scripts]

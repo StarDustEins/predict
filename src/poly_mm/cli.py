@@ -2430,3 +2430,199 @@ def ops_daily_maintenance(
             notifier.stop()
         else:
             console.print("[yellow]Telegram not configured in env; skipping push.[/yellow]")
+
+
+# ------------------------------------------------------------------
+# Web Console Server (FastAPI + Uvicorn)
+# ------------------------------------------------------------------
+
+
+def _run_web_console(
+    *,
+    manifest: Path,
+    db_path: Path | None,
+    host: str,
+    port: int,
+    wallet: float | None,
+    demo: bool,
+    static_dir: Path | None,
+    reload: bool,
+) -> None:
+    import os
+
+    import uvicorn
+
+    from poly_mm.api.server import create_app
+
+    resolved_manifest = _resolve_default_manifest(manifest)
+    eff_static = static_dir
+    if eff_static is None:
+        default_static = Path("web/out")
+        if default_static.is_dir():
+            eff_static = default_static
+        else:
+            repo_static = Path(__file__).resolve().parent.parent.parent / "web" / "out"
+            if repo_static.is_dir():
+                eff_static = repo_static
+
+    fastapi_app = create_app(
+        manifest_path=resolved_manifest,
+        db_path=db_path,
+        wallet_equity_usdc=wallet,
+        demo_fallback=demo,
+        static_dir=eff_static,
+    )
+    backend = fastapi_app.state.backend
+    data_src = backend.data_source()
+
+    db_status = "exists" if backend.db_path.exists() else "missing"
+    summary_lines = [
+        f"[bold cyan]API URL:[/bold cyan]      http://{host}:{port}/api/health",
+        f"[bold cyan]OpenAPI Docs:[/bold cyan] http://{host}:{port}/docs",
+        f"[bold cyan]Manifest:[/bold cyan]     {backend.manifest_path}",
+        f"[bold cyan]SQLite DB:[/bold cyan]    {backend.db_path} ({db_status})",
+        f"[bold cyan]Data Source:[/bold cyan]  {data_src} (demo_fallback={demo})",
+    ]
+    if eff_static is not None and eff_static.is_dir():
+        summary_lines.append(f"[bold cyan]Static UI:[/bold cyan]    {eff_static.resolve()}")
+    console.print(
+        Panel(
+            "\n".join(summary_lines),
+            title="Poly-MM v1.0 Web Console",
+            border_style="cyan",
+        )
+    )
+
+    if reload:
+        os.environ["POLY_MM_WEB_MANIFEST"] = str(backend.manifest_path)
+        if db_path is not None:
+            os.environ["POLY_MM_WEB_DB_PATH"] = str(db_path)
+        else:
+            os.environ.pop("POLY_MM_WEB_DB_PATH", None)
+        if wallet is not None:
+            os.environ["POLY_MM_WEB_WALLET"] = str(wallet)
+        else:
+            os.environ.pop("POLY_MM_WEB_WALLET", None)
+        os.environ["POLY_MM_WEB_DEMO"] = "1" if demo else "0"
+        if eff_static is not None:
+            os.environ["POLY_MM_WEB_STATIC_DIR"] = str(eff_static)
+        else:
+            os.environ.pop("POLY_MM_WEB_STATIC_DIR", None)
+        uvicorn.run(
+            "poly_mm.api.server:create_app_from_env",
+            factory=True,
+            host=host,
+            port=port,
+            reload=True,
+        )
+        return
+
+    uvicorn.run(fastapi_app, host=host, port=port)
+
+
+@app.command("web")
+def web_console(
+    manifest: Annotated[
+        Path,
+        typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
+    ] = DEFAULT_ALL_STRATEGIES_MANIFEST,
+    db_path: Annotated[
+        Path | None,
+        typer.Option("--db-path", help="Override SQLite trades DB path."),
+    ] = None,
+    host: Annotated[
+        str,
+        typer.Option("--host", help="Bind host address."),
+    ] = "127.0.0.1",
+    port: Annotated[
+        int,
+        typer.Option("--port", "-p", help="Bind TCP port."),
+    ] = 8000,
+    wallet: Annotated[
+        float | None,
+        typer.Option("--wallet", help="Reference wallet equity (USDC) for risk preview."),
+    ] = None,
+    demo: Annotated[
+        bool,
+        typer.Option(
+            "--demo/--no-demo",
+            help="Enable transparent demo fallback when SQLite DB is missing or empty.",
+        ),
+    ] = True,
+    static_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--static-dir",
+            help="Static Next.js export directory to mount (e.g. web/out).",
+        ),
+    ] = None,
+    reload: Annotated[
+        bool,
+        typer.Option("--reload", help="Enable auto-reload for development."),
+    ] = False,
+) -> None:
+    """Launch the Poly-MM v1.0 FastAPI console backend (and optional static Next.js UI)."""
+    _run_web_console(
+        manifest=manifest,
+        db_path=db_path,
+        host=host,
+        port=port,
+        wallet=wallet,
+        demo=demo,
+        static_dir=static_dir,
+        reload=reload,
+    )
+
+
+@app.command("console")
+def console_alias(
+    manifest: Annotated[
+        Path,
+        typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
+    ] = DEFAULT_ALL_STRATEGIES_MANIFEST,
+    db_path: Annotated[
+        Path | None,
+        typer.Option("--db-path", help="Override SQLite trades DB path."),
+    ] = None,
+    host: Annotated[
+        str,
+        typer.Option("--host", help="Bind host address."),
+    ] = "127.0.0.1",
+    port: Annotated[
+        int,
+        typer.Option("--port", "-p", help="Bind TCP port."),
+    ] = 8000,
+    wallet: Annotated[
+        float | None,
+        typer.Option("--wallet", help="Reference wallet equity (USDC) for risk preview."),
+    ] = None,
+    demo: Annotated[
+        bool,
+        typer.Option(
+            "--demo/--no-demo",
+            help="Enable transparent demo fallback when SQLite DB is missing or empty.",
+        ),
+    ] = True,
+    static_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--static-dir",
+            help="Static Next.js export directory to mount (e.g. web/out).",
+        ),
+    ] = None,
+    reload: Annotated[
+        bool,
+        typer.Option("--reload", help="Enable auto-reload for development."),
+    ] = False,
+) -> None:
+    """Alias for ``poly-mm web`` to launch the Poly-MM v1.0 web console."""
+    _run_web_console(
+        manifest=manifest,
+        db_path=db_path,
+        host=host,
+        port=port,
+        wallet=wallet,
+        demo=demo,
+        static_dir=static_dir,
+        reload=reload,
+    )
