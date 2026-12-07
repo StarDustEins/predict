@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from poly_mm import analytics, core, data, live, strategies
+import importlib
+from typing import Any
+
+from poly_mm import core, data, live, strategies
 from poly_mm.backtest import run_ablation_suite, run_backtest
 from poly_mm.chop_regime import ChopRegimeMonitor, ChopRegimeName, ChopRegimeSnapshot
 from poly_mm.config import BuyOnlyMMConfig, StrategyParams
@@ -58,3 +61,10 @@ __all__ = [
     "run_backtest",
     "strategies",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "analytics":
+        return importlib.import_module("poly_mm.analytics")
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
