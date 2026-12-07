@@ -6,13 +6,15 @@
 
 基于 **NautilusTrader 2.0** · **Python 3.15** · **`uv`** · **`StrategyRegistry` 模块化策略体系** · **`ParquetDataCatalog` & DB 持久化** · **`PortfolioAnalyzer` + `nautilus_trader[visualization]` 默认可视化**
 
+[![Version: v1.0.0](https://img.shields.io/badge/version-v1.0.0-06B6D4)](pyproject.toml)
 [![Python 3.15](https://img.shields.io/badge/python-3.15-3776AB?logo=python&logoColor=white)](.python-version)
+[![Next.js + shadcn/ui](https://img.shields.io/badge/console-Next.js%20%2B%20shadcn%2Fui-0F172A?logo=nextdotjs&logoColor=white)](web/)
 [![NautilusTrader 2.0](https://img.shields.io/badge/NautilusTrader-2.0.0rc10-0F172A)](pyproject.toml)
 [![Visualization: Plotly+Kaleido](https://img.shields.io/badge/visualization-nautilus__trader%5Bvisualization%5D-6366F1)](pyproject.toml)
 [![包管理: uv](https://img.shields.io/badge/uv-managed-DE5FE9?logo=astral&logoColor=white)](uv.lock)
 [![Ruff](https://img.shields.io/badge/lint-ruff-261230?logo=ruff&logoColor=white)](pyproject.toml)
 [![执行模式: 100% Buy-Only](https://img.shields.io/badge/execution-100%25%20Buy--Only%20(0%20SELL)-16A34A)](#统一单服务生产策略矩阵)
-[![测试通过](https://img.shields.io/badge/tests-380%20passed-22C55E)](#验证与测试)
+[![测试通过](https://img.shields.io/badge/tests-414%20passed-22C55E)](#验证与测试)
 
 [系统架构](#系统架构总览) · [NautilusTrader 2.0 框架能力](#nautilustrader-20-核心框架能力) · [生产 9 策略矩阵](#统一单服务生产策略矩阵) · [快速开始与 CLI](#快速开始与-cli) · [生产运维与欧洲部署](#生产运维与欧洲合规部署指南) · [研究文档库](#第一性原理研究文档库) · [目录结构](#仓库目录结构)
 
@@ -186,16 +188,32 @@ uv run poly-mm tg-summary --manifest config/research/live_service_btc_hybrid_1h_
 uv run poly-mm live --config config/research/btc_15m_pure_poly_live.json --dry-run
 uv run poly-mm paper --config config/research/btc_15m_pure_poly_live.json --periods 3
 uv run poly-mm test-merge --condition-id 0xabc --shares 10 --dry-run
+
+# 7. v1.0 Next.js + shadcn/ui 量化控制台（FastAPI 后端 + Next.js 前端）
+uv run poly-mm web --host 127.0.0.1 --port 8000     # 启动 FastAPI API（/api/* + /docs）
+cd web && pnpm install && pnpm dev                  # 开发模式：http://127.0.0.1:3000
+# 生产模式：POLY_MM_API_URL=http://127.0.0.1:8000 pnpm build && pnpm start
 ```
+
+### Web 量化控制台（v1.0 · [`web/`](web/) + [`src/poly_mm/api/`](src/poly_mm/api/)）
+
+基于 **Next.js 15 App Router · TypeScript · Tailwind CSS v4 · shadcn/ui · Recharts** 构建的极简科技感量化监控与风控终端，内置动态运行时 API 代理（`/api/[...path]`）、暗/亮主题切换、自动轮询与真实 SQLite WAL / Demo 账本数据源标识：
+
+- **Overview (`/`)**：累计净盈亏与胜率/盈亏比/Maker 占比 KPI 卡片、交互式累计收益曲线（`ALL / LIVE / PAPER`）、9 策略实盘与影盘矩阵、近期结算窗口与实时在途检查点。
+- **Strategies (`/strategies`)**：全策略检索与 `Zero-Binance / Binance BTC` 喂价筛选、侧滑策略诊断抽屉（单策略收益曲线、最近成交/结算与完整配置参数）。
+- **Risk Engine (`/risk`)**：动态资金池分配对比图（`Base % vs Dynamic %`）、三级风控档位矩阵（`PROFIT / WARMUP / SMALL_LOSS / DEMOTED_PAPER`）、交互式降级纸盘 / 恢复观察期操作与风控审计日志。
+- **Ledger (`/trades`)**：可筛选分页的结算窗口账本、逐笔成交明细（`MAKER / TAKER`、`100% Buy-Only`）与在途检查点。
+- **Operations (`/ops`)**：主机 CPU/RAM/磁盘与 SQLite WAL 健康面板、一键触发多节点实时延迟测速、每日 `06:00` 自动化运维记录与 Tearsheet 报告入口。
 
 ### 验证与测试
 
 ```bash
 uv run ruff check src tests
 uv run pytest -q
+cd web && npx tsc --noEmit && pnpm lint && pnpm build
 ```
 
-当前测试套件覆盖 **380 项确定性测试**，包括：
+当前测试套件覆盖 **414 项确定性测试**（含 `tests/test_web_api.py` 全量 FastAPI 控制台端到端测试），包括：
 - `tests/test_nt_strategy_registry.py`（25 项）：6 套独立 NautilusTrader `Strategy` 子类、`StrategyRegistry`、自定义第三方注册、`ImportableStrategyConfig` 与 `BacktestEngine` 端到端测试；
 - `tests/test_nt_data_catalog_db.py`（12 项）：`ParquetDataCatalog` 读写与 SQLite `market_tape` 导入、`PostgresCacheConfig` / `RedisCacheConfig` / `StreamingConfig` 组装测试；
 - `tests/test_nt_analytics_viz.py`（6 项）：`PortfolioAnalyzer` 指标计算、Plotly HTML 与 Kaleido PNG Tearsheet 端到端生成；
@@ -260,7 +278,9 @@ uv run pytest -q
 ├── docs/                                        # 架构手册（architecture.md）与全部量化研究报告
 ├── scripts/                                     # 因果回测实验室与巡检脚本
 ├── src/poly_mm/
+│   ├── api/                                     # FastAPI v1.0 Web 控制台后端（schemas / queries / server）
 │   ├── core/                                    # 领域配置、TWAP 定价、动态仓位与 regimes/
+│   ├── ops/                                     # 服务器体检、网络测速、无损升级与每日 06:00 自动化运维
 │   ├── strategies/                              # 6 套独立 NautilusTrader Strategy 子类 + Registry + Shadow
 │   │   ├── base.py / registry.py / shadow.py
 │   │   ├── pure_poly/                           #   PurePolyStrategy
@@ -272,9 +292,10 @@ uv run pytest -q
 │   ├── data/                                    # PolymarketParquetCatalog + Postgres/Redis/Streaming 配置
 │   ├── analytics/                               # PortfolioAnalyzer 指标 + Plotly/Kaleido Tearsheet + Catalog 回测
 │   ├── live/                                    # LiveNode、MultiStrategyLiveService、MergeWorker 与 Telegram 门面
-│   ├── cli.py                                   # Typer CLI（strategies / catalog-ingest / visualize / backtest / service）
+│   ├── cli.py                                   # Typer CLI（start / web / risk / ops / strategies / visualize / backtest）
 │   └── *.py                                     # 底层状态机实现与顶层向后兼容模块
-└── tests/                                       # 380 项确定性单测、框架测试与端到端回归测试
+├── web/                                         # Next.js 15 + TypeScript + Tailwind v4 + shadcn/ui v1.0 量化前端控制台
+└── tests/                                       # 414 项确定性单测、Web API 测试与端到端回归测试
 ```
 
 ---
