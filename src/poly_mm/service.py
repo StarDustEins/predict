@@ -1327,7 +1327,7 @@ def build_multi_strategy_runtime(
                 or (
                     manifest.mode == "live"
                     and smode == "paper"
-                    and p.strategy_type != "btc_5m_preopen_mr"
+                    and p.strategy_type not in ("btc_5m_preopen_mr", "twap_endgame")
                 )
             )
             else (
@@ -1492,7 +1492,15 @@ def build_multi_strategy_runtime(
             or (
                 "Sniper"
                 if p.strategy_type == "mtf_sniper"
-                else ("HAR-MR-1h" if p.strategy_type == "btc_1h_har_mr" else None)
+                else (
+                    "HAR-MR-1h"
+                    if p.strategy_type == "btc_1h_har_mr"
+                    else (
+                        f"TWAP-Endgame-{p.interval_mins}m"
+                        if p.strategy_type == "twap_endgame"
+                        else None
+                    )
+                )
             )
         )
         is_shadow_paper = manifest.mode == "live" and slot_mode == "paper"

@@ -882,21 +882,24 @@ def test_unified_hybrid_manifest_shadow_paper_isolation_and_h1_no_tp_lock(
     hybrid_manifest = load_service_manifest(RESEARCH_DIR / "live_service_btc_hybrid_1h_har.json")
     runtime = build_multi_strategy_runtime(hybrid_manifest, dry_run=True)
     try:
-        assert len(runtime.slots) == 6
+        assert len(runtime.slots) == 8
         assert [s.mode for s in runtime.slots] == [
             "live",
             "live",
             "live",
+            "live",
+            "paper",
             "paper",
             "paper",
             "paper",
         ]
-        assert isinstance(runtime.slots[3].strategy, ShadowPaperBuyOnlyMMStrategy)
-        assert isinstance(runtime.slots[4].strategy, ShadowPaperBuyOnlyMMStrategy)
-        assert isinstance(runtime.slots[5].strategy, ShadowPaperBuyOnlyMMStrategy)
+        for paper_slot in runtime.slots[4:]:
+            assert isinstance(paper_slot.strategy, ShadowPaperBuyOnlyMMStrategy)
         assert runtime.slots[1].params.pure_poly is not None
         assert runtime.slots[1].params.pure_poly.get("early_tranche_enabled") is True
-        assert runtime.slots[3].params.strategy_type == "btc_5m_preopen_mr"
+        assert runtime.slots[3].params.strategy_type == "twap_endgame"
+        assert runtime.slots[4].params.strategy_type == "twap_endgame"
+        assert runtime.slots[5].params.strategy_type == "btc_5m_preopen_mr"
 
         # 1h TP_LOCK must be disabled
         assert runtime._h1_tp_lock_enabled() is False
@@ -904,7 +907,7 @@ def test_unified_hybrid_manifest_shadow_paper_isolation_and_h1_no_tp_lock(
         assert h1_pure.pure_poly.get("tp_lock_enabled") is False
 
         # Shadow paper slots NEVER send real-time fills/settlements/CB and NEVER touch live venue
-        for paper_slot in runtime.slots[3:]:
+        for paper_slot in runtime.slots[4:]:
             strat = paper_slot.strategy
             assert strat._tg_fills_enabled() is False
             assert strat._tg_settlements_enabled() is False
@@ -995,7 +998,7 @@ def test_unified_hybrid_manifest_shadow_paper_isolation_and_h1_no_tp_lock(
         status_reply = poller.dispatch_command("/status")
         assert status_reply is not None
         assert "🔒 1h 锁利：关闭" in status_reply
-        assert "3 实盘 + 3 模拟纸盘（同进程）" in status_reply
+        assert "4 实盘 + 4 模拟纸盘（同进程）" in status_reply
 
         # Regression test: _command_loop MUST run fetch_updates off-thread and
         # handle_updates (PyO3 Strategy access) strictly on the main thread.

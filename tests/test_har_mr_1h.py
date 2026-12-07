@@ -980,9 +980,22 @@ def test_service_hybrid_manifest_per_slot_binance_isolation() -> None:
         assert by_id["POLY-PURE-BTC15M"].strategy.use_binance_feed is False
         assert by_id["POLY-PURE-BTC5M-L1"].strategy.use_binance_feed is False
         assert by_id["POLY-HAR-BTC60M"].strategy.use_binance_feed is True
+        assert by_id["POLY-TWAP-END-5M"].strategy.use_binance_feed is True
+        assert by_id["POLY-PAPER-TWAP-15M"].strategy.use_binance_feed is True
         assert by_id["POLY-PAPER-BTC5M-PREOPEN"].strategy.use_binance_feed is True
         assert by_id["POLY-PAPER-ETH5M"].strategy.use_binance_feed is False
         assert by_id["POLY-PAPER-SOL5M"].strategy.use_binance_feed is False
+
+        from poly_mm.twap_endgame import TwapEndgameStateMachine
+
+        te_strat = by_id["POLY-TWAP-END-5M"].strategy
+        te_sm = te_strat._create_state_machine(
+            condition_id="0xtest_twap_5m",
+            window_start_ns=1_765_094_400_000_000_000,
+            window_end_ns=1_765_094_700_000_000_000,
+        )
+        assert isinstance(te_sm, TwapEndgameStateMachine)
+        assert te_sm.twap_tracker is te_strat._spot_twap
 
         har_strat = by_id["POLY-HAR-BTC60M"].strategy
         sm = har_strat._create_state_machine(
@@ -1080,4 +1093,10 @@ def test_preopen_mr_5m_spot_tick_and_probe_bounds() -> None:
     sm.on_fill("Up", 5.0, 0.50, is_taker=True, ts_ns=w_start_ns - 67 * NS_PER_SEC)
     assert sm.dominant_vwap == pytest.approx(0.50)
     assert sm.open_inventory_value_usdc() > 0.0
+
+    # Module B TWAP semi-lock probes also fire seamlessly inside [-45s, 0s]
+    sm.on_spot_tick(95_000.0, w_start_ns - 55 * NS_PER_SEC, book_up, book_dn)
+    sm.on_spot_tick(95_050.0, w_start_ns - 45 * NS_PER_SEC, book_up, book_dn)
+    twap_tags = [p["tag"] for p in sm.drain_probes()]
+    assert "twap_m45s" in twap_tags
 

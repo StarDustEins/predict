@@ -1229,6 +1229,28 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 tracker=self._har_mr_tracker,
             )
 
+        if self.params.strategy_type == "twap_endgame":
+            from poly_mm.twap_endgame import TwapEndgameParams, TwapEndgameStateMachine
+
+            te_overrides: dict[str, Any] = {
+                "interval_mins": self.params.interval_mins,
+                "order_size": self.params.clip_shares,
+                "max_net_shares": self.params.max_net_shares,
+                "taker_fee_theta": self.params.taker_fee_theta,
+                "twap_window_sec": self.params.twap_window_sec,
+            }
+            if self.params.twap_endgame:
+                te_overrides.update(self.params.twap_endgame)
+            te_params = TwapEndgameParams(**te_overrides)
+            return TwapEndgameStateMachine(  # type: ignore[return-value]
+                condition_id=condition_id,
+                window_start_ns=window_start_ns,
+                window_end_ns=window_end_ns,
+                params=te_params,
+                vol_estimator=self._vol_estimator,
+                twap_tracker=self._spot_twap,
+            )
+
         if self.params.strategy_type == "mtf_sniper":
             sniper_kwargs: dict[str, Any] = {
                 "condition_id": condition_id,
@@ -1277,6 +1299,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         now_ns = self._now_ns()
         if (
             self._use_binance_feed
+            and self.params.strategy_type != "twap_endgame"
             and now_ns >= window_start_ns
             and self._last_spot_mid is not None
         ):

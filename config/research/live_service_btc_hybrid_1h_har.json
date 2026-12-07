@@ -42,6 +42,26 @@
       "allocated_budget_usdc": 20.0
     },
     {
+      "id": "POLY-TWAP-END-5M",
+      "label": "TWAP-Endgame-5m",
+      "config": "config/research/btc_5m_twap_endgame_live.json",
+      "mode": "live",
+      "enabled": true,
+      "use_binance_feed": true,
+      "allocated_budget_usdc": 8.0
+    },
+    {
+      "id": "POLY-PAPER-TWAP-15M",
+      "label": "TWAP-Endgame-15m-Paper",
+      "config": "config/research/btc_15m_twap_endgame_live.json",
+      "mode": "paper",
+      "enabled": true,
+      "use_binance_feed": true,
+      "tg_notify_fills": false,
+      "tg_notify_settlements": false,
+      "tg_notify_circuit_breakers": false
+    },
+    {
       "id": "POLY-PAPER-BTC5M-PREOPEN",
       "label": "PreOpen-5m-MR",
       "config": "config/research/btc_5m_preopen_mr_paper.json",

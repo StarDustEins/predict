@@ -61,6 +61,7 @@ class PreOpenMr5mParams(BaseModel):
     taker_slip_cap: float = Field(default=0.0, ge=0.0, le=0.10)
     taker_fee_theta: float = Field(default=0.05, ge=0.0, le=1.0)
     min_bars_required: int = Field(default=245, ge=65)
+    twap_semi_lock_probe_enabled: bool = True
 
 
 def compute_mr_price4_from_closes(closes: list[float]) -> tuple[float, float] | None:
@@ -158,6 +159,15 @@ class PreOpenMr5mStateMachine:
         self.pending_probes: list[dict[str, Any]] = []
         self.last_score_price4: float | None = None
         self.last_rv60_bps: float | None = None
+        self._twap_probe: Any | None = None
+        if params.twap_semi_lock_probe_enabled:
+            from poly_mm.twap_preopen_probe import PreOpenTwapSemiLockAnalyzer
+
+            self._twap_probe = PreOpenTwapSemiLockAnalyzer(
+                condition_id=condition_id,
+                window_start_ns=window_start_ns,
+                window_end_ns=window_end_ns,
+            )
 
     @property
     def duration_sec(self) -> float:
@@ -266,7 +276,15 @@ class PreOpenMr5mStateMachine:
             }
         )
 
+    def _absorb_twap_probes(self) -> None:
+        if self._twap_probe is None:
+            return
+        emitted = self._twap_probe.drain_probes()
+        if emitted:
+            self.pending_probes.extend(emitted)
+
     def drain_probes(self) -> list[dict[str, Any]]:
+        self._absorb_twap_probes()
         out = list(self.pending_probes)
         self.pending_probes.clear()
         return out
@@ -279,6 +297,9 @@ class PreOpenMr5mStateMachine:
         self, ts_ns: int, book_up: _sm.BookTop, book_dn: _sm.BookTop
     ) -> list[_sm.Action]:
         self._now = ts_ns = max(ts_ns, self._now)
+        if self._twap_probe is not None:
+            self._twap_probe.on_book_update(ts_ns, book_up, book_dn)
+            self._absorb_twap_probes()
         p = self.params
         tau = (self.window_end_ns - ts_ns) / 1e9
         t_rel = (ts_ns - self.window_start_ns) / 1e9
@@ -368,7 +389,9 @@ class PreOpenMr5mStateMachine:
         book_up: _sm.BookTop | None = None,
         book_dn: _sm.BookTop | None = None,
     ) -> list[_sm.Action]:
-        _ = spot_mid
+        if self._twap_probe is not None and spot_mid > 0.0:
+            self._twap_probe.observe(ts_ns, spot_mid, book_up, book_dn)
+            self._absorb_twap_probes()
         if book_up is not None and book_dn is not None:
             return self.on_book_update(ts_ns, book_up, book_dn)
         self._now = max(ts_ns, self._now)
