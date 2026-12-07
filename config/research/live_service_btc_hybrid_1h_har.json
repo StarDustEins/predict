@@ -42,6 +42,25 @@
     "probation_min_trades": 3,
     "notify_tier_changes": true
   },
+  "daily_maintenance": {
+    "enabled": true,
+    "run_hour_local": 6,
+    "run_minute_local": 0,
+    "timezone_offset_hours": 8.0,
+    "sweep_unclaimed_redeems": true,
+    "min_redeem_usdc": 0.10,
+    "redeem_batch_size": 8,
+    "post_redeem_wait_sec": 8.0,
+    "rebalance_portfolio": true,
+    "prune_telemetry": true,
+    "market_tape_retention_days": 7,
+    "order_events_retention_days": 14,
+    "backup_sqlite": true,
+    "backup_retention_days": 7,
+    "run_env_audit": true,
+    "audit_latency_samples": 3,
+    "notify_telegram": true
+  },
   "paper_monitors": [],
   "strategies": [
     {

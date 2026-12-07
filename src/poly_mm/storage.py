@@ -209,6 +209,24 @@ CREATE TABLE IF NOT EXISTS open_positions_checkpoint (
     updated_at_utc TEXT NOT NULL,
     PRIMARY KEY (strategy_id, condition_id)
 );
+
+CREATE TABLE IF NOT EXISTS maintenance_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_utc TEXT NOT NULL,
+    ts_bj TEXT NOT NULL,
+    trigger TEXT NOT NULL,
+    ok INTEGER NOT NULL,
+    duration_sec REAL NOT NULL,
+    wallet_before_usdc REAL,
+    wallet_after_usdc REAL,
+    redeemed_count INTEGER NOT NULL DEFAULT 0,
+    redeemed_usdc REAL NOT NULL DEFAULT 0.0,
+    tape_pruned INTEGER NOT NULL DEFAULT 0,
+    backup_path TEXT,
+    env_grade TEXT,
+    env_score INTEGER,
+    summary_json TEXT NOT NULL
+);
 """
 
 _INDEX_SQL = """
@@ -1675,6 +1693,89 @@ class TradeStore:
             "size_before_mb": round(before_bytes / (1024.0 * 1024.0), 2),
             "size_after_mb": round(after_bytes / (1024.0 * 1024.0), 2),
         }
+
+    @staticmethod
+    def record_maintenance_run(
+        db_path: str | Path,
+        report_dict: dict[str, Any],
+    ) -> None:
+        """Persist a daily maintenance run record into ``maintenance_runs``."""
+        import json
+
+        TradeStore.ensure_risk_tables(db_path)
+        now = datetime.now(UTC)
+        ts_utc = now.isoformat()
+        ts_bj = now.astimezone(_BJ_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        sweep = report_dict.get("redeem_sweep") or {}
+        prune = report_dict.get("prune_result") or {}
+        backup = report_dict.get("backup_result") or {}
+        audit = report_dict.get("env_audit") or {}
+
+        conn = sqlite3.connect(Path(db_path), timeout=5.0)
+        try:
+            conn.execute(
+                """
+                INSERT INTO maintenance_runs (
+                    ts_utc, ts_bj, trigger, ok, duration_sec,
+                    wallet_before_usdc, wallet_after_usdc,
+                    redeemed_count, redeemed_usdc, tape_pruned,
+                    backup_path, env_grade, env_score, summary_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts_utc,
+                    ts_bj,
+                    str(report_dict.get("trigger") or "unknown"),
+                    1 if report_dict.get("ok") else 0,
+                    float(report_dict.get("duration_sec") or 0.0),
+                    report_dict.get("wallet_equity_before_usdc"),
+                    report_dict.get("wallet_equity_after_usdc"),
+                    int(sweep.get("redeemed_count") or 0),
+                    float(sweep.get("redeemed_usdc") or 0.0),
+                    int(prune.get("tape_deleted") or 0),
+                    backup.get("backup_path"),
+                    audit.get("grade"),
+                    audit.get("score"),
+                    json.dumps(report_dict, ensure_ascii=False),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def query_recent_maintenance_runs(
+        db_path: str | Path,
+        *,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """Query the latest ``limit`` daily maintenance runs from SQLite."""
+        path = Path(db_path)
+        if not path.exists():
+            return []
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='maintenance_runs'"
+            ).fetchone()
+            if tbl is None:
+                return []
+            rows = conn.execute(
+                """
+                SELECT ts_utc, ts_bj, trigger, ok, duration_sec,
+                       wallet_before_usdc, wallet_after_usdc,
+                       redeemed_count, redeemed_usdc, tape_pruned,
+                       backup_path, env_grade, env_score
+                FROM maintenance_runs
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
 
 
 __all__ = ["TradeStore"]

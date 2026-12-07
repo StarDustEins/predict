@@ -278,6 +278,7 @@ __all__ = [
     "TelegramCommandPoller",
     "TelegramNotifier",
     "format_circuit_breaker_alert",
+    "format_daily_maintenance_card",
     "format_fill_alert",
     "format_paper_monitors_card",
     "format_risk_allocation_card",
@@ -294,6 +295,7 @@ __all__ = [
 _BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("summary", "查看周期运行汇总（实盘 + 模拟纸盘）"),
     ("risk", "查看动态风控分池、下注档位与纸盘降级状态"),
+    ("daily", "查看最近一次每日 06:00 运维与盈利兑换记录"),
     ("paper", "查看模拟纸盘明细（ETH / SOL 5m）"),
     ("status", "查看服务运行状态与余额"),
     ("help", "显示全部可用指令"),
@@ -309,6 +311,10 @@ _COMMAND_ALIASES: dict[str, str] = {
     "/r": "risk",
     "/风控": "risk",
     "/配额": "risk",
+    "/daily": "daily",
+    "/ops": "daily",
+    "/运维": "daily",
+    "/巡检": "daily",
     "/paper": "paper",
     "/p": "paper",
     "/纸盘": "paper",
@@ -1104,15 +1110,110 @@ def format_risk_tier_change_alert(
     return "\n".join([header, "", *lines])
 
 
+def format_daily_maintenance_card(
+    *,
+    time_bj: str,
+    report: Any,
+) -> str:
+    """Format the 06:00 daily treasury sweep & ops maintenance Telegram briefing."""
+    from poly_mm.risk_allocator import RiskTier, format_tier_badge
+
+    t_str = _short_time(time_bj)
+    status_icon = "✅" if report.ok else "⚠️"
+    mode_tag = " [演练]" if report.dry_run else ""
+    lines: list[str] = [
+        f"🕐 {t_str} · 耗时 {report.duration_sec:.1f}s{mode_tag}",
+    ]
+
+    # 1. Treasury redeem sweep
+    sw = report.redeem_sweep
+    if sw is not None:
+        if sw.discovered_count == 0:
+            lines.append("🏦 盈利兑换：无待领取盈利（已全部归集）")
+        elif sw.dry_run:
+            lines.append(
+                f"🏦 盈利兑换(演练)：发现 {sw.discovered_count} 笔待领 ≈ ${sw.discovered_usdc:.2f}"
+            )
+        else:
+            lines.append(
+                f"🏦 盈利兑换：已兑换 {sw.redeemed_count}/{sw.discovered_count} 笔 "
+                f"(≈ ${sw.redeemed_usdc:.2f})"
+            )
+
+    # 2. Wallet equity & dynamic reallocation
+    eq_b = report.wallet_equity_before_usdc
+    eq_a = report.wallet_equity_after_usdc
+    if eq_b is not None and eq_a is not None and abs(eq_a - eq_b) >= 0.01:
+        lines.append(f"💵 实盘净值：${eq_b:.2f} → ${eq_a:.2f}")
+    elif eq_a is not None:
+        lines.append(f"💵 实盘净值：${eq_a:.2f}")
+
+    rb = report.rebalance_summary
+    if rb is not None:
+        lines.append(
+            f"🛡️ 配额重算：已分配 {float(rb.get('total_allocated_pct', 0.0)) * 100.0:.0f}% · "
+            f"闲置 {float(rb.get('idle_cash_pct', 0.0)) * 100.0:.0f}%"
+        )
+        for item in rb.get("strategies", []):
+            try:
+                badge = format_tier_badge(RiskTier(str(item["tier"])))
+            except ValueError:
+                badge = str(item["tier"])
+            pct = float(item.get("allocated_budget_pct", 0.0)) * 100.0
+            usdc = item.get("allocated_budget_usdc")
+            usdc_s = f" (${float(usdc):.2f})" if usdc is not None else ""
+            lines.append(f"   • {badge} {item['label']}：{pct:.1f}%{usdc_s}")
+
+    # 3. DB prune & backup
+    pr = report.prune_result
+    bk = report.backup_result
+    db_parts: list[str] = []
+    if pr is not None:
+        db_parts.append(
+            f"清理 tape={pr.get('tape_deleted', 0)}/oe={pr.get('order_events_deleted', 0)} "
+            f"({pr.get('size_before_mb', 0):.1f}→{pr.get('size_after_mb', 0):.1f}MB)"
+        )
+    if bk is not None and bk.ok:
+        db_parts.append(f"热备 {bk.size_mb:.1f}MB (轮转-{bk.rotated_count})")
+    if db_parts:
+        lines.append("🗄️ 数据库：" + " · ".join(db_parts))
+
+    # 4. Environment audit
+    aud = report.env_audit
+    if aud is not None:
+        clob_s = ""
+        if aud.latency is not None:
+            clob = next(
+                (e for e in aud.latency.endpoints if "CLOB /time" in e.name), None
+            )
+            if clob is not None and clob.ttfb_p50_ms is not None:
+                clob_s = f" · CLOB {clob.ttfb_p50_ms:.0f}ms"
+        disk_s = (
+            f" · 磁盘余 {aud.server.disk_free_gb:.1f}GB"
+            if aud.server is not None
+            else ""
+        )
+        lines.append(
+            f"🩺 环境评估：Grade {aud.grade} ({aud.score}/100 · "
+            f"W={aud.warnings} F={aud.failures}){clob_s}{disk_s}"
+        )
+
+    if report.errors:
+        lines.append(f"⚠️ 异常 ({len(report.errors)})：{report.errors[0][:80]}")
+
+    return "\n".join([f"{status_icon} 🌅 每日例行运维简报", "", *lines])
+
+
 def format_tg_help_card() -> str:
     """Format the Telegram command help menu for ``/help`` and ``/start``."""
     lines = [
         "📊 /summary — 立即查看美化周期汇总（实盘 + 纸盘）",
         "🛡️ /risk — 查看实盘动态风控分池、下注档位与降级状态",
+        "🌅 /daily — 查看最近一次每日 06:00 盈利兑换与运维简报",
         "📝 /paper — 查看 ETH / SOL 模拟纸盘明细",
         "🩺 /status — 查看服务运行状态、余额与配置开关",
         "❓ /help — 显示本指令菜单",
         "",
-        "支持中文别名：/周期 · /风控 · /纸盘 · /状态 · /帮助",
+        "支持中文别名：/周期 · /风控 · /运维 · /纸盘 · /状态 · /帮助",
     ]
     return "\n".join(["🤖 poly-mm TG 指令菜单", "", *lines])

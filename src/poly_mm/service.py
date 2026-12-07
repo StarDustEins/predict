@@ -54,6 +54,13 @@ from poly_mm.node import (
     build_polymarket_multi_interval_instrument_config,
     build_sandbox_exec_config,
 )
+from poly_mm.ops.maintenance import (
+    DailyMaintenanceConfig,
+    DailyMaintenanceReport,
+    resolve_wallet_address,
+    run_daily_maintenance,
+    seconds_until_next_run,
+)
 from poly_mm.paper import PaperBuyOnlyMMStrategy, ShadowPaperBuyOnlyMMStrategy
 from poly_mm.risk_allocator import (
     PersistedRiskState,
@@ -67,6 +74,7 @@ from poly_mm.strategy import BuyOnlyFavoriteMMStrategy
 from poly_mm.telegram import (
     TelegramCommandPoller,
     TelegramNotifier,
+    format_daily_maintenance_card,
     format_paper_monitors_card,
     format_risk_allocation_card,
     format_risk_tier_change_alert,
@@ -219,6 +227,7 @@ class ServiceManifest(BaseModel):
     portfolio_risk: PortfolioRiskConfig = Field(
         default_factory=lambda: PortfolioRiskConfig(enabled=False)
     )
+    daily_maintenance: DailyMaintenanceConfig = Field(default_factory=DailyMaintenanceConfig)
     strategies: list[StrategySlotSpec]
 
     @field_validator("backend", mode="before")
@@ -811,10 +820,13 @@ class MultiStrategyRuntime:
     tg_include_paper_monitors: bool = True
     paper_monitors: list[PaperMonitorSpec] = field(default_factory=list)
     db_path: Path | None = None
+    manifest_path: Path | None = None
     portfolio_risk: PortfolioRiskConfig = field(
         default_factory=lambda: PortfolioRiskConfig(enabled=False)
     )
+    daily_maintenance: DailyMaintenanceConfig = field(default_factory=DailyMaintenanceConfig)
     last_risk_plan: PortfolioAllocationPlan | None = None
+    last_maintenance_report: DailyMaintenanceReport | None = None
     started_monotonic: float = field(default_factory=time.monotonic)
 
     @property
@@ -1057,6 +1069,22 @@ class MultiStrategyRuntime:
             if self.portfolio_risk.enabled
             else "Disabled (static manifest pct)",
         )
+        dm = self.daily_maintenance
+        tz_sign = "+" if dm.timezone_offset_hours >= 0 else ""
+        table.add_row(
+            "Daily Maintenance",
+            (
+                f"Enabled (daily {dm.run_hour_local:02d}:{dm.run_minute_local:02d} "
+                f"UTC{tz_sign}{dm.timezone_offset_hours:g} | "
+                f"redeem_sweep={'on' if dm.sweep_unclaimed_redeems else 'off'} | "
+                f"rebalance={'on' if dm.rebalance_portfolio else 'off'} | "
+                f"prune={dm.market_tape_retention_days}d | "
+                f"backup={dm.backup_retention_days}d | "
+                f"env_audit={'on' if dm.run_env_audit else 'off'})"
+            )
+            if dm.enabled
+            else "Disabled",
+        )
         table.add_row(
             "TG Alerts",
             f"summary={'on' if self.tg_notify_summary else 'off'} ({self.tg_summary_mins}m) | "
@@ -1065,7 +1093,7 @@ class MultiStrategyRuntime:
             f"settlements={settle_on}/{n_strats} | "
             f"cb={cb_on}/{n_strats} | "
             f"paper={'on (summary-only)' if has_paper_tg else 'off'} | "
-            f"commands=on (/summary /risk /paper /status /help)",
+            f"commands=on (/summary /risk /daily /paper /status /help)",
         )
         return table
 
@@ -1355,12 +1383,126 @@ class MultiStrategyRuntime:
             {
                 "summary": lambda: self.build_summary_card("SUMMARY"),
                 "risk": self.build_risk_card,
+                "daily": self.build_daily_card,
                 "paper": self.build_paper_card,
                 "status": self.build_status_card,
                 "help": format_tg_help_card,
             },
             poll_timeout_sec=poll_timeout_sec,
         )
+
+    def build_daily_card(self) -> str:
+        """Render the ``/daily`` Telegram card showing last 06:00 ops run & next schedule."""
+        bj_now = datetime.now(timezone(timedelta(hours=8))).strftime("%m-%d %H:%M:%S")
+        if self.last_maintenance_report is not None:
+            return format_daily_maintenance_card(
+                time_bj=bj_now,
+                report=self.last_maintenance_report,
+            )
+        dm = self.daily_maintenance
+        _, next_local = seconds_until_next_run(
+            hour_local=dm.run_hour_local,
+            minute_local=dm.run_minute_local,
+            timezone_offset_hours=dm.timezone_offset_hours,
+        )
+        db = self._effective_db_path()
+        runs = TradeStore.query_recent_maintenance_runs(db, limit=1) if db is not None else []
+        lines = [
+            f"🕐 {bj_now}",
+            f"⏰ 下次自动执行：{next_local.strftime('%m-%d %H:%M')} (每日例行)",
+            "📋 例行任务：全量兑换未领盈利 → 净值重算配额 → 遥测清理 → SQLite 热备 → 环境巡检",
+        ]
+        if runs:
+            r = runs[0]
+            lines.append("")
+            lines.append(
+                f"🗂️ 上次记录：{r['ts_bj']} ({'成功' if r['ok'] else '异常'}) | "
+                f"兑换 {r['redeemed_count']}笔(${r['redeemed_usdc']:.2f}) | "
+                f"评级 {r['env_grade'] or 'n/a'}({r['env_score'] or '-'})"
+            )
+        else:
+            lines.append(
+                "• 尚未执行过每日例行运维（默认 06:00 自动执行，"
+                "或运行 poly-mm ops daily-maintenance）"
+            )
+        return "\n".join(["🌅 每日例行运维状态", "", *lines])
+
+    async def run_daily_maintenance_now(
+        self,
+        *,
+        trigger: str = "scheduled_06:00",
+        dry_run: bool = False,
+    ) -> DailyMaintenanceReport:
+        """Run full 24h unclaimed redeem sweep, post-sweep quota rebalance & ops routine."""
+
+        async def _refresh_wallet() -> None:
+            for slot in self.slots:
+                if slot.mode == "live" and not slot.demoted_from_live:
+                    slot.strategy._request_live_account_refresh(force=True)
+            await asyncio.sleep(3.0)
+
+        report = await run_daily_maintenance(
+            config=self.daily_maintenance,
+            db_path=self._effective_db_path(),
+            manifest_path=self.manifest_path,
+            wallet_address=resolve_wallet_address(self.credentials),
+            relayer_backend=self.worker.backend if self.worker is not None else None,
+            proxy_url=self.credentials.polymarket_proxy_url,
+            trigger=trigger,
+            dry_run=dry_run,
+            get_wallet_equity_fn=self._current_wallet_equity_usdc,
+            refresh_wallet_fn=_refresh_wallet,
+            rebalance_fn=(
+                (lambda: self.rebalance_portfolio_risk(persist=not dry_run, notify=not dry_run))
+                if self.portfolio_risk.enabled
+                else None
+            ),
+        )
+        self.last_maintenance_report = report
+        if (
+            not dry_run
+            and self.daily_maintenance.notify_telegram
+            and self.notifier.enabled
+        ):
+            bj_now = datetime.now(timezone(timedelta(hours=8))).strftime("%m-%d %H:%M:%S")
+            self.notifier.send(
+                format_daily_maintenance_card(time_bj=bj_now, report=report)
+            )
+        return report
+
+    async def _daily_maintenance_loop(self) -> None:
+        """Run full daily treasury sweep, quota rebalance & ops routine at configured 06:00."""
+        dm = self.daily_maintenance
+        while True:
+            wait_sec, next_local = seconds_until_next_run(
+                hour_local=dm.run_hour_local,
+                minute_local=dm.run_minute_local,
+                timezone_offset_hours=dm.timezone_offset_hours,
+            )
+            print(
+                f"[OPS] Next daily maintenance scheduled at {next_local.isoformat()} "
+                f"(in {wait_sec / 3600.0:.2f}h)",
+                file=sys.stderr,
+                flush=True,
+            )
+            await asyncio.sleep(wait_sec)
+            try:
+                trig = f"scheduled_{dm.run_hour_local:02d}:{dm.run_minute_local:02d}"
+                rep = await self.run_daily_maintenance_now(trigger=trig, dry_run=self.dry_run)
+                print(
+                    f"[OPS] Daily maintenance finished ok={rep.ok} dur={rep.duration_sec:.1f}s "
+                    f"redeemed={rep.redeem_sweep.redeemed_count if rep.redeem_sweep else 0}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            except Exception as exc:
+                print(
+                    f"[OPS] Daily maintenance loop error: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            # Avoid double-triggering within the same wall-clock minute
+            await asyncio.sleep(65.0)
 
     def _emit_lifecycle_alert(self, event: Literal["STARTED", "STOPPED", "SUMMARY"]) -> bool:
         if not self.notifier.enabled:
@@ -1501,7 +1643,7 @@ class MultiStrategyRuntime:
         command_task: asyncio.Task[None] | None = None
         risk_task: asyncio.Task[None] | None = None
         drain_task: asyncio.Task[None] | None = None
-        prune_task: asyncio.Task[None] | None = None
+        daily_task: asyncio.Task[None] | None = None
         if self.notifier.enabled and self.tg_notify_summary and self.tg_summary_mins > 0:
             summary_task = asyncio.create_task(
                 self._summary_loop(),
@@ -1523,17 +1665,17 @@ class MultiStrategyRuntime:
                 self._drain_watch_loop(),
                 name="poly-mm-drain-watch",
             )
-            if not self.dry_run:
-                prune_task = asyncio.create_task(
-                    self._telemetry_prune_loop(),
-                    name="poly-mm-telemetry-prune",
+            if not self.dry_run and self.daily_maintenance.enabled:
+                daily_task = asyncio.create_task(
+                    self._daily_maintenance_loop(),
+                    name="poly-mm-daily-maintenance",
                 )
         try:
             await self.node.run_async()
         finally:
             if self.mode == "live":
                 self.checkpoint_all_live_strategies()
-            for bg_task in (prune_task, drain_task, risk_task, command_task, summary_task):
+            for bg_task in (daily_task, drain_task, risk_task, command_task, summary_task):
                 if bg_task is not None:
                     bg_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
@@ -2118,6 +2260,7 @@ def build_multi_strategy_runtime(
         paper_monitors=list(manifest.enabled_paper_monitors),
         db_path=eff_db_path,
         portfolio_risk=manifest.portfolio_risk,
+        daily_maintenance=manifest.daily_maintenance,
     )
     if manifest.mode == "live" and manifest.portfolio_risk.enabled:
         runtime.rebalance_portfolio_risk(persist=False, notify=False)

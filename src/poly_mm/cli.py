@@ -2283,3 +2283,105 @@ def ops_prune_db(
         f"order_events=-{res['order_events_deleted']} rows | "
         f"size {res['size_before_mb']:.2f}MB -> {res['size_after_mb']:.2f}MB"
     )
+
+
+@ops_app.command("daily-maintenance")
+def ops_daily_maintenance(
+    manifest: Annotated[
+        Path,
+        typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
+    ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
+    db_path: Annotated[
+        Path | None,
+        typer.Option("--db-path", help="Override SQLite DB path."),
+    ] = None,
+    env_file: Annotated[
+        Path | None,
+        typer.Option("--env-file", help="Optional .env file for live credentials."),
+    ] = None,
+    wallet_equity: Annotated[
+        float | None,
+        typer.Option("--wallet", help="Optional reference wallet equity for CLI rebalance."),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Discover unclaimed winnings & audit without mutating."),
+    ] = False,
+    no_redeem: Annotated[
+        bool,
+        typer.Option("--no-redeem", help="Skip on-chain unclaimed redeem sweep."),
+    ] = False,
+    no_audit: Annotated[
+        bool,
+        typer.Option("--no-audit", help="Skip network latency & environment audit."),
+    ] = False,
+    send_tg: Annotated[
+        bool,
+        typer.Option("--send-tg", help="Send the formatted briefing card to Telegram."),
+    ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Output structured JSON report."),
+    ] = False,
+) -> None:
+    """Run 24h daily ops now (unclaimed redeem sweep + rebalance + prune + backup + audit)."""
+    from datetime import timedelta, timezone
+
+    from poly_mm.ops.maintenance import resolve_wallet_address, run_daily_maintenance
+    from poly_mm.service import load_service_manifest, select_relayer_backend
+    from poly_mm.telegram import format_daily_maintenance_card
+
+    loaded = load_service_manifest(manifest)
+    eff_db = Path(db_path) if db_path is not None else Path(loaded.db_path)
+    dm_cfg = loaded.daily_maintenance.model_copy(
+        update={
+            "sweep_unclaimed_redeems": loaded.daily_maintenance.sweep_unclaimed_redeems
+            and not no_redeem,
+            "run_env_audit": loaded.daily_maintenance.run_env_audit and not no_audit,
+        }
+    )
+    creds = LiveCredentials.from_env(env_file=env_file)
+    backend = None
+    if dm_cfg.sweep_unclaimed_redeems and not dry_run:
+        backend, _ = select_relayer_backend(loaded.backend, creds, dry_run=False)
+
+    def _cli_rebalance() -> Any:
+        plan, _ = _evaluate_manifest_risk(
+            manifest,
+            db_path=eff_db,
+            wallet_equity_usdc=wallet_equity,
+            apply=not dry_run,
+        )
+        return plan
+
+    report = asyncio.run(
+        run_daily_maintenance(
+            config=dm_cfg,
+            db_path=eff_db,
+            manifest_path=manifest,
+            wallet_address=resolve_wallet_address(creds),
+            relayer_backend=backend,
+            proxy_url=creds.polymarket_proxy_url,
+            trigger="manual_cli",
+            dry_run=dry_run,
+            get_wallet_equity_fn=(lambda: wallet_equity),
+            rebalance_fn=_cli_rebalance if dm_cfg.rebalance_portfolio else None,
+        )
+    )
+
+    if as_json:
+        console.print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+        return
+
+    from datetime import datetime
+
+    bj_now = datetime.now(timezone(timedelta(hours=8))).strftime("%m-%d %H:%M:%S")
+    card = format_daily_maintenance_card(time_bj=bj_now, report=report)
+    console.print(Panel(card, title="Daily Maintenance & Treasury Sweep", border_style="cyan"))
+    if send_tg:
+        notifier = TelegramNotifier.from_env(proxy_url=creds.polymarket_proxy_url)
+        if notifier.enabled:
+            notifier.send_sync(card)
+            notifier.stop()
+        else:
+            console.print("[yellow]Telegram not configured in env; skipping push.[/yellow]")
