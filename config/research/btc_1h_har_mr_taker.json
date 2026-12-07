@@ -3,7 +3,6 @@
   "interval_mins": 60,
   "strategy_type": "btc_1h_har_mr",
   "strategy_label": "HAR-MR-1h",
-  "allocated_budget_usdc": 20.0,
   "taker_fee_theta": 0.01,
   "clip_shares": 10.0,
   "max_net_shares": 10.0,

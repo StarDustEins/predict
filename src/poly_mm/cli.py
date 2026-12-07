@@ -1197,9 +1197,17 @@ def tg_summary(
             "pnl": pnl,
         }
         if slot_mode == "LIVE":
-            budget = slot.allocated_budget_usdc or p.allocated_budget_usdc
-            if budget is not None:
-                row["budget_usdc"] = budget
+            budget_pct = (
+                slot.allocated_budget_pct
+                if slot.allocated_budget_pct is not None
+                else p.allocated_budget_pct
+            )
+            if budget_pct is not None:
+                row["budget_pct"] = budget_pct
+            else:
+                budget = slot.allocated_budget_usdc or p.allocated_budget_usdc
+                if budget is not None:
+                    row["budget_usdc"] = budget
         rows.append(row)
 
     if loaded.tg_include_paper_monitors:
