@@ -1065,3 +1065,21 @@ def test_cli_tg_summary_preview_no_send(tmp_path: Path) -> None:
     assert "━━ 📝 模拟纸盘（仅周期）━━" in res.output
     assert "ETH-5m-Paper" in res.output
     assert "SOL-5m-Paper" in res.output
+
+
+def test_cli_start_all_one_click_dry_run_and_paper() -> None:
+    """`poly-mm start` launches all 9 strategies with zero required flags."""
+    gc.collect()
+    runner = CliRunner()
+    res_live = runner.invoke(app, ["start", "--dry-run"], env={"COLUMNS": "220"})
+    assert res_live.exit_code == 0, res_live.output
+    assert "All-Strategies Dry-Run" in res_live.output
+    assert "9 strategies" in res_live.output
+    assert "POLY-TWAP-END-15M" in res_live.output
+    assert "POLY-TWAP-END-1H" in res_live.output
+    assert "POLY-TWAP-END-4H" in res_live.output
+
+    gc.collect()
+    res_paper = runner.invoke(app, ["start", "--paper", "--dry-run"], env={"COLUMNS": "220"})
+    assert res_paper.exit_code == 0, res_paper.output
+    assert "PAPER, 9 strategies" in res_paper.output

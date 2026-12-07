@@ -927,6 +927,131 @@ def service(
         runtime.close()
 
 
+DEFAULT_ALL_STRATEGIES_MANIFEST = Path("config/research/live_service_btc_hybrid_1h_har.json")
+
+
+def _resolve_default_manifest(manifest: Path) -> Path:
+    if manifest.exists():
+        return manifest
+    repo_candidate = Path(__file__).resolve().parent.parent.parent / manifest
+    if repo_candidate.exists():
+        return repo_candidate
+    return manifest
+
+
+@app.command("start")
+def start_all(
+    manifest: Annotated[
+        Path,
+        typer.Option(
+            "--manifest",
+            "-m",
+            help="Manifest path (default: unified 9-strategy production manifest).",
+        ),
+    ] = DEFAULT_ALL_STRATEGIES_MANIFEST,
+    paper: Annotated[
+        bool,
+        typer.Option(
+            "--paper",
+            help="Force ALL strategies in the manifest to run in simulated paper mode.",
+        ),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Validate all strategies without connecting or submitting orders.",
+        ),
+    ] = False,
+    db_path: Annotated[
+        Path | None,
+        typer.Option("--db-path", help="Override SQLite trade DB path from manifest."),
+    ] = None,
+    log_level: Annotated[
+        str | None,
+        typer.Option("--log-level", help="Override NautilusTrader stdout log level."),
+    ] = None,
+    env_file: Annotated[
+        Path | None,
+        typer.Option("--env-file", help="Optional .env file path for credentials & proxy."),
+    ] = None,
+    proxy: Annotated[
+        str | None,
+        typer.Option("--proxy", help="HTTP/SOCKS proxy URL override."),
+    ] = None,
+    tg: Annotated[
+        bool,
+        typer.Option("--tg/--no-tg", help="Enable Telegram alerts & command poller."),
+    ] = True,
+    tg_summary_mins: Annotated[
+        int | None,
+        typer.Option("--tg-summary-mins", min=5, help="Override TG summary interval (mins)."),
+    ] = None,
+    tg_summary_only: Annotated[
+        bool,
+        typer.Option(
+            "--tg-summary-only",
+            help="Suppress per-fill & per-window detail alerts (keep summary only).",
+        ),
+    ] = False,
+) -> None:
+    """One-command launcher for ALL configured strategies in a single NautilusTrader service."""
+    resolved_manifest = _resolve_default_manifest(manifest)
+    eff_fills, eff_settlements, eff_cb = _resolve_cli_tg_detail_flags(
+        summary_only=tg_summary_only,
+        tg_fills=None,
+        tg_settlements=None,
+        tg_circuit_breakers=None,
+    )
+    try:
+        loaded_manifest = load_service_manifest(resolved_manifest)
+        if paper:
+            loaded_manifest = loaded_manifest.model_copy(
+                update={
+                    "mode": "paper",
+                    "strategies": [
+                        s.model_copy(update={"mode": "paper"})
+                        for s in loaded_manifest.strategies
+                    ],
+                }
+            )
+        runtime = build_multi_strategy_runtime(
+            loaded_manifest,
+            dry_run=dry_run,
+            db_path=db_path,
+            log_level=log_level,
+            tg_enabled=tg,
+            tg_summary_mins=tg_summary_mins,
+            tg_notify_fills=eff_fills,
+            tg_notify_settlements=eff_settlements,
+            tg_notify_circuit_breakers=eff_cb,
+            proxy=proxy,
+            env_file=env_file,
+        )
+    except Exception as exc:
+        console.print(f"[red]Failed to start all strategies ({resolved_manifest}):[/red] {exc}")
+        raise typer.Exit(code=1) from None
+
+    if dry_run:
+        title = (
+            f"All-Strategies Dry-Run: {loaded_manifest.service_name} "
+            f"({loaded_manifest.mode.upper()}, {len(runtime.slots)} strategies)"
+        )
+        console.print(runtime.render_dry_run_table(title))
+        runtime.close()
+        return
+
+    try:
+        if loaded_manifest.mode == "paper":
+            runtime.run_paper(logger=console)
+        else:
+            asyncio.run(runtime.run_async(logger=console))
+    except KeyboardInterrupt:
+        console.print("[yellow]All-strategies service stopped cleanly.[/yellow]")
+    finally:
+        runtime.close()
+
+
 @app.command("test-merge")
 def test_merge(
     condition_id: Annotated[

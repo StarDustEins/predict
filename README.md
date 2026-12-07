@@ -147,6 +147,12 @@ uv sync --dev
 ### CLI 常用命令（`poly-mm`）
 
 ```bash
+# 0. 一键启动全部策略（默认加载 9 策略统一清单：6 实盘 + 3 同进程纸盘）
+uv run poly-mm start                         # 一键实盘启动全部策略
+uv run poly-mm start --dry-run               # 离线全量预检（零下单）
+uv run poly-mm start --paper                 # 全部策略切入模拟纸盘模式（零私钥）
+./scripts/start_all.sh                       # 带预检的一键启动脚本（支持 --dry-run / --paper / --systemd）
+
 # 1. 运行时体检与策略注册表查看
 uv run poly-mm version
 uv run poly-mm doctor
