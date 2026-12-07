@@ -38,7 +38,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from poly_mm.ops.diagnostics import EnvironmentAuditReport, evaluate_environment
 from poly_mm.storage import TradeStore
 
-DATA_API_POSITIONS_URL = "https://data-api.polymarket.com/positions"
+DATA_API_POSITIONS_URL = "https://data-api.polymarket.com/v2/positions"
 
 
 class DailyMaintenanceConfig(BaseModel):
@@ -212,58 +212,41 @@ def resolve_wallet_address(credentials: Any | None) -> str | None:
     return None
 
 
-def fetch_redeemable_positions(
-    wallet_address: str,
+def _parse_positions_payload(
+    payload: Any,
     *,
     min_redeem_usdc: float = 0.10,
-    proxy_url: str | None = None,
-    timeout_sec: float = 10.0,
-) -> list[RedeemablePosition]:
-    """Query Polymarket Data API for all unclaimed winning redeemable positions."""
-    addr = wallet_address.strip()
-    if not addr:
-        return []
-    qs = urllib.parse.urlencode(
-        {
-            "user": addr,
-            "redeemable": "true",
-            "sizeThreshold": "0.01",
-            "limit": "500",
-        }
-    )
-    url = f"{DATA_API_POSITIONS_URL}?{qs}"
-    opener = (
-        urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
-        )
-        if proxy_url
-        else urllib.request.build_opener()
-    )
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "poly-mm-daily-ops/1.0", "Accept": "application/json"},
-    )
-    with opener.open(req, timeout=timeout_sec) as resp:
-        payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+) -> tuple[list[RedeemablePosition], str | None]:
+    """Parse Polymarket Data API v2 (dict envelope) or v1 (list) redeemable winners."""
+    next_cursor: str | None = None
+    if isinstance(payload, dict):
+        items = payload.get("data") or payload.get("positions") or []
+        pag = payload.get("pagination")
+        if isinstance(pag, dict) and pag.get("has_more") and pag.get("next_cursor"):
+            next_cursor = str(pag["next_cursor"])
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        return ([], None)
 
-    if not isinstance(payload, list):
-        return []
-
-    by_cid: dict[str, RedeemablePosition] = {}
-    for row in payload:
+    out: list[RedeemablePosition] = []
+    for row in items:
         if not isinstance(row, dict):
             continue
         if not bool(row.get("redeemable", False)):
             continue
-        cid = str(row.get("conditionId") or row.get("condition_id") or "").strip()
+        cid = str(row.get("condition_id") or row.get("conditionId") or "").strip()
         if not cid:
             continue
+        raw_sz = row.get("current_size") if "current_size" in row else row.get("size")
         try:
-            size = float(row.get("size") or 0.0)
+            size = float(raw_sz or 0.0)
         except (TypeError, ValueError):
             size = 0.0
-        cur_val_raw = row.get("currentValue")
-        cur_px_raw = row.get("curPrice")
+        cur_val_raw = (
+            row.get("current_value") if "current_value" in row else row.get("currentValue")
+        )
+        cur_px_raw = row.get("current_price") if "current_price" in row else row.get("curPrice")
         try:
             cur_val = float(cur_val_raw) if cur_val_raw is not None else None
         except (TypeError, ValueError):
@@ -284,25 +267,75 @@ def fetch_redeemable_positions(
         if est_usdc < min_redeem_usdc - 1e-9 or size <= 1e-6:
             continue
 
-        existing = by_cid.get(cid)
-        if existing is None:
-            by_cid[cid] = RedeemablePosition(
+        out.append(
+            RedeemablePosition(
                 condition_id=cid,
                 size=round(size, 6),
                 estimated_usdc=round(est_usdc, 4),
-                source="polymarket_data_api",
+                source="polymarket_data_api_v2",
                 title=str(row.get("title") or row.get("slug") or "")[:80],
                 outcome=str(row.get("outcome") or ""),
             )
-        else:
-            by_cid[cid] = RedeemablePosition(
-                condition_id=cid,
-                size=round(existing.size + size, 6),
-                estimated_usdc=round(existing.estimated_usdc + est_usdc, 4),
-                source=existing.source,
-                title=existing.title,
-                outcome=existing.outcome,
-            )
+        )
+    return (out, next_cursor)
+
+
+def fetch_redeemable_positions(
+    wallet_address: str,
+    *,
+    min_redeem_usdc: float = 0.10,
+    proxy_url: str | None = None,
+    timeout_sec: float = 10.0,
+) -> list[RedeemablePosition]:
+    """Query Polymarket Data API v2 for all unclaimed winning redeemable positions."""
+    addr = wallet_address.strip()
+    if not addr:
+        return []
+    opener = (
+        urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+        )
+        if proxy_url
+        else urllib.request.build_opener()
+    )
+
+    by_cid: dict[str, RedeemablePosition] = {}
+    cursor: str | None = None
+    for _ in range(20):
+        params: dict[str, str] = {
+            "user": addr,
+            "redeemable": "true",
+            "limit": "200",
+        }
+        if cursor:
+            params["cursor"] = cursor
+        url = f"{DATA_API_POSITIONS_URL}?{urllib.parse.urlencode(params)}"
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "poly-mm-daily-ops/1.0", "Accept": "application/json"},
+        )
+        with opener.open(req, timeout=timeout_sec) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+        page_items, next_cursor = _parse_positions_payload(
+            payload, min_redeem_usdc=min_redeem_usdc
+        )
+        for pos in page_items:
+            existing = by_cid.get(pos.condition_id)
+            if existing is None:
+                by_cid[pos.condition_id] = pos
+            else:
+                by_cid[pos.condition_id] = RedeemablePosition(
+                    condition_id=pos.condition_id,
+                    size=round(existing.size + pos.size, 6),
+                    estimated_usdc=round(existing.estimated_usdc + pos.estimated_usdc, 4),
+                    source=existing.source,
+                    title=existing.title,
+                    outcome=existing.outcome,
+                )
+        if not next_cursor or next_cursor == cursor:
+            break
+        cursor = next_cursor
     return list(by_cid.values())
 
 

@@ -232,3 +232,41 @@ def test_live_manifest_daily_maintenance_default_0600_bj() -> None:
     assert dm.sweep_unclaimed_redeems is True
     assert dm.rebalance_portfolio is True
     assert dm.backup_sqlite is True
+
+
+def test_parse_data_api_v2_positions_filters_winners_only() -> None:
+    """Data API v2 dict envelope keeps redeemable winners and drops active/0-value losers."""
+    from poly_mm.ops.maintenance import _parse_positions_payload
+
+    payload = {
+        "data": [
+            {
+                "condition_id": "0xactive",
+                "current_size": 21.3,
+                "current_price": 0.74,
+                "current_value": 15.76,
+                "redeemable": False,
+            },
+            {
+                "condition_id": "0xloser",
+                "current_size": 10.0,
+                "current_price": 0.0,
+                "current_value": 0.0,
+                "redeemable": True,
+            },
+            {
+                "condition_id": "0xwinner",
+                "current_size": 0.2873,
+                "current_price": 1.0,
+                "current_value": 0.2873,
+                "redeemable": True,
+                "title": "BTC 5m",
+            },
+        ],
+        "pagination": {"limit": 200, "offset": 0, "has_more": True, "next_cursor": "abc123"},
+    }
+    items, nxt = _parse_positions_payload(payload, min_redeem_usdc=0.10)
+    assert nxt == "abc123"
+    assert len(items) == 1
+    assert items[0].condition_id == "0xwinner"
+    assert items[0].estimated_usdc == pytest.approx(0.2873)
