@@ -100,6 +100,7 @@ class _WindowContext:
     tp_lock_extra_buffer_until_ns: int = 0
     taker_sl_backoff_until_ns: int = 0
     consecutive_taker_sl_rejects: int = 0
+    consecutive_build_fak_rejects: int = 0
 
 
 class BuyOnlyFavoriteMMStrategy(Strategy):
@@ -666,7 +667,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             equity_usdc=equity_usdc,
             free_usdc=free_usdc,
             params=self.params,
-            sigma_1m_bps=self._vol_estimator.sigma_1m_bps,
+            sigma_1m_bps=self._vol_estimator.sigma_1m_bps if self._use_binance_feed else None,
             is_flat=is_flat,
             cumulative_pnl=self._sizing_cumulative_pnl(),
             allow_withdrawal_rebase=self._allow_withdrawal_rebase(),
@@ -903,7 +904,9 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     equity_usdc=bal[0],
                     free_usdc=bal[1],
                     params=self.params,
-                    sigma_1m_bps=self._vol_estimator.sigma_1m_bps,
+                    sigma_1m_bps=(
+                        self._vol_estimator.sigma_1m_bps if self._use_binance_feed else None
+                    ),
                     is_flat=True,
                     cumulative_pnl=self._sizing_cumulative_pnl(),
                     allow_withdrawal_rebase=self._allow_withdrawal_rebase(),
@@ -1037,7 +1040,9 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                         equity_usdc=bal[0],
                         free_usdc=bal[1],
                         params=self.params,
-                        sigma_1m_bps=self._vol_estimator.sigma_1m_bps,
+                        sigma_1m_bps=(
+                            self._vol_estimator.sigma_1m_bps if self._use_binance_feed else None
+                        ),
                         is_flat=is_flat,
                         cumulative_pnl=self._sizing_cumulative_pnl(),
                         allow_withdrawal_rebase=self._allow_withdrawal_rebase(),
@@ -2063,6 +2068,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             ctx.consecutive_po_rejects = 0
             ctx.consecutive_tp_min_size_rejects = 0
             ctx.consecutive_taker_sl_rejects = 0
+            ctx.consecutive_build_fak_rejects = 0
             ctx.taker_sl_backoff_until_ns = 0
 
         acc_ts_ns = self._now_ns(event.ts_event)
@@ -2164,6 +2170,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         ctx.consecutive_po_rejects = 0
         ctx.consecutive_tp_min_size_rejects = 0
         ctx.consecutive_taker_sl_rejects = 0
+        ctx.consecutive_build_fak_rejects = 0
         ctx.taker_sl_backoff_until_ns = 0
 
         is_taker = event.liquidity_side == LiquiditySide.TAKER
@@ -2321,9 +2328,18 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         outcome = self._order_outcome_map.get(cid)
         if event.due_post_only:
             self._rejected_post_only_count += 1
-        ctx = self._clear_order_state(cid, event.instrument_id)
+        ctx = self._clear_order_state(cid, event.instrument_id, notify_sm=False)
         if ctx is None:
             return
+        if hasattr(ctx.sm, "on_order_rejected"):
+            ctx.sm.on_order_rejected(
+                client_order_id=cid,
+                reason=event.reason or "",
+                ts_ns=now_ns,
+                intent=rejected_intent,
+            )
+        else:
+            ctx.sm.on_order_canceled(cid)
         self._record_order_event(
             ctx=ctx,
             condition_id=ctx.condition_id,
@@ -2340,6 +2356,9 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             "no orders found to match" in reason_lower
             or "fak" in reason_lower
             or "fok" in reason_lower
+            or "ioc" in reason_lower
+            or "no_match" in reason_lower
+            or "no match" in reason_lower
         )
         if rejected_intent in (OrderIntent.HARD_SL, OrderIntent.TP_LOCK) and is_fak_no_match:
             ctx.consecutive_taker_sl_rejects += 1
@@ -2354,7 +2373,15 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 now_ns + sl_backoff_ns,
             )
             return
-        if event.due_post_only:
+        if rejected_intent == OrderIntent.BUILD and is_fak_no_match:
+            ctx.consecutive_build_fak_rejects += 1
+            if ctx.consecutive_build_fak_rejects == 1:
+                backoff_ns = 150_000_000
+            elif ctx.consecutive_build_fak_rejects == 2:
+                backoff_ns = 300_000_000
+            else:
+                backoff_ns = 600_000_000
+        elif event.due_post_only:
             if rejected_intent == OrderIntent.SOFT_SL:
                 backoff_ns = 0
             else:
@@ -2434,6 +2461,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self,
         client_order_id: str,
         instrument_id: InstrumentId,
+        *,
+        notify_sm: bool = True,
     ) -> _WindowContext | None:
         meta = self._order_to_window.pop(client_order_id, None)
         self._pending_cancel_cids.discard(client_order_id)
@@ -2453,7 +2482,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         if cond_id is None:
             return None
         ctx = self._windows.get(cond_id)
-        if ctx is not None:
+        if ctx is not None and notify_sm:
             ctx.sm.on_order_canceled(client_order_id)
         return ctx
 

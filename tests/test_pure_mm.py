@@ -756,4 +756,251 @@ def test_btc_5m_pure_taker_fak_lead_flips_desync_and_tp_lock() -> None:
     assert sm2.blocked_by_reason["max_lead_flips"] == 1
 
 
+# ---------------------------------------------------------------------------
+# 8. Wave-2 P0/P1/P2 Hotfixes & Opt-In Extensions
+# ---------------------------------------------------------------------------
+
+
+def test_p0_partial_fill_does_not_trigger_add_cooldown_self_cancel() -> None:
+    """Partial fill on a resting BUILD order must NOT self-cancel its resting remainder."""
+    params = PurePolyParams.for_interval(
+        15,
+        order_size=8.0,
+        max_net_shares=8.0,
+        entry_start_sec=240.0,
+        entry_cutoff_sec=120.0,
+        entry_min_price=0.70,
+        entry_max_price=0.92,
+        add_cooldown_sec=12.0,
+        no_add_higher=True,
+        keep_cheap_resting_bid=True,
+        book_shock_cents=0.0,
+        book_whipsaw_max_crosses=0,
+        min_lead_hold_sec=0.0,
+    )
+    sm = PurePolyStateMachine("cid-partial", START_NS, START_NS + 900 * SEC, params)
+    t0 = START_NS + 300 * SEC
+    acts = sm.on_book_update(t0, BookTop(0.80, 0.81), BookTop(0.19, 0.20))
+    assert len(acts) == 1 and isinstance(acts[0], PlaceMakerBid)
+    sm.on_order_acked("B-part", "Up", 0.80, 8.0, OrderIntent.BUILD, t0)
+    sm.on_order_venue_accepted("B-part", t0 + 100_000_000)
+
+    # Partial fill: 6.0 of 8.0 shares filled, order still open with 2.0 remainder
+    t_fill = t0 + 2 * SEC
+    sm.on_fill(
+        "Up",
+        6.0,
+        0.80,
+        is_taker=False,
+        ts_ns=t_fill,
+        client_order_id="B-part",
+        intent=OrderIntent.BUILD,
+        order_closed=False,
+    )
+    assert sm.active_order is not None
+    assert sm.active_order.size == pytest.approx(2.0)
+    assert sm.last_add_ns == 0
+
+    # 6ms later: next book tick MUST NOT cancel the resting 2.0-share remainder via add_cooldown!
+    acts_after = sm.on_book_update(t_fill + 6_000_000, BookTop(0.80, 0.81), BookTop(0.19, 0.20))
+    assert acts_after == []
+    assert "add_cooldown" not in sm.cancels_by_reason
+    assert "add_cooldown" not in sm.blocked_by_reason
+    assert sm.active_order is not None and sm.active_order.client_order_id == "B-part"
+
+    # Once final 2.0 shares fill (order closes), last_add_ns IS set for any subsequent add
+    sm2 = PurePolyStateMachine(
+        "cid-partial2",
+        START_NS,
+        START_NS + 900 * SEC,
+        params.model_copy(update={"max_net_shares": 16.0}),
+    )
+    sm2.on_order_acked("B-full", "Up", 0.80, 8.0, OrderIntent.BUILD, t0)
+    sm2.on_fill(
+        "Up",
+        8.0,
+        0.80,
+        is_taker=False,
+        ts_ns=t_fill,
+        client_order_id="B-full",
+        intent=OrderIntent.BUILD,
+        order_closed=True,
+    )
+    assert sm2.active_order is None
+    assert sm2.last_add_ns == t_fill
+    assert sm2.on_book_update(t_fill + SEC, BookTop(0.79, 0.80), BookTop(0.20, 0.21)) == []
+    assert sm2.blocked_by_reason["add_cooldown"] == 1
+
+
+def test_p1_tp_lock_cancel_hysteresis_absorbs_flicker_and_cancels_beyond_band() -> None:
+    """Resting TP_LOCK survives 0.04 <-> 0.05..0.08 flicker and cancels only above max + hyst."""
+    params = PurePolyParams.for_interval(
+        15,
+        order_size=8.0,
+        max_net_shares=8.0,
+        entry_start_sec=240.0,
+        entry_cutoff_sec=120.0,
+        tp_lock_enabled=True,
+        tp_max_opp_price=0.04,
+        tp_min_lock_profit=0.05,
+        tp_min_tau_sec=90.0,
+        tp_cancel_hyst_cents=0.04,
+        sl_enabled=True,
+        soft_sl_opp_price=0.65,
+        hard_sl_opp_price=0.72,
+    )
+    sm = PurePolyStateMachine("cid-tp-hyst", START_NS, START_NS + 900 * SEC, params)
+    t0 = START_NS + 300 * SEC
+    sm.on_fill("Up", 8.0, 0.85, is_taker=True, ts_ns=t0, intent=OrderIntent.BUILD)
+
+    # Opposite bid hits 0.04 -> places TP_LOCK at 0.04
+    t1 = START_NS + 400 * SEC
+    acts = sm.on_book_update(t1, BookTop(0.95, 0.96), BookTop(0.04, 0.05))
+    assert len(acts) == 1 and isinstance(acts[0], PlaceMakerBid)
+    assert acts[0].intent == OrderIntent.TP_LOCK and acts[0].price == pytest.approx(0.04)
+    sm.on_order_acked("TP-1", "Down", 0.04, 8.0, OrderIntent.TP_LOCK, t1)
+    sm.on_order_venue_accepted("TP-1", t1 + 50_000_000)
+
+    # Opposite bid flickers 0.04 -> 0.05 -> 0.08 (within 0.04 + 0.04 = 0.08) -> stays resting!
+    assert sm.on_book_update(t1 + SEC, BookTop(0.94, 0.95), BookTop(0.05, 0.06)) == []
+    assert sm.phase == WindowPhase.TP_LOCKING
+    assert sm.on_book_update(t1 + 2 * SEC, BookTop(0.91, 0.92), BookTop(0.08, 0.09)) == []
+    assert sm.phase == WindowPhase.TP_LOCKING
+    assert sm.cancels_by_reason == {}
+
+    # Opposite bid rises to 0.09 (> 0.04 + 0.04) -> cancels via hedge_condition_cleared
+    cxls = sm.on_book_update(t1 + 3 * SEC, BookTop(0.90, 0.91), BookTop(0.09, 0.10))
+    assert len(cxls) == 1 and isinstance(cxls[0], CancelOrder)
+    assert cxls[0].reason == "hedge_condition_cleared"
+
+
+def test_p2_taker_fak_min_lead_hold_tracks_ask_without_one_tick_mismatch() -> None:
+    """In taker_fak mode, min_lead_hold_sec compares fav ask (not bid) against entry_min_price."""
+    params = PurePolyParams.for_interval(
+        15,
+        entry_mode="taker_fak",
+        sl_enabled=False,
+        order_size=8.0,
+        max_net_shares=8.0,
+        entry_start_sec=240.0,
+        entry_cutoff_sec=120.0,
+        entry_min_price=0.85,
+        entry_max_price=0.96,
+        min_lead_hold_sec=15.0,
+        max_book_spread=0.04,
+        book_whipsaw_max_crosses=0,
+        book_shock_cents=0.0,
+    )
+    sm = PurePolyStateMachine("cid-fak-hold", START_NS, START_NS + 900 * SEC, params)
+    # Favorite book has bid=0.84 (< 0.85) and ask=0.85 (>= 0.85)
+    up_edge, dn_edge = BookTop(0.84, 0.85), BookTop(0.15, 0.16)
+
+    # At t=230s (pre_open), _update_mid starts hold timer because ask=0.85 >= 0.85
+    sm.on_book_update(START_NS + 230 * SEC, up_edge, dn_edge)
+    # At t=240s, only held 10s (< 15s) -> still blocked by lead_hold_short
+    assert sm.on_book_update(START_NS + 240 * SEC, up_edge, dn_edge) == []
+    assert sm.blocked_by_reason["lead_hold_short"] == 1
+
+    # At t=246s, held 16s >= 15s at bid=0.84/ask=0.85 -> fires PlaceTakerBuy(BUILD)!
+    acts = sm.on_book_update(START_NS + 246 * SEC, up_edge, dn_edge)
+    assert len(acts) == 1 and isinstance(acts[0], PlaceTakerBuy)
+    assert acts[0].intent == OrderIntent.BUILD and acts[0].outcome == "Up"
+
+    # Maker mode still tracks fav_bid: bid=0.84 < 0.85 does NOT start hold timer
+    sm_m = PurePolyStateMachine(
+        "cid-mk-hold",
+        START_NS,
+        START_NS + 900 * SEC,
+        params.model_copy(update={"entry_mode": "maker"}),
+    )
+    sm_m.on_book_update(START_NS + 230 * SEC, up_edge, dn_edge)
+    assert sm_m.on_book_update(START_NS + 246 * SEC, up_edge, dn_edge) == []
+    assert sm_m.blocked_by_reason["lead_hold_short"] >= 1
+
+
+def test_skip_utc_hours_blocks_funding_hours_and_allows_others() -> None:
+    """skip_utc_hours blocks new BUILD on configured UTC hours (0, 8, 16) and permits others."""
+    base_day_sec = 1_765_065_600  # 2025-12-07 00:00:00 UTC (exact multiple of 86400)
+    assert (base_day_sec // 3600) % 24 == 0
+    params = PurePolyParams.for_interval(
+        60,
+        entry_mode="taker_fak",
+        sl_enabled=False,
+        order_size=5.0,
+        max_net_shares=5.0,
+        entry_start_sec=1440.0,
+        entry_cutoff_sec=120.0,
+        entry_min_price=0.78,
+        entry_max_price=0.94,
+        min_lead_hold_sec=0.0,
+        max_book_spread=0.03,
+        book_whipsaw_max_crosses=0,
+        book_shock_cents=0.0,
+        skip_utc_hours=(0, 8, 16),
+    )
+    up_ok, dn_ok = BookTop(0.83, 0.85), BookTop(0.15, 0.17)
+
+    for hr in (0, 8, 16):
+        ws = (base_day_sec + hr * 3600) * SEC
+        sm = PurePolyStateMachine(f"cid-h{hr}", ws, ws + 3600 * SEC, params)
+        acts = sm.on_book_update(ws + 1500 * SEC, up_ok, dn_ok)
+        assert acts == []
+        assert sm.blocked_by_reason["skip_utc_hour"] == 1
+
+    for hr in (1, 9, 17):
+        ws = (base_day_sec + hr * 3600) * SEC
+        sm = PurePolyStateMachine(f"cid-h{hr}", ws, ws + 3600 * SEC, params)
+        acts = sm.on_book_update(ws + 1500 * SEC, up_ok, dn_ok)
+        assert len(acts) == 1 and isinstance(acts[0], PlaceTakerBuy)
+        assert acts[0].intent == OrderIntent.BUILD
+
+    with pytest.raises(ValidationError):
+        PurePolyParams(skip_utc_hours=(24,))
+
+
+def test_entry_band_schedule_resolves_dynamic_band_by_t_rel() -> None:
+    """entry_band_schedule selects (p_min, p_max) by t_rel knot and validates bounds."""
+    params = PurePolyParams.for_interval(
+        15,
+        entry_mode="taker_fak",
+        sl_enabled=False,
+        order_size=8.0,
+        max_net_shares=8.0,
+        entry_start_sec=120.0,
+        entry_cutoff_sec=120.0,
+        entry_min_price=0.75,
+        entry_max_price=0.96,
+        min_lead_hold_sec=0.0,
+        max_book_spread=0.04,
+        book_whipsaw_max_crosses=0,
+        book_shock_cents=0.0,
+        entry_band_schedule=((360.0, 0.87, 0.96), (780.0, 0.80, 0.94)),
+    )
+    sm = PurePolyStateMachine("cid-sched", START_NS, START_NS + 900 * SEC, params)
+    assert sm._entry_band(200.0) == (0.87, 0.96)
+    assert sm._entry_band(400.0) == (0.80, 0.94)
+    assert sm._entry_band(800.0) == (0.75, 0.96)
+
+    # At t_rel=200s (knot <= 360s: [0.87, 0.96]), ask=0.83 is below 0.87 -> blocked
+    assert sm.on_book_update(
+        START_NS + 200 * SEC, BookTop(0.82, 0.83), BookTop(0.17, 0.18)
+    ) == []
+    assert sm.blocked_by_reason["price_out_of_band"] == 1
+
+    # At t_rel=400s (knot <= 780s: [0.80, 0.94]), ask=0.83 is inside [0.80, 0.94] -> enters!
+    acts = sm.on_book_update(START_NS + 400 * SEC, BookTop(0.82, 0.83), BookTop(0.17, 0.18))
+    assert len(acts) == 1 and isinstance(acts[0], PlaceTakerBuy)
+
+    # At t_rel=400s, ask=0.95 exceeds knot upper bound 0.94 -> blocked!
+    sm2 = PurePolyStateMachine("cid-sched2", START_NS, START_NS + 900 * SEC, params)
+    assert sm2.on_book_update(
+        START_NS + 400 * SEC, BookTop(0.94, 0.95), BookTop(0.05, 0.06)
+    ) == []
+    assert sm2.blocked_by_reason["price_out_of_band"] == 1
+
+    with pytest.raises(ValidationError):
+        PurePolyParams(entry_band_schedule=((360.0, 0.95, 0.85),))
+
+
+
 

@@ -1015,3 +1015,136 @@ def test_config_pydantic_validators_and_compounding_configs_and_cli() -> None:
         assert "Dynamic Sizing" in res_live.output
         assert "dyn(" in res_live.output
         gc.collect()
+
+
+# ======================================================================
+# 15. Wave-2 Pure-Poly Sizing Fixes (sl_enabled=False & Zero-Binance Vol)
+# ======================================================================
+
+
+def test_pure_poly_sl_disabled_does_not_over_reserve_hedge_collateral() -> None:
+    """pure_poly with sl_enabled=False sizes affordability on entry cost only (no SL reserve)."""
+    base_kwargs: dict[str, Any] = {
+        "symbol": "BTC",
+        "interval_mins": 15,
+        "strategy_type": "pure_poly",
+        "clip_shares": 8.0,
+        "max_net_shares": 8.0,
+        "min_order_shares": 5.0,
+        "dynamic_sizing_enabled": True,
+        "dynamic_max_risk_pct": 0.40,
+        "dynamic_clip_ratio": 1.0,
+        "dynamic_ref_entry_price": 0.89,
+        "dynamic_min_clip_shares": 5.0,
+        "dynamic_max_clip_shares": 30.0,
+        "dynamic_max_net_shares_cap": 30.0,
+        "dynamic_share_step": 1.0,
+        "min_free_balance_usdc": 2.0,
+        "dynamic_min_free_reserve_pct": 0.0,
+        "soft_sl_opp_price": 0.65,
+        "hard_sl_opp_price": 0.72,
+        "taker_slip_cap": 0.04,
+    }
+    p_no_sl = StrategyParams(**base_kwargs, pure_poly={"sl_enabled": False})
+    p_with_sl = StrategyParams(
+        **base_kwargs,
+        pure_poly={"sl_enabled": True, "soft_sl_opp_price": 0.65, "hard_sl_opp_price": 0.72},
+    )
+
+    # Free = $12.00, equity = $30.00 -> risk target = floor(12 / 0.89) = 13 shares
+    # Entry affordability = floor((12 - 2) / 0.89) = 11 shares
+    # With SL enabled: hedge cost = 0.89 + 0.76 = 1.65 -> floor(11.9 / 1.65) = 7 shares!
+    # With SL disabled: hedge cost = 0.89 -> floor(11.9 / 0.89) = 13 -> min(11, 13) = 11 shares!
+    dec_no_sl = compute_dynamic_sizing(
+        equity_usdc=30.0,
+        free_usdc=12.0,
+        peak_equity_usdc=30.0,
+        params=p_no_sl,
+        sigma_1m_bps=None,
+    )
+    dec_with_sl = compute_dynamic_sizing(
+        equity_usdc=30.0,
+        free_usdc=12.0,
+        peak_equity_usdc=30.0,
+        params=p_with_sl,
+        sigma_1m_bps=None,
+    )
+    assert dec_no_sl.pause_build is False
+    assert dec_no_sl.clip_shares == pytest.approx(11.0)
+    assert dec_with_sl.clip_shares == pytest.approx(7.0)
+
+    # pure_poly SL override respected when sl_enabled=True (higher opp_price reserves more cash)
+    p_high_sl = StrategyParams(
+        **base_kwargs,
+        pure_poly={"sl_enabled": True, "soft_sl_opp_price": 0.85, "hard_sl_opp_price": 0.90},
+    )
+    dec_high_sl = compute_dynamic_sizing(
+        equity_usdc=30.0,
+        free_usdc=12.0,
+        peak_equity_usdc=30.0,
+        params=p_high_sl,
+        sigma_1m_bps=None,
+    )
+    # 0.89 + 0.94 = 1.83 -> floor(11.9 / 1.83) = 6 shares
+    assert dec_high_sl.clip_shares == pytest.approx(6.0)
+
+
+def test_zero_binance_refresh_window_sizing_ignores_frozen_default_sigma(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Zero-Binance strategies pass sigma_1m_bps=None so frozen default vol never throttles."""
+    params = StrategyParams(
+        symbol="BTC",
+        interval_mins=15,
+        strategy_type="pure_poly",
+        clip_shares=8.0,
+        max_net_shares=8.0,
+        min_open_sec=0.0,
+        dynamic_sizing_enabled=True,
+        dynamic_max_risk_pct=0.20,
+        dynamic_clip_ratio=1.0,
+        dynamic_ref_entry_price=0.89,
+        dynamic_min_clip_shares=5.0,
+        dynamic_max_clip_shares=30.0,
+        dynamic_max_net_shares_cap=30.0,
+        dynamic_share_step=1.0,
+        min_free_balance_usdc=5.0,
+        default_sigma_1m_bps=22.0,
+        # Intentionally set throttle BELOW default_sigma_1m_bps (22.0) to catch any leak!
+        dynamic_vol_throttle_1_bps=15.0,
+        dynamic_vol_throttle_1_mult=0.5,
+        dynamic_vol_throttle_2_bps=20.0,
+        dynamic_vol_throttle_2_mult=0.25,
+        pure_poly={"sl_enabled": False},
+    )
+    t0 = 1_700_000_000 * _NS
+    up_id = InstrumentId(Symbol("0xPUREVOL-UP"), Venue("POLYMARKET"))
+    dn_id = InstrumentId(Symbol("0xPUREVOL-DN"), Venue("POLYMARKET"))
+    cfg = BuyOnlyMMConfig(
+        spot_instrument_id=None,  # type: ignore[arg-type]
+        up_instrument_id=up_id,
+        down_instrument_id=dn_id,
+        condition_id="0xPUREVOL",
+        window_start_ns=t0,
+        window_end_ns=t0 + 900 * _NS,
+        params=params,
+        strategy_id=StrategyId("POLY-PURE-VOLTEST"),
+    )
+    strat = BuyOnlyFavoriteMMStrategy(cfg, use_binance_feed=False)
+    sm = strat._create_state_machine(
+        condition_id="0xPUREVOL", window_start_ns=t0, window_end_ns=t0 + 900 * _NS
+    )
+    ctx = _WindowContext(
+        condition_id="0xPUREVOL",
+        up_instrument_id=up_id,
+        down_instrument_id=dn_id,
+        sm=sm,
+    )
+    strat._windows["0xPUREVOL"] = ctx
+    monkeypatch.setattr(strat, "_account_balance_pair", lambda: (100.0, 100.0))
+
+    dec = strat._refresh_window_sizing(ctx, t0 + 10 * _NS)
+    assert dec is not None
+    assert dec.vol_mult == pytest.approx(1.0)
+    assert "vol_thr" not in dec.reason
+

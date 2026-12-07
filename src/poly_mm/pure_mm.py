@@ -63,6 +63,7 @@ class PurePolyParams(BaseModel):
     tp_max_opp_price: float = Field(default=0.06, ge=0.0, le=0.50)
     tp_min_lock_profit: float = Field(default=0.02, ge=0.0, le=1.0)
     tp_min_tau_sec: float = Field(default=90.0, ge=0.0)
+    tp_cancel_hyst_cents: float = Field(default=0.04, ge=0.0, le=0.20)
     soft_sl_loss_cents: float = Field(default=0.22, ge=0.0, le=1.0)
     soft_sl_opp_price: float = Field(default=0.65, ge=0.0, le=1.0)
     hard_sl_loss_cents: float = Field(default=0.34, ge=0.0, le=1.0)
@@ -70,6 +71,8 @@ class PurePolyParams(BaseModel):
     hard_sl_max_taker_price: float = Field(default=0.96, ge=0.01, le=0.99)
     taker_slip_cap: float = Field(default=0.04, ge=0.0, le=0.20)
     taker_fee_theta: float = Field(default=0.05, ge=0.0, le=1.0)
+    skip_utc_hours: tuple[int, ...] = ()
+    entry_band_schedule: tuple[tuple[float, float, float], ...] = ()
 
     @model_validator(mode="after")
     def _validate(self) -> PurePolyParams:
@@ -77,6 +80,11 @@ class PurePolyParams(BaseModel):
                 or self.hard_sl_loss_cents < self.soft_sl_loss_cents
                 or self.hard_sl_opp_price < self.soft_sl_opp_price):
             raise ValueError("Invalid price band, sizing, or SL thresholds")
+        if any(not (0 <= h <= 23) for h in self.skip_utc_hours):
+            raise ValueError("skip_utc_hours entries must be in 0..23")
+        for max_t, lo, hi in self.entry_band_schedule:
+            if max_t < 0.0 or not (0.01 <= lo <= hi <= 0.99):
+                raise ValueError("Invalid entry_band_schedule knot")
         return self
     @classmethod
     def for_interval(cls, interval_mins: int, **overrides: Any) -> PurePolyParams:
@@ -172,6 +180,13 @@ class PurePolyStateMachine:
                  math.floor((b.ask - _TICK) / _TICK + 1e-9))
         return round(tk * _TICK, 4) if (b.bid > 0.0 and b.ask > _TICK and tk >= 1) else None
 
+    def _entry_band(self, t_rel: float) -> tuple[float, float]:
+        p = self.params
+        for max_t, lo, hi in p.entry_band_schedule:
+            if t_rel <= max_t + 1e-9:
+                return lo, hi
+        return p.entry_min_price, p.entry_max_price
+
     def _update_mid(self, ts_ns: int, up: _sm.BookTop, dn: _sm.BookTop) -> float | None:
         u, d = 0.0 < up.bid < up.ask < 1.0, 0.0 < dn.bid < dn.ask < 1.0
         if not (u or d):
@@ -185,9 +200,15 @@ class PurePolyStateMachine:
         keep = ts_ns - int(max(30.0, p.book_whipsaw_window_sec, p.book_shock_window_sec) * 1e9)
         while self._ring and self._ring[0][0] < keep:
             self._ring.popleft()
+        t_rel = (ts_ns - self.window_start_ns) / 1e9
+        band_min, _ = self._entry_band(t_rel)
         fav_now: _sm.Outcome = "Up" if up.bid >= dn.bid else "Down"
-        fav_bid = up.bid if fav_now == "Up" else dn.bid
-        if fav_bid >= p.entry_min_price - 1e-9:
+        fav_ref = (
+            (up.ask if fav_now == "Up" else dn.ask)
+            if p.entry_mode == "taker_fak"
+            else (up.bid if fav_now == "Up" else dn.bid)
+        )
+        if fav_ref >= band_min - 1e-9:
             if self._hold_side != fav_now or self._hold_since_ns == 0:
                 self._hold_side, self._hold_since_ns = fav_now, ts_ns
         else:
@@ -271,8 +292,9 @@ class PurePolyStateMachine:
                     return acts
             if self._is_taker_sl_inflight(ts_ns):
                 return acts
+            tp_cap = min(p.tp_max_opp_price, 1.0 - vwap - p.tp_min_lock_profit)
             if peg is not None and p.tp_lock_enabled and tau >= p.tp_min_tau_sec - 1e-9:
-                if peg <= min(p.tp_max_opp_price, 1.0 - vwap - p.tp_min_lock_profit) + 1e-9:
+                if peg <= tp_cap + 1e-9:
                     self.phase, self._in_sl = _WP.TP_LOCKING, False
                     return acts + self._reconcile(opp, peg, qty, _OI.TP_LOCK, ts_ns)
             if p.sl_enabled and peg is not None and peg >= max(
@@ -281,6 +303,12 @@ class PurePolyStateMachine:
                 self.phase, self._in_sl, c = _WP.SOFT_SL, True, self.effective_order_size
                 sz = qty if qty - c < _DUST else min(qty, c)
                 return acts + self._reconcile(opp, peg, sz, _OI.SOFT_SL, ts_ns)
+            if (p.tp_lock_enabled and tau >= p.tp_min_tau_sec - 1e-9
+                    and ao and ao.intent == _OI.TP_LOCK and ao.outcome == opp
+                    and ao.price <= tp_cap + 1e-9
+                    and (peg is None or peg <= p.tp_max_opp_price + p.tp_cancel_hyst_cents + 1e-9)):
+                self.phase, self._in_sl = _WP.TP_LOCKING, False
+                return acts
         self._in_sl = False
         if ao and ao.intent in _HEDGE:
             return acts + self._cancel("hedge_condition_cleared")
@@ -292,10 +320,15 @@ class PurePolyStateMachine:
         flip = self.flips > p.max_flips or (
             dom is None and self.sl_exits > 0 and self.reversals_entered >= p.max_flips)
         tp_lockout = p.post_tp_lockout and dom is None and self.tp_cycles > 0
+        skip_hour = bool(
+            p.skip_utc_hours and dom is None
+            and int((self.window_start_ns // 1_000_000_000) // 3600) % 24 in p.skip_utc_hours
+        )
         for bad, why, ph in (
             (ts_ns < self.cancel_cooldown_until_ns, "book_shock_cooldown", _WP.COOLDOWN),
             (tau <= p.entry_cutoff_sec + 1e-9, "entry_cutoff", _WP.IDLE),
             (tp_lockout, "post_tp_lockout", _WP.IDLE),
+            (skip_hour, "skip_utc_hour", _WP.IDLE),
             (flip, "max_flips", _WP.IDLE), (lead_flp, "max_lead_flips", _WP.IDLE),
             (whip, "book_whipsaw", _WP.IDLE), (mid_up is None, "invalid_book", _WP.IDLE),
         ):
@@ -310,19 +343,23 @@ class PurePolyStateMachine:
         peg = self.last_best_bid_peg = self._bid_peg(sb, p.bid_offset_ticks)
         early = p.early_ramp_sec > 0.0 and t_rel < p.early_ramp_sec
         rem = self.effective_max_net_shares * (p.early_cap_frac if early else 1.0) - qty
-        add_cd = dom and self.last_add_ns and (ts_ns - self.last_add_ns) / 1e9 < p.add_cooldown_sec
+        add_cd = (
+            dom and (ao is None or ao.intent != _OI.BUILD)
+            and self.last_add_ns and (ts_ns - self.last_add_ns) / 1e9 < p.add_cooldown_sec
+        )
         cap_why = "early_ramp_cap" if early and p.early_cap_frac < 1.0 else "max_inventory"
         held = ((ts_ns - self._hold_since_ns) / 1e9
                 if (self._hold_side == side and self._hold_since_ns > 0) else 0.0)
         hold_short = p.min_lead_hold_sec > 0.0 and held < p.min_lead_hold_sec - 1e-9
         ref_px = sb.ask if p.entry_mode == "taker_fak" else sb.bid
+        band_min, band_max = self._entry_band(t_rel)
         for bad, why, ph in (
             (self._shock(side, ts_ns), "book_shock", _WP.COOLDOWN),
             (peg is None and p.entry_mode == "maker", "invalid_book", _WP.IDLE),
             (sb.ask - sb.bid > p.max_book_spread + 1e-9, "wide_spread", _WP.IDLE),
             (rem < _DUST, cap_why, _WP.IDLE), (bool(add_cd), "add_cooldown", _WP.IDLE),
             (hold_short, "lead_hold_short", _WP.IDLE),
-            (ref_px < p.entry_min_price - 1e-9, "price_out_of_band", _WP.IDLE),
+            (ref_px < band_min - 1e-9, "price_out_of_band", _WP.IDLE),
         ):
             if bad:
                 if (p.sticky_resting_bid and ao and ao.intent == _OI.BUILD
@@ -334,7 +371,7 @@ class PurePolyStateMachine:
                     self.phase = _WP.BUILDING
                     return acts
                 return self._block(why, acts, ph)
-        upper = min(p.entry_max_price, vwap) if (dom and p.no_add_higher) else p.entry_max_price
+        upper = min(band_max, vwap) if (dom and p.no_add_higher) else band_max
         if p.entry_mode == "taker_fak":
             if sb.ask > upper + 1e-9 or sb.ask >= 0.99:
                 return self._block("price_out_of_band", acts)
@@ -348,12 +385,12 @@ class PurePolyStateMachine:
             keep = bool((p.keep_cheap_resting_bid or p.sticky_resting_bid)
                         and ao and ao.intent == _OI.BUILD)
             if keep and ao and ao.outcome == side and (
-                p.sticky_resting_bid or p.entry_min_price - 1e-9 <= ao.price <= upper + 1e-9
+                p.sticky_resting_bid or band_min - 1e-9 <= ao.price <= upper + 1e-9
             ):
                 self.phase = _WP.BUILDING
                 return acts
             return self._block(
-                "price_out_of_band" if sb.bid > p.entry_max_price + 1e-9 else "no_add_higher", acts)
+                "price_out_of_band" if sb.bid > band_max + 1e-9 else "no_add_higher", acts)
         if peg is None or (sz := min(self.effective_order_size, rem)) < _DUST:
             return acts
         self.phase = _WP.BUILDING
@@ -433,12 +470,13 @@ class PurePolyStateMachine:
         self.sizing_frozen, self.total_fees = True, self.total_fees + max(0.0, fee)
         self.taker_fills += is_taker
         self.maker_fills += not is_taker
-        self.last_add_ns = ts_ns if (prev is None or outcome == prev) else self.last_add_ns
         if self.active_order and client_order_id in (None, self.active_order.client_order_id):
             if (rem := self.active_order.size - qty) <= max(1e-6, _DUST * 0.1):
                 self.active_order = self._pcid = None
             else:
                 self.active_order.size = rem
+        if (prev is None or outcome == prev) and (order_closed or self.active_order is None):
+            self.last_add_ns = ts_ns
         if (client_order_id == self._pending_taker_sl_id) if client_order_id else is_taker:
             self._hsl_rej = self._hsl_until = 0
             self._pending_taker_sl_id = None if order_closed else self._pending_taker_sl_id

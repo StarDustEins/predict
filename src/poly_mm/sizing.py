@@ -199,10 +199,20 @@ def compute_dynamic_sizing(
     net_after_liq = min(risk_max_shares, liq_net_cap)
 
     # 9. Dual Free-Cash Affordability Clamp (Entry Reserve + Full SL Hedge Headroom)
-    sl_opp_px = max(params.soft_sl_opp_price, params.hard_sl_opp_price)
-    sl_hedge_unit_cost = params.dynamic_ref_entry_price + min(
-        0.99, sl_opp_px + params.taker_slip_cap
-    )
+    if params.strategy_type == "pure_poly":
+        pure_cfg = params.pure_poly or {}
+        sl_on = bool(pure_cfg.get("sl_enabled", True))
+        if sl_on:
+            soft_opp = float(pure_cfg.get("soft_sl_opp_price", params.soft_sl_opp_price))
+            hard_opp = float(pure_cfg.get("hard_sl_opp_price", params.hard_sl_opp_price))
+            slip_cap = float(pure_cfg.get("taker_slip_cap", params.taker_slip_cap))
+            worst_hedge_px = min(0.99, max(soft_opp, hard_opp) + slip_cap)
+        else:
+            worst_hedge_px = 0.0
+    else:
+        sl_opp_px = max(params.soft_sl_opp_price, params.hard_sl_opp_price)
+        worst_hedge_px = min(0.99, sl_opp_px + params.taker_slip_cap)
+    sl_hedge_unit_cost = params.dynamic_ref_entry_price + worst_hedge_px
     max_shares_entry = max(0.0, free - eff_min_free) / params.dynamic_ref_entry_price
     max_shares_with_hedge = max(0.0, free - 0.10) / sl_hedge_unit_cost
     affordable_max_shares = _floor_step(min(max_shares_entry, max_shares_with_hedge), step)

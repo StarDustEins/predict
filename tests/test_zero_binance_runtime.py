@@ -926,3 +926,145 @@ def test_window_resolution_without_spot_covers_book85_close_fallback_and_unresol
     assert "Pure-Poly" in fill_msg
     assert "Pure-Poly" in win_msg
     assert "Pure-Poly" in sum_msg
+
+
+# ======================================================================
+# 4. Wave-2 P1 Rejection Delegation & Production Config Validation
+# ======================================================================
+
+
+def test_strategy_on_order_rejected_delegates_to_pure_mm_and_uses_short_fak_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """on_order_rejected delegates to PurePolyStateMachine and shortens BUILD FAK backoff."""
+    t0_ns = 1_760_000_000 * NS_PER_SEC
+    t_end_ns = t0_ns + 900 * NS_PER_SEC
+    cid = "0xREJDELEG01"
+    up_id = InstrumentId.from_str(f"{cid}-UP.POLYMARKET")
+    dn_id = InstrumentId.from_str(f"{cid}-DN.POLYMARKET")
+
+    params = StrategyParams(
+        symbol="BTC",
+        interval_mins=15,
+        strategy_type="pure_poly",
+        clip_shares=8.0,
+        max_net_shares=8.0,
+        pure_poly={"entry_mode": "taker_fak", "sl_enabled": True},
+    )
+    cfg = BuyOnlyMMConfig(
+        spot_instrument_id=None,  # type: ignore[arg-type]
+        up_instrument_id=up_id,
+        down_instrument_id=dn_id,
+        condition_id=cid,
+        window_start_ns=t0_ns,
+        window_end_ns=t_end_ns,
+        params=params,
+        strategy_id=StrategyId("POLY-PURE-REJ"),
+    )
+    strat = BuyOnlyFavoriteMMStrategy(cfg, use_binance_feed=False)
+    sm = strat._create_state_machine(
+        condition_id=cid, window_start_ns=t0_ns, window_end_ns=t_end_ns
+    )
+    ctx = _WindowContext(
+        condition_id=cid,
+        up_instrument_id=up_id,
+        down_instrument_id=dn_id,
+        sm=sm,
+    )
+    strat._windows[cid] = ctx
+    strat._inst_to_window[up_id] = (cid, "Up")
+    strat._inst_to_window[dn_id] = (cid, "Down")
+
+    def _mk_reject(order_id: str, inst_id: InstrumentId, reason: str, ts_ns: int) -> Any:
+        evt = MagicMock()
+        evt.client_order_id = ClientOrderId(order_id)
+        evt.instrument_id = inst_id
+        evt.reason = reason
+        evt.due_post_only = False
+        evt.ts_event = ts_ns
+        return evt
+
+    # 1. BUILD FAK no_match / ioc rejections get short progressive backoff: 150ms -> 300ms -> 600ms
+    expected_ms = (150, 300, 600)
+    reasons = ("FAK no_match", "IOC unfilled", "no orders found to match")
+    for idx, (exp_ms, rsn) in enumerate(zip(expected_ms, reasons, strict=True), start=1):
+        oid = f"O-BUILD-FAK-{idx}"
+        now_ns = t0_ns + (300 + idx) * NS_PER_SEC
+        strat._order_to_window[oid] = (cid, OrderIntent.BUILD)
+        strat._order_outcome_map[oid] = "Up"
+        sm.on_taker_submitted(oid, now_ns - 50_000_000, shares=8.0, intent=OrderIntent.BUILD)
+        strat.on_order_rejected(_mk_reject(oid, up_id, rsn, now_ns))
+        assert ctx.consecutive_build_fak_rejects == idx
+        assert ctx.reject_backoff_until_ns == now_ns + exp_ms * 1_000_000
+        # BUILD FAK rejection must NOT increment HARD_SL reject counter on PurePolyStateMachine
+        assert sm.get_metrics()["hard_sl_rejects"] == 0
+
+    # 2. HARD_SL FAK rejection delegates into PurePolyStateMachine.on_order_rejected!
+    sl_oid = "O-HARD-SL-1"
+    sl_now_ns = t0_ns + 400 * NS_PER_SEC
+    strat._order_to_window[sl_oid] = (cid, OrderIntent.HARD_SL)
+    strat._order_outcome_map[sl_oid] = "Down"
+    sm.on_taker_submitted(sl_oid, sl_now_ns - 50_000_000, shares=8.0, intent=OrderIntent.HARD_SL)
+    strat.on_order_rejected(_mk_reject(sl_oid, dn_id, "FAK no orders found to match", sl_now_ns))
+    assert sm.get_metrics()["hard_sl_rejects"] == 1
+    assert sm._hsl_until > sl_now_ns
+    assert ctx.consecutive_taker_sl_rejects == 1
+
+
+def test_wave2_pure_poly_configs_validate_and_service_dry_run_passes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All updated/new Wave-2 Pure-Poly configs validate cleanly and service --dry-run passes."""
+    from typer.testing import CliRunner
+
+    from poly_mm.cli import app
+    from poly_mm.config import load_params
+    from poly_mm.pure_mm import PurePolyParams
+
+    _clear_poly_env(monkeypatch)
+
+    expected_configs = {
+        "btc_15m_pure_poly_live.json": ("taker_fak", 0.85, 0.96, True, False),
+        "btc_15m_pure_taker_hold.json": ("taker_fak", 0.87, 0.96, False, False),
+        "btc_15m_pure_maker_flb.json": ("maker", 0.83, 0.95, False, False),
+        "btc_1h_pure_poly_canary.json": ("taker_fak", 0.78, 0.94, False, False),
+        "btc_5m_pure_taker_canary.json": ("taker_fak", 0.88, 0.96, True, False),
+    }
+
+    for fname, (mode, p_min, p_max, tp_on, sl_on) in expected_configs.items():
+        params = load_params(RESEARCH_DIR / fname)
+        assert params.strategy_type == "pure_poly"
+        assert params.min_merge_shares == pytest.approx(1.0)
+        assert params.merge_poll_sec == pytest.approx(3.0)
+        assert params.redeem_poll_sec == pytest.approx(60.0)
+        assert params.min_redeem_usdc == pytest.approx(1.0)
+        overrides: dict[str, Any] = {
+            "order_size": params.clip_shares,
+            "max_net_shares": params.max_net_shares,
+            "taker_fee_theta": params.taker_fee_theta,
+        }
+        assert params.pure_poly is not None
+        overrides.update(params.pure_poly)
+        pure = PurePolyParams.for_interval(params.interval_mins, **overrides)
+        assert pure.entry_mode == mode
+        assert pure.entry_min_price == pytest.approx(p_min)
+        assert pure.entry_max_price == pytest.approx(p_max)
+        assert pure.tp_lock_enabled is tp_on
+        assert pure.sl_enabled is sl_on
+
+    p1h = load_params(RESEARCH_DIR / "btc_1h_pure_poly_canary.json")
+    assert p1h.pure_poly is not None
+    assert tuple(p1h.pure_poly["skip_utc_hours"]) == (0, 8, 16)
+
+    p15 = load_params(RESEARCH_DIR / "btc_15m_pure_poly_live.json")
+    assert p15.dynamic_ref_entry_price == pytest.approx(0.89)
+    assert p15.min_open_sec == pytest.approx(235.0)
+
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        ["service", "--manifest", str(LIVE_MULTI_MANIFEST), "--dry-run"],
+    )
+    assert res.exit_code == 0, res.output
+    gc.collect()
+
