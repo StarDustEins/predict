@@ -1258,6 +1258,24 @@ class MultiStrategyRuntime:
                 )
         return plan
 
+    def _on_strategy_circuit_breaker_demoted(self, strategy_id: str, reason: str) -> None:
+        """Immediately rebalance remaining live strategies after a circuit-breaker demotion."""
+        if getattr(self, "_rebalancing_from_cb", False):
+            return
+        self._rebalancing_from_cb = True
+        try:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "[SERVICE-RISK] %s hot-demoted via circuit breaker (%s); "
+                "rebalancing live portfolio weights immediately.",
+                strategy_id,
+                reason,
+            )
+            self.rebalance_portfolio_risk(persist=not self.dry_run, notify=False)
+        finally:
+            self._rebalancing_from_cb = False
+
     def build_risk_card(self) -> str:
         """Render the ``/risk`` Telegram card showing live dynamic risk tiers & shares."""
         bj_now = datetime.now(timezone(timedelta(hours=8))).strftime("%m-%d %H:%M:%S")
@@ -2270,6 +2288,18 @@ def build_multi_strategy_runtime(
         daily_maintenance=manifest.daily_maintenance,
     )
     if manifest.mode == "live" and manifest.portfolio_risk.enabled:
+        import weakref
+
+        rt_ref = weakref.ref(runtime)
+
+        def _on_cb_demoted(sid: str, reason: str) -> None:
+            rt = rt_ref()
+            if rt is not None:
+                rt._on_strategy_circuit_breaker_demoted(sid, reason)
+
+        for slot in resolved_slots:
+            if not isinstance(slot.strategy, ShadowPaperBuyOnlyMMStrategy):
+                slot.strategy.set_on_circuit_breaker_demote_callback(_on_cb_demoted)
         runtime.rebalance_portfolio_risk(persist=False, notify=False)
     return runtime
 

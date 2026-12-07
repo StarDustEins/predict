@@ -258,17 +258,23 @@ def test_taker_buy_build_obeys_max_session_loss_circuit_breaker(
         monkeypatch.setattr(strat, "_free_collateral", lambda: 100.0)
         strat._live_cumulative_pnl = -10.50
 
+        # Simulate an active live position so HARD_SL must still pass through live
+        # even after circuit_breaker_loss hot-demotes the strategy to Shadow Paper.
+        ctx.sm.up_shares = 10.0
+
         strat._execute_actions(
             ctx,
             [PlaceTakerBuy("Up", 10.0, 0.65, OrderIntent.BUILD)],
             t0,
         )
         assert submitted == []
+        assert strat.is_demoted_to_paper is True
         assert ctx.sm.blocked_by_reason.get("circuit_breaker_loss", 0) == 1
         assert len(notifier.throttled) == 1
         assert "circuit_breaker_loss" in notifier.throttled[0][0]
+        assert "降级为同进程模拟纸盘" in notifier.throttled[0][1]
 
-        # Risk-reducing HARD_SL taker buy must still pass through
+        # Risk-reducing HARD_SL taker buy for existing live inventory must still pass through live
         strat._execute_actions(
             ctx,
             [PlaceTakerBuy("Down", 10.0, 0.72, OrderIntent.HARD_SL)],
@@ -292,7 +298,8 @@ def test_taker_buy_build_obeys_dd_stop_and_freezes_sizing(
     try:
         t0 = W_START + 100 * NS_PER_SEC
 
-        # 36% drawdown breaches dynamic_max_drawdown_stop_pct (35%) -> blocks BUILD
+        # 36% drawdown breaches dynamic_max_drawdown_stop_pct (35%) -> blocks live BUILD
+        # and immediately hot-demotes strategy to Shadow Paper instead of pausing it.
         dec_stop = compute_dynamic_sizing(
             equity_usdc=64.0, free_usdc=64.0, peak_equity_usdc=100.0, params=params
         )
@@ -301,15 +308,19 @@ def test_taker_buy_build_obeys_dd_stop_and_freezes_sizing(
         ctx.sm.set_unfrozen_sizing(dec_stop)
         monkeypatch.setattr(strat, "_sizing_balances", lambda: (64.0, 64.0))
 
+        # Active live inventory keeps this window's HARD_SL on the live venue
+        ctx.sm.up_shares = 10.0
         strat._execute_actions(
             ctx,
             [PlaceTakerBuy("Up", 10.0, 0.65, OrderIntent.BUILD)],
             t0,
         )
         assert submitted == []
+        assert strat.is_demoted_to_paper is True
         assert ctx.sm.blocked_by_reason.get("circuit_breaker_dd_stop", 0) == 1
         assert ctx.sm.sizing_frozen is False
         assert any("circuit_breaker_dd_stop" in key for key, _, _ in notifier.throttled)
+        assert any("降级为同进程模拟纸盘" in txt for _, txt, _ in notifier.throttled)
 
         # HARD_SL bypasses dd_stop and does NOT freeze sizing
         strat._execute_actions(
@@ -321,7 +332,16 @@ def test_taker_buy_build_obeys_dd_stop_and_freezes_sizing(
         assert submitted[0].tags == ["HARD_SL"]
         assert ctx.sm.sizing_frozen is False
 
-        # Healthy equity -> BUILD taker order submits and atomically freezes sizing
+        # After manual promotion back to live + healthy equity -> live BUILD submits & freezes
+        ctx.sm.up_shares = 0.0
+        strat.apply_risk_directive(
+            tier="SMALL_LOSS",
+            allocated_budget_pct=0.06,
+            risk_scale=0.5,
+            force_min_bet=True,
+            demoted_to_paper=False,
+            reason="manual_promote",
+        )
         dec_ok = compute_dynamic_sizing(
             equity_usdc=100.0, free_usdc=100.0, peak_equity_usdc=100.0, params=params
         )

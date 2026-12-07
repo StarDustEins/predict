@@ -9,7 +9,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 from nautilus_trader.adapters.polymarket import POLYMARKET_VENUE
@@ -296,6 +296,9 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self._demoted_window_side: dict[str, str] = {}
         self._demoted_settled_cids: set[str] = set()
         self._demoted_order_seq: int = 0
+        self._on_circuit_breaker_demote_fn: Callable[[str, str], None] | None = (
+            config.on_circuit_breaker_demote_fn
+        )
         self._demoted_paper_wins: int = 0
         self._demoted_paper_losses: int = 0
         self._demoted_paper_pnl: float = 0.0
@@ -755,6 +758,116 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 )
         return recovered
 
+    def set_on_circuit_breaker_demote_callback(
+        self,
+        callback: Callable[[str, str], None] | None,
+    ) -> None:
+        """Register callback invoked after a live circuit breaker hot-demotes this strategy."""
+        self._on_circuit_breaker_demote_fn = callback
+
+    @staticmethod
+    def _clear_paused_sizing_for_paper(ctx: _WindowContext) -> None:
+        """Clear any paused live dynamic sizing so a flat demoted window keeps trading in paper."""
+        sm = ctx.sm
+        if (
+            sm.up_shares > 1e-9
+            or sm.dn_shares > 1e-9
+            or sm.active_order is not None
+            or sm.maker_fills > 0
+            or sm.taker_fills > 0
+        ):
+            return
+        if sm.sizing_decision is not None and sm.sizing_decision.pause_build:
+            sm.sizing_decision = None
+            sm.sizing_frozen = False
+
+    def _window_has_live_position(self, ctx: _WindowContext) -> bool:
+        return (
+            ctx.sm.up_shares > self.params.dust_shares
+            or ctx.sm.dn_shares > self.params.dust_shares
+            or ctx.sm.merged_shares > 0.0
+            or ctx.condition_id in self._live_window_cost
+        )
+
+    def _demote_to_paper_on_circuit_breaker(
+        self,
+        ctx: _WindowContext,
+        *,
+        reason: str,
+    ) -> None:
+        """Hot-demote a live strategy to Shadow Paper instead of pausing on circuit breaker."""
+        if self._demoted_to_paper:
+            return
+        prev_tier_str = self._risk_tier
+        strat_id = str(self.strategy_id)
+        self.apply_risk_directive(
+            tier="DEMOTED_PAPER",
+            allocated_budget_pct=0.0,
+            risk_scale=0.0,
+            force_min_bet=False,
+            demoted_to_paper=True,
+            reason=reason,
+        )
+        self._clear_paused_sizing_for_paper(ctx)
+        self.log.warning(
+            f"[LIVE-RISK {strat_id}] Circuit breaker tripped ({reason}) -> "
+            "hot-demoted to Shadow Paper (0 live orders; strategy continues in paper mode)."
+        )
+        if self._store is not None:
+            try:
+                from poly_mm.risk_allocator import BetSizeMode, PersistedRiskState, RiskTier
+                from poly_mm.storage import TradeStore
+
+                now_utc = datetime.now(UTC).isoformat()
+                prev_states = (
+                    TradeStore.query_strategy_risk_states(self._store.db_path)
+                    if self._store.db_path.exists()
+                    else {}
+                )
+                prev = prev_states.get(strat_id)
+                TradeStore.upsert_strategy_risk_state(
+                    self._store.db_path,
+                    PersistedRiskState(
+                        strategy_id=strat_id,
+                        tier=RiskTier.DEMOTED_PAPER,
+                        allocated_budget_pct=0.0,
+                        bet_size_mode=BetSizeMode.PAPER_ONLY,
+                        risk_scale=0.0,
+                        reason=reason,
+                        updated_at_utc=now_utc,
+                        demoted_at_utc=now_utc,
+                        evaluation_epoch_utc=prev.evaluation_epoch_utc if prev else None,
+                        manual_override=None,
+                    ),
+                )
+                TradeStore.record_risk_tier_event(
+                    self._store.db_path,
+                    strategy_id=strat_id,
+                    prev_tier=(
+                        prev.tier.value
+                        if prev is not None
+                        else (prev_tier_str or None)
+                    ),
+                    new_tier=RiskTier.DEMOTED_PAPER.value,
+                    allocated_budget_pct=0.0,
+                    bet_size_mode=BetSizeMode.PAPER_ONLY.value,
+                    reason=reason,
+                    wallet_equity_usdc=self._total_wallet_equity_usdc(),
+                    net_pnl=self._live_cumulative_pnl,
+                    trades=self._live_wins + self._live_losses,
+                )
+            except Exception as exc:
+                self.log.warning(
+                    f"[LIVE-RISK {strat_id}] Failed to persist circuit-breaker demotion: {exc}"
+                )
+        if self._on_circuit_breaker_demote_fn is not None:
+            try:
+                self._on_circuit_breaker_demote_fn(strat_id, reason)
+            except Exception as exc:
+                self.log.warning(
+                    f"[LIVE-RISK {strat_id}] Post-demotion portfolio rebalance failed: {exc}"
+                )
+
     def apply_risk_directive(
         self,
         *,
@@ -778,12 +891,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             # Hot-demote: cancel all resting live BUILD orders; leave existing live positions
             # untouched so they finish/merge/redeem naturally, and mark flat windows as paper.
             for cid, ctx in self._windows.items():
-                has_live_pos = (
-                    ctx.sm.up_shares > self.params.dust_shares
-                    or ctx.sm.dn_shares > self.params.dust_shares
-                    or ctx.sm.merged_shares > 0.0
-                    or cid in self._live_window_cost
-                )
+                has_live_pos = self._window_has_live_position(ctx)
                 ao = ctx.sm.active_order
                 if ao is not None and ao.intent == OrderIntent.BUILD:
                     order_cid = ao.client_order_id
@@ -798,6 +906,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                             except RuntimeError:
                                 pass
                 if not has_live_pos and ao is None:
+                    self._clear_paused_sizing_for_paper(ctx)
                     self._demoted_window_cids.add(cid)
         elif not self._demoted_to_paper and was_demoted:
             # Promoted back from hot-demoted paper to live probation; keep already-active
@@ -988,6 +1097,9 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
     ) -> SizingDecision | None:
         """Refresh per-window dynamic sizing while flat; no-op when disabled or frozen."""
         if not self.params.dynamic_sizing_enabled:
+            return None
+        if self._demoted_to_paper or ctx.condition_id in self._demoted_window_cids:
+            self._clear_paused_sizing_for_paper(ctx)
             return None
         if ctx.sm.sizing_frozen:
             return ctx.sm.sizing_decision
@@ -1710,6 +1822,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self._inst_to_window[down_instrument_id] = (condition_id, "Down")
         if self._is_live_strategy():
             self._hydrate_window_from_checkpoint(ctx)
+            if self._demoted_to_paper and not self._window_has_live_position(ctx):
+                self._demoted_window_cids.add(condition_id)
 
         self.subscribe_quotes(up_instrument_id)
         self.subscribe_quotes(down_instrument_id)
@@ -2142,6 +2256,15 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             ]
             if free_cash is not None:
                 details.append(f"💵 可用余额：${free_cash:.2f}")
+            demote_on_cb = bool(self.params.demote_to_paper_on_circuit_breaker)
+            if demote_on_cb:
+                self._demote_to_paper_on_circuit_breaker(
+                    ctx,
+                    reason=(
+                        f"circuit_breaker_loss("
+                        f"pnl={self._live_cumulative_pnl:+.2f}<=-{self.params.max_session_loss_usdc:.2f})"
+                    ),
+                )
             if self._tg_circuit_breakers_enabled():
                 self._tg_send_throttled(
                     f"circuit_breaker_loss:{strat_id}",
@@ -2154,6 +2277,11 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                         detail_lines=details,
                         strategy_label=strat_label,
                         strategy_id=strat_id,
+                        action_note=(
+                            "已自动降级为同进程模拟纸盘继续运行（0实盘下单，已有持仓照常平仓/赎回）"
+                            if demote_on_cb
+                            else "已暂停新开仓(BUILD)，保留止盈/止损与撤单"
+                        ),
                     ),
                     min_interval_sec=1800.0,
                 )
@@ -2163,6 +2291,16 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             dec = ctx.sm.sizing_decision or self._bankroll_tracker.last_decision
             if dec is not None and dec.pause_build and dec.reason == "dd_stop":
                 ctx.sm._record_blocked("circuit_breaker_dd_stop")
+                demote_on_cb = bool(is_live and self.params.demote_to_paper_on_circuit_breaker)
+                if demote_on_cb:
+                    self._demote_to_paper_on_circuit_breaker(
+                        ctx,
+                        reason=(
+                            f"circuit_breaker_dd_stop("
+                            f"dd={dec.drawdown_pct * 100.0:.1f}%>="
+                            f"{self.params.dynamic_max_drawdown_stop_pct * 100:.0f}%)"
+                        ),
+                    )
                 if is_live and self._tg_circuit_breakers_enabled():
                     self._tg_send_throttled(
                         f"circuit_breaker_dd_stop:{strat_id}",
@@ -2180,6 +2318,11 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                             ],
                             strategy_label=strat_label,
                             strategy_id=strat_id,
+                            action_note=(
+                                "已自动降级为同进程模拟纸盘继续运行（0实盘下单，已有持仓照常平仓/赎回）"
+                                if demote_on_cb
+                                else "已暂停新开仓(BUILD)，保留止盈/止损与撤单"
+                            ),
                         ),
                         min_interval_sec=1800.0,
                     )
@@ -2304,21 +2447,39 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         )
 
     def _execute_actions(self, ctx: _WindowContext, actions: list[Action], ts_ns: int) -> None:
-        if ctx.condition_id in self._demoted_window_cids:
-            self._execute_demoted_paper_actions(ctx, actions, ts_ns)
-            return
-        if self._demoted_to_paper:
-            has_live_pos = (
-                ctx.sm.up_shares > self.params.dust_shares
-                or ctx.sm.dn_shares > self.params.dust_shares
-                or ctx.sm.merged_shares > 0.0
-                or ctx.condition_id in self._live_window_cost
+        has_live_risk_reducing = any(
+            isinstance(a, (CancelOrder, RequestMerge))
+            or (
+                isinstance(a, (PlaceMakerBid, PlaceTakerBuy))
+                and a.intent != OrderIntent.BUILD
             )
-            if not has_live_pos and ctx.sm.active_order is None:
+            for a in actions
+        )
+        if ctx.condition_id in self._demoted_window_cids:
+            if not has_live_risk_reducing or not any(
+                (
+                    isinstance(a, CancelOrder)
+                    and a.client_order_id not in self._demoted_shadow_orders
+                )
+                or (
+                    isinstance(a, (PlaceMakerBid, PlaceTakerBuy))
+                    and a.intent != OrderIntent.BUILD
+                    and not self._demoted_shadow_orders
+                    and ctx.sm.up_shares <= self.params.dust_shares
+                    and ctx.sm.dn_shares <= self.params.dust_shares
+                )
+                for a in actions
+            ):
+                self._execute_demoted_paper_actions(ctx, actions, ts_ns)
+                return
+        if self._demoted_to_paper:
+            has_live_pos = self._window_has_live_position(ctx)
+            if not has_live_pos and ctx.sm.active_order is None and not has_live_risk_reducing:
                 self._demoted_window_cids.add(ctx.condition_id)
                 self._execute_demoted_paper_actions(ctx, actions, ts_ns)
                 return
-            # Window already holds live inventory: block any new BUILD, allow live exits/cancels.
+            # Window holds live inventory or carries live risk-reducing exits/cancels:
+            # block any new live BUILD while letting live exits/cancels/merges execute cleanly.
             actions = [
                 a
                 for a in actions
@@ -2393,6 +2554,14 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 if action.intent == OrderIntent.BUILD and not self._check_build_circuit_breakers(
                     ctx, action.price * action.size + 0.05
                 ):
+                    if (
+                        self._demoted_to_paper
+                        and not self._window_has_live_position(ctx)
+                        and ctx.sm.active_order is None
+                        and not has_live_risk_reducing
+                    ):
+                        self._demoted_window_cids.add(ctx.condition_id)
+                        self._execute_demoted_paper_actions(ctx, [action], ts_ns)
                     continue
 
                 if ts_ns < ctx.reject_backoff_until_ns:
@@ -2464,6 +2633,14 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 if action.intent == OrderIntent.BUILD and not self._check_build_circuit_breakers(
                     ctx, eff_taker_px * action.shares + 0.05
                 ):
+                    if (
+                        self._demoted_to_paper
+                        and not self._window_has_live_position(ctx)
+                        and ctx.sm.active_order is None
+                        and not has_live_risk_reducing
+                    ):
+                        self._demoted_window_cids.add(ctx.condition_id)
+                        self._execute_demoted_paper_actions(ctx, [action], ts_ns)
                     continue
                 if action.intent == OrderIntent.BUILD and ts_ns < ctx.reject_backoff_until_ns:
                     ctx.sm._record_blocked("reject_backoff")

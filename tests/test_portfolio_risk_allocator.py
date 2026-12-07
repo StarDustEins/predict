@@ -569,3 +569,124 @@ def test_live_manifest_loads_with_permanent_portfolio_risk_and_pure_5m_l0() -> N
         wallet_equity_usdc=96.8,
     )
     assert "Pure-15m-FLB" in alert
+
+
+def test_dd_stop_circuit_breaker_auto_demotes_to_paper_and_keeps_trading(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When live DD stop trips (e.g. Pure-5m-L0 43.9% >= 35%), auto-demote to Shadow Paper,
+    persist DEMOTED_PAPER to SQLite, trigger rebalance callback, and keep trading in paper mode."""
+    from typing import Any
+
+    from nautilus_trader.model import InstrumentId
+
+    from poly_mm.config import load_params
+    from poly_mm.sizing import compute_dynamic_sizing
+    from poly_mm.strategies.pure_poly import PurePolyStrategy
+
+    db_path = tmp_path / "cb_demote.db"
+    store = TradeStore(db_path)
+    rebalance_calls: list[tuple[str, str]] = []
+    tg_alerts: list[tuple[str, str]] = []
+    submitted_live: list[Any] = []
+
+    try:
+        params = load_params("config/research/btc_5m_pure_taker_canary.json")
+        assert params.demote_to_paper_on_circuit_breaker is True
+        cfg = BuyOnlyMMConfig(
+            spot_instrument_id=None,  # type: ignore[arg-type]
+            params=params,
+            store=store,
+            allocated_budget_pct=0.11,
+            strategy_label="Pure-5m-L0",
+            on_circuit_breaker_demote_fn=lambda sid, reason: rebalance_calls.append((sid, reason)),
+            strategy_id=StrategyId("POLY-PURE-BTC5M-L1"),
+        )
+        strat = PurePolyStrategy(cfg)
+        monkeypatch.setattr(strat, "_is_live_strategy", lambda: True)
+        monkeypatch.setattr(strat, "submit_order", submitted_live.append)
+        monkeypatch.setattr(strat, "_total_wallet_equity_usdc", lambda: 96.8)
+        monkeypatch.setattr(
+            strat,
+            "_tg_send_throttled",
+            lambda key, text, min_interval_sec=0.0: tg_alerts.append((key, text)),
+        )
+
+        # Reproduce exact live incident: equity $5.44 / HWM $9.70 -> DD 43.9% >= 35%
+        dec = compute_dynamic_sizing(
+            equity_usdc=5.44, free_usdc=5.44, peak_equity_usdc=9.70, params=params
+        )
+        assert dec.pause_build is True
+        assert dec.reason == "dd_stop"
+
+        w_start = 1_760_000_000 * 1_000_000_000
+        w_end = w_start + 300 * 1_000_000_000
+        sm = strat._create_state_machine(
+            condition_id="0xCBDD1", window_start_ns=w_start, window_end_ns=w_end
+        )
+        sm.set_unfrozen_sizing(dec)
+        ctx = _WindowContext(
+            condition_id="0xCBDD1",
+            up_instrument_id=InstrumentId.from_str("UP.POLYMARKET"),
+            down_instrument_id=InstrumentId.from_str("DN.POLYMARKET"),
+            sm=sm,
+        )
+        ctx.book_up = BookTop(bid=0.89, ask=0.90)
+        ctx.book_dn = BookTop(bid=0.09, ask=0.10)
+        strat._windows["0xCBDD1"] = ctx
+
+        t0 = w_start + 120 * 1_000_000_000
+        strat._execute_actions(
+            ctx,
+            [PlaceTakerBuy(outcome="Up", shares=5.0, max_price=0.92, intent=OrderIntent.BUILD)],
+            t0,
+        )
+
+        # 1. Zero live orders submitted, strategy hot-demoted to DEMOTED_PAPER
+        assert submitted_live == []
+        assert strat.is_demoted_to_paper is True
+        assert strat._risk_tier == "DEMOTED_PAPER"
+        assert strat._dynamic_budget_pct_override == 0.0
+
+        # 2. Strategy did NOT stop: immediately placed a simulated shadow paper order!
+        assert "0xCBDD1" in strat._demoted_window_cids
+        assert len(strat._demoted_shadow_orders) == 1
+        shadow_cid = next(iter(strat._demoted_shadow_orders))
+        assert shadow_cid.startswith("DEMP-POLY-PURE-BTC5M-L1-")
+
+        # 3. Persisted to SQLite (survives restarts) + audit event logged + rebalance callback fired
+        persisted = TradeStore.query_strategy_risk_states(db_path)
+        assert "POLY-PURE-BTC5M-L1" in persisted
+        assert persisted["POLY-PURE-BTC5M-L1"].tier == RiskTier.DEMOTED_PAPER
+        assert "circuit_breaker_dd_stop" in persisted["POLY-PURE-BTC5M-L1"].reason
+
+        events = TradeStore.query_recent_risk_events(db_path, limit=5)
+        assert len(events) == 1
+        assert events[0]["strategy_id"] == "POLY-PURE-BTC5M-L1"
+        assert events[0]["new_tier"] == "DEMOTED_PAPER"
+
+        assert len(rebalance_calls) == 1
+        assert rebalance_calls[0][0] == "POLY-PURE-BTC5M-L1"
+
+        # 4. TG alert explicitly reports Shadow Paper demotion instead of strategy pause
+        assert any("circuit_breaker_dd_stop" in k for k, _ in tg_alerts)
+        assert any("已自动降级为同进程模拟纸盘继续运行" in txt for _, txt in tg_alerts)
+
+        # 5. Next window sizing refresh does NOT pause the demoted paper strategy!
+        sm2 = strat._create_state_machine(
+            condition_id="0xCBDD2",
+            window_start_ns=w_end,
+            window_end_ns=w_end + 300 * 1_000_000_000,
+        )
+        ctx2 = _WindowContext(
+            condition_id="0xCBDD2",
+            up_instrument_id=InstrumentId.from_str("UP2.POLYMARKET"),
+            down_instrument_id=InstrumentId.from_str("DN2.POLYMARKET"),
+            sm=sm2,
+        )
+        strat._windows["0xCBDD2"] = ctx2
+        assert strat._refresh_window_sizing(ctx2, w_end + 60 * 1_000_000_000) is None
+        assert ctx2.sm.sizing_decision is None
+    finally:
+        store.close()

@@ -331,6 +331,9 @@ class StrategyParams(BaseModel):
     tg_notify_fills: bool = True
     tg_notify_settlements: bool = True
     tg_notify_circuit_breakers: bool = True
+    # Risk circuit-breaker handling: hot-demote live strategy to in-process Shadow Paper
+    # instead of halting strategy execution when drawdown stop or hard session loss trips.
+    demote_to_paper_on_circuit_breaker: bool = True
 
     @field_validator("symbol", "cross_asset_symbol", mode="before")
     @classmethod
@@ -618,6 +621,7 @@ class BuyOnlyMMConfig(StrategyConfig):
     tg_notify_fills: bool | None
     tg_notify_settlements: bool | None
     tg_notify_circuit_breakers: bool | None
+    on_circuit_breaker_demote_fn: Callable[[str, str], None] | None
 
     def __new__(
         cls,
@@ -647,6 +651,7 @@ class BuyOnlyMMConfig(StrategyConfig):
         tg_notify_fills: bool | None = None,
         tg_notify_settlements: bool | None = None,
         tg_notify_circuit_breakers: bool | None = None,
+        on_circuit_breaker_demote_fn: Callable[[str, str], None] | None = None,
         **kwargs: Any,
     ) -> BuyOnlyMMConfig:
         if allocated_budget_usdc is not None and allocated_budget_usdc <= 0.0:
@@ -686,4 +691,5 @@ class BuyOnlyMMConfig(StrategyConfig):
         inst.tg_notify_fills = tg_notify_fills
         inst.tg_notify_settlements = tg_notify_settlements
         inst.tg_notify_circuit_breakers = tg_notify_circuit_breakers
+        inst.on_circuit_breaker_demote_fn = on_circuit_breaker_demote_fn
         return inst
