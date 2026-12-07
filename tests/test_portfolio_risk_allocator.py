@@ -690,3 +690,32 @@ def test_dd_stop_circuit_breaker_auto_demotes_to_paper_and_keeps_trading(
         assert ctx2.sm.sizing_decision is None
     finally:
         store.close()
+
+
+def test_apply_risk_directive_scales_hwm_on_pool_resize() -> None:
+    """Shrinking pool % (e.g. PROFIT 10% -> SMALL_LOSS 6%) scales HWM proportionally
+    so allocation cuts never create fake DD circuit-breaker trips."""
+    from poly_mm.config import load_params
+    from poly_mm.strategies.pure_poly import PurePolyStrategy
+
+    params = load_params("config/research/btc_5m_pure_taker_canary.json")
+    cfg = BuyOnlyMMConfig(
+        spot_instrument_id=None,  # type: ignore[arg-type]
+        params=params,
+        allocated_budget_pct=0.10,
+        strategy_id=StrategyId("POLY-HWM-SCALE"),
+    )
+    strat = PurePolyStrategy(cfg)
+    strat._bankroll_tracker.peak_equity_usdc = 10.0
+    strat._bankroll_tracker._last_flat_equity = 9.5
+
+    strat.apply_risk_directive(
+        tier=RiskTier.SMALL_LOSS.value,
+        allocated_budget_pct=0.06,
+        risk_scale=0.5,
+        force_min_bet=True,
+        demoted_to_paper=False,
+        reason="drawdown_caution",
+    )
+    assert strat._bankroll_tracker.peak_equity_usdc == pytest.approx(6.0, rel=1e-4)
+    assert strat._bankroll_tracker._last_flat_equity == pytest.approx(5.7, rel=1e-4)

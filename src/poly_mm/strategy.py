@@ -880,12 +880,34 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
     ) -> None:
         """Apply live portfolio risk-control directive (safe to call on main asyncio thread)."""
         was_demoted = self._demoted_to_paper
+        old_pct = self.effective_allocated_budget_pct()
+        new_pct = max(0.0, min(1.0, float(allocated_budget_pct)))
         self._risk_tier = str(tier)
         self._risk_reason = str(reason)
-        self._dynamic_budget_pct_override = max(0.0, min(1.0, float(allocated_budget_pct)))
+        self._dynamic_budget_pct_override = new_pct
         self._risk_scale_override = max(0.0, min(1.5, float(risk_scale)))
         self._force_min_bet_override = bool(force_min_bet)
         self._demoted_to_paper = bool(demoted_to_paper)
+
+        # Proportionally scale per-strategy HWM when portfolio allocator resizes pool share
+        # (e.g. PROFIT 10.3% -> SMALL_LOSS 6.0%) so intentional allocation cuts never masquerade
+        # as synthetic drawdowns in BankrollTracker.
+        if (
+            not self._demoted_to_paper
+            and old_pct is not None
+            and old_pct > 1e-6
+            and new_pct > 1e-6
+            and abs(new_pct - old_pct) > 1e-6
+            and self._bankroll_tracker.peak_equity_usdc is not None
+        ):
+            ratio = new_pct / old_pct
+            self._bankroll_tracker.peak_equity_usdc = round(
+                self._bankroll_tracker.peak_equity_usdc * ratio, 6
+            )
+            if self._bankroll_tracker._last_flat_equity is not None:
+                self._bankroll_tracker._last_flat_equity = round(
+                    self._bankroll_tracker._last_flat_equity * ratio, 6
+                )
 
         if self._demoted_to_paper and not was_demoted:
             # Hot-demote: cancel all resting live BUILD orders; leave existing live positions
