@@ -470,8 +470,18 @@ def paper(
     ] = Path("config/btc_5m_paper.json"),
     proxy: Annotated[
         str | None,
-        typer.Option("--proxy", help="HTTP/SOCKS proxy URL for both Binance and Polymarket feeds."),
+        typer.Option(
+            "--proxy",
+            help="HTTP/SOCKS proxy URL for Polymarket (and Binance if --binance-feed).",
+        ),
     ] = None,
+    binance_feed: Annotated[
+        bool,
+        typer.Option(
+            "--binance-feed/--no-binance-feed",
+            help="Enable legacy Binance Spot feed + REST warmup (default: disabled).",
+        ),
+    ] = False,
     base_latency_ms: Annotated[
         int,
         typer.Option("--base-latency-ms", min=0, help="Simulated order submission latency (ms)."),
@@ -535,7 +545,7 @@ def paper(
         ),
     ] = None,
 ) -> None:
-    """Run real-time paper trading against live Binance + Polymarket feeds (zero real orders)."""
+    """Run real-time paper trading against live Polymarket feeds (zero-Binance default)."""
     eff_fills, eff_settlements, _ = _resolve_cli_tg_detail_flags(
         summary_only=tg_summary_only,
         tg_fills=tg_fills,
@@ -545,6 +555,7 @@ def paper(
     manifest = ServiceManifest(
         service_name="poly-mm-paper",
         mode="paper",
+        use_binance_feed=binance_feed,
         log_level=log_level,
         tg_summary_mins=tg_summary_mins,
         strategies=[StrategySlotSpec(config=str(config))],
@@ -552,6 +563,7 @@ def paper(
     runtime = build_multi_strategy_runtime(
         manifest,
         dry_run=dry_run,
+        use_binance_feed=binance_feed,
         log_level=log_level,
         tg_enabled=tg,
         tg_summary_mins=tg_summary_mins,
@@ -609,8 +621,18 @@ def live(
     ] = RelayerBackendChoice.AUTO,
     proxy: Annotated[
         str | None,
-        typer.Option("--proxy", help="HTTP/SOCKS proxy URL for both Binance and Polymarket feeds."),
+        typer.Option(
+            "--proxy",
+            help="HTTP/SOCKS proxy URL for Polymarket (and Binance if --binance-feed).",
+        ),
     ] = None,
+    binance_feed: Annotated[
+        bool,
+        typer.Option(
+            "--binance-feed/--no-binance-feed",
+            help="Enable legacy Binance Spot feed + REST warmup (default: disabled).",
+        ),
+    ] = False,
     tg: Annotated[
         bool,
         typer.Option("--tg/--no-tg", help="Enable Telegram push alerts (requires TG env vars)."),
@@ -664,6 +686,7 @@ def live(
     manifest = ServiceManifest(
         service_name="poly-mm",
         mode="live",
+        use_binance_feed=binance_feed,
         db_path=str(db_path),
         backend=backend.value,
         log_level=log_level,
@@ -674,6 +697,7 @@ def live(
         runtime = build_multi_strategy_runtime(
             manifest,
             dry_run=dry_run,
+            use_binance_feed=binance_feed,
             backend=backend.value,
             db_path=db_path,
             log_level=log_level,
@@ -743,7 +767,17 @@ def service(
     ] = None,
     proxy: Annotated[
         str | None,
-        typer.Option("--proxy", help="HTTP/SOCKS proxy URL override for Binance & Polymarket."),
+        typer.Option(
+            "--proxy",
+            help="HTTP/SOCKS proxy URL override for Polymarket (and Binance if enabled).",
+        ),
+    ] = None,
+    binance_feed: Annotated[
+        bool | None,
+        typer.Option(
+            "--binance-feed/--no-binance-feed",
+            help="Override manifest use_binance_feed (default: disabled / Polymarket-native).",
+        ),
     ] = None,
     tg: Annotated[
         bool,
@@ -812,6 +846,7 @@ def service(
         runtime = build_multi_strategy_runtime(
             loaded_manifest,
             dry_run=dry_run,
+            use_binance_feed=binance_feed,
             backend=backend.value if backend is not None else None,
             db_path=db_path,
             log_level=log_level,

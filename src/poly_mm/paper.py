@@ -1,4 +1,4 @@
-"""Real-time NautilusTrader 2.0 Paper Trading mode against live Binance + Polymarket feeds.
+"""Real-time NautilusTrader 2.0 Paper Trading mode (Polymarket-native default).
 
 Runs inside a NautilusTrader 2.0 ``LiveNode(Environment.SANDBOX)`` wired with the
 framework's native Rust ``SandboxExecutionClient`` (``ProbabilityPriceFeeModel`` +
@@ -6,9 +6,9 @@ framework's native Rust ``SandboxExecutionClient`` (``ProbabilityPriceFeeModel``
 
 ``PaperBuyOnlyMMStrategy`` inherits 100% of the live quote routing and order
 execution path from ``BuyOnlyFavoriteMMStrategy`` — adding only:
-- 5-second post-fill Binance spot markout tracking (live Cancel-on-Move validation)
+- Optional 5-second post-fill spot markout tracking when Binance feed is enabled
 - Simulated in-window Merge cash recycling & expiry settlement (preferring native
-  ``on_instrument_close`` outcomes, with 60s TWAP fallback)
+  ``on_instrument_close`` outcomes, with Polymarket book / optional TWAP fallback)
 - Append-only JSONL event log + atomic status JSON snapshot every 60 seconds
 """
 
@@ -133,7 +133,7 @@ class _PendingMarkout:
 @dataclass(slots=True)
 class _SettledWindowRecord:
     condition_id: str
-    winner: Outcome
+    winner: Outcome | str
     resolution_source: str
     spot_open: float | None
     spot_close: float | None
@@ -194,8 +194,14 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
         heartbeat_sec: int = 60,
         initial_bankroll_usdc: float | None = None,
         enable_store: bool = True,
+        use_binance_feed: bool | None = None,
+        state_machine_factory: Any | None = None,
     ) -> None:
-        super().__init__(config)
+        super().__init__(
+            config,
+            use_binance_feed=use_binance_feed,
+            state_machine_factory=state_machine_factory,
+        )
         self._base_latency_ms = max(0, int(base_latency_ms))
         self._cancel_latency_ms = max(0, int(cancel_latency_ms))
         self._merge_delay_ns = max(0, int(merge_delay_sec * _NS_PER_SEC))
@@ -296,6 +302,7 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                 "max_net_shares": self.params.max_net_shares,
                 "base_latency_ms": self._base_latency_ms,
                 "cancel_latency_ms": self._cancel_latency_ms,
+                "use_binance_feed": self._use_binance_feed,
                 "ma_enabled": self.params.ma_enabled,
                 "ma_warm": bool(
                     self._ma_engine is not None and self._ma_engine.snapshot().warm
@@ -374,9 +381,14 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                         )
                 if dec is not None:
                     sz_str = f" {dec.format_heartbeat()}"
+            feed_str = (
+                f"spot={s['last_spot_mid']} vol={s['sigma_1m_bps']}bp"
+                if self._use_binance_feed
+                else "feed=poly-native"
+            )
             self.log.info(
                 f"[PAPER {self.params.symbol.upper()} {self.params.interval_mins}m] "
-                f"spot={s['last_spot_mid']} vol={s['sigma_1m_bps']}bp "
+                f"{feed_str} "
                 f"active_win={s['active_windows']} "
                 f"settled={s['windows_settled']} ({s['winning_windows']}W/{s['losing_windows']}L) "
                 f"fills={s['maker_fills']}M/{s['taker_fills']}T "
@@ -393,7 +405,11 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
     def on_quote(self, quote: QuoteTick) -> None:
         if self._stopping:
             return
-        if quote.instrument_id == self.config.spot_instrument_id:
+        if (
+            self._use_binance_feed
+            and self.config.spot_instrument_id is not None
+            and quote.instrument_id == self.config.spot_instrument_id
+        ):
             self.ledger.spot_ticks += 1
         elif quote.instrument_id in self._inst_to_window:
             self.ledger.poly_quotes += 1
@@ -584,31 +600,16 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
         self._settled_cids.add(cid)
 
         sm = ctx.sm
-        spot_open = sm.spot_open
-        spot_close: float | None = None
-        if self.params.twap_window_sec > 0.0:
-            spot_close = self._spot_twap.twap(
-                end_ms=sm.window_end_ns // _NS_PER_MS,
-                window_sec=self.params.twap_window_sec,
-            )
-        if spot_close is None:
-            spot_close = self._last_spot_mid
-
-        resolution_source = "twap_close"
-        winner: Outcome = "Up"
-        if ctx.resolved_winner is not None:
-            winner = ctx.resolved_winner
-            resolution_source = "instrument_close"
+        winner, resolution_source, spot_open, spot_close = self._resolve_window_winner(ctx)
+        if resolution_source == "instrument_close":
             self.ledger.resolved_by_exchange += 1
-        elif spot_open is not None and spot_close is not None:
-            winner = "Up" if spot_close >= spot_open else "Down"
-        elif ctx.book_up is not None and ctx.book_dn is not None:
-            winner = "Up" if ctx.book_up.bid >= ctx.book_dn.bid else "Down"
-            resolution_source = "book_bid"
+        winner_str = winner or "Unknown"
 
         total_cost = self._window_cost.pop(cid, 0.0)
         first_side = self._window_side.pop(cid, None)
-        unmerged_payout = sm.up_shares if winner == "Up" else sm.dn_shares
+        unmerged_payout = (
+            sm.up_shares if winner == "Up" else (sm.dn_shares if winner == "Down" else 0.0)
+        )
         total_payout = sm.merged_shares + unmerged_payout
         net_pnl = total_payout - total_cost
 
@@ -652,7 +653,7 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
 
         rec = _SettledWindowRecord(
             condition_id=cid,
-            winner=winner,
+            winner=winner_str,
             resolution_source=resolution_source,
             spot_open=spot_open,
             spot_close=spot_close,
@@ -699,7 +700,7 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                 symbol=self.params.symbol,
                 interval_mins=self.params.interval_mins,
                 condition_id=cid,
-                winner=winner,
+                winner=winner_str,
                 resolution_source=resolution_source,
                 side_traded=first_side or "",
                 spot_open=spot_open,
@@ -719,7 +720,7 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
         if (
             total_cost > 0.0 or sm.maker_fills + sm.taker_fills > 0
         ) and self._tg_settlements_enabled():
-            side_label = first_side or winner
+            side_label = first_side or winner or ""
             cum_pnl = summary["realized_pnl"]
             self._tg_send(
                 format_window_alert(
@@ -755,6 +756,7 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
             "updated_at": datetime.now(UTC).isoformat(),
             "started_at": self.ledger.started_at,
             "execution_engine": "SandboxExecutionClient",
+            "use_binance_feed": self._use_binance_feed,
             "symbol": self.params.symbol,
             "interval_mins": self.params.interval_mins,
             "last_spot_mid": round(self._last_spot_mid, 2) if self._last_spot_mid else None,

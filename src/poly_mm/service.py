@@ -183,6 +183,7 @@ class ServiceManifest(BaseModel):
 
     service_name: str = "poly-mm-service"
     mode: Literal["live", "paper"] = "live"
+    use_binance_feed: bool = False
     db_path: str = "/var/lib/poly-mm/trades.db"
     backend: str = "auto"
     log_level: str = "INFO"
@@ -688,6 +689,7 @@ class MultiStrategyRuntime:
     include_exec_client: bool
     dry_run: bool
     credentials: LiveCredentials
+    use_binance_feed: bool = False
     data_dir: Path | None = None
     base_latency_ms: int = 120
     cancel_latency_ms: int = 120
@@ -780,12 +782,14 @@ class MultiStrategyRuntime:
             )
         table.add_row(
             "Spot Feed",
-            f"{spot_instrument_id(primary_params.symbol)} (Binance Spot JSON public mode)",
+            f"{spot_instrument_id(primary_params.symbol)} (Binance Spot JSON public mode)"
+            if self.use_binance_feed
+            else "Disabled (100% Polymarket-Native)",
         )
         table.add_row(
             "Cross-Asset Feed",
             ", ".join(f"{spot_instrument_id(s)}" for s in self.extra_spot_symbols)
-            if self.extra_spot_symbols
+            if (self.use_binance_feed and self.extra_spot_symbols)
             else "Disabled",
         )
 
@@ -801,7 +805,11 @@ class MultiStrategyRuntime:
         else:
             table.add_row("Session Regime", "Disabled")
 
-        chop_enabled = [p for p in params_list if p.chop_regime_enabled]
+        chop_enabled = (
+            [p for p in params_list if p.chop_regime_enabled]
+            if self.use_binance_feed
+            else []
+        )
         if chop_enabled:
             cp = chop_enabled[0]
             table.add_row(
@@ -978,14 +986,15 @@ class MultiStrategyRuntime:
                 )
 
     async def run_async(self, *, logger: Any | None = None) -> None:
-        """Warm up shared feeds once per symbol, start worker, and run the LiveNode."""
+        """Warm up optional Binance feeds, start worker, and run the LiveNode."""
         if self.node is None:
             msg = "MultiStrategyRuntime.node has already been closed"
             raise RuntimeError(msg)
-        await self.warmup.warmup_async(
-            proxy_url=self.credentials.binance_proxy_url,
-            logger=logger,
-        )
+        if self.use_binance_feed:
+            await self.warmup.warmup_async(
+                proxy_url=self.credentials.binance_proxy_url,
+                logger=logger,
+            )
         if self.worker is not None:
             await self.worker.start()
         self._emit_lifecycle_alert("STARTED")
@@ -1008,14 +1017,15 @@ class MultiStrategyRuntime:
                 await self.worker.stop(flush=True)
 
     def run_paper(self, *, logger: Any | None = None) -> None:
-        """Warm up shared feeds synchronously and run the paper Sandbox node."""
+        """Warm up optional Binance feeds synchronously and run the paper Sandbox node."""
         if self.node is None:
             msg = "MultiStrategyRuntime.node has already been closed"
             raise RuntimeError(msg)
-        self.warmup.warmup_sync(
-            proxy_url=self.credentials.binance_proxy_url,
-            logger=logger,
-        )
+        if self.use_binance_feed:
+            self.warmup.warmup_sync(
+                proxy_url=self.credentials.binance_proxy_url,
+                logger=logger,
+            )
         self.node.run()
 
     def close(self) -> None:
@@ -1065,6 +1075,7 @@ def build_multi_strategy_runtime(
     *,
     credentials: LiveCredentials | None = None,
     dry_run: bool = False,
+    use_binance_feed: bool | None = None,
     backend: str | None = None,
     db_path: str | Path | None = None,
     log_level: str | None = None,
@@ -1091,6 +1102,10 @@ def build_multi_strategy_runtime(
         msg = "ServiceManifest must have at least one enabled strategy"
         raise ValueError(msg)
 
+    eff_use_binance_feed = (
+        bool(use_binance_feed) if use_binance_feed is not None else bool(manifest.use_binance_feed)
+    )
+
     config_paths = [Path(slot.config) for slot in enabled_slots]
     params_list = [load_params(p) for p in config_paths]
     strategy_ids = _resolve_unique_strategy_ids(
@@ -1101,7 +1116,13 @@ def build_multi_strategy_runtime(
     primary_sym = primary_params.symbol.strip().upper().removesuffix("USDT")
     creds = credentials if credentials is not None else LiveCredentials.from_env(env_file=env_file)
     if proxy:
-        creds = replace(creds, binance_proxy_url=proxy, polymarket_proxy_url=proxy)
+        creds = replace(
+            creds,
+            binance_proxy_url=proxy if eff_use_binance_feed else None,
+            polymarket_proxy_url=proxy,
+        )
+    elif not eff_use_binance_feed and creds.binance_proxy_url is not None:
+        creds = replace(creds, binance_proxy_url=None)
     missing = creds.missing_live_fields()
     if manifest.mode == "live" and not dry_run and missing:
         msg = f"Missing required live credentials in environment: {', '.join(missing)}"
@@ -1182,31 +1203,36 @@ def build_multi_strategy_runtime(
         zip(enabled_slots, config_paths, params_list, strategy_ids, strict=True)
     ):
         sym = p.symbol.strip().upper().removesuffix("USDT")
-        if sym != primary_sym and sym not in extra_spot_syms:
-            extra_spot_syms.append(sym)
-        spot_id = spot_instrument_id(sym)
-        cross_id = (
-            spot_instrument_id(p.cross_asset_symbol)
-            if p.cross_asset_enabled
-            else None
-        )
-        if cross_id == spot_id:
-            cross_id = None
-        if cross_id is not None:
-            cross_sym = p.cross_asset_symbol.strip().upper().removesuffix("USDT")
-            if cross_sym != primary_sym and cross_sym not in extra_spot_syms:
-                extra_spot_syms.append(cross_sym)
-
-        ma_eng = MultiTimeframeMAEngine.from_params(p) if p.needs_ma_engine else None
-        chop_mon = (
-            ChopRegimeMonitor(
-                lookback_bars=p.chop_lookback_bars,
-                min_bars=p.chop_min_bars,
+        spot_id: InstrumentId | None = None
+        cross_id: InstrumentId | None = None
+        ma_eng: MultiTimeframeMAEngine | None = None
+        chop_mon: ChopRegimeMonitor | None = None
+        if eff_use_binance_feed:
+            if sym != primary_sym and sym not in extra_spot_syms:
+                extra_spot_syms.append(sym)
+            spot_id = spot_instrument_id(sym)
+            cross_id = (
+                spot_instrument_id(p.cross_asset_symbol)
+                if p.cross_asset_enabled
+                else None
             )
-            if p.chop_regime_enabled
-            else None
-        )
-        warmup.register(p, ma_engine=ma_eng, chop_monitor=chop_mon)
+            if cross_id == spot_id:
+                cross_id = None
+            if cross_id is not None:
+                cross_sym = p.cross_asset_symbol.strip().upper().removesuffix("USDT")
+                if cross_sym != primary_sym and cross_sym not in extra_spot_syms:
+                    extra_spot_syms.append(cross_sym)
+
+            ma_eng = MultiTimeframeMAEngine.from_params(p) if p.needs_ma_engine else None
+            chop_mon = (
+                ChopRegimeMonitor(
+                    lookback_bars=p.chop_lookback_bars,
+                    min_bars=p.chop_min_bars,
+                )
+                if p.chop_regime_enabled
+                else None
+            )
+            warmup.register(p, ma_engine=ma_eng, chop_monitor=chop_mon)
 
         eff_label = (
             (slot.label or "").strip()
@@ -1261,7 +1287,7 @@ def build_multi_strategy_runtime(
                 redeem_cb = worker.enqueue_redeem
 
         strategy_cfg = BuyOnlyMMConfig(
-            spot_instrument_id=spot_id,
+            spot_instrument_id=spot_id,  # type: ignore[arg-type]
             cross_asset_instrument_id=cross_id,
             params=p,
             merge_callback=merge_cb,
@@ -1293,9 +1319,13 @@ def build_multi_strategy_runtime(
                 heartbeat_sec=heartbeat_sec,
                 initial_bankroll_usdc=initial_bankroll_usdc,
                 enable_store=not dry_run,
+                use_binance_feed=eff_use_binance_feed,
             )
         else:
-            strat = BuyOnlyFavoriteMMStrategy(strategy_cfg)
+            strat = BuyOnlyFavoriteMMStrategy(
+                strategy_cfg,
+                use_binance_feed=eff_use_binance_feed,
+            )
 
         strategies.append(strat)
         resolved_slots.append(
@@ -1356,6 +1386,7 @@ def build_multi_strategy_runtime(
             log_level=eff_log_level,
             bypass_logging=dry_run,
             include_exec_client=False,
+            include_binance_client=eff_use_binance_feed,
             environment=Environment.SANDBOX,
             sandbox_exec_config=sandbox_exec_cfg,
         )
@@ -1373,6 +1404,7 @@ def build_multi_strategy_runtime(
             log_level=eff_log_level,
             bypass_logging=dry_run,
             include_exec_client=include_exec,
+            include_binance_client=eff_use_binance_feed,
         )
 
     return MultiStrategyRuntime(
@@ -1392,6 +1424,7 @@ def build_multi_strategy_runtime(
         include_exec_client=include_exec,
         dry_run=dry_run,
         credentials=creds,
+        use_binance_feed=eff_use_binance_feed,
         data_dir=Path(data_dir) if manifest.mode == "paper" else None,
         base_latency_ms=base_latency_ms,
         cancel_latency_ms=cancel_latency_ms,

@@ -251,10 +251,19 @@ def test_manifest_load_filtering_and_duplicate_interval_strategy_id_isolation(
         assert runtime.strategies[1]._tg_strategy_label() == "v5-B"
         assert runtime.strategies[0].effective_allocated_budget_usdc() == pytest.approx(25.0)
         assert runtime.strategies[1].effective_allocated_budget_usdc() == pytest.approx(30.0)
-        # ETH cross-asset deduplicated from v5-A
-        assert runtime.extra_spot_symbols == ("ETH",)
+        # Zero-Binance default: no Binance spot/cross-asset feeds registered
+        assert runtime.use_binance_feed is False
+        assert runtime.extra_spot_symbols == ()
     finally:
         runtime.close()
+
+    # Opt-in legacy Binance mode still deduplicates ETH cross-asset from v5-A
+    runtime_binance = build_multi_strategy_runtime(loaded, dry_run=True, use_binance_feed=True)
+    try:
+        assert runtime_binance.use_binance_feed is True
+        assert runtime_binance.extra_spot_symbols == ("ETH",)
+    finally:
+        runtime_binance.close()
 
     # Duplicate explicit ID must fail loudly
     dup_explicit = ServiceManifest(
@@ -537,16 +546,14 @@ def test_btc_5m_v5_research_configs_and_multi_manifest() -> None:
 
     manifest = load_service_manifest(LIVE_MULTI_MANIFEST)
     assert manifest.mode == "live"
+    assert manifest.use_binance_feed is False
     assert manifest.tg_notify_fills is True
     assert manifest.tg_notify_settlements is True
     assert manifest.tg_notify_circuit_breakers is True
     assert manifest.tg_notify_lifecycle is True
     assert manifest.tg_notify_summary is True
     assert manifest.tg_include_paper_monitors is True
-    assert len(manifest.enabled_paper_monitors) == 1
-    assert manifest.enabled_paper_monitors[0].label == "ETH-Paper"
-    assert manifest.enabled_paper_monitors[0].symbol == "ETH"
-    assert manifest.enabled_paper_monitors[0].interval_mins == 5
+    assert manifest.enabled_paper_monitors == []
     assert len(manifest.enabled_strategies) == 3
     ids = [s.id for s in manifest.enabled_strategies]
     labels = [s.label for s in manifest.enabled_strategies]
@@ -577,9 +584,9 @@ def test_cli_service_dry_run_live_btc_multi() -> None:
     assert "v5-Chop" in out
     assert "Sniper-15m" in out
     assert "Sniper-1h" in out
-    assert "ETHUSDT.BINANCE" in out
-    assert "Chop Regime" in out
-    assert "Enabled" in out
+    assert "ETHUSDT.BINANCE" not in out
+    assert "100% Polymarket-Native" in out
+    assert "ETH-Paper" not in out
     assert "$45.00" in out
     assert "$12.00" in out
     assert "$8.00" in out

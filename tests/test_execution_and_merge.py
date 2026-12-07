@@ -531,10 +531,20 @@ def test_check_live_readiness_reports_versions_configs_and_region_hint() -> None
     assert report["checks"]["nautilus_trader"]["ok"] is True
     assert report["checks"]["configs"]["ok"] is True
     assert report["checks"]["configs"]["heartbeat_enabled"] is True
-    assert report["checks"]["configs"]["binance_spot_mode"] == "Json"
+    assert report["checks"]["configs"]["binance_enabled"] is False
+    assert report["checks"]["configs"]["binance_spot_mode"] == "disabled"
     assert "POLYMARKET_PRIVATE_KEY" in report["missing_env"]
     assert "eu-west-1" in report["region_hint"]
     assert "< 5ms" in report["region_hint"]
+
+    binance_report = check_live_readiness(
+        credentials=creds_missing,
+        symbol="BTC",
+        interval_mins=5,
+        include_binance_client=True,
+    )
+    assert binance_report["checks"]["configs"]["binance_enabled"] is True
+    assert binance_report["checks"]["configs"]["binance_spot_mode"] == "Json"
 
     creds_ready = _dummy_live_credentials(deploy_region="eu-west-1")
     ready_report = check_live_readiness(credentials=creds_ready, symbol="BTC", interval_mins=5)

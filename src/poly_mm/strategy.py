@@ -7,6 +7,7 @@ import re
 import statistics
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -104,16 +105,42 @@ class _WindowContext:
 class BuyOnlyFavoriteMMStrategy(Strategy):
     """NautilusTrader 2.0 Buy-Only Favorite-Side Market Making strategy.
 
-    Subscribes to Binance spot quotes for sub-millisecond Cancel-on-Move protection
-    and Polymarket Up/Down BinaryOption quotes for single-level best-bid pegging,
-    buy-opposite TP_LOCK, and two-stage synthetic stop-loss. Never submits SELL orders.
+    Supports both 100% Polymarket-native pure-book mode (zero Binance feed,
+    ``spot_instrument_id=None`` / ``use_binance_feed=False``) and legacy
+    Binance-spot-assisted mode. Subscribes to Polymarket Up/Down BinaryOption
+    quotes and never submits SELL orders.
     """
 
     config: BuyOnlyMMConfig
 
-    def __init__(self, config: BuyOnlyMMConfig) -> None:
+    def __new__(cls, config: BuyOnlyMMConfig, **_kwargs: Any) -> BuyOnlyFavoriteMMStrategy:
+        return super().__new__(cls, config)
+
+    def __init__(
+        self,
+        config: BuyOnlyMMConfig,
+        *,
+        use_binance_feed: bool | None = None,
+        state_machine_factory: Callable[..., Any] | None = None,
+    ) -> None:
         super().__init__(config)
         self.params: StrategyParams = config.params
+        cfg_use_binance = getattr(config, "use_binance_feed", None)
+        if use_binance_feed is not None:
+            self._use_binance_feed: bool = bool(use_binance_feed) and (
+                config.spot_instrument_id is not None
+            )
+        elif cfg_use_binance is not None:
+            self._use_binance_feed = bool(cfg_use_binance) and (
+                config.spot_instrument_id is not None
+            )
+        else:
+            self._use_binance_feed = config.spot_instrument_id is not None
+        self._state_machine_factory: Callable[..., Any] | None = (
+            state_machine_factory
+            if state_machine_factory is not None
+            else getattr(config, "state_machine_factory", None)
+        )
         self._vol_estimator = RollingSubsampledVolEstimator(
             default_sigma_1m_bps=self.params.default_sigma_1m_bps,
             lookback_sec=self.params.vol_lookback_sec,
@@ -129,29 +156,37 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 lookback_sec=self.params.cross_asset_lookback_sec,
                 max_stale_ms=self.params.cross_asset_max_stale_ms,
             )
-            if self.params.cross_asset_enabled
+            if (self._use_binance_feed and self.params.cross_asset_enabled)
             else None
         )
         self._ma_engine: MultiTimeframeMAEngine | None = (
-            config.ma_engine
-            if config.ma_engine is not None
-            else (
-                MultiTimeframeMAEngine.from_params(self.params)
-                if self.params.needs_ma_engine
-                else None
+            (
+                config.ma_engine
+                if config.ma_engine is not None
+                else (
+                    MultiTimeframeMAEngine.from_params(self.params)
+                    if self.params.needs_ma_engine
+                    else None
+                )
             )
+            if self._use_binance_feed
+            else None
         )
         self._chop_monitor: ChopRegimeMonitor | None = (
-            config.chop_monitor
-            if config.chop_monitor is not None
-            else (
-                ChopRegimeMonitor(
-                    lookback_bars=self.params.chop_lookback_bars,
-                    min_bars=self.params.chop_min_bars,
+            (
+                config.chop_monitor
+                if config.chop_monitor is not None
+                else (
+                    ChopRegimeMonitor(
+                        lookback_bars=self.params.chop_lookback_bars,
+                        min_bars=self.params.chop_min_bars,
+                    )
+                    if self.params.chop_regime_enabled
+                    else None
                 )
-                if self.params.chop_regime_enabled
-                else None
             )
+            if self._use_binance_feed
+            else None
         )
         self._windows: dict[str, _WindowContext] = {}
         self._inst_to_window: dict[InstrumentId, tuple[str, Outcome]] = {}
@@ -223,6 +258,11 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self._archived_cancels_by_reason: dict[str, int] = {}
         self._archived_blocked_by_reason: dict[str, int] = {}
         self._archived_windows: deque[tuple[str, dict[str, Any]]] = deque(maxlen=32)
+
+    @property
+    def use_binance_feed(self) -> bool:
+        """Whether this strategy consumes an external Binance spot feed."""
+        return self._use_binance_feed
 
     def _update_shared_spot_trackers(self, mid: float, ts_ns: int) -> None:
         """Continuously warm strategy-level 60s TWAP, 15s/15m vol, and cross-asset trackers."""
@@ -315,6 +355,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
 
     def _summarize_window(self, sm: WindowStateMachine) -> dict[str, Any]:
         snap = sm.pricing_snapshot()
+        shock_mon = getattr(sm, "shock_monitor", None)
         summary: dict[str, Any] = {
             "phase": sm.phase.value,
             "up_shares": sm.up_shares,
@@ -326,23 +367,23 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             "dominant_vwap": sm.dominant_vwap,
             "flips": sm.flips,
             "tp_cycles": sm.tp_cycles,
-            "open_crosses": sm.shock_monitor.open_crosses,
+            "open_crosses": shock_mon.open_crosses if shock_mon is not None else 0,
             "maker_fills": sm.maker_fills,
             "taker_fills": sm.taker_fills,
             "merge_requests": sm.merge_requests,
             "total_fees": sm.total_fees,
-            "spot_twap_open": snap["spot_twap_open"],
-            "sigma_1m_bps": snap["sigma_1m_bps"],
-            "p_twap_bs_up": snap["p_twap_bs_up"],
-            "best_bid_peg": snap["best_bid_peg"],
-            "delta_cents_per_bp": snap["delta_cents_per_bp"],
+            "spot_twap_open": snap.get("spot_twap_open"),
+            "sigma_1m_bps": snap.get("sigma_1m_bps"),
+            "p_twap_bs_up": snap.get("p_twap_bs_up"),
+            "best_bid_peg": snap.get("best_bid_peg"),
+            "delta_cents_per_bp": snap.get("delta_cents_per_bp"),
             "blocked_by_reason": dict(sm.blocked_by_reason),
         }
         if self.params.dynamic_sizing_enabled:
-            summary["effective_clip_shares"] = snap["effective_clip_shares"]
-            summary["effective_max_net_shares"] = snap["effective_max_net_shares"]
-            summary["sizing_frozen"] = snap["sizing_frozen"]
-            summary["sizing_reason"] = snap["sizing_reason"]
+            summary["effective_clip_shares"] = snap.get("effective_clip_shares")
+            summary["effective_max_net_shares"] = snap.get("effective_max_net_shares")
+            summary["sizing_frozen"] = snap.get("sizing_frozen")
+            summary["sizing_reason"] = snap.get("sizing_reason")
         if isinstance(sm, SniperWindowStateMachine):
             summary["strategy_type"] = "mtf_sniper"
             summary["p_model_up"] = snap.get("p_model_up")
@@ -439,13 +480,17 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
     def _is_flat_across_windows(self) -> bool:
         """Return True iff every active window has zero net/gross shares and no live orders."""
         now_ns = self._now_ns()
-        return all(
-            ctx.sm.up_shares <= self.params.dust_shares
-            and ctx.sm.dn_shares <= self.params.dust_shares
-            and ctx.sm.active_order is None
-            and not ctx.sm._is_taker_sl_inflight(now_ns)
-            for ctx in self._windows.values()
-        )
+        for ctx in self._windows.values():
+            if (
+                ctx.sm.up_shares > self.params.dust_shares
+                or ctx.sm.dn_shares > self.params.dust_shares
+                or ctx.sm.active_order is not None
+            ):
+                return False
+            is_inflight = getattr(ctx.sm, "_is_taker_sl_inflight", None)
+            if callable(is_inflight) and is_inflight(now_ns):
+                return False
+        return True
 
     def _budget_realized_pnl(self) -> float:
         """Per-strategy realized cumulative PnL used for isolated budget accounting."""
@@ -657,30 +702,71 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         if self._notifier is not None:
             self._notifier.send_throttled(key, text, min_interval_sec=min_interval_sec)
 
-    def _on_window_expiring(self, ctx: _WindowContext, now_ns: int) -> None:
-        """Lifecycle hook called right before an expired window is unsubscribed and pruned."""
-        _ = now_ns
+    def _resolve_window_winner(
+        self,
+        ctx: _WindowContext,
+    ) -> tuple[Outcome | None, str, float | None, float | None]:
+        """Resolve an expired window's winning outcome without requiring Binance spot.
+
+        Resolution precedence:
+        1. Native Polymarket ``InstrumentClose`` / Gamma resolution (``ctx.resolved_winner``).
+        2. Binance Spot TWAP/close vs ``spot_open`` when Binance feed is active and present.
+        3. Polymarket last-tick orderbook high-confidence bid (``up_bid >= 0.85`` /
+           ``dn_bid >= 0.85``).
+        4. Polymarket last-tick orderbook relative bid / mid fallback.
+        5. ``(None, "unresolved", spot_open, spot_close)`` if no market data is available.
+        """
+        sm = ctx.sm
+        spot_open: float | None = getattr(sm, "spot_open", None)
+        spot_close: float | None = None
+        if self._use_binance_feed:
+            if self.params.twap_window_sec > 0.0:
+                spot_close = self._spot_twap.twap(
+                    end_ms=sm.window_end_ns // 1_000_000,
+                    window_sec=self.params.twap_window_sec,
+                )
+            if spot_close is None:
+                spot_close = self._last_spot_mid
+
+        if ctx.resolved_winner is not None:
+            return (ctx.resolved_winner, "instrument_close", spot_open, spot_close)
+
+        if spot_open is not None and spot_close is not None:
+            winner: Outcome = "Up" if spot_close >= spot_open else "Down"
+            return (winner, "twap_close", spot_open, spot_close)
+
+        up_bid = ctx.book_up.bid if ctx.book_up is not None else None
+        dn_bid = ctx.book_dn.bid if ctx.book_dn is not None else None
+
+        if up_bid is not None and up_bid >= 0.85 and (dn_bid is None or up_bid > dn_bid):
+            return ("Up", "book_bid", spot_open, spot_close)
+        if dn_bid is not None and dn_bid >= 0.85 and (up_bid is None or dn_bid > up_bid):
+            return ("Down", "book_bid", spot_open, spot_close)
+
+        if ctx.book_up is not None and ctx.book_dn is not None:
+            if ctx.book_up.bid != ctx.book_dn.bid:
+                winner = "Up" if ctx.book_up.bid > ctx.book_dn.bid else "Down"
+                return (winner, "book_bid", spot_open, spot_close)
+            up_mid = 0.5 * (ctx.book_up.bid + ctx.book_up.ask)
+            dn_mid = 0.5 * (ctx.book_dn.bid + ctx.book_dn.ask)
+            winner = "Up" if up_mid >= dn_mid else "Down"
+            return (winner, "book_mid", spot_open, spot_close)
+        if up_bid is not None and up_bid > 0.50:
+            return ("Up", "book_bid", spot_open, spot_close)
+        if dn_bid is not None and dn_bid > 0.50:
+            return ("Down", "book_bid", spot_open, spot_close)
+
+        return (None, "unresolved", spot_open, spot_close)
+
+    def _settle_window(self, ctx: _WindowContext, ts_ns: int) -> None:
+        """Settle an expired window's PnL, persistence, TG alert, and redemption enqueue."""
+        _ = ts_ns
         sm = ctx.sm
         cid = ctx.condition_id
         total_cost = self._live_window_cost.pop(cid, 0.0)
         first_side = self._live_window_side.pop(cid, None)
 
-        winner: Outcome | None = ctx.resolved_winner
-        resolution_source = "instrument_close" if winner is not None else "twap_close"
-        spot_close: float | None = None
-        if self.params.twap_window_sec > 0.0:
-            spot_close = self._spot_twap.twap(
-                end_ms=sm.window_end_ns // 1_000_000,
-                window_sec=self.params.twap_window_sec,
-            )
-        if spot_close is None:
-            spot_close = self._last_spot_mid
-        if winner is None:
-            if sm.spot_open is not None and spot_close is not None:
-                winner = "Up" if spot_close >= sm.spot_open else "Down"
-            elif ctx.book_up is not None and ctx.book_dn is not None:
-                winner = "Up" if ctx.book_up.bid >= ctx.book_dn.bid else "Down"
-                resolution_source = "book_bid"
+        winner, resolution_source, spot_open, spot_close = self._resolve_window_winner(ctx)
 
         if type(self) is BuyOnlyFavoriteMMStrategy and cid not in self._live_settled_cids:
             self._live_settled_cids.add(cid)
@@ -721,7 +807,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     winner=winner or "Unknown",
                     resolution_source=resolution_source,
                     side_traded=first_side or "",
-                    spot_open=sm.spot_open,
+                    spot_open=spot_open,
                     spot_close=spot_close,
                     up_shares=sm.up_shares,
                     dn_shares=sm.dn_shares,
@@ -755,6 +841,10 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             if pair is not None:
                 self._redeem_enqueue_acct_free[cid] = pair[0]
             self.config.redeem_callback(cid, est_usdc)
+
+    def _on_window_expiring(self, ctx: _WindowContext, now_ns: int) -> None:
+        """Lifecycle hook called right before an expired window is unsubscribed and pruned."""
+        self._settle_window(ctx, now_ns)
 
     def _prune_expired_windows(self, now_ns: int, *, grace_ns: int = 5_000_000_000) -> None:
         """Unsubscribe and release expired windows to keep 24/7 memory flat."""
@@ -823,14 +913,15 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
     # ------------------------------------------------------------------
 
     def on_start(self) -> None:
-        """Subscribe to spot feed, native housekeeping timer, and Polymarket windows."""
+        """Subscribe to optional spot feed, housekeeping timer, and Polymarket windows."""
         self._stopping = False
-        self.subscribe_quotes(self.config.spot_instrument_id)
-        if (
-            self.config.cross_asset_instrument_id is not None
-            and self.config.cross_asset_instrument_id != self.config.spot_instrument_id
-        ):
-            self.subscribe_quotes(self.config.cross_asset_instrument_id)
+        if self._use_binance_feed and self.config.spot_instrument_id is not None:
+            self.subscribe_quotes(self.config.spot_instrument_id)
+            if (
+                self.config.cross_asset_instrument_id is not None
+                and self.config.cross_asset_instrument_id != self.config.spot_instrument_id
+            ):
+                self.subscribe_quotes(self.config.cross_asset_instrument_id)
         self.clock.set_timer(
             name="window_housekeeping",
             interval=timedelta(seconds=5),
@@ -955,10 +1046,15 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     )
             if dec is not None:
                 sz_str = f" {dec.format_heartbeat()}"
+        feed_str = (
+            f"spot={round(self._last_spot_mid, 2) if self._last_spot_mid else None} "
+            f"vol={m['sigma_1m_bps']}bp"
+            if self._use_binance_feed
+            else "feed=poly-native"
+        )
         return (
             f"[LIVE {self.params.symbol.upper()} {self.params.interval_mins}m] "
-            f"spot={round(self._last_spot_mid, 2) if self._last_spot_mid else None} "
-            f"vol={m['sigma_1m_bps']}bp free_pusd={free_str} "
+            f"{feed_str} free_pusd={free_str} "
             f"active_win={len(self._windows)} orders={m['orders_submitted']} "
             f"fills={m['maker_fills']}M/{m['taker_fills']}T "
             f"merges={m['merged_shares']:.1f}sh fees=${m['total_fees']:.4f}"
@@ -1036,16 +1132,26 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 window_end_ns=end_ns,
             )
 
-    def _register_window(
+    def _create_state_machine(
         self,
+        *,
         condition_id: str,
-        up_instrument_id: InstrumentId,
-        down_instrument_id: InstrumentId,
         window_start_ns: int,
         window_end_ns: int,
-    ) -> _WindowContext:
-        if condition_id in self._windows:
-            return self._windows[condition_id]
+    ) -> WindowStateMachine:
+        """Factory seam for per-window state machine construction.
+
+        Override or supply ``state_machine_factory`` to plug in a zero-Binance
+        pure-orderbook engine (e.g. ``PurePolyStateMachine``) without duplicating
+        instrument discovery, order lifecycle, merge/redeem, or settlement wiring.
+        """
+        if self._state_machine_factory is not None:
+            return self._state_machine_factory(
+                condition_id=condition_id,
+                window_start_ns=window_start_ns,
+                window_end_ns=window_end_ns,
+                params=self.params,
+            )
 
         if self.params.strategy_type == "mtf_sniper":
             sniper_kwargs: dict[str, Any] = {
@@ -1062,21 +1168,42 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 sniper_kwargs["cross_asset_monitor"] = self._cross_asset_monitor
             if "chop_monitor" in sniper_sig:
                 sniper_kwargs["chop_monitor"] = self._chop_monitor
-            sm: WindowStateMachine = SniperWindowStateMachine(**sniper_kwargs)
-        else:
-            sm = WindowStateMachine(
-                condition_id=condition_id,
-                window_start_ns=window_start_ns,
-                window_end_ns=window_end_ns,
-                params=self.params,
-                vol_estimator=self._vol_estimator,
-                twap_tracker=self._spot_twap,
-                ma_engine=self._ma_engine,
-                cross_asset_monitor=self._cross_asset_monitor,
-                chop_monitor=self._chop_monitor,
-            )
+            return SniperWindowStateMachine(**sniper_kwargs)
+
+        return WindowStateMachine(
+            condition_id=condition_id,
+            window_start_ns=window_start_ns,
+            window_end_ns=window_end_ns,
+            params=self.params,
+            vol_estimator=self._vol_estimator,
+            twap_tracker=self._spot_twap,
+            ma_engine=self._ma_engine,
+            cross_asset_monitor=self._cross_asset_monitor,
+            chop_monitor=self._chop_monitor,
+        )
+
+    def _register_window(
+        self,
+        condition_id: str,
+        up_instrument_id: InstrumentId,
+        down_instrument_id: InstrumentId,
+        window_start_ns: int,
+        window_end_ns: int,
+    ) -> _WindowContext:
+        if condition_id in self._windows:
+            return self._windows[condition_id]
+
+        sm = self._create_state_machine(
+            condition_id=condition_id,
+            window_start_ns=window_start_ns,
+            window_end_ns=window_end_ns,
+        )
         now_ns = self._now_ns()
-        if now_ns >= window_start_ns and self._last_spot_mid is not None:
+        if (
+            self._use_binance_feed
+            and now_ns >= window_start_ns
+            and self._last_spot_mid is not None
+        ):
             anchor: float | None = None
             from_window_start_twap = False
             start_ms = window_start_ns // 1_000_000
@@ -1224,7 +1351,11 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
 
         ts_ns = self._now_ns(quote.ts_event)
 
-        if quote.instrument_id == self.config.spot_instrument_id:
+        if (
+            self._use_binance_feed
+            and self.config.spot_instrument_id is not None
+            and quote.instrument_id == self.config.spot_instrument_id
+        ):
             mid = 0.5 * (quote.bid_price.as_double() + quote.ask_price.as_double())
             if mid <= 0.0:
                 return
@@ -1258,7 +1389,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             return
 
         if (
-            self.config.cross_asset_instrument_id is not None
+            self._use_binance_feed
+            and self.config.cross_asset_instrument_id is not None
             and quote.instrument_id == self.config.cross_asset_instrument_id
         ):
             mid = 0.5 * (quote.bid_price.as_double() + quote.ask_price.as_double())
@@ -1320,7 +1452,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         float | None,
         float | None,
         float | None,
-        float,
+        float | None,
         str,
         Any | None,
     ]:
@@ -1328,8 +1460,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         up_ask = ctx.book_up.ask if (ctx is not None and ctx.book_up is not None) else None
         dn_bid = ctx.book_dn.bid if (ctx is not None and ctx.book_dn is not None) else None
         dn_ask = ctx.book_dn.ask if (ctx is not None and ctx.book_dn is not None) else None
-        p_fair_up = ctx.sm.last_p_twap_bs_up if ctx is not None else None
-        sigma_1m = self._vol_estimator.sigma_1m_bps
+        p_fair_up = getattr(ctx.sm, "last_p_twap_bs_up", None) if ctx is not None else None
+        sigma_1m = self._vol_estimator.sigma_1m_bps if self._use_binance_feed else None
         sess_name = (
             evaluate_session_regime(ts_ns, self.params).name
             if self.params.session_regime_enabled
@@ -1392,7 +1524,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             t_rel=(ts_ns - ctx.sm.window_start_ns) / 1e9,
             btc_mid=btc_mid,
             eth_mid=eth_mid,
-            spot_open=ctx.sm.spot_open,
+            spot_open=getattr(ctx.sm, "spot_open", None),
             up_bid=up_bid,
             up_ask=up_ask,
             dn_bid=dn_bid,
@@ -1999,12 +2131,9 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
 
         px_val = event.last_px.as_double()
         p_fair_fill: float | None = None
-        if ctx.sm.last_p_twap_bs_up is not None:
-            p_fair_fill = (
-                ctx.sm.last_p_twap_bs_up
-                if outcome == "Up"
-                else 1.0 - ctx.sm.last_p_twap_bs_up
-            )
+        last_p_up = getattr(ctx.sm, "last_p_twap_bs_up", None)
+        if last_p_up is not None:
+            p_fair_fill = last_p_up if outcome == "Up" else 1.0 - last_p_up
         adverse_inflight = self._is_adverse_inflight_fill(
             cid,
             fill_price=px_val,
@@ -2047,7 +2176,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         # Clean order tracking once active or in-flight taker order is fully filled
         if (
             (ctx.sm.active_order is None or ctx.sm.active_order.client_order_id != cid)
-            and ctx.sm._pending_taker_sl_id != cid
+            and getattr(ctx.sm, "_pending_taker_sl_id", None) != cid
         ):
             self._order_to_window.pop(cid, None)
             self._pending_cancel_cids.discard(cid)
