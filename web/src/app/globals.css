@@ -1,0 +1,178 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --background: #f8fafc;
+  --foreground: #0f172a;
+  --card: #ffffff;
+  --card-foreground: #0f172a;
+  --popover: #ffffff;
+  --popover-foreground: #0f172a;
+  --primary: #0891b2;
+  --primary-foreground: #ffffff;
+  --secondary: #f1f5f9;
+  --secondary-foreground: #0f172a;
+  --muted: #f1f5f9;
+  --muted-foreground: #64748b;
+  --accent: #e2e8f0;
+  --accent-foreground: #0f172a;
+  --destructive: #e11d48;
+  --destructive-foreground: #ffffff;
+  --border: #e2e8f0;
+  --input: #cbd5e1;
+  --ring: #0891b2;
+  --radius: 0.625rem;
+
+  /* Precision semantic telemetry tokens */
+  --telemetry-cyan: #0891b2;
+  --telemetry-emerald: #059669;
+  --telemetry-amber: #d97706;
+  --telemetry-rose: #e11d48;
+  --surface-elevated: #ffffff;
+  --surface-subtle: #f1f5f9;
+  --chart-grid: rgba(15, 23, 42, 0.08);
+  --chart-axis: #64748b;
+}
+
+.dark {
+  --background: #06090f;
+  --foreground: #e2e8f0;
+  --card: #0c121e;
+  --card-foreground: #f1f5f9;
+  --popover: #101827;
+  --popover-foreground: #f1f5f9;
+  --primary: #22d3ee;
+  --primary-foreground: #04131c;
+  --secondary: #101827;
+  --secondary-foreground: #e2e8f0;
+  --muted: #101827;
+  --muted-foreground: #94a3b8;
+  --accent: #162033;
+  --accent-foreground: #f8fafc;
+  --destructive: #f43f5e;
+  --destructive-foreground: #fff1f2;
+  --border: rgba(148, 163, 184, 0.14);
+  --input: rgba(148, 163, 184, 0.22);
+  --ring: #22d3ee;
+
+  --telemetry-cyan: #22d3ee;
+  --telemetry-emerald: #10b981;
+  --telemetry-amber: #f59e0b;
+  --telemetry-rose: #f43f5e;
+  --surface-elevated: #101827;
+  --surface-subtle: #0a101b;
+  --chart-grid: rgba(148, 163, 184, 0.1);
+  --chart-axis: #64748b;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-telemetry-cyan: var(--telemetry-cyan);
+  --color-telemetry-emerald: var(--telemetry-emerald);
+  --color-telemetry-amber: var(--telemetry-amber);
+  --color-telemetry-rose: var(--telemetry-rose);
+  --color-surface-elevated: var(--surface-elevated);
+  --color-surface-subtle: var(--surface-subtle);
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+
+  html {
+    color-scheme: dark;
+  }
+
+  html:not(.dark) {
+    color-scheme: light;
+  }
+
+  body {
+    background-color: var(--background);
+    color: var(--foreground);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}
+
+/* Precision subtle background grid accent for quant terminal feel */
+.terminal-grid-bg {
+  background-image:
+    radial-gradient(circle at 18% 0%, rgba(34, 211, 238, 0.045), transparent 42%),
+    radial-gradient(circle at 88% 0%, rgba(16, 185, 129, 0.03), transparent 36%);
+}
+
+html:not(.dark) .terminal-grid-bg {
+  background-image:
+    radial-gradient(circle at 18% 0%, rgba(8, 145, 178, 0.045), transparent 42%),
+    radial-gradient(circle at 88% 0%, rgba(5, 150, 105, 0.03), transparent 36%);
+}
+
+/* Subtle telemetry breathing pulse */
+@keyframes telemetry-breathe {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.88);
+  }
+}
+
+.animate-telemetry-dot {
+  animation: telemetry-breathe 2.4s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-telemetry-dot {
+    animation: none;
+  }
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.22);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.36);
+}

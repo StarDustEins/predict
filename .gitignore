@@ -15,3 +15,9 @@ htmlcov/
 build/
 dist/
 *.egg-info/
+
+# Next.js frontend
+web/node_modules/
+web/.next/
+web/out/
+web/tsconfig.tsbuildinfo

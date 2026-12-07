@@ -1,0 +1,361 @@
+export type DataSource = "sqlite" | "demo" | "offline";
+export type ModeFilter = "ALL" | "LIVE" | "PAPER";
+export type RiskTier =
+  | "PROFIT"
+  | "WARMUP"
+  | "SMALL_LOSS"
+  | "DEMOTED_PAPER"
+  | "PAPER"
+  | string;
+
+export interface HealthResponse {
+  status: string;
+  version: string;
+  service_name: string;
+  data_source: DataSource;
+  db_path: string;
+  db_exists: boolean;
+  manifest_path: string;
+  timestamp_utc: string;
+}
+
+export interface OverviewKpis {
+  net_pnl: number;
+  live_net_pnl: number;
+  paper_net_pnl: number;
+  roi_pct: number;
+  win_rate_pct: number;
+  profit_factor: number | null;
+  total_windows: number;
+  traded_windows: number;
+  wins: number;
+  losses: number;
+  total_volume: number;
+  total_fees: number;
+  merged_shares: number;
+  total_fills: number;
+  maker_fills: number;
+  taker_fills: number;
+  maker_ratio_pct: number;
+  live_strategy_count: number;
+  paper_strategy_count: number;
+  open_checkpoints: number;
+  wallet_equity_usdc: number;
+  allocated_pct: number;
+  idle_cash_pct: number;
+}
+
+export interface EquityPoint {
+  ts_utc: string;
+  ts_bj: string;
+  label: string;
+  cumulative_pnl: number;
+  window_pnl: number;
+  live_pnl: number;
+  paper_pnl: number;
+  drawdown: number;
+}
+
+export interface StrategySummary {
+  strategy_id: string;
+  label: string;
+  strategy_class: string;
+  mode: "LIVE" | "PAPER" | string;
+  symbol: string;
+  timeframe: string;
+  market?: string;
+  feed_type?: string;
+  uses_binance?: boolean;
+  risk_tier: RiskTier;
+  base_weight_pct: number;
+  dynamic_weight_pct: number;
+  pool_usdc: number;
+  wins: number;
+  losses: number;
+  traded_windows: number;
+  total_windows?: number;
+  win_rate_pct: number;
+  net_pnl: number;
+  roi_pct: number;
+  rolling_pnl?: number;
+  rolling_roi_pct?: number;
+  drawdown?: number;
+  max_drawdown?: number;
+  consecutive_losses?: number;
+  merged_shares?: number;
+  total_volume?: number;
+  maker_ratio_pct?: number;
+  bet_mode?: string;
+  reason?: string;
+  enabled?: boolean;
+  status?: string;
+}
+
+export interface WindowRecord {
+  window_id?: string | number;
+  ts_utc?: string;
+  ts_bj: string;
+  strategy_id: string;
+  strategy_label?: string;
+  mode: string;
+  symbol: string;
+  timeframe?: string;
+  condition_id: string;
+  winner?: "UP" | "DN" | "DOWN" | string;
+  up_shares?: number;
+  dn_shares?: number;
+  merged_shares?: number;
+  cost_usdc: number;
+  payout_usdc?: number;
+  fees_usdc?: number;
+  net_pnl: number;
+  roi_pct?: number;
+  fills_count?: number;
+  status?: string;
+}
+
+export interface FillRecord {
+  fill_id?: string | number;
+  order_id: string;
+  ts_utc?: string;
+  ts_bj: string;
+  strategy_id: string;
+  strategy_label?: string;
+  mode: string;
+  symbol: string;
+  condition_id: string;
+  side: string;
+  outcome: "UP" | "DN" | "DOWN" | string;
+  liquidity: "MAKER" | "TAKER" | string;
+  price: number;
+  shares: number;
+  notional_usdc: number;
+  fee_usdc?: number;
+}
+
+export interface CheckpointRecord {
+  strategy_id: string;
+  strategy_label?: string;
+  mode: string;
+  symbol: string;
+  timeframe?: string;
+  condition_id: string;
+  up_shares: number;
+  dn_shares: number;
+  merged_shares: number;
+  up_vwap?: number;
+  dn_vwap?: number;
+  cost_usdc?: number;
+  pending_redeem_usdc: number;
+  updated_at_bj?: string;
+  expires_at_bj?: string;
+  status?: string;
+}
+
+export interface OverviewResponse {
+  data_source: DataSource;
+  service_name: string;
+  mode_filter: ModeFilter;
+  generated_at_utc: string;
+  kpis: OverviewKpis;
+  equity_curve: EquityPoint[];
+  strategies: StrategySummary[];
+  recent_windows: WindowRecord[];
+  open_checkpoints: CheckpointRecord[];
+}
+
+export interface StrategiesResponse {
+  data_source: DataSource;
+  service_name: string;
+  total: number;
+  live_count: number;
+  paper_count: number;
+  strategies: StrategySummary[];
+}
+
+export interface StrategyDetailResponse {
+  data_source: DataSource;
+  strategy: StrategySummary;
+  params: Record<string, unknown>;
+  equity_curve: EquityPoint[];
+  recent_windows: WindowRecord[];
+  recent_fills: FillRecord[];
+}
+
+export interface TradesResponse {
+  data_source: DataSource;
+  tab: "windows" | "fills";
+  total: number;
+  limit: number;
+  offset: number;
+  windows: WindowRecord[];
+  fills: FillRecord[];
+}
+
+export interface CheckpointsResponse {
+  data_source: DataSource;
+  count: number;
+  checkpoints: CheckpointRecord[];
+}
+
+export interface RiskDecision {
+  strategy_id: string;
+  label?: string;
+  mode: string;
+  tier: RiskTier;
+  wins: number;
+  losses: number;
+  net_pnl: number;
+  roi_pct: number;
+  rolling_pnl: number;
+  rolling_roi_pct?: number;
+  drawdown: number;
+  consecutive_losses?: number;
+  base_weight_pct: number;
+  dynamic_weight_pct: number;
+  pool_usdc: number;
+  bet_mode: string;
+  reason: string;
+  can_demote?: boolean;
+  can_promote?: boolean;
+}
+
+export interface RiskEvent {
+  event_id?: string | number;
+  ts_utc?: string;
+  ts_bj: string;
+  strategy_id: string;
+  strategy_label?: string;
+  prev_tier: RiskTier;
+  new_tier: RiskTier;
+  dynamic_weight_pct: number;
+  reason: string;
+  actor?: string;
+}
+
+export interface RiskConfig {
+  rebalance_interval_min?: number;
+  rebalance_schedule?: string;
+  max_allocation_pct?: number;
+  min_idle_cash_pct?: number;
+  demote_drawdown_pct?: number;
+  profit_boost_multiplier?: number;
+  [key: string]: unknown;
+}
+
+export interface RiskResponse {
+  data_source: DataSource;
+  evaluated_at_utc: string;
+  wallet_equity_usdc: number;
+  total_allocated_pct: number;
+  idle_cash_pct: number;
+  config: RiskConfig;
+  decisions: RiskDecision[];
+  events: RiskEvent[];
+}
+
+export interface RiskActionResponse {
+  ok: boolean;
+  strategy_id: string;
+  action: string;
+  new_tier: RiskTier;
+  message: string;
+  data_source: DataSource;
+}
+
+export interface ServerInfo {
+  hostname: string;
+  os: string;
+  python_version?: string;
+  uptime_sec?: number;
+  uptime_human?: string;
+  cpu_cores: number;
+  cpu_load_1m: number;
+  cpu_load_5m?: number;
+  cpu_load_15m?: number;
+  cpu_pct?: number;
+  ram_used_bytes: number;
+  ram_total_bytes: number;
+  ram_pct: number;
+  disk_used_bytes: number;
+  disk_total_bytes: number;
+  disk_pct: number;
+  nofile_soft?: number;
+  nofile_hard?: number;
+  open_fds?: number;
+  sqlite?: {
+    db_path: string;
+    file_size_bytes: number;
+    wal_size_bytes: number;
+    journal_mode: string;
+    integrity: string;
+    page_count?: number;
+  };
+  systemd?: {
+    service_name: string;
+    active_state: string;
+    sub_state?: string;
+    pid?: number | null;
+    memory_human?: string;
+    started_at?: string;
+  };
+}
+
+export interface LatencyEndpoint {
+  name: string;
+  url?: string;
+  p50_ms: number | null;
+  p95_ms: number | null;
+  jitter_ms: number | null;
+  ok_rate_pct: number;
+  http_status: number | string | null;
+  error?: string | null;
+}
+
+export interface LatencyResponse {
+  timestamp_utc: string;
+  proxy_url?: string | null;
+  clock_skew_ms: number | null;
+  clock_source?: string | null;
+  endpoints: LatencyEndpoint[];
+}
+
+export interface MaintenanceConfig {
+  schedule_bj?: string;
+  unclaimed_redeem_sweep?: boolean;
+  portfolio_rebalance?: boolean;
+  cold_telemetry_archive?: boolean;
+  sqlite_backup?: boolean;
+  env_audit?: boolean;
+  [key: string]: unknown;
+}
+
+export interface MaintenanceRun {
+  run_id?: string | number;
+  ts_bj: string;
+  trigger: string;
+  status: "OK" | "FAIL" | string;
+  duration_sec: number;
+  redeemed_usdc: number;
+  env_grade?: string;
+  env_score?: number;
+  notes?: string;
+}
+
+export interface TearsheetReport {
+  name: string;
+  title?: string;
+  strategy_id?: string;
+  size_bytes?: number;
+  modified_bj?: string;
+  url?: string;
+}
+
+export interface OpsResponse {
+  data_source: DataSource;
+  server: ServerInfo;
+  latency: LatencyResponse;
+  daily_maintenance_config: MaintenanceConfig;
+  maintenance_runs: MaintenanceRun[];
+  reports: TearsheetReport[];
+}
