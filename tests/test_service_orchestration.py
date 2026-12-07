@@ -1096,10 +1096,12 @@ def test_dynamic_allocated_budget_pct_scaling_and_manifest_guard() -> None:
     live_slots = [s for s in manifest.enabled_strategies if (s.mode or manifest.mode) == "live"]
     pcts = [s.allocated_budget_pct for s in live_slots]
     assert all(p is not None and 0.0 < p <= 1.0 for p in pcts)
-    assert sum(float(p) for p in pcts if p is not None) == pytest.approx(1.0)
+    # 70% live base deployment + 30% permanent cash reserve
+    assert manifest.portfolio_risk.cash_reserve_pct == pytest.approx(0.30)
+    assert sum(float(p) for p in pcts if p is not None) == pytest.approx(0.70)
 
-    # Every live strategy must be active (not paused) at current $94.64 wallet equity
-    for wallet_eq in (94.64, 200.0, 500.0):
+    # Every live strategy must be active (not paused) and bounded in single-bet risk at $90+
+    for wallet_eq in (90.0, 94.64, 200.0, 500.0):
         for slot in live_slots:
             params = load_params(RESEARCH_DIR.parent.parent / slot.config)
             pool = wallet_eq * float(slot.allocated_budget_pct or 0.0)
@@ -1112,6 +1114,10 @@ def test_dynamic_allocated_budget_pct_scaling_and_manifest_guard() -> None:
             assert dec.pause_build is False, f"{slot.id} paused at ${wallet_eq}: {dec.reason}"
             assert dec.clip_shares >= 5.0
             assert dec.max_net_shares >= dec.clip_shares
+            est_bet_usdc = dec.clip_shares * params.dynamic_ref_entry_price
+            assert est_bet_usdc / wallet_eq <= 0.08, (
+                f"{slot.id} single-bet risk {est_bet_usdc / wallet_eq:.1%} > 8% at ${wallet_eq}"
+            )
 
     # Verify live strategy._free_collateral() & _sizing_balances() have zero recursion with pct
     p15 = load_params(RESEARCH_DIR / "btc_15m_pure_poly_live.json")

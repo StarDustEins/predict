@@ -146,20 +146,21 @@ def test_profit_percentage_allocation_and_warmup_protection() -> None:
     ]
     plan = evaluate_portfolio_risk(metrics, wallet_equity_usdc=96.80)
 
-    assert plan.total_allocated_pct == pytest.approx(1.0, abs=1e-4)
+    # Permanent 30% cash reserve -> max deployable live allocation is 70%
+    assert plan.total_allocated_pct == pytest.approx(0.70, abs=1e-4)
+    assert plan.idle_cash_pct == pytest.approx(0.30, abs=1e-4)
     assert plan.decisions["POLY-PURE-BTC15M"].tier == RiskTier.PROFIT
     assert plan.decisions["POLY-HAR-BTC60M"].tier == RiskTier.PROFIT
     assert plan.decisions["POLY-PURE-BTC5M-L1"].tier == RiskTier.PROFIT
     assert plan.decisions["POLY-TWAP-END-15M"].tier == RiskTier.WARMUP
     assert plan.decisions["POLY-TWAP-END-15M"].allocated_budget_pct == pytest.approx(0.07)
 
-    # Strong ROI strategy (HAR-MR-1h) gets boosted share & higher risk_scale than weak 5m
-    assert plan.decisions["POLY-HAR-BTC60M"].allocated_budget_pct > 0.30
+    # Strong ROI strategy (HAR-MR-1h) gets higher risk_scale than weak 5m; single cap <= 35%
     assert (
         plan.decisions["POLY-HAR-BTC60M"].risk_scale
         > plan.decisions["POLY-PURE-BTC5M-L1"].risk_scale
     )
-    assert all(d.allocated_budget_pct <= 0.50 + 1e-6 for d in plan.decisions.values())
+    assert all(d.allocated_budget_pct <= 0.35 + 1e-6 for d in plan.decisions.values())
 
 
 def test_small_loss_clamps_to_minimum_quota_and_min_bet_floor() -> None:
@@ -190,10 +191,11 @@ def test_small_loss_clamps_to_minimum_quota_and_min_bet_floor() -> None:
     assert d_small.demoted_to_paper is False
     assert d_small.allocated_budget_pct == pytest.approx(0.06, abs=1e-4)
 
-    # Freed 14% flows cleanly to the two PROFIT strategies (capped at 50% each -> 94% + 6% = 100%)
+    # Remaining deployable budget (70% - 6% = 64%) flows to the two PROFIT strategies (<=35% each)
     assert plan.decisions["S_WIN1"].allocated_budget_pct + plan.decisions[
         "S_WIN2"
-    ].allocated_budget_pct == pytest.approx(0.94, abs=1e-4)
+    ].allocated_budget_pct == pytest.approx(0.64, abs=1e-4)
+    assert plan.idle_cash_pct == pytest.approx(0.30, abs=1e-4)
 
     # Verify sizing.py respects force_min_bet=True strictly
     params = StrategyParams(
@@ -261,9 +263,9 @@ def test_major_loss_demotes_to_paper_and_reclaims_budget(case_kwargs: dict[str, 
     assert blown.allocated_budget_pct == 0.0
     assert blown.bet_size_mode == BetSizeMode.PAPER_ONLY
 
-    # Single remaining PROFIT strategy is capped at max_strategy_pct=0.50; excess stays idle!
-    assert plan.decisions["S_PROFIT"].allocated_budget_pct == pytest.approx(0.50)
-    assert plan.idle_cash_pct == pytest.approx(0.50)
+    # Single remaining PROFIT strategy is capped at max_strategy_pct=0.35; excess stays idle!
+    assert plan.decisions["S_PROFIT"].allocated_budget_pct == pytest.approx(0.35)
+    assert plan.idle_cash_pct == pytest.approx(0.65)
 
 
 def test_never_forces_capital_into_losing_strategies_when_no_profit_exists() -> None:
@@ -541,7 +543,10 @@ def test_live_manifest_loads_with_permanent_portfolio_risk_and_pure_5m_l0() -> N
     """Production manifest has permanent portfolio_risk enabled and Pure-5m tightened to L0."""
     manifest = load_service_manifest("config/research/live_service_btc_hybrid_1h_har.json")
     assert manifest.portfolio_risk.enabled is True
-    assert manifest.portfolio_risk.auto_promote_from_paper is False
+    assert manifest.portfolio_risk.cash_reserve_pct == pytest.approx(0.30)
+    assert manifest.portfolio_risk.upgrades_only_at_daily_maintenance is True
+    assert manifest.portfolio_risk.auto_promote_from_paper is True
+    assert manifest.portfolio_risk.max_strategy_pct == pytest.approx(0.35)
     assert manifest.portfolio_risk.small_loss_min_pct == pytest.approx(0.06)
     assert manifest.portfolio_risk.major_loss_pool_pct == pytest.approx(0.25)
 
@@ -719,3 +724,139 @@ def test_apply_risk_directive_scales_hwm_on_pool_resize() -> None:
     )
     assert strat._bankroll_tracker.peak_equity_usdc == pytest.approx(6.0, rel=1e-4)
     assert strat._bankroll_tracker._last_flat_equity == pytest.approx(5.7, rel=1e-4)
+
+
+def test_intraday_downgrade_only_and_daily_0600_upgrade_ratchet() -> None:
+    """Intraday rebalance allows immediate downgrades/cuts only; upgrades unlock at 06:00."""
+    cfg = PortfolioRiskConfig(
+        cash_reserve_pct=0.30,
+        upgrades_only_at_daily_maintenance=True,
+        auto_promote_from_paper=True,
+        recovery_min_paper_trades=10,
+        recovery_min_paper_roi=0.03,
+        max_strategy_pct=0.35,
+    )
+    prev_states = {
+        "S_PROFIT_HOLD": PersistedRiskState(
+            strategy_id="S_PROFIT_HOLD",
+            tier=RiskTier.PROFIT,
+            allocated_budget_pct=0.26,
+            bet_size_mode=BetSizeMode.PERCENTAGE,
+            risk_scale=1.0,
+            reason="profit_ok",
+            updated_at_utc="2026-12-07T00:00:00+00:00",
+        ),
+        "S_DOWNGRADE": PersistedRiskState(
+            strategy_id="S_DOWNGRADE",
+            tier=RiskTier.PROFIT,
+            allocated_budget_pct=0.18,
+            bet_size_mode=BetSizeMode.PERCENTAGE,
+            risk_scale=1.0,
+            reason="profit_ok",
+            updated_at_utc="2026-12-07T00:00:00+00:00",
+        ),
+        "S_SMALL_RECOVERED": PersistedRiskState(
+            strategy_id="S_SMALL_RECOVERED",
+            tier=RiskTier.SMALL_LOSS,
+            allocated_budget_pct=0.06,
+            bet_size_mode=BetSizeMode.MIN_FLOOR,
+            risk_scale=0.5,
+            reason="small_loss_earlier",
+            updated_at_utc="2026-12-07T00:00:00+00:00",
+        ),
+        "S_PAPER_RECOVERED": PersistedRiskState(
+            strategy_id="S_PAPER_RECOVERED",
+            tier=RiskTier.DEMOTED_PAPER,
+            allocated_budget_pct=0.0,
+            bet_size_mode=BetSizeMode.PAPER_ONLY,
+            risk_scale=0.0,
+            reason="major_loss_earlier",
+            updated_at_utc="2026-12-07T00:00:00+00:00",
+            demoted_at_utc="2026-12-07T00:00:00+00:00",
+        ),
+    }
+    metrics = [
+        _make_metrics(
+            "S_PROFIT_HOLD",
+            base_pct=0.26,
+            trades=20,
+            wins=18,
+            losses=2,
+            net_pnl=18.0,
+            total_cost=200.0,
+        ),
+        # Suffers major loss -> must downgrade IMMEDIATELY intraday
+        _make_metrics(
+            "S_DOWNGRADE",
+            base_pct=0.18,
+            trades=6,
+            wins=1,
+            losses=5,
+            net_pnl=-16.0,
+            total_cost=60.0,
+            consecutive_losses=4,
+        ),
+        # Recovered to profitable -> must NOT upgrade intraday, ONLY at 06:00
+        _make_metrics(
+            "S_SMALL_RECOVERED",
+            base_pct=0.12,
+            trades=10,
+            wins=9,
+            losses=1,
+            net_pnl=6.0,
+            total_cost=60.0,
+        ),
+        # Qualified paper recovery (12W/0L, +10% ROI) -> must NOT upgrade intraday, ONLY at 06:00
+        _make_metrics(
+            "S_PAPER_RECOVERED",
+            base_pct=0.08,
+            trades=6,
+            wins=2,
+            losses=4,
+            net_pnl=-10.0,
+            total_cost=50.0,
+            paper_trades=12,
+            paper_wins=12,
+            paper_losses=0,
+            paper_pnl=6.0,
+            paper_cost=60.0,
+        ),
+    ]
+
+    # 1) Intraday evaluation (allow_upgrades=False):
+    intraday = evaluate_portfolio_risk(
+        metrics,
+        previous_states=prev_states,
+        wallet_equity_usdc=100.0,
+        config=cfg,
+        allow_upgrades=False,
+    )
+    # Downgrade executes IMMEDIATELY
+    assert intraday.decisions["S_DOWNGRADE"].tier == RiskTier.DEMOTED_PAPER
+    assert intraday.decisions["S_DOWNGRADE"].allocated_budget_pct == 0.0
+    # Upgrades are BLOCKED intraday
+    assert intraday.decisions["S_SMALL_RECOVERED"].tier == RiskTier.SMALL_LOSS
+    assert "[upgrade_at_06:00]" in intraday.decisions["S_SMALL_RECOVERED"].reason
+    assert intraday.decisions["S_PAPER_RECOVERED"].tier == RiskTier.DEMOTED_PAPER
+    assert "[upgrade_at_06:00]" in intraday.decisions["S_PAPER_RECOVERED"].reason
+    # Profit sibling does NOT expand above previous 26% intraday; freed capital goes to cash reserve
+    assert intraday.decisions["S_PROFIT_HOLD"].allocated_budget_pct == pytest.approx(0.26)
+    assert intraday.idle_cash_pct >= 0.68 - 1e-4
+
+    # 2) Daily 06:00 maintenance evaluation (allow_upgrades=True):
+    daily = evaluate_portfolio_risk(
+        metrics,
+        previous_states=prev_states,
+        wallet_equity_usdc=100.0,
+        config=cfg,
+        allow_upgrades=True,
+    )
+    assert daily.decisions["S_DOWNGRADE"].tier == RiskTier.DEMOTED_PAPER
+    assert daily.decisions["S_SMALL_RECOVERED"].tier == RiskTier.PROFIT
+    assert daily.decisions["S_PAPER_RECOVERED"].tier == RiskTier.SMALL_LOSS
+    assert daily.decisions["S_PAPER_RECOVERED"].manual_override == "PROBATION"
+    # Pool expansion unlocked at 06:00 while strictly preserving >= 30% cash reserve
+    assert daily.decisions["S_PROFIT_HOLD"].allocated_budget_pct > 0.26
+    assert daily.decisions["S_PROFIT_HOLD"].allocated_budget_pct <= 0.35 + 1e-6
+    assert daily.total_allocated_pct <= 0.70 + 1e-6
+    assert daily.idle_cash_pct >= 0.30 - 1e-6

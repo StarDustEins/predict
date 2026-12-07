@@ -1136,6 +1136,7 @@ class MultiStrategyRuntime:
         *,
         persist: bool = True,
         notify: bool = True,
+        allow_upgrades: bool = False,
     ) -> PortfolioAllocationPlan | None:
         """Evaluate live performance, update dynamic % pools, min-bet floors & paper demotions."""
         if not self.portfolio_risk.enabled or self.mode != "live":
@@ -1196,6 +1197,7 @@ class MultiStrategyRuntime:
             previous_states=prev_states,
             wallet_equity_usdc=wallet_eq,
             config=self.portfolio_risk,
+            allow_upgrades=allow_upgrades,
         )
         self.last_risk_plan = plan
 
@@ -1478,7 +1480,13 @@ class MultiStrategyRuntime:
             get_wallet_equity_fn=self._current_wallet_equity_usdc,
             refresh_wallet_fn=_refresh_wallet,
             rebalance_fn=(
-                (lambda: self.rebalance_portfolio_risk(persist=not dry_run, notify=not dry_run))
+                (
+                    lambda: self.rebalance_portfolio_risk(
+                        persist=not dry_run,
+                        notify=not dry_run,
+                        allow_upgrades=True,
+                    )
+                )
                 if self.portfolio_risk.enabled
                 else None
             ),

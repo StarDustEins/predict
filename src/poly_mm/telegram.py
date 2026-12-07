@@ -1025,13 +1025,16 @@ def format_risk_allocation_card(
     t_str = _short_time(time_bj)
     lines: list[str] = [f"🕐 {t_str}"]
     if wallet_equity_usdc is not None:
+        reserve_usdc = wallet_equity_usdc * idle_cash_pct
         lines.append(
             f"💼 实盘净值 ${wallet_equity_usdc:.2f} · "
-            f"已分配 {total_allocated_pct * 100.0:.0f}% · 闲置 {idle_cash_pct * 100.0:.0f}%"
+            f"实盘分配 {total_allocated_pct * 100.0:.0f}% · "
+            f"现金预留 {idle_cash_pct * 100.0:.0f}% (${reserve_usdc:.2f})"
         )
     else:
         lines.append(
-            f"💼 实盘分配 {total_allocated_pct * 100.0:.0f}% · 闲置 {idle_cash_pct * 100.0:.0f}%"
+            f"💼 实盘分配 {total_allocated_pct * 100.0:.0f}% · "
+            f"现金预留 {idle_cash_pct * 100.0:.0f}%"
         )
     lines.append("")
     if not decisions:

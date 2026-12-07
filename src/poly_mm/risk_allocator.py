@@ -55,6 +55,14 @@ class RiskTier(StrEnum):
     DEMOTED_PAPER = "DEMOTED_PAPER"
 
 
+_TIER_RANK: dict[RiskTier, int] = {
+    RiskTier.DEMOTED_PAPER: 0,
+    RiskTier.SMALL_LOSS: 1,
+    RiskTier.WARMUP: 2,
+    RiskTier.PROFIT: 3,
+}
+
+
 class BetSizeMode(StrEnum):
     """Bet-sizing regime enforced by the portfolio risk allocator."""
 
@@ -70,6 +78,11 @@ class PortfolioRiskConfig(BaseModel):
 
     enabled: bool = True
     rebalance_interval_sec: float = Field(default=60.0, ge=5.0, le=3600.0)
+    # Permanent cash buffer never allocated to live strategy pools (e.g. 0.30 = 30% reserve)
+    cash_reserve_pct: float = Field(default=0.30, ge=0.0, le=0.80)
+    # Asymmetric ratchet: downgrades & pool cuts apply immediately intraday, while tier
+    # upgrades and pool expansions occur only during daily maintenance (06:00 UTC+8).
+    upgrades_only_at_daily_maintenance: bool = True
 
     # Sample-size & rolling evaluation guards
     min_trades_for_eval: int = Field(default=3, ge=1, le=50)
@@ -79,8 +92,8 @@ class PortfolioRiskConfig(BaseModel):
 
     # Tier 1: PROFIT percentage allocation & bet scaling
     min_profit_weight_pct: float = Field(default=0.08, ge=0.01, le=0.50)
-    max_strategy_pct: float = Field(default=0.50, ge=0.10, le=0.90)
-    warmup_max_pct: float = Field(default=0.12, ge=0.02, le=0.50)
+    max_strategy_pct: float = Field(default=0.35, ge=0.10, le=0.90)
+    warmup_max_pct: float = Field(default=0.08, ge=0.02, le=0.50)
     roi_score_weight: float = Field(default=2.5, ge=0.0, le=20.0)
     wr_score_weight: float = Field(default=1.0, ge=0.0, le=10.0)
     dd_score_penalty: float = Field(default=1.5, ge=0.0, le=10.0)
@@ -105,8 +118,8 @@ class PortfolioRiskConfig(BaseModel):
     major_loss_dd_pct: float = Field(default=0.30, ge=0.08, le=0.90)
     max_consecutive_losses: int = Field(default=4, ge=2, le=20)
 
-    # Recovery / promotion policy (strict safety: manual approval by default)
-    auto_promote_from_paper: bool = False
+    # Recovery / promotion policy (evaluated during daily maintenance when upgrades unlock)
+    auto_promote_from_paper: bool = True
     recovery_min_paper_trades: int = Field(default=10, ge=3, le=200)
     recovery_min_paper_roi: float = Field(default=0.03, ge=0.0, le=0.50)
 
@@ -456,6 +469,7 @@ def evaluate_portfolio_risk(
     wallet_equity_usdc: float | None = None,
     config: PortfolioRiskConfig | None = None,
     now_utc: str | None = None,
+    allow_upgrades: bool = True,
 ) -> PortfolioAllocationPlan:
     """Evaluate all live-configured strategies and produce a normalized allocation plan.
 
@@ -471,6 +485,8 @@ def evaluate_portfolio_risk(
     cfg = config or PortfolioRiskConfig()
     prev_map = previous_states or {}
     ts_now = now_utc or datetime.now(UTC).isoformat()
+    upgrades_allowed = bool(allow_upgrades or not cfg.upgrades_only_at_daily_maintenance)
+    max_deployable_pct = max(0.0, min(1.0, 1.0 - float(cfg.cash_reserve_pct)))
 
     # Pass 1: Classify every strategy into its tier
     classified: dict[
@@ -499,14 +515,15 @@ def evaluate_portfolio_risk(
             )
             continue
 
-        # Already demoted to paper: sticky unless auto-promotion qualifies
+        # Already demoted to paper: sticky intraday; eligible for probation upgrade at daily 06:00
         if prev_tier == RiskTier.DEMOTED_PAPER:
-            if (
+            paper_qualified = (
                 cfg.auto_promote_from_paper
                 and m.paper_trades_since_demotion >= cfg.recovery_min_paper_trades
                 and m.paper_pnl_since_demotion > 0.0
                 and m.paper_roi_since_demotion >= cfg.recovery_min_paper_roi
-            ):
+            )
+            if paper_qualified and upgrades_allowed:
                 classified[m.strategy_id] = (
                     RiskTier.SMALL_LOSS,
                     (
@@ -521,9 +538,16 @@ def evaluate_portfolio_risk(
                     "PROBATION",
                 )
             else:
+                base_reason = prev.reason if prev is not None else "demoted_paper_sticky"
+                if (
+                    paper_qualified
+                    and not upgrades_allowed
+                    and "[upgrade_at_06:00]" not in base_reason
+                ):
+                    base_reason = f"{base_reason} [upgrade_at_06:00]"
                 classified[m.strategy_id] = (
                     RiskTier.DEMOTED_PAPER,
-                    (prev.reason if prev is not None else "demoted_paper_sticky"),
+                    base_reason,
                     0.0,
                     0.0,
                     demoted_at or ts_now,
@@ -601,6 +625,35 @@ def evaluate_portfolio_risk(
             None,  # Probation graduated!
         )
 
+    # Pass 1b: Asymmetric intraday ratchet — block tier upgrades outside daily maintenance
+    if not upgrades_allowed:
+        for m in metrics_list:
+            prev = prev_map.get(m.strategy_id)
+            if prev is None:
+                continue
+            tier, reason, perf_score, risk_scale, demoted_at, eval_epoch, manual_ov = classified[
+                m.strategy_id
+            ]
+            if _TIER_RANK[tier] > _TIER_RANK[prev.tier]:
+                held_reason = prev.reason or f"held_{prev.tier.value.lower()}"
+                if "[upgrade_at_06:00]" not in held_reason:
+                    held_reason = f"{held_reason} [upgrade_at_06:00]"
+                held_score = (
+                    0.5
+                    if prev.tier == RiskTier.SMALL_LOSS
+                    else (1.0 if prev.tier == RiskTier.WARMUP else 0.0)
+                )
+                held_scale = held_score
+                classified[m.strategy_id] = (
+                    prev.tier,
+                    held_reason,
+                    held_score,
+                    held_scale,
+                    prev.demoted_at_utc,
+                    prev.evaluation_epoch_utc,
+                    prev.manual_override,
+                )
+
     # Pass 2: Allocate fixed/minimum quotas for WARMUP and SMALL_LOSS first
     fixed_allocs: dict[str, float] = {}
     profit_raw_weights: dict[str, float] = {}
@@ -618,15 +671,15 @@ def evaluate_portfolio_risk(
         else:
             profit_raw_weights[m.strategy_id] = max(0.01, m.base_weight_pct) * perf_score
 
-    # Safety normalization if fixed (SMALL_LOSS + WARMUP) alone somehow exceeded 1.0
+    # Safety normalization if fixed (SMALL_LOSS + WARMUP) alone exceeded max deployable budget
     fixed_sum = sum(fixed_allocs.values())
-    if fixed_sum > 1.0:
-        scale = 1.0 / fixed_sum
+    if fixed_sum > max_deployable_pct and fixed_sum > 1e-12:
+        scale = max_deployable_pct / fixed_sum
         fixed_allocs = {k: v * scale for k, v in fixed_allocs.items()}
-        fixed_sum = 1.0
+        fixed_sum = max_deployable_pct
 
-    # Pass 3: Distribute remaining live budget proportionally among PROFIT strategies
-    profit_pool_budget = max(0.0, 1.0 - fixed_sum)
+    # Pass 3: Distribute remaining live deployable budget (<= 1 - cash_reserve_pct) among PROFIT
+    profit_pool_budget = max(0.0, max_deployable_pct - fixed_sum)
     profit_allocs = _distribute_capped_weights(
         profit_raw_weights,
         total_budget=profit_pool_budget,
@@ -634,7 +687,7 @@ def evaluate_portfolio_risk(
         max_cap=cfg.max_strategy_pct,
     )
 
-    # Pass 4: Assemble final decisions
+    # Pass 4: Assemble final decisions (intraday ratchet caps pool expansions until 06:00)
     decisions: dict[str, StrategyRiskDecision] = {}
     total_pct = 0.0
     for m in metrics_list:
@@ -648,7 +701,14 @@ def evaluate_portfolio_risk(
             if tier == RiskTier.PROFIT
             else fixed_allocs[m.strategy_id]
         )
-        pct = round(max(0.0, pct), 6)
+        if (
+            not upgrades_allowed
+            and prev is not None
+            and prev.allocated_budget_pct > 0.0
+            and tier != RiskTier.DEMOTED_PAPER
+        ):
+            pct = min(pct, prev.allocated_budget_pct)
+        pct = round(max(0.0, min(max_deployable_pct, pct)), 6)
         total_pct += pct
 
         if tier == RiskTier.DEMOTED_PAPER:
@@ -692,13 +752,13 @@ def evaluate_portfolio_risk(
             metrics=m,
         )
 
-    total_pct = min(1.0, round(total_pct, 6))
+    total_pct = min(max_deployable_pct, round(total_pct, 6))
     return PortfolioAllocationPlan(
         evaluated_at_utc=ts_now,
         wallet_equity_usdc=wallet_equity_usdc,
         decisions=decisions,
         total_allocated_pct=total_pct,
-        idle_cash_pct=max(0.0, round(1.0 - total_pct, 6)),
+        idle_cash_pct=max(cfg.cash_reserve_pct, round(1.0 - total_pct, 6)),
     )
 
 

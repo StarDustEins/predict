@@ -15,15 +15,17 @@
   "portfolio_risk": {
     "enabled": true,
     "rebalance_interval_sec": 60.0,
+    "cash_reserve_pct": 0.30,
+    "upgrades_only_at_daily_maintenance": true,
     "min_trades_for_eval": 3,
     "min_trades_for_demotion": 5,
     "rolling_window_trades": 10,
     "confidence_trades": 12,
     "min_profit_weight_pct": 0.08,
-    "max_strategy_pct": 0.50,
-    "warmup_max_pct": 0.12,
+    "max_strategy_pct": 0.35,
+    "warmup_max_pct": 0.08,
     "small_loss_min_pct": 0.06,
-    "small_loss_max_pct": 0.10,
+    "small_loss_max_pct": 0.08,
     "min_order_floor_usdc": 5.25,
     "small_loss_min_usdc": 0.25,
     "small_loss_rolling_min_trades": 4,
@@ -36,7 +38,7 @@
     "major_loss_rolling_usdc": 6.0,
     "major_loss_dd_pct": 0.30,
     "max_consecutive_losses": 4,
-    "auto_promote_from_paper": false,
+    "auto_promote_from_paper": true,
     "recovery_min_paper_trades": 10,
     "recovery_min_paper_roi": 0.03,
     "probation_min_trades": 3,
@@ -71,7 +73,7 @@
       "mode": "live",
       "enabled": true,
       "use_binance_feed": false,
-      "allocated_budget_pct": 0.38
+      "allocated_budget_pct": 0.26
     },
     {
       "id": "POLY-PURE-BTC5M-L1",
@@ -80,7 +82,7 @@
       "mode": "live",
       "enabled": true,
       "use_binance_feed": false,
-      "allocated_budget_pct": 0.11
+      "allocated_budget_pct": 0.08
     },
     {
       "id": "POLY-HAR-BTC60M",
@@ -89,7 +91,7 @@
       "mode": "live",
       "enabled": true,
       "use_binance_feed": true,
-      "allocated_budget_pct": 0.30
+      "allocated_budget_pct": 0.18
     },
     {
       "id": "POLY-TWAP-END-15M",
@@ -98,7 +100,7 @@
       "mode": "live",
       "enabled": true,
       "use_binance_feed": true,
-      "allocated_budget_pct": 0.07
+      "allocated_budget_pct": 0.06
     },
     {
       "id": "POLY-TWAP-END-1H",
@@ -107,7 +109,7 @@
       "mode": "live",
       "enabled": true,
       "use_binance_feed": true,
-      "allocated_budget_pct": 0.07
+      "allocated_budget_pct": 0.06
     },
     {
       "id": "POLY-TWAP-END-4H",
@@ -116,7 +118,7 @@
       "mode": "live",
       "enabled": true,
       "use_binance_feed": true,
-      "allocated_budget_pct": 0.07
+      "allocated_budget_pct": 0.06
     },
     {
       "id": "POLY-PAPER-BTC5M-PREOPEN",

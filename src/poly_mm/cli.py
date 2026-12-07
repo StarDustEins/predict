@@ -1545,6 +1545,7 @@ def _evaluate_manifest_risk(
     db_path: Path | None = None,
     wallet_equity_usdc: float | None = None,
     apply: bool = False,
+    allow_upgrades: bool = False,
 ) -> tuple[Any, Path]:
     from poly_mm.risk_allocator import (
         PersistedRiskState,
@@ -1596,6 +1597,7 @@ def _evaluate_manifest_risk(
         previous_states=prev_states,
         wallet_equity_usdc=wallet_equity_usdc,
         config=loaded.portfolio_risk,
+        allow_upgrades=allow_upgrades,
     )
     if apply:
         for dec in plan.decisions.values():
@@ -1715,10 +1717,21 @@ def risk_status(
         float | None,
         typer.Option("--wallet", help="Reference wallet equity (USDC) for dollar preview."),
     ] = None,
+    allow_upgrades: Annotated[
+        bool,
+        typer.Option(
+            "--allow-upgrades",
+            help="Preview 06:00 daily-maintenance upgrade evaluation instead of intraday ratchet.",
+        ),
+    ] = False,
 ) -> None:
     """Inspect live portfolio risk tiers, dynamic % pools, bet modes, and audit history."""
     plan, eff_db = _evaluate_manifest_risk(
-        manifest, db_path=db_path, wallet_equity_usdc=wallet, apply=False
+        manifest,
+        db_path=db_path,
+        wallet_equity_usdc=wallet,
+        apply=False,
+        allow_upgrades=allow_upgrades,
     )
     _render_risk_plan_table(plan, eff_db)
 
@@ -1741,10 +1754,21 @@ def risk_evaluate(
         bool,
         typer.Option("--apply", help="Persist evaluated risk states & events into SQLite."),
     ] = False,
+    allow_upgrades: Annotated[
+        bool,
+        typer.Option(
+            "--allow-upgrades",
+            help="Allow tier upgrades & pool expansions (reserved for daily 06:00 maintenance).",
+        ),
+    ] = False,
 ) -> None:
     """Evaluate (dry-run by default, or --apply) portfolio risk tiers against SQLite ledger."""
     plan, eff_db = _evaluate_manifest_risk(
-        manifest, db_path=db_path, wallet_equity_usdc=wallet, apply=apply
+        manifest,
+        db_path=db_path,
+        wallet_equity_usdc=wallet,
+        apply=apply,
+        allow_upgrades=allow_upgrades,
     )
     _render_risk_plan_table(plan, eff_db)
     if apply:
@@ -1766,6 +1790,13 @@ def risk_demote(
         str,
         typer.Option("--reason", "-r", help="Audit reason for manual demotion."),
     ] = "manual_demote_to_paper",
+    lock_paper: Annotated[
+        bool,
+        typer.Option(
+            "--lock-paper/--allow-daily-recovery",
+            help="Lock in paper until manual promote (default) or allow 06:00 auto-recovery.",
+        ),
+    ] = True,
 ) -> None:
     """Demote a live strategy to Shadow Paper immediately (hot-applied by running service)."""
     from datetime import UTC, datetime
@@ -1792,7 +1823,7 @@ def risk_demote(
             updated_at_utc=now_utc,
             demoted_at_utc=now_utc,
             evaluation_epoch_utc=prev.evaluation_epoch_utc if prev else None,
-            manual_override="FORCE_PAPER",
+            manual_override="FORCE_PAPER" if lock_paper else None,
         ),
     )
     TradeStore.record_risk_tier_event(
@@ -2396,6 +2427,7 @@ def ops_daily_maintenance(
             db_path=eff_db,
             wallet_equity_usdc=wallet_equity,
             apply=not dry_run,
+            allow_upgrades=True,
         )
         return plan
 
