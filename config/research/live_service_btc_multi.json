@@ -11,17 +11,7 @@
   "tg_notify_lifecycle": true,
   "tg_notify_summary": true,
   "tg_include_paper_monitors": true,
-  "paper_monitors": [
-    {
-      "id": "POLY-PAPER-ETH5M",
-      "label": "ETH-Paper",
-      "symbol": "ETH",
-      "interval_mins": 5,
-      "db_path": "/var/lib/poly-mm/eth_paper/trades.db",
-      "status_path": "/var/lib/poly-mm/eth_paper/paper_status.json",
-      "enabled": true
-    }
-  ],
+  "paper_monitors": [],
   "strategies": [
     {
       "id": "POLY-MM-BTC5M",

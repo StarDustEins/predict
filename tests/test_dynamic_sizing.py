@@ -1013,5 +1013,5 @@ def test_config_pydantic_validators_and_compounding_configs_and_cli() -> None:
         )
         assert res_live.exit_code == 0, res_live.output
         assert "Dynamic Sizing" in res_live.output
-        assert "Enabled" in res_live.output
+        assert "dyn(" in res_live.output
         gc.collect()

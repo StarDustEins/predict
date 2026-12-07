@@ -187,7 +187,8 @@ def test_eth_cli_paper_and_live_dry_run() -> None:
         env={"COLUMNS": "200"},
     )
     assert res_paper.exit_code == 0, res_paper.output
-    assert "ETHUSDT.BINANCE" in res_paper.output
+    assert "ETHUSDT.BINANCE" not in res_paper.output
+    assert "100% Polymarket-Native" in res_paper.output
     assert "POLY-PAPER-ETH5M" in res_paper.output
 
     res_live = runner.invoke(
@@ -196,8 +197,18 @@ def test_eth_cli_paper_and_live_dry_run() -> None:
         env={"COLUMNS": "200"},
     )
     assert res_live.exit_code == 0, res_live.output
-    assert "ETHUSDT.BINANCE" in res_live.output
+    assert "ETHUSDT.BINANCE" not in res_live.output
+    assert "100% Polymarket-Native" in res_live.output
     assert "POLY-MM-ETH5M" in res_live.output
+
+    # Legacy opt-in --binance-feed still wires ETHUSDT.BINANCE when explicitly requested
+    res_live_binance = runner.invoke(
+        app,
+        ["live", "--config", str(live_cfg), "--binance-feed", "--dry-run"],
+        env={"COLUMNS": "200"},
+    )
+    assert res_live_binance.exit_code == 0, res_live_binance.output
+    assert "ETHUSDT.BINANCE" in res_live_binance.output
 
 
 def test_ma_warmup_eth_symbol_normalization() -> None:

@@ -4,7 +4,7 @@ Strictly targets the verified ``nautilus_trader==2.0.0rc10`` API surface on Pyth
 - ``LiveNode.builder(...)`` (replaces 1.x ``TradingNode``)
 - ``PolymarketDataClientConfig`` with ``PolymarketUpDownEventSlugConfig``
 - ``PolymarketExecutionClientConfig`` with ``heartbeat_enabled=True``
-- ``BinanceDataClientConfig`` with ``BinanceSpotMarketDataMode.Json`` (public Spot feeds)
+- Optional ``BinanceDataClientConfig`` (disabled by default for 100% Polymarket-native runs)
 """
 
 from __future__ import annotations
@@ -440,12 +440,18 @@ def build_live_node(
     log_level: str = "INFO",
     bypass_logging: bool = False,
     include_exec_client: bool = True,
+    include_binance_client: bool = False,
     cache_config: CacheConfig | None = None,
     exec_engine_config: LiveExecutionEngineConfig | None = None,
     environment: Environment | None = None,
     sandbox_exec_config: SandboxExecutionClientConfig | None = None,
 ) -> LiveNode:
-    """Build a NautilusTrader 2.0 :class:`LiveNode` wired for Polymarket + Binance Spot.
+    """Build a NautilusTrader 2.0 :class:`LiveNode` wired for Polymarket (zero-Binance default).
+
+    By default (``include_binance_client=False``), only the Polymarket data and
+    execution clients are registered — zero Binance WebSocket connections, zero
+    spot instrument subscriptions, and zero Binance startup wait. Pass
+    ``include_binance_client=True`` only for legacy Binance-coupled configs.
 
     When ``sandbox_exec_config`` is supplied, wires NautilusTrader's native
     ``SandboxExecutionClient`` via ``add_simulated_exec_client`` under
@@ -467,11 +473,6 @@ def build_live_node(
         credentials=creds,
         instrument_config=inst_cfg,
     )
-    binance_data_cfg = build_binance_data_config(
-        symbol=symbol,
-        extra_symbols=extra_spot_symbols,
-        credentials=creds,
-    )
 
     logger_cfg = LoggerConfig(
         stdout_level=LogLevel.from_str(log_level.upper()),
@@ -491,8 +492,18 @@ def build_live_node(
         .with_cache_config(resolved_cache_cfg)
         .with_exec_engine_config(resolved_exec_engine_cfg)
         .add_data_client(POLYMARKET, PolymarketDataClientFactory(), poly_data_cfg)
-        .add_data_client(BINANCE, BinanceDataClientFactory(), binance_data_cfg)
     )
+    if include_binance_client:
+        binance_data_cfg = build_binance_data_config(
+            symbol=symbol,
+            extra_symbols=extra_spot_symbols,
+            credentials=creds,
+        )
+        builder = builder.add_data_client(
+            BINANCE,
+            BinanceDataClientFactory(),
+            binance_data_cfg,
+        )
 
     if sandbox_exec_config is not None:
         builder = builder.add_simulated_exec_client(
@@ -524,12 +535,65 @@ def build_live_node(
     return node
 
 
+def build_paper_node(
+    *,
+    symbol: str = "BTC",
+    extra_spot_symbols: Sequence[str] = (),
+    interval_mins: int = 5,
+    periods: int = 6,
+    credentials: LiveCredentials | None = None,
+    strategy: Any | None = None,
+    strategies: Sequence[Any] | None = None,
+    instrument_config: PolymarketInstrumentProviderConfig | None = None,
+    node_name: str = "poly-mm-paper",
+    trader_id: str | None = None,
+    log_level: str = "INFO",
+    bypass_logging: bool = False,
+    include_binance_client: bool = False,
+    taker_fee_theta: float = 0.05,
+    base_latency_ms: int = 120,
+    cancel_latency_ms: int = 120,
+    cache_config: CacheConfig | None = None,
+    sandbox_exec_config: SandboxExecutionClientConfig | None = None,
+) -> LiveNode:
+    """Build a NautilusTrader 2.0 Sandbox paper ``LiveNode`` (zero-Binance default)."""
+    resolved_sandbox_cfg = sandbox_exec_config or build_sandbox_exec_config(
+        taker_fee_theta=taker_fee_theta,
+        base_latency_ms=base_latency_ms,
+        cancel_latency_ms=cancel_latency_ms,
+    )
+    resolved_trader_id = (
+        trader_id or f"POLY-PAPER-{symbol.strip().upper().removesuffix('USDT')}-{interval_mins}M"
+    )
+    return build_live_node(
+        symbol=symbol,
+        extra_spot_symbols=extra_spot_symbols,
+        interval_mins=interval_mins,
+        periods=periods,
+        credentials=credentials,
+        strategy=strategy,
+        strategies=strategies,
+        instrument_config=instrument_config,
+        node_name=node_name,
+        trader_id=resolved_trader_id,
+        reconciliation=False,
+        log_level=log_level,
+        bypass_logging=bypass_logging,
+        include_exec_client=False,
+        include_binance_client=include_binance_client,
+        cache_config=cache_config,
+        environment=Environment.SANDBOX,
+        sandbox_exec_config=resolved_sandbox_cfg,
+    )
+
+
 def check_live_readiness(
     *,
     credentials: LiveCredentials | None = None,
     symbol: str = "BTC",
     interval_mins: int = 5,
     periods: int = 3,
+    include_binance_client: bool = False,
 ) -> dict[str, Any]:
     """Run non-destructive live-readiness diagnostics (for ``poly-mm doctor``)."""
     import nautilus_trader
@@ -572,10 +636,11 @@ def check_live_readiness(
             heartbeat_enabled=True,
             max_retries=3,
         )
-        binance_data_cfg = build_binance_data_config(symbol=symbol, credentials=creds)
+        if include_binance_client:
+            binance_data_cfg = build_binance_data_config(symbol=symbol, credentials=creds)
+            assert binance_data_cfg.spot_market_data_mode == BinanceSpotMarketDataMode.Json
         sandbox_cfg = build_sandbox_exec_config()
         assert poly_exec_cfg.heartbeat_enabled is True
-        assert binance_data_cfg.spot_market_data_mode == BinanceSpotMarketDataMode.Json
         assert poly_data_cfg.subscribe_new_markets is False
         assert poly_data_cfg.auto_load_missing_instruments is False
         assert sandbox_cfg.venue == POLYMARKET_VENUE
@@ -611,7 +676,8 @@ def check_live_readiness(
             "http_timeout_secs": 10,
             "retry_delay_initial_ms": 150,
             "retry_delay_max_ms": 1000,
-            "binance_spot_mode": "Json",
+            "binance_enabled": include_binance_client,
+            "binance_spot_mode": "Json" if include_binance_client else "disabled",
             "symbol": symbol.upper(),
             "interval_mins": interval_mins,
         },
@@ -649,6 +715,7 @@ __all__ = [
     "build_cache_config",
     "build_live_exec_engine_config",
     "build_live_node",
+    "build_paper_node",
     "build_polymarket_data_config",
     "build_polymarket_exec_config",
     "build_polymarket_instrument_config",

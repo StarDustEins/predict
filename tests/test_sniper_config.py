@@ -402,12 +402,18 @@ def test_cli_doctor_and_dry_runs_show_mtf_sniper() -> None:
     )
     assert res_paper.exit_code == 0, res_paper.output
     assert "mtf_sniper" in res_paper.output
-    assert "Enabled (warmup skipped in dry-run)" in res_paper.output
+    assert "100% Polymarket-Native" in res_paper.output
     gc.collect()
 
     res_live = runner.invoke(
         app,
-        ["live", "--config", str(CONFIG_DIR / "btc_1h_mtf_sniper_compounding.json"), "--dry-run"],
+        [
+            "live",
+            "--config",
+            str(CONFIG_DIR / "btc_1h_mtf_sniper_compounding.json"),
+            "--binance-feed",
+            "--dry-run",
+        ],
         env={"COLUMNS": "220"},
     )
     assert res_live.exit_code == 0, res_live.output
