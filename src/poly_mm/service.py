@@ -145,6 +145,7 @@ class StrategySlotSpec(BaseModel):
     config: str
     enabled: bool = True
     allocated_budget_usdc: float | None = Field(default=None, gt=0.0)
+    use_binance_feed: bool | None = None
     tg_notify_fills: bool | None = None
     tg_notify_settlements: bool | None = None
     tg_notify_circuit_breakers: bool | None = None
@@ -432,9 +433,11 @@ class SharedWarmupCoordinator:
         self,
         ma_engines: Sequence[tuple[StrategyParams, MultiTimeframeMAEngine]] = (),
         chop_monitors: Sequence[tuple[StrategyParams, ChopRegimeMonitor]] = (),
+        har_mr_trackers: Sequence[tuple[StrategyParams, Any]] = (),
     ) -> None:
         self._ma_entries: list[tuple[StrategyParams, MultiTimeframeMAEngine]] = list(ma_engines)
         self._chop_entries: list[tuple[StrategyParams, ChopRegimeMonitor]] = list(chop_monitors)
+        self._har_entries: list[tuple[StrategyParams, Any]] = list(har_mr_trackers)
 
     def register(
         self,
@@ -442,12 +445,15 @@ class SharedWarmupCoordinator:
         *,
         ma_engine: MultiTimeframeMAEngine | None = None,
         chop_monitor: ChopRegimeMonitor | None = None,
+        har_mr_tracker: Any | None = None,
     ) -> None:
-        """Register optional MA engine and/or ChopRegime monitor for a strategy."""
+        """Register optional MA engine, ChopRegime monitor, and/or HAR-MR tracker."""
         if ma_engine is not None:
             self._ma_entries.append((params, ma_engine))
         if chop_monitor is not None:
             self._chop_entries.append((params, chop_monitor))
+        if har_mr_tracker is not None:
+            self._har_entries.append((params, har_mr_tracker))
 
     @property
     def ma_count(self) -> int:
@@ -458,6 +464,10 @@ class SharedWarmupCoordinator:
         return len(self._chop_entries)
 
     @property
+    def har_mr_count(self) -> int:
+        return len(self._har_entries)
+
+    @property
     def symbols(self) -> tuple[str, ...]:
         """Ordered unique normalized base symbols registered for warmup."""
         seen: list[str] = []
@@ -466,6 +476,10 @@ class SharedWarmupCoordinator:
             if sym not in seen:
                 seen.append(sym)
         for params, _ in self._chop_entries:
+            sym = params.symbol.strip().upper().removesuffix("USDT")
+            if sym not in seen:
+                seen.append(sym)
+        for params, _ in self._har_entries:
             sym = params.symbol.strip().upper().removesuffix("USDT")
             if sym not in seen:
                 seen.append(sym)
@@ -583,6 +597,37 @@ class SharedWarmupCoordinator:
                     warm=warm,
                 )
 
+        if self._har_entries:
+            from poly_mm.har_mr_1h import fetch_binance_1m_klines
+
+            har_by_sym: dict[str, list[tuple[StrategyParams, Any]]] = {}
+            for p_har, trk in self._har_entries:
+                sym = p_har.symbol.strip().upper().removesuffix("USDT")
+                har_by_sym.setdefault(sym, []).append((p_har, trk))
+            for sym, har_list in har_by_sym.items():
+                t0 = time.monotonic()
+                rest_symbol = _normalize_binance_symbol(sym)
+                max_timeout = max(p.ma_warmup_timeout_sec for p, _ in har_list)
+                bars = fetch_binance_1m_klines(
+                    symbol=rest_symbol,
+                    limit=1500,
+                    timeout_sec=max_timeout,
+                    proxy_url=proxy_url,
+                    now_ms=eff_now_ms,
+                )
+                seeded = 0
+                for _, trk in har_list:
+                    seeded = trk.seed_closed_1m_bars(bars)
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+                if sym not in reports:
+                    reports[sym] = WarmupReport(
+                        symbol=rest_symbol,
+                        seeded_counts={"1m_har": seeded},
+                        errors={} if seeded > 0 else {"1m_har": "empty"},
+                        elapsed_ms=round(elapsed_ms, 2),
+                        warm=seeded >= 60,
+                    )
+
         return reports
 
     async def warmup_async(
@@ -652,6 +697,37 @@ class SharedWarmupCoordinator:
                     elapsed_ms=round(elapsed_ms, 2),
                     warm=warm,
                 )
+
+        if self._har_entries:
+            from poly_mm.har_mr_1h import fetch_binance_1m_klines_async
+
+            har_by_sym_async: dict[str, list[tuple[StrategyParams, Any]]] = {}
+            for p_har, trk in self._har_entries:
+                sym = p_har.symbol.strip().upper().removesuffix("USDT")
+                har_by_sym_async.setdefault(sym, []).append((p_har, trk))
+            for sym, har_list in har_by_sym_async.items():
+                t0 = time.monotonic()
+                rest_symbol = _normalize_binance_symbol(sym)
+                max_timeout = max(p.ma_warmup_timeout_sec for p, _ in har_list)
+                bars = await fetch_binance_1m_klines_async(
+                    symbol=rest_symbol,
+                    limit=1500,
+                    timeout_sec=max_timeout,
+                    proxy_url=proxy_url,
+                    now_ms=eff_now_ms,
+                )
+                seeded = 0
+                for _, trk in har_list:
+                    seeded = trk.seed_closed_1m_bars(bars)
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+                if sym not in reports:
+                    reports[sym] = WarmupReport(
+                        symbol=rest_symbol,
+                        seeded_counts={"1m_har": seeded},
+                        errors={} if seeded > 0 else {"1m_har": "empty"},
+                        elapsed_ms=round(elapsed_ms, 2),
+                        warm=seeded >= 60,
+                    )
 
         return reports
 
@@ -1102,15 +1178,29 @@ def build_multi_strategy_runtime(
         msg = "ServiceManifest must have at least one enabled strategy"
         raise ValueError(msg)
 
-    eff_use_binance_feed = (
-        bool(use_binance_feed) if use_binance_feed is not None else bool(manifest.use_binance_feed)
-    )
-
     config_paths = [Path(slot.config) for slot in enabled_slots]
     params_list = [load_params(p) for p in config_paths]
     strategy_ids = _resolve_unique_strategy_ids(
         enabled_slots, params_list, mode=manifest.mode
     )
+
+    slot_binance_flags: list[bool] = [
+        (
+            False
+            if p.strategy_type == "pure_poly"
+            else (
+                bool(use_binance_feed)
+                if use_binance_feed is not None
+                else (
+                    bool(slot.use_binance_feed)
+                    if slot.use_binance_feed is not None
+                    else bool(manifest.use_binance_feed)
+                )
+            )
+        )
+        for slot, p in zip(enabled_slots, params_list, strict=True)
+    ]
+    eff_use_binance_feed = any(slot_binance_flags)
 
     primary_params = params_list[0]
     primary_sym = primary_params.symbol.strip().upper().removesuffix("USDT")
@@ -1199,15 +1289,23 @@ def build_multi_strategy_runtime(
 
         return _fn
 
-    for idx, (slot, cfg_path, p, sid) in enumerate(
-        zip(enabled_slots, config_paths, params_list, strategy_ids, strict=True)
+    for idx, (slot, cfg_path, p, sid, slot_use_binance) in enumerate(
+        zip(
+            enabled_slots,
+            config_paths,
+            params_list,
+            strategy_ids,
+            slot_binance_flags,
+            strict=True,
+        )
     ):
         sym = p.symbol.strip().upper().removesuffix("USDT")
         spot_id: InstrumentId | None = None
         cross_id: InstrumentId | None = None
         ma_eng: MultiTimeframeMAEngine | None = None
         chop_mon: ChopRegimeMonitor | None = None
-        if eff_use_binance_feed:
+        har_tracker: Any | None = None
+        if slot_use_binance:
             if sym != primary_sym and sym not in extra_spot_syms:
                 extra_spot_syms.append(sym)
             spot_id = spot_instrument_id(sym)
@@ -1232,12 +1330,25 @@ def build_multi_strategy_runtime(
                 if p.chop_regime_enabled
                 else None
             )
-            warmup.register(p, ma_engine=ma_eng, chop_monitor=chop_mon)
+            if p.strategy_type == "btc_1h_har_mr":
+                from poly_mm.har_mr_1h import HarMr1hTracker
+
+                har_tracker = HarMr1hTracker()
+            warmup.register(
+                p,
+                ma_engine=ma_eng,
+                chop_monitor=chop_mon,
+                har_mr_tracker=har_tracker,
+            )
 
         eff_label = (
             (slot.label or "").strip()
             or (p.strategy_label or "").strip()
-            or ("Sniper" if p.strategy_type == "mtf_sniper" else None)
+            or (
+                "Sniper"
+                if p.strategy_type == "mtf_sniper"
+                else ("HAR-MR-1h" if p.strategy_type == "btc_1h_har_mr" else None)
+            )
         )
         eff_budget = (
             slot.allocated_budget_usdc
@@ -1297,6 +1408,7 @@ def build_multi_strategy_runtime(
             store=store,
             ma_engine=ma_eng,
             chop_monitor=chop_mon,
+            har_mr_tracker=har_tracker,
             sibling_locked_collateral_fn=sib_locked_fn,
             sibling_cumulative_pnl_fn=sib_pnl_fn,
             strategy_label=slot.label if slot.label else p.strategy_label,
@@ -1319,12 +1431,12 @@ def build_multi_strategy_runtime(
                 heartbeat_sec=heartbeat_sec,
                 initial_bankroll_usdc=initial_bankroll_usdc,
                 enable_store=not dry_run,
-                use_binance_feed=eff_use_binance_feed,
+                use_binance_feed=slot_use_binance,
             )
         else:
             strat = BuyOnlyFavoriteMMStrategy(
                 strategy_cfg,
-                use_binance_feed=eff_use_binance_feed,
+                use_binance_feed=slot_use_binance,
             )
 
         strategies.append(strat)

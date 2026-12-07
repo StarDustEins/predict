@@ -560,7 +560,7 @@ def test_btc_5m_v5_research_configs_and_multi_manifest() -> None:
     budgets = [s.allocated_budget_usdc for s in manifest.enabled_strategies]
     assert ids == ["POLY-PURE-BTC15M", "POLY-PURE-BTC5M", "POLY-PURE-BTC60M"]
     assert labels == ["Pure-15m", "Pure-5m-FAK", "Pure-1h"]
-    assert budgets == [pytest.approx(45.0), pytest.approx(15.0), pytest.approx(12.0)]
+    assert budgets == [pytest.approx(44.0), pytest.approx(16.0), pytest.approx(20.0)]
 
 
 def test_cli_service_dry_run_live_btc_multi() -> None:
@@ -587,10 +587,10 @@ def test_cli_service_dry_run_live_btc_multi() -> None:
     assert "ETHUSDT.BINANCE" not in out
     assert "100% Polymarket-Native" in out
     assert "ETH-Paper" not in out
-    assert "$45.00" in out
-    assert "$15.00" in out
-    assert "$12.00" in out
-    assert "total=$72.00" in out
+    assert "$44.00" in out
+    assert "$16.00" in out
+    assert "$20.00" in out
+    assert "total=$80.00" in out
     assert "cid-routed (3 isolated strategies)" in out
 
 

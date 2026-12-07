@@ -191,6 +191,15 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             if self._use_binance_feed
             else None
         )
+        self._har_mr_tracker: Any | None = None
+        if self.params.strategy_type == "btc_1h_har_mr":
+            cfg_tracker = getattr(config, "har_mr_tracker", None)
+            if cfg_tracker is not None:
+                self._har_mr_tracker = cfg_tracker
+            else:
+                from poly_mm.har_mr_1h import HarMr1hTracker
+
+                self._har_mr_tracker = HarMr1hTracker()
         self._windows: dict[str, _WindowContext] = {}
         self._inst_to_window: dict[InstrumentId, tuple[str, Outcome]] = {}
         self._order_to_window: dict[str, tuple[str, OrderIntent]] = {}
@@ -280,6 +289,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             self._ma_engine.on_spot_tick(mid, ts_ns)
         if self._chop_monitor is not None:
             self._chop_monitor.on_spot_tick(mid, ts_ns)
+        if self._har_mr_tracker is not None:
+            self._har_mr_tracker.on_spot_tick(mid, ts_ns)
 
     def _now_ns(self, fallback_ts_ns: int = 0) -> int:
         """Return a single strictly monotonic timestamp across all venues.
@@ -1176,6 +1187,26 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 window_start_ns=window_start_ns,
                 window_end_ns=window_end_ns,
                 params=pure_params,
+            )
+
+        if self.params.strategy_type == "btc_1h_har_mr":
+            from poly_mm.har_mr_1h import Btc1hHarMrParams, Btc1hHarMrStateMachine
+
+            har_overrides: dict[str, Any] = {
+                "interval_mins": self.params.interval_mins,
+                "order_size": self.params.clip_shares,
+                "max_net_shares": self.params.max_net_shares,
+                "taker_fee_theta": self.params.taker_fee_theta,
+            }
+            if self.params.har_mr_1h:
+                har_overrides.update(self.params.har_mr_1h)
+            har_params = Btc1hHarMrParams(**har_overrides)
+            return Btc1hHarMrStateMachine(  # type: ignore[return-value]
+                condition_id=condition_id,
+                window_start_ns=window_start_ns,
+                window_end_ns=window_end_ns,
+                params=har_params,
+                tracker=self._har_mr_tracker,
             )
 
         if self.params.strategy_type == "mtf_sniper":

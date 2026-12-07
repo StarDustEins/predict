@@ -1,0 +1,42 @@
+{
+  "service_name": "poly-mm-btc-hybrid",
+  "mode": "live",
+  "db_path": "/var/lib/poly-mm/trades.db",
+  "backend": "auto",
+  "log_level": "INFO",
+  "use_binance_feed": false,
+  "tg_summary_mins": 30,
+  "tg_notify_fills": true,
+  "tg_notify_settlements": true,
+  "tg_notify_circuit_breakers": true,
+  "tg_notify_lifecycle": true,
+  "tg_notify_summary": true,
+  "tg_include_paper_monitors": false,
+  "paper_monitors": [],
+  "strategies": [
+    {
+      "id": "POLY-PURE-BTC15M",
+      "label": "Pure-15m-FLB",
+      "config": "config/research/btc_15m_pure_poly_live.json",
+      "enabled": true,
+      "use_binance_feed": false,
+      "allocated_budget_usdc": 44.0
+    },
+    {
+      "id": "POLY-PURE-BTC5M",
+      "label": "Pure-5m-FAK",
+      "config": "config/research/btc_5m_pure_taker_canary.json",
+      "enabled": true,
+      "use_binance_feed": false,
+      "allocated_budget_usdc": 16.0
+    },
+    {
+      "id": "POLY-HAR-BTC60M",
+      "label": "HAR-MR-1h",
+      "config": "config/research/btc_1h_har_mr_taker.json",
+      "enabled": true,
+      "use_binance_feed": true,
+      "allocated_budget_usdc": 20.0
+    }
+  ]
+}

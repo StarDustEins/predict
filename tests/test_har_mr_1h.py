@@ -943,15 +943,65 @@ def test_config_json_and_params_validation() -> None:
     assert har_params.tp_lock_enabled is False
     assert har_params.min_merge_shares == pytest.approx(1.0)
 
-    # Top-level fields (minus the not-yet-wired strategy_type/har_mr_1h keys) match StrategyParams
-    top = {k: v for k, v in raw.items() if k not in ("strategy_type", "har_mr_1h")}
-    sp = StrategyParams.model_validate(top)
+    # Full StrategyParams validation now loads strategy_type="btc_1h_har_mr" natively
+    sp = StrategyParams.model_validate(raw)
     assert sp.symbol == "BTC"
     assert sp.interval_mins == 60
+    assert sp.strategy_type == "btc_1h_har_mr"
     assert sp.taker_fee_theta == pytest.approx(0.01)
+    assert sp.har_mr_1h is not None
 
     # Extra unknown field in Btc1hHarMrParams must be rejected (extra="forbid")
     with pytest.raises(ValidationError):
         Btc1hHarMrParams.model_validate({"unknown_key": 123})
     with pytest.raises(ValidationError):
         Btc1hHarMrParams(skip_utc_hours=(25,))
+
+
+def test_service_hybrid_manifest_per_slot_binance_isolation() -> None:
+    """Per-slot use_binance_feed enables Binance ONLY for HAR-MR-1h."""
+    import gc
+
+    from poly_mm.service import build_multi_strategy_runtime, load_service_manifest
+
+    root = Path(__file__).resolve().parents[1]
+    hybrid_manifest = load_service_manifest(
+        root / "config" / "research" / "live_service_btc_hybrid_1h_har.json"
+    )
+    rt = build_multi_strategy_runtime(hybrid_manifest, dry_run=True, tg_enabled=False)
+    try:
+        assert rt.use_binance_feed is True
+        assert rt.warmup.har_mr_count == 1
+        assert rt.worker is not None
+        assert rt.worker.min_merge_shares == pytest.approx(1.0)
+
+        by_id = {str(slot.strategy_id): slot for slot in rt.slots}
+        assert by_id["POLY-PURE-BTC15M"].strategy.use_binance_feed is False
+        assert by_id["POLY-PURE-BTC5M"].strategy.use_binance_feed is False
+        assert by_id["POLY-HAR-BTC60M"].strategy.use_binance_feed is True
+
+        har_strat = by_id["POLY-HAR-BTC60M"].strategy
+        sm = har_strat._create_state_machine(
+            condition_id="0xtest_har_1h",
+            window_start_ns=1_765_094_400_000_000_000,
+            window_end_ns=1_765_098_000_000_000_000,
+        )
+        assert isinstance(sm, Btc1hHarMrStateMachine)
+        assert sm.tracker is har_strat._har_mr_tracker
+    finally:
+        del rt
+        gc.collect()
+
+    pure_manifest = load_service_manifest(
+        root / "config" / "research" / "live_service_btc_multi.json"
+    )
+    rt_pure = build_multi_strategy_runtime(pure_manifest, dry_run=True, tg_enabled=False)
+    try:
+        assert rt_pure.use_binance_feed is False
+        assert rt_pure.warmup.har_mr_count == 0
+        assert rt_pure.worker is not None
+        assert rt_pure.worker.min_merge_shares == pytest.approx(1.0)
+        assert all(not slot.strategy.use_binance_feed for slot in rt_pure.slots)
+    finally:
+        del rt_pure
+        gc.collect()

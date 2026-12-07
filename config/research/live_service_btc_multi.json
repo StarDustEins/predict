@@ -19,21 +19,21 @@
       "label": "Pure-15m",
       "config": "config/research/btc_15m_pure_poly_live.json",
       "enabled": true,
-      "allocated_budget_usdc": 45.0
+      "allocated_budget_usdc": 44.0
     },
     {
       "id": "POLY-PURE-BTC5M",
       "label": "Pure-5m-FAK",
       "config": "config/research/btc_5m_pure_taker_canary.json",
       "enabled": true,
-      "allocated_budget_usdc": 15.0
+      "allocated_budget_usdc": 16.0
     },
     {
       "id": "POLY-PURE-BTC60M",
       "label": "Pure-1h",
       "config": "config/research/btc_1h_pure_poly_canary.json",
       "enabled": true,
-      "allocated_budget_usdc": 12.0
+      "allocated_budget_usdc": 20.0
     }
   ]
 }

@@ -21,8 +21,11 @@ class StrategyParams(BaseModel):
     # Market & horizon
     symbol: str = "BTC"
     interval_mins: int = Field(default=5, gt=0)
-    strategy_type: Literal["favorite_mm", "mtf_sniper", "pure_poly"] = "favorite_mm"
+    strategy_type: Literal["favorite_mm", "mtf_sniper", "pure_poly", "btc_1h_har_mr"] = (
+        "favorite_mm"
+    )
     pure_poly: dict[str, Any] | None = None
+    har_mr_1h: dict[str, Any] | None = None
     strategy_label: str | None = None
     allocated_budget_usdc: float | None = Field(default=None, gt=0.0)
     taker_fee_theta: float = Field(default=0.05, ge=0.0, le=1.0)
@@ -596,6 +599,7 @@ class BuyOnlyMMConfig(StrategyConfig):
     store: Any | None
     ma_engine: Any | None
     chop_monitor: Any | None
+    har_mr_tracker: Any | None
     initial_equity_usdc: float | None
     initial_peak_equity_usdc: float | None
     sibling_locked_collateral_fn: Callable[[], float] | None
@@ -625,6 +629,7 @@ class BuyOnlyMMConfig(StrategyConfig):
         initial_peak_equity_usdc: float | None = None,
         cross_asset_instrument_id: InstrumentId | None = None,
         chop_monitor: Any | None = None,
+        har_mr_tracker: Any | None = None,
         sibling_locked_collateral_fn: Callable[[], float] | None = None,
         sibling_cumulative_pnl_fn: Callable[[], float] | None = None,
         strategy_label: str | None = None,
@@ -653,6 +658,7 @@ class BuyOnlyMMConfig(StrategyConfig):
         inst.store = store
         inst.ma_engine = ma_engine
         inst.chop_monitor = chop_monitor
+        inst.har_mr_tracker = har_mr_tracker
         inst.initial_equity_usdc = initial_equity_usdc
         inst.initial_peak_equity_usdc = initial_peak_equity_usdc
         inst.sibling_locked_collateral_fn = sibling_locked_collateral_fn
