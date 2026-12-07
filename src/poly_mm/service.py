@@ -1441,6 +1441,32 @@ class MultiStrategyRuntime:
             except Exception as exc:
                 print(f"[OPS] drain watch error: {exc}", file=sys.stderr, flush=True)
 
+    async def _telemetry_prune_loop(self) -> None:
+        """Periodically prune old market_tape/order_events and truncate WAL (every 12h)."""
+        while True:
+            await asyncio.sleep(12 * 3600.0)
+            db = self._effective_db_path()
+            if db is None or not db.exists():
+                continue
+            try:
+                res = await asyncio.to_thread(
+                    TradeStore.prune_old_telemetry,
+                    db,
+                    market_tape_days=7,
+                    order_events_days=14,
+                    wal_truncate=True,
+                )
+                if res["tape_deleted"] > 0 or res["order_events_deleted"] > 0:
+                    print(
+                        f"[OPS] pruned telemetry: tape={res['tape_deleted']} "
+                        f"oe={res['order_events_deleted']} "
+                        f"({res['size_before_mb']}MB -> {res['size_after_mb']}MB)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            except Exception as exc:
+                print(f"[OPS] telemetry prune error: {exc}", file=sys.stderr, flush=True)
+
     async def _risk_rebalance_loop(self) -> None:
         """Periodic permanent portfolio risk-tiering & dynamic pool rebalance loop."""
         interval_sec = max(5.0, float(self.portfolio_risk.rebalance_interval_sec))
@@ -1475,6 +1501,7 @@ class MultiStrategyRuntime:
         command_task: asyncio.Task[None] | None = None
         risk_task: asyncio.Task[None] | None = None
         drain_task: asyncio.Task[None] | None = None
+        prune_task: asyncio.Task[None] | None = None
         if self.notifier.enabled and self.tg_notify_summary and self.tg_summary_mins > 0:
             summary_task = asyncio.create_task(
                 self._summary_loop(),
@@ -1496,12 +1523,17 @@ class MultiStrategyRuntime:
                 self._drain_watch_loop(),
                 name="poly-mm-drain-watch",
             )
+            if not self.dry_run:
+                prune_task = asyncio.create_task(
+                    self._telemetry_prune_loop(),
+                    name="poly-mm-telemetry-prune",
+                )
         try:
             await self.node.run_async()
         finally:
             if self.mode == "live":
                 self.checkpoint_all_live_strategies()
-            for bg_task in (drain_task, risk_task, command_task, summary_task):
+            for bg_task in (prune_task, drain_task, risk_task, command_task, summary_task):
                 if bg_task is not None:
                     bg_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):

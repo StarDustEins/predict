@@ -2240,3 +2240,46 @@ def ops_upgrade(
     )
     if not res.ok:
         raise typer.Exit(code=1)
+
+
+@ops_app.command("prune-db")
+def ops_prune_db(
+    manifest: Annotated[
+        Path,
+        typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
+    ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
+    db_path: Annotated[
+        Path | None,
+        typer.Option("--db-path", help="Override SQLite DB path."),
+    ] = None,
+    tape_days: Annotated[
+        int,
+        typer.Option("--tape-days", min=1, help="Retention days for market_tape rows."),
+    ] = 7,
+    order_events_days: Annotated[
+        int,
+        typer.Option("--order-events-days", min=1, help="Retention days for order_events rows."),
+    ] = 14,
+    vacuum: Annotated[
+        bool,
+        typer.Option("--vacuum", help="Run SQLite VACUUM to reclaim freed pages immediately."),
+    ] = False,
+) -> None:
+    """Prune old market_tape/order_events while preserving all fills, windows & risk ledgers."""
+    from poly_mm.service import load_service_manifest
+    from poly_mm.storage import TradeStore
+
+    eff_db = db_path if db_path is not None else Path(load_service_manifest(manifest).db_path)
+    res = TradeStore.prune_old_telemetry(
+        eff_db,
+        market_tape_days=tape_days,
+        order_events_days=order_events_days,
+        wal_truncate=True,
+        vacuum=vacuum,
+    )
+    console.print(
+        f"[green]Pruned {eff_db}[/green]: "
+        f"market_tape=-{res['tape_deleted']} rows, "
+        f"order_events=-{res['order_events_deleted']} rows | "
+        f"size {res['size_before_mb']:.2f}MB -> {res['size_after_mb']:.2f}MB"
+    )

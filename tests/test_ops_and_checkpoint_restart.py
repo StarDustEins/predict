@@ -268,3 +268,79 @@ def test_safe_upgrade_restart_preflight_dry_run_mode() -> None:
     assert res.ok is True
     assert res.dry_run_ok is True
     assert res.active_state == "dry-run-only"
+
+
+def test_prune_old_telemetry_preserves_fills_and_window_results(tmp_path: Path) -> None:
+    """prune_old_telemetry deletes old market_tape/order_events while keeping ledgers intact."""
+    import time
+
+    db_path = tmp_path / "prune_test.db"
+    store = TradeStore(db_path)
+    now_ms = int(time.time() * 1000)
+    old_ms = now_ms - 10 * 86_400_000
+    try:
+        # Insert 1 old + 1 recent market_tape row
+        for ts_ms in (old_ms, now_ms):
+            store.record_market_tape(
+                ts_ms=ts_ms,
+                symbol="BTC",
+                interval_mins=5,
+                condition_id=f"0xtape_{ts_ms}",
+                window_start_sec=0,
+                window_end_sec=300,
+                t_rel=10.0,
+                btc_mid=50000.0,
+                eth_mid=None,
+                spot_open=50000.0,
+                up_bid=0.5,
+                up_ask=0.51,
+                dn_bid=0.49,
+                dn_ask=0.5,
+                sigma_1m_bps=5.0,
+                p_fair_up=0.5,
+                session=None,
+                eth_ready=False,
+                btc_ret_60s_bps=None,
+                eth_ret_60s_bps=None,
+                eth_rel_up_bps=None,
+                phase="IDLE",
+                up_shares=0.0,
+                dn_shares=0.0,
+                strategy_id="POLY-PURE-BTC5M-L1",
+            )
+        # Insert 1 window_results row (must NEVER be pruned)
+        store.record_window_result(
+            mode="LIVE",
+            symbol="BTC",
+            interval_mins=5,
+            condition_id="0xkeep_win",
+            winner="Up",
+            resolution_source="test",
+            side_traded="Up",
+            spot_open=50000.0,
+            spot_close=50100.0,
+            up_shares=5.0,
+            dn_shares=0.0,
+            merged_shares=0.0,
+            total_cost=4.25,
+            total_fees=0.02,
+            payout=5.0,
+            net_pnl=0.73,
+            cumulative_pnl=0.73,
+            maker_fills=0,
+            taker_fills=1,
+            flips=0,
+            strategy_id="POLY-PURE-BTC5M-L1",
+        )
+    finally:
+        store.close(wait_sec=2.0)
+
+    res = TradeStore.prune_old_telemetry(db_path, market_tape_days=7, order_events_days=14)
+    assert res["tape_deleted"] == 1
+
+    # Verify window_results is 100% preserved
+    w, lo, pnl = TradeStore.query_target_stats(
+        db_path, mode="LIVE", symbol="BTC", interval_mins=5, strategy_id="POLY-PURE-BTC5M-L1"
+    )
+    assert (w, lo) == (1, 0)
+    assert pnl == pytest.approx(0.73)

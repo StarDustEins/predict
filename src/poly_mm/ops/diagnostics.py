@@ -38,6 +38,10 @@ class SystemdStatus:
     main_pid: int = 0
     n_restarts: int = 0
     memory_mb: float | None = None
+    memory_high_mb: float | None = None
+    memory_max_mb: float | None = None
+    limit_nofile_soft: int | None = None
+    environment_file: str | None = None
     recent_error_count: int = 0
 
 
@@ -238,6 +242,14 @@ def _probe_systemd(unit: str) -> SystemdStatus:
                 "NRestarts",
                 "-p",
                 "MemoryCurrent",
+                "-p",
+                "MemoryHigh",
+                "-p",
+                "MemoryMax",
+                "-p",
+                "LimitNOFILESoft",
+                "-p",
+                "EnvironmentFiles",
                 "--no-pager",
             ],
             text=True,
@@ -255,12 +267,24 @@ def _probe_systemd(unit: str) -> SystemdStatus:
 
     pid = int(kv.get("MainPID", "0") or 0)
     restarts = int(kv.get("NRestarts", "0") or 0)
-    mem_raw = kv.get("MemoryCurrent", "")
-    mem_mb: float | None = None
-    if mem_raw.isdigit():
-        mem_val = int(mem_raw)
-        if 0 < mem_val < (1 << 60):
-            mem_mb = round(mem_val / (1024.0 * 1024.0), 1)
+    def _parse_mem_mb(raw: str) -> float | None:
+        if raw.isdigit():
+            val = int(raw)
+            if 0 < val < (1 << 60):
+                return round(val / (1024.0 * 1024.0), 1)
+        return None
+
+    mem_mb = _parse_mem_mb(kv.get("MemoryCurrent", ""))
+    mem_high_mb = _parse_mem_mb(kv.get("MemoryHigh", ""))
+    mem_max_mb = _parse_mem_mb(kv.get("MemoryMax", ""))
+    nofile_raw = kv.get("LimitNOFILESoft", "")
+    nofile_soft = int(nofile_raw) if nofile_raw.isdigit() else None
+    env_files_raw = kv.get("EnvironmentFiles", "").strip()
+    env_file: str | None = None
+    if env_files_raw:
+        first_tok = env_files_raw.split()[0].lstrip("-")
+        if first_tok.startswith("/"):
+            env_file = first_tok
 
     err_count = 0
     if pid > 0 and shutil.which("journalctl") is not None:
@@ -285,6 +309,10 @@ def _probe_systemd(unit: str) -> SystemdStatus:
         main_pid=pid,
         n_restarts=restarts,
         memory_mb=mem_mb,
+        memory_high_mb=mem_high_mb,
+        memory_max_mb=mem_max_mb,
+        limit_nofile_soft=nofile_soft,
+        environment_file=env_file,
         recent_error_count=err_count,
     )
 
@@ -603,7 +631,10 @@ def evaluate_environment(
                 CheckItem("Config", "ServiceManifest", "FAIL", str(exc)[:100], weight=15)
             )
 
-    # 3. Live credentials (masked check only — never exposes secret values)
+    # 3. Server Health (probe first so systemd EnvironmentFile & LimitNOFILE are available)
+    srv = collect_server_health(db_path=eff_db, service_name=service_name)
+
+    # 4. Live credentials (masked key-presence check only — never exposes secret values)
     creds = LiveCredentials.from_env()
     missing = creds.missing_live_fields()
     if not missing:
@@ -616,6 +647,28 @@ def evaluate_environment(
                 weight=10,
             )
         )
+    elif srv.systemd.available and srv.systemd.environment_file:
+        env_p = Path(srv.systemd.environment_file)
+        if env_p.exists() and srv.systemd.active_state == "active":
+            checks.append(
+                CheckItem(
+                    "Credentials",
+                    "Polymarket API & Signer Env",
+                    "PASS",
+                    f"Loaded via systemd EnvironmentFile ({env_p}) on active service",
+                    weight=10,
+                )
+            )
+        else:
+            checks.append(
+                CheckItem(
+                    "Credentials",
+                    "Polymarket API & Signer Env",
+                    "WARN",
+                    f"EnvironmentFile={env_p} configured; missing in current shell",
+                    weight=5,
+                )
+            )
     else:
         checks.append(
             CheckItem(
@@ -628,8 +681,6 @@ def evaluate_environment(
             )
         )
 
-    # 4. Server Health
-    srv = collect_server_health(db_path=eff_db, service_name=service_name)
     load_ratio = (srv.load_avg[0] / max(1, srv.cpu_count)) if srv.load_avg else 0.0
     checks.append(
         CheckItem(
@@ -668,12 +719,22 @@ def evaluate_environment(
             weight=10,
         )
     )
+    eff_nofile = (
+        srv.systemd.limit_nofile_soft
+        if (srv.systemd.available and srv.systemd.limit_nofile_soft is not None)
+        else srv.nofile_soft
+    )
+    nofile_src = (
+        "systemd LimitNOFILE"
+        if (srv.systemd.available and srv.systemd.limit_nofile_soft is not None)
+        else "shell ulimit -n"
+    )
     checks.append(
         CheckItem(
             "Server",
-            "Open File Descriptors (ulimit -n)",
-            "PASS" if srv.nofile_soft >= 4096 else ("WARN" if srv.nofile_soft >= 1024 else "FAIL"),
-            f"soft={srv.nofile_soft}, hard={srv.nofile_hard}",
+            f"Open File Descriptors ({nofile_src})",
+            "PASS" if eff_nofile >= 4096 else ("WARN" if eff_nofile >= 1024 else "FAIL"),
+            f"soft={eff_nofile}, hard={srv.nofile_hard}",
             weight=5,
         )
     )
@@ -696,14 +757,25 @@ def evaluate_environment(
     # 6. Systemd health (if Linux systemd available)
     if srv.systemd.available:
         sd = srv.systemd
-        sd_ok = sd.active_state == "active" and sd.recent_error_count == 0
+        mem_tight = bool(
+            sd.memory_mb is not None
+            and sd.memory_high_mb is not None
+            and sd.memory_high_mb > 0
+            and sd.memory_mb >= 0.80 * sd.memory_high_mb
+        )
+        sd_ok = sd.active_state == "active" and sd.recent_error_count == 0 and not mem_tight
+        mem_tag = (
+            f"rss={sd.memory_mb}MB/{sd.memory_high_mb:.0f}M(hi)/{sd.memory_max_mb:.0f}M(max)"
+            if (sd.memory_mb is not None and sd.memory_high_mb and sd.memory_max_mb)
+            else f"rss={sd.memory_mb}MB"
+        )
         checks.append(
             CheckItem(
                 "Service",
                 f"systemd {sd.unit}",
                 "PASS" if sd_ok else ("WARN" if sd.active_state == "active" else "FAIL"),
                 f"state={sd.active_state} pid={sd.main_pid} restarts={sd.n_restarts} "
-                f"rss={sd.memory_mb}MB err_1h={sd.recent_error_count}",
+                f"{mem_tag} err_1h={sd.recent_error_count}",
                 weight=10,
             )
         )

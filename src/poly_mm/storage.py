@@ -1607,5 +1607,74 @@ class TradeStore:
         finally:
             conn.close()
 
+    @staticmethod
+    def prune_old_telemetry(
+        db_path: str | Path,
+        *,
+        market_tape_days: int = 7,
+        order_events_days: int = 14,
+        wal_truncate: bool = True,
+        vacuum: bool = False,
+    ) -> dict[str, Any]:
+        """Prune old high-volume telemetry rows without touching fills/windows/risk ledgers."""
+        path = Path(db_path)
+        if not path.exists():
+            return {
+                "exists": False,
+                "tape_deleted": 0,
+                "order_events_deleted": 0,
+                "size_before_mb": 0.0,
+                "size_after_mb": 0.0,
+            }
+        before_bytes = path.stat().st_size
+        wal_p = Path(f"{path}-wal")
+        if wal_p.exists():
+            before_bytes += wal_p.stat().st_size
+
+        now_ms = int(time.time() * 1000)
+        tape_cutoff_ms = now_ms - max(1, int(market_tape_days)) * 86_400_000
+        oe_cutoff_ms = now_ms - max(1, int(order_events_days)) * 86_400_000
+
+        tape_del = 0
+        oe_del = 0
+        conn = sqlite3.connect(path, timeout=10.0)
+        try:
+            tables = {
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if "market_tape" in tables:
+                cur = conn.execute(
+                    "DELETE FROM market_tape WHERE ts_ms < ?",
+                    (tape_cutoff_ms,),
+                )
+                tape_del = max(0, int(cur.rowcount or 0))
+            if "order_events" in tables:
+                cur = conn.execute(
+                    "DELETE FROM order_events WHERE ts_ms < ?",
+                    (oe_cutoff_ms,),
+                )
+                oe_del = max(0, int(cur.rowcount or 0))
+            conn.commit()
+            if wal_truncate:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            if vacuum:
+                conn.execute("VACUUM")
+        finally:
+            conn.close()
+
+        after_bytes = path.stat().st_size
+        if wal_p.exists():
+            after_bytes += wal_p.stat().st_size
+        return {
+            "exists": True,
+            "tape_deleted": tape_del,
+            "order_events_deleted": oe_del,
+            "size_before_mb": round(before_bytes / (1024.0 * 1024.0), 2),
+            "size_after_mb": round(after_bytes / (1024.0 * 1024.0), 2),
+        }
+
 
 __all__ = ["TradeStore"]
