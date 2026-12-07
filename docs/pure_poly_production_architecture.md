@@ -65,11 +65,22 @@ ssh gcp-eu6 "sudo tar --no-same-owner -xzf - -C /opt/poly-mm/app/ && \
   sudo systemctl restart poly-mm.service"
 ```
 
-### 实盘健康巡检
+### 实盘健康巡检与 TG 美化周期卡片
 
 ```bash
+# 查看服务状态与近期日志
 ssh gcp-eu6 "systemctl is-active poly-mm.service poly-mm-eth-paper.service; sudo journalctl -u poly-mm.service -n 40 --no-pager"
+
+# 终端预览美化周期汇总卡片（加 --send 立即推送至 Telegram）
+ssh gcp-eu6 "cd /opt/poly-mm/app && sudo -u polymm /opt/poly-mm/app/.venv/bin/poly-mm tg-summary --manifest config/research/live_service_btc_hybrid_1h_har.json --db-path /var/lib/poly-mm/trades.db --no-send"
 ```
+
+### Telegram 交互指令（仅授权 `TELEGRAM_CHAT_ID` 响应）
+
+- `/summary`（别名 `/s`、`/周期`、`/汇总`）：立即返回美化周期汇总卡片（实盘策略 + 同进程 ETH/SOL 模拟纸盘分区展示）。
+- `/paper`（别名 `/p`、`/纸盘`）：查看 ETH 5m / SOL 5m 模拟纸盘独立明细（纸盘严禁推送实时开仓/结算）。
+- `/status`（别名 `/状态`）：查看服务运行时长、余额、策略数与 `1h 锁利：关闭` 状态。
+- `/help`（别名 `/start`、`/帮助`）：显示全部可用指令菜单。
 
 ---
 

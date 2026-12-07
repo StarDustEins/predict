@@ -188,6 +188,8 @@ POLYMARKET_UPDOWN_SERIES_IDS: dict[tuple[str, int], int] = {
     ("btc", 5): 10684,
     ("btc", 15): 10192,
     ("btc", 60): 10114,
+    ("eth", 5): 10683,
+    ("sol", 5): 10686,
 }
 
 
@@ -236,6 +238,16 @@ def build_polymarket_multi_interval_instrument_config(
             periods=periods,
             start_offset_periods=start_offset_periods,
         )
+    distinct_intervals = {iv for _, iv in unique_pairs}
+    if len(distinct_intervals) == 1:
+        shared_iv = next(iter(distinct_intervals))
+        slug_cfg = PolymarketUpDownEventSlugConfig(
+            assets=[asset for asset, _ in unique_pairs],
+            interval_mins=shared_iv,
+            periods=periods,
+            start_offset_periods=start_offset_periods,
+        )
+        return PolymarketInstrumentProviderConfig(event_slug_builder=slug_cfg)
     series_ids: list[int] = []
     for key in unique_pairs:
         sid = POLYMARKET_UPDOWN_SERIES_IDS.get(key)

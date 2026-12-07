@@ -54,10 +54,17 @@ from poly_mm.node import (
     build_polymarket_multi_interval_instrument_config,
     build_sandbox_exec_config,
 )
-from poly_mm.paper import PaperBuyOnlyMMStrategy
+from poly_mm.paper import PaperBuyOnlyMMStrategy, ShadowPaperBuyOnlyMMStrategy
 from poly_mm.storage import TradeStore
 from poly_mm.strategy import BuyOnlyFavoriteMMStrategy
-from poly_mm.telegram import TelegramNotifier, format_service_lifecycle_alert
+from poly_mm.telegram import (
+    TelegramCommandPoller,
+    TelegramNotifier,
+    format_paper_monitors_card,
+    format_service_lifecycle_alert,
+    format_service_status_card,
+    format_tg_help_card,
+)
 
 if TYPE_CHECKING:
     from nautilus_trader.live import LiveNode
@@ -143,6 +150,7 @@ class StrategySlotSpec(BaseModel):
     id: str | None = None
     label: str | None = None
     config: str
+    mode: Literal["live", "paper"] | None = None
     enabled: bool = True
     allocated_budget_usdc: float | None = Field(default=None, gt=0.0)
     use_binance_feed: bool | None = None
@@ -743,6 +751,7 @@ class ResolvedStrategySlot:
     label: str | None
     allocated_budget_usdc: float | None
     strategy: BuyOnlyFavoriteMMStrategy
+    mode: Literal["live", "paper"] = "live"
 
 
 @dataclass
@@ -774,6 +783,7 @@ class MultiStrategyRuntime:
     tg_notify_summary: bool = True
     tg_include_paper_monitors: bool = True
     paper_monitors: list[PaperMonitorSpec] = field(default_factory=list)
+    started_monotonic: float = field(default_factory=time.monotonic)
 
     @property
     def multi_strategy(self) -> bool:
@@ -964,13 +974,22 @@ class MultiStrategyRuntime:
                 for p in params_list
             ),
         )
-        if self.paper_monitors:
+        in_proc_paper = [
+            slot for slot in self.slots if slot.mode == "paper" and self.mode == "live"
+        ]
+        if in_proc_paper or self.paper_monitors:
+            parts: list[str] = [
+                f"{slot.label or slot.strategy_id.value} ({slot.params.symbol} "
+                f"{slot.params.interval_mins}m, in-process shadow)"
+                for slot in in_proc_paper
+            ]
+            parts.extend(
+                f"{mon.label} ({mon.symbol} {mon.interval_mins}m, external)"
+                for mon in self.paper_monitors
+            )
             table.add_row(
                 "Paper Monitors",
-                " | ".join(
-                    f"{mon.label} ({mon.symbol} {mon.interval_mins}m)"
-                    for mon in self.paper_monitors
-                )
+                " | ".join(parts)
                 + ("" if self.tg_include_paper_monitors else " [hidden in TG]"),
             )
         else:
@@ -979,6 +998,9 @@ class MultiStrategyRuntime:
         settle_on = sum(1 for s in self.strategies if s._tg_settlements_enabled())
         cb_on = sum(1 for s in self.strategies if s._tg_circuit_breakers_enabled())
         n_strats = len(self.strategies)
+        has_paper_tg = bool(
+            in_proc_paper or (self.tg_include_paper_monitors and self.paper_monitors)
+        )
         table.add_row(
             "TG Alerts",
             f"summary={'on' if self.tg_notify_summary else 'off'} ({self.tg_summary_mins}m) | "
@@ -986,12 +1008,19 @@ class MultiStrategyRuntime:
             f"fills={fills_on}/{n_strats} | "
             f"settlements={settle_on}/{n_strats} | "
             f"cb={cb_on}/{n_strats} | "
-            f"paper={'on' if (self.tg_include_paper_monitors and self.paper_monitors) else 'off'}",
+            f"paper={'on (summary-only)' if has_paper_tg else 'off'} | "
+            f"commands=on (/summary /paper /status /help)",
         )
         return table
 
     def _current_free_usdc(self) -> float | None:
-        for strat in self.strategies:
+        target_slots = (
+            [slot for slot in self.slots if slot.mode == "live"]
+            if self.mode == "live"
+            else self.slots
+        )
+        for slot in target_slots:
+            strat = slot.strategy
             free_val = strat._wallet_free_collateral()
             if free_val is None:
                 free_val = strat._free_collateral()
@@ -1001,19 +1030,26 @@ class MultiStrategyRuntime:
 
     def _lifecycle_strategy_rows(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
-        for strat in self.strategies:
-            budget = strat.config.allocated_budget_usdc or strat.params.allocated_budget_usdc
+        for slot in self.slots:
+            strat = slot.strategy
+            budget = (
+                (strat.config.allocated_budget_usdc or strat.params.allocated_budget_usdc)
+                if slot.mode == "live"
+                else None
+            )
             row: dict[str, Any] = {
                 "id": str(strat.strategy_id),
                 "label": strat._tg_strategy_label(),
                 "strategy_type": strat.params.strategy_type,
                 "symbol": strat.params.symbol,
                 "interval_mins": strat.params.interval_mins,
-                "mode": self.mode.upper(),
+                "mode": slot.mode.upper(),
                 "wins": strat._live_wins,
                 "losses": strat._live_losses,
                 "pnl": strat._live_cumulative_pnl,
             }
+            if isinstance(strat, ShadowPaperBuyOnlyMMStrategy) and strat._shadow_volume_usdc > 0.0:
+                row["volume_usdc"] = strat._shadow_volume_usdc
             if budget is not None:
                 row["budget_usdc"] = budget
             rows.append(row)
@@ -1023,18 +1059,31 @@ class MultiStrategyRuntime:
                     rows.append(_read_paper_monitor_row(mon))
         return rows
 
-    def _emit_lifecycle_alert(self, event: Literal["STARTED", "STOPPED", "SUMMARY"]) -> bool:
-        if not self.notifier.enabled:
-            return False
-        if event in ("STARTED", "STOPPED") and not self.tg_notify_lifecycle:
-            return False
-        if event == "SUMMARY" and not self.tg_notify_summary:
-            return False
+    def _h1_tp_lock_enabled(self) -> bool | None:
+        for slot in self.slots:
+            if slot.params.interval_mins == 60:
+                if slot.params.strategy_type == "btc_1h_har_mr":
+                    return bool(slot.params.har_mr_1h.get("tp_lock_enabled", False))
+                if slot.params.strategy_type == "pure_poly":
+                    return bool(slot.params.pure_poly.get("tp_lock_enabled", False))
+                return slot.params.tp_max_opp_price > 0.0
+        return None
+
+    def build_summary_card(
+        self,
+        event: Literal["STARTED", "STOPPED", "SUMMARY"] = "SUMMARY",
+    ) -> str:
+        """Render the beautified periodic/lifecycle Telegram card from live runtime state."""
         bj_now = datetime.now(timezone(timedelta(hours=8))).strftime("%m-%d %H:%M:%S")
         rows = self._lifecycle_strategy_rows()
-        total_pnl = sum(s._live_cumulative_pnl for s in self.strategies)
+        primary_slots = (
+            [slot for slot in self.slots if slot.mode == "live"]
+            if self.mode == "live"
+            else self.slots
+        )
+        total_pnl = sum(slot.strategy._live_cumulative_pnl for slot in primary_slots)
         free_usdc = None if event == "STARTED" else self._current_free_usdc()
-        msg = format_service_lifecycle_alert(
+        return format_service_lifecycle_alert(
             mode=self.mode.upper(),
             event=event,
             time_bj=bj_now,
@@ -1043,6 +1092,56 @@ class MultiStrategyRuntime:
             free_usdc=free_usdc,
             total_pnl=total_pnl if event != "STARTED" else None,
         )
+
+    def build_paper_card(self) -> str:
+        """Render the ``/paper`` Telegram card for all shadow and external paper strategies."""
+        bj_now = datetime.now(timezone(timedelta(hours=8))).strftime("%m-%d %H:%M:%S")
+        rows = [
+            row
+            for row in self._lifecycle_strategy_rows()
+            if str(row.get("mode") or "").upper() == "PAPER"
+        ]
+        return format_paper_monitors_card(time_bj=bj_now, paper_strategies=rows)
+
+    def build_status_card(self) -> str:
+        """Render the ``/status`` Telegram card for runtime health and configuration switches."""
+        bj_now = datetime.now(timezone(timedelta(hours=8))).strftime("%m-%d %H:%M:%S")
+        live_cnt = sum(1 for slot in self.slots if slot.mode == "live")
+        paper_cnt = sum(1 for slot in self.slots if slot.mode == "paper") + (
+            len(self.paper_monitors) if self.tg_include_paper_monitors else 0
+        )
+        return format_service_status_card(
+            time_bj=bj_now,
+            service_name=self.service_name,
+            uptime_sec=max(0.0, time.monotonic() - self.started_monotonic),
+            free_usdc=self._current_free_usdc(),
+            live_count=live_cnt,
+            paper_count=paper_cnt,
+            summary_mins=self.tg_summary_mins,
+            h1_tp_lock_enabled=self._h1_tp_lock_enabled(),
+        )
+
+    def build_command_poller(self, *, poll_timeout_sec: int = 15) -> TelegramCommandPoller:
+        """Create a :class:`TelegramCommandPoller` wired to this runtime's read-only cards."""
+        return TelegramCommandPoller(
+            self.notifier,
+            {
+                "summary": lambda: self.build_summary_card("SUMMARY"),
+                "paper": self.build_paper_card,
+                "status": self.build_status_card,
+                "help": format_tg_help_card,
+            },
+            poll_timeout_sec=poll_timeout_sec,
+        )
+
+    def _emit_lifecycle_alert(self, event: Literal["STARTED", "STOPPED", "SUMMARY"]) -> bool:
+        if not self.notifier.enabled:
+            return False
+        if event in ("STARTED", "STOPPED") and not self.tg_notify_lifecycle:
+            return False
+        if event == "SUMMARY" and not self.tg_notify_summary:
+            return False
+        msg = self.build_summary_card(event)
         if event == "STOPPED":
             return self.notifier.send_sync(msg)
         return self.notifier.send(msg)
@@ -1061,11 +1160,32 @@ class MultiStrategyRuntime:
                     flush=True,
                 )
 
+    async def _command_loop(self) -> None:
+        """Interactive TG command loop (``/summary``, ``/paper``, ``/status``, ``/help``)."""
+        poller = self.build_command_poller(poll_timeout_sec=15)
+        if not poller.enabled:
+            return
+        await asyncio.to_thread(poller.register_menu)
+        await asyncio.to_thread(poller.drain_backlog)
+        while True:
+            try:
+                await asyncio.to_thread(poller.poll_once)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(
+                    f"[TG] command poll error: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                await asyncio.sleep(3.0)
+
     async def run_async(self, *, logger: Any | None = None) -> None:
         """Warm up optional Binance feeds, start worker, and run the LiveNode."""
         if self.node is None:
             msg = "MultiStrategyRuntime.node has already been closed"
             raise RuntimeError(msg)
+        self.started_monotonic = time.monotonic()
         if self.use_binance_feed:
             await self.warmup.warmup_async(
                 proxy_url=self.credentials.binance_proxy_url,
@@ -1075,18 +1195,25 @@ class MultiStrategyRuntime:
             await self.worker.start()
         self._emit_lifecycle_alert("STARTED")
         summary_task: asyncio.Task[None] | None = None
+        command_task: asyncio.Task[None] | None = None
         if self.notifier.enabled and self.tg_notify_summary and self.tg_summary_mins > 0:
             summary_task = asyncio.create_task(
                 self._summary_loop(),
                 name="poly-mm-tg-summary",
             )
+        if self.notifier.enabled:
+            command_task = asyncio.create_task(
+                self._command_loop(),
+                name="poly-mm-tg-commands",
+            )
         try:
             await self.node.run_async()
         finally:
-            if summary_task is not None:
-                summary_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await summary_task
+            for bg_task in (command_task, summary_task):
+                if bg_task is not None:
+                    bg_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await bg_task
             self._emit_lifecycle_alert("STOPPED")
             self.notifier.stop(wait_sec=2.0)
             if self.worker is not None:
@@ -1130,7 +1257,8 @@ def _resolve_unique_strategy_ids(
             resolved.append(StrategyId(candidate))
             continue
 
-        if mode == "paper":
+        eff_slot_mode = slot.mode or mode
+        if eff_slot_mode == "paper":
             base = f"POLY-PAPER-{sym}{p.interval_mins}M"
         else:
             prefix = "POLY-SNIPER" if p.strategy_type == "mtf_sniper" else "POLY-MM"
@@ -1184,10 +1312,13 @@ def build_multi_strategy_runtime(
         enabled_slots, params_list, mode=manifest.mode
     )
 
+    slot_modes: list[Literal["live", "paper"]] = [
+        slot.mode or manifest.mode for slot in enabled_slots
+    ]
     slot_binance_flags: list[bool] = [
         (
             False
-            if p.strategy_type == "pure_poly"
+            if (p.strategy_type == "pure_poly" or (manifest.mode == "live" and smode == "paper"))
             else (
                 bool(use_binance_feed)
                 if use_binance_feed is not None
@@ -1198,7 +1329,7 @@ def build_multi_strategy_runtime(
                 )
             )
         )
-        for slot, p in zip(enabled_slots, params_list, strict=True)
+        for slot, p, smode in zip(enabled_slots, params_list, slot_modes, strict=True)
     ]
     eff_use_binance_feed = any(slot_binance_flags)
 
@@ -1266,7 +1397,9 @@ def build_multi_strategy_runtime(
     extra_spot_syms: list[str] = []
     warmup = SharedWarmupCoordinator()
 
-    if worker is not None and multi_strategy:
+    live_strategy_indices = [i for i, sm in enumerate(slot_modes) if sm == "live"]
+    multi_live = len(live_strategy_indices) > 1
+    if worker is not None and multi_live:
         router = MergeRedeemRouter(worker, strategies)
 
     def _make_sibling_locked(owner_idx: int) -> Callable[[], float]:
@@ -1274,7 +1407,7 @@ def build_multi_strategy_runtime(
             return sum(
                 s.locked_collateral_usdc()
                 for j, s in enumerate(strategies)
-                if j != owner_idx
+                if j != owner_idx and slot_modes[j] == "live"
             )
 
         return _fn
@@ -1284,18 +1417,19 @@ def build_multi_strategy_runtime(
             return sum(
                 s._live_cumulative_pnl
                 for j, s in enumerate(strategies)
-                if j != owner_idx
+                if j != owner_idx and slot_modes[j] == "live"
             )
 
         return _fn
 
-    for idx, (slot, cfg_path, p, sid, slot_use_binance) in enumerate(
+    for idx, (slot, cfg_path, p, sid, slot_use_binance, slot_mode) in enumerate(
         zip(
             enabled_slots,
             config_paths,
             params_list,
             strategy_ids,
             slot_binance_flags,
+            slot_modes,
             strict=True,
         )
     ):
@@ -1350,36 +1484,53 @@ def build_multi_strategy_runtime(
                 else ("HAR-MR-1h" if p.strategy_type == "btc_1h_har_mr" else None)
             )
         )
+        is_shadow_paper = manifest.mode == "live" and slot_mode == "paper"
         eff_budget = (
-            slot.allocated_budget_usdc
-            if slot.allocated_budget_usdc is not None
-            else p.allocated_budget_usdc
+            None
+            if is_shadow_paper
+            else (
+                slot.allocated_budget_usdc
+                if slot.allocated_budget_usdc is not None
+                else p.allocated_budget_usdc
+            )
         )
         eff_slot_fills = (
-            tg_notify_fills
-            if tg_notify_fills is not None
+            False
+            if is_shadow_paper
             else (
-                slot.tg_notify_fills
-                if slot.tg_notify_fills is not None
-                else manifest.tg_notify_fills
+                tg_notify_fills
+                if tg_notify_fills is not None
+                else (
+                    slot.tg_notify_fills
+                    if slot.tg_notify_fills is not None
+                    else manifest.tg_notify_fills
+                )
             )
         )
         eff_slot_settlements = (
-            tg_notify_settlements
-            if tg_notify_settlements is not None
+            False
+            if is_shadow_paper
             else (
-                slot.tg_notify_settlements
-                if slot.tg_notify_settlements is not None
-                else manifest.tg_notify_settlements
+                tg_notify_settlements
+                if tg_notify_settlements is not None
+                else (
+                    slot.tg_notify_settlements
+                    if slot.tg_notify_settlements is not None
+                    else manifest.tg_notify_settlements
+                )
             )
         )
         eff_slot_cb = (
-            tg_notify_circuit_breakers
-            if tg_notify_circuit_breakers is not None
+            False
+            if is_shadow_paper
             else (
-                slot.tg_notify_circuit_breakers
-                if slot.tg_notify_circuit_breakers is not None
-                else manifest.tg_notify_circuit_breakers
+                tg_notify_circuit_breakers
+                if tg_notify_circuit_breakers is not None
+                else (
+                    slot.tg_notify_circuit_breakers
+                    if slot.tg_notify_circuit_breakers is not None
+                    else manifest.tg_notify_circuit_breakers
+                )
             )
         )
 
@@ -1387,7 +1538,7 @@ def build_multi_strategy_runtime(
         redeem_cb: Callable[[str, float], None] | None = None
         sib_locked_fn: Callable[[], float] | None = None
         sib_pnl_fn: Callable[[], float] | None = None
-        if worker is not None:
+        if worker is not None and not is_shadow_paper:
             if router is not None:
                 merge_cb = router.make_merge_callback(idx)
                 redeem_cb = router.make_redeem_callback(idx)
@@ -1403,7 +1554,7 @@ def build_multi_strategy_runtime(
             params=p,
             merge_callback=merge_cb,
             redeem_callback=redeem_cb,
-            notifier=notifier if notifier.enabled else None,
+            notifier=None if is_shadow_paper else (notifier if notifier.enabled else None),
             tg_summary_mins=eff_tg_summary_mins,
             store=store,
             ma_engine=ma_eng,
@@ -1420,7 +1571,16 @@ def build_multi_strategy_runtime(
         )
 
         strat: BuyOnlyFavoriteMMStrategy
-        if manifest.mode == "paper":
+        if is_shadow_paper:
+            strat = ShadowPaperBuyOnlyMMStrategy(
+                strategy_cfg,
+                maker_latency_ms=base_latency_ms,
+                taker_latency_ms=max(base_latency_ms, 200),
+                cancel_latency_ms=cancel_latency_ms,
+                merge_delay_sec=p.merge_poll_sec,
+                use_binance_feed=False,
+            )
+        elif manifest.mode == "paper":
             slot_data_dir = Path(data_dir) / sid.value.lower() if multi_strategy else Path(data_dir)
             strat = PaperBuyOnlyMMStrategy(
                 strategy_cfg,
@@ -1449,14 +1609,15 @@ def build_multi_strategy_runtime(
                 label=eff_label,
                 allocated_budget_usdc=eff_budget,
                 strategy=strat,
+                mode=slot_mode,
             )
         )
 
     if worker is not None:
         if router is not None:
             router.wire_worker()
-        else:
-            primary_strat = strategies[0]
+        elif live_strategy_indices:
+            primary_strat = strategies[live_strategy_indices[0]]
             worker.on_merge_confirmed = primary_strat.confirm_merge
             worker.on_redeem_confirmed = primary_strat.confirm_redeem
             worker.on_redeem_dropped = primary_strat.clear_pending_redeem

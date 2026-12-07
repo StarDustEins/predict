@@ -37,7 +37,15 @@ from nautilus_trader.model import (
 )
 
 from poly_mm.config import BuyOnlyMMConfig
-from poly_mm.state_machine import OrderIntent, Outcome
+from poly_mm.state_machine import (
+    Action,
+    CancelOrder,
+    OrderIntent,
+    Outcome,
+    PlaceMakerBid,
+    PlaceTakerBuy,
+    RequestMerge,
+)
 from poly_mm.storage import TradeStore
 from poly_mm.strategy import BuyOnlyFavoriteMMStrategy, _bj_time_str, _WindowContext
 from poly_mm.telegram import format_fill_alert, format_window_alert
@@ -824,3 +832,460 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
         )
         os.replace(tmp, self._status_path)
         return summary
+
+
+@dataclass
+class _ShadowOrder:
+    client_order_id: str
+    condition_id: str
+    outcome: Outcome
+    intent: OrderIntent
+    is_taker: bool
+    limit_price: float
+    qty: float
+    ready_ts_ns: int
+    accepted: bool = False
+    cancel_at_ns: int | None = None
+
+
+class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
+    """In-process shadow paper strategy hosted safely inside a live ``LiveNode``.
+
+    Shares the live node's Polymarket WebSocket quotes and SQLite ``TradeStore``
+    while enforcing hard isolation invariants:
+    - **Zero live venue orders**: ``submit_order`` / ``cancel_order`` are hard-blocked;
+      all maker/taker/cancel/merge actions execute against an internal L1 simulator.
+    - **Zero live wallet / Relayer coupling**: maintains a virtual bankroll and never
+      queries live balances or enqueues Relayer merges/redemptions.
+    - **Zero real-time TG push**: fills, settlements, and circuit-breaker alerts are
+      permanently silenced so paper metrics appear strictly in periodic TG summaries
+      and on-demand TG commands.
+    """
+
+    def __init__(
+        self,
+        config: BuyOnlyMMConfig,
+        *,
+        maker_latency_ms: int = 120,
+        taker_latency_ms: int = 200,
+        cancel_latency_ms: int = 120,
+        merge_delay_sec: float = 3.0,
+        virtual_bankroll_usdc: float = 1_000.0,
+        use_binance_feed: bool = False,
+        state_machine_factory: Any | None = None,
+    ) -> None:
+        super().__init__(
+            config,
+            use_binance_feed=use_binance_feed,
+            state_machine_factory=state_machine_factory,
+        )
+        self._maker_latency_ns = max(0, int(maker_latency_ms)) * _NS_PER_MS
+        self._taker_latency_ns = max(0, int(taker_latency_ms)) * _NS_PER_MS
+        self._cancel_latency_ns = max(0, int(cancel_latency_ms)) * _NS_PER_MS
+        self._merge_delay_ns = max(0, int(merge_delay_sec * _NS_PER_SEC))
+        self._virtual_bankroll_usdc = max(10.0, float(virtual_bankroll_usdc))
+
+        self._shadow_orders: dict[str, _ShadowOrder] = {}
+        self._shadow_merges: list[_PendingMerge] = []
+        self._shadow_window_cost: dict[str, float] = {}
+        self._shadow_window_side: dict[str, Outcome] = {}
+        self._shadow_settled_cids: set[str] = set()
+        self._shadow_order_seq: int = 0
+        self._shadow_volume_usdc: float = 0.0
+
+        # Restore persisted PAPER history isolated to this strategy_id
+        if self._store is not None and hasattr(self._store, "query_target_stats"):
+            w, lo, pnl = self._store.query_target_stats(
+                self._store.db_path,
+                mode="PAPER",
+                symbol=self.params.symbol,
+                interval_mins=self.params.interval_mins,
+                strategy_id=str(self.strategy_id),
+            )
+            self._live_wins = w
+            self._live_losses = lo
+            self._live_cumulative_pnl = pnl
+
+    # ------------------------------------------------------------------
+    # Hard Isolation Guards (Zero Live Orders / Wallet / Real-time TG)
+    # ------------------------------------------------------------------
+
+    def submit_order(self, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
+        _ = (args, kwargs)
+        msg = "ShadowPaperBuyOnlyMMStrategy must NEVER submit orders to a live venue"
+        raise RuntimeError(msg)
+
+    def cancel_order(self, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
+        _ = (args, kwargs)
+        msg = "ShadowPaperBuyOnlyMMStrategy must NEVER cancel orders on a live venue"
+        raise RuntimeError(msg)
+
+    def _tg_fills_enabled(self) -> bool:
+        return False
+
+    def _tg_settlements_enabled(self) -> bool:
+        return False
+
+    def _tg_circuit_breakers_enabled(self) -> bool:
+        return False
+
+    def _request_live_account_refresh(self, *, min_interval_sec: float = 30.0) -> bool:
+        _ = min_interval_sec
+        return False
+
+    def _shadow_locked_usdc(self) -> float:
+        locked = sum(o.limit_price * o.qty for o in self._shadow_orders.values())
+        locked += sum(self._shadow_window_cost.values())
+        return locked
+
+    def _wallet_free_collateral(self) -> float | None:
+        return max(
+            0.0,
+            self._virtual_bankroll_usdc + self._live_cumulative_pnl - self._shadow_locked_usdc(),
+        )
+
+    def _free_collateral(self) -> float | None:
+        return self._wallet_free_collateral()
+
+    # ------------------------------------------------------------------
+    # Lifecycle & Timers
+    # ------------------------------------------------------------------
+
+    def on_start(self) -> None:
+        super().on_start()
+        self.clock.set_timer(name="shadow_tick", interval=timedelta(seconds=1))
+        self.clock.set_timer(name="shadow_heartbeat", interval=timedelta(seconds=60))
+
+    def on_stop(self) -> None:
+        self._stopping = True
+        self._shadow_orders.clear()
+        self._shadow_merges.clear()
+
+    def on_quote(self, quote: QuoteTick) -> None:
+        if self._stopping:
+            return
+        now_ns = self._now_ns(quote.ts_event)
+        self._step_shadow_orders(now_ns)
+        super().on_quote(quote)
+        self._step_shadow_orders(now_ns)
+
+    def on_time_event(self, event: TimeEvent) -> None:
+        now_ns = self._now_ns(event.ts_event)
+        if event.name == "shadow_tick":
+            self._step_shadow_orders(now_ns)
+            return
+        if event.name == "shadow_heartbeat":
+            self._step_shadow_orders(now_ns)
+            self.log.info(self.format_live_heartbeat_line(now_ns))
+            return
+        self._step_shadow_orders(now_ns)
+        super().on_time_event(event)
+
+    def format_live_heartbeat_line(self, now_ns: int) -> str:
+        _ = now_ns
+        m = self.get_metrics()
+        top_block = ""
+        if m["blocked_by_reason"]:
+            reason, cnt = max(m["blocked_by_reason"].items(), key=lambda kv: kv[1])
+            top_block = f" top_block={reason}:{cnt}"
+        return (
+            f"[SHADOW-PAPER {self.params.symbol.upper()} {self.params.interval_mins}m] "
+            f"feed=poly-native pnl={self._live_cumulative_pnl:+.2f} "
+            f"wl={self._live_wins}W/{self._live_losses}L "
+            f"active_win={len(self._windows)} orders={self._orders_submitted} "
+            f"fills={m['maker_fills']}M/{m['taker_fills']}T "
+            f"merges={m['merged_shares']:.1f}sh fees=${m['total_fees']:.4f}{top_block}"
+        )
+
+    # ------------------------------------------------------------------
+    # Simulated Execution Engine (L1 Book Matching)
+    # ------------------------------------------------------------------
+
+    def _next_shadow_cid(self) -> str:
+        self._shadow_order_seq += 1
+        return f"SHDW-{self.strategy_id.value}-{self._shadow_order_seq}"
+
+    def _execute_actions(
+        self,
+        ctx: _WindowContext,
+        actions: list[Action],
+        ts_ns: int,
+    ) -> None:
+        for action in actions:
+            if isinstance(action, CancelOrder):
+                order = self._shadow_orders.get(action.client_order_id)
+                if order is None or order.cancel_at_ns is not None:
+                    continue
+                order.cancel_at_ns = ts_ns + self._cancel_latency_ns
+                self._pending_cancel_cids.add(order.client_order_id)
+
+            elif isinstance(action, PlaceMakerBid):
+                if (
+                    self.params.min_order_shares > 0.0
+                    and action.size < self.params.min_order_shares - 1e-9
+                ):
+                    ctx.sm._record_blocked("below_min_order_size")
+                    continue
+                if action.intent == OrderIntent.BUILD and not self._check_build_circuit_breakers(
+                    ctx, action.price * action.size + 0.05
+                ):
+                    continue
+                cid = self._next_shadow_cid()
+                self._order_to_window[cid] = (ctx.condition_id, action.intent)
+                self._order_outcome_map[cid] = action.outcome
+                ctx.sm.on_order_acked(
+                    client_order_id=cid,
+                    outcome=action.outcome,
+                    price=action.price,
+                    size=action.size,
+                    intent=action.intent,
+                    ts_ns=ts_ns,
+                )
+                self._orders_submitted += 1
+                self._shadow_orders[cid] = _ShadowOrder(
+                    client_order_id=cid,
+                    condition_id=ctx.condition_id,
+                    outcome=action.outcome,
+                    intent=action.intent,
+                    is_taker=False,
+                    limit_price=action.price,
+                    qty=action.size,
+                    ready_ts_ns=ts_ns + self._maker_latency_ns,
+                )
+
+            elif isinstance(action, PlaceTakerBuy):
+                if (
+                    self.params.min_order_shares > 0.0
+                    and action.shares < self.params.min_order_shares - 1e-9
+                ):
+                    ctx.sm._record_blocked("below_min_order_size")
+                    continue
+                est_fee = (
+                    action.shares
+                    * self.params.taker_fee_theta
+                    * action.max_price
+                    * (1.0 - action.max_price)
+                )
+                if action.intent == OrderIntent.BUILD and not self._check_build_circuit_breakers(
+                    ctx, action.max_price * action.shares + est_fee + 0.05
+                ):
+                    continue
+                cid = self._next_shadow_cid()
+                self._order_to_window[cid] = (ctx.condition_id, action.intent)
+                self._order_outcome_map[cid] = action.outcome
+                ctx.sm.on_taker_submitted(cid, ts_ns, shares=action.shares, intent=action.intent)
+                self._orders_submitted += 1
+                self._shadow_orders[cid] = _ShadowOrder(
+                    client_order_id=cid,
+                    condition_id=ctx.condition_id,
+                    outcome=action.outcome,
+                    intent=action.intent,
+                    is_taker=True,
+                    limit_price=action.max_price,
+                    qty=action.shares,
+                    ready_ts_ns=ts_ns + self._taker_latency_ns,
+                )
+
+            elif isinstance(action, RequestMerge):
+                self._shadow_merges.append(
+                    _PendingMerge(
+                        condition_id=action.condition_id,
+                        matched_shares=action.matched_shares,
+                        confirm_at_ns=ts_ns + self._merge_delay_ns,
+                    )
+                )
+
+    def _step_shadow_orders(self, now_ns: int) -> None:
+        if now_ns <= 0:
+            return
+
+        # 1. Complete scheduled virtual merges
+        if self._shadow_merges:
+            still_merges: list[_PendingMerge] = []
+            for pm in self._shadow_merges:
+                if now_ns >= pm.confirm_at_ns:
+                    ctx = self._windows.get(pm.condition_id)
+                    if ctx is not None:
+                        actual = min(pm.matched_shares, ctx.sm.matched_shares)
+                        if actual > 0.0:
+                            ctx.sm.on_merge_confirmed(actual)
+                else:
+                    still_merges.append(pm)
+            self._shadow_merges = still_merges
+
+        # 2. Match / accept / cancel shadow orders against live L1 book
+        if not self._shadow_orders:
+            return
+        to_remove: list[str] = []
+        followup_cids: list[str] = []
+        for cid, order in list(self._shadow_orders.items()):
+            ctx = self._windows.get(order.condition_id)
+            if ctx is None:
+                to_remove.append(cid)
+                self._pending_cancel_cids.discard(cid)
+                continue
+
+            book = ctx.book_up if order.outcome == "Up" else ctx.book_dn
+            if order.is_taker:
+                if now_ns < order.ready_ts_ns:
+                    continue
+                to_remove.append(cid)
+                if book is not None and book.ask <= order.limit_price + 1e-9 and book.ask > 0.0:
+                    fill_px = book.ask
+                    fee = (
+                        order.qty
+                        * self.params.taker_fee_theta
+                        * fill_px
+                        * max(0.0, 1.0 - fill_px)
+                    )
+                    self._apply_shadow_fill(ctx, order, fill_px, fee, now_ns, adverse=False)
+                    followup_cids.append(ctx.condition_id)
+                else:
+                    ctx.sm.on_order_rejected(
+                        client_order_id=cid,
+                        reason="shadow_fak_no_match",
+                        ts_ns=now_ns,
+                        intent=order.intent,
+                    )
+                continue
+
+            # Resting Maker order
+            if not order.accepted and now_ns >= order.ready_ts_ns:
+                order.accepted = True
+                ctx.sm.on_order_venue_accepted(cid, now_ns)
+
+            # Check strict ask-cross fill (can happen in-flight before cancel completes)
+            if (
+                order.accepted
+                and book is not None
+                and book.ask > 0.0
+                and book.ask <= order.limit_price + 1e-9
+            ):
+                adverse = order.cancel_at_ns is not None
+                to_remove.append(cid)
+                self._pending_cancel_cids.discard(cid)
+                self._apply_shadow_fill(ctx, order, order.limit_price, 0.0, now_ns, adverse=adverse)
+                followup_cids.append(ctx.condition_id)
+                continue
+
+            if order.cancel_at_ns is not None and now_ns >= order.cancel_at_ns:
+                to_remove.append(cid)
+                self._pending_cancel_cids.discard(cid)
+                ctx.sm.on_order_canceled(cid)
+
+        for cid in to_remove:
+            self._shadow_orders.pop(cid, None)
+
+        # Trigger immediate post-fill checks (e.g. RequestMerge after TP_LOCK fill)
+        for cond_id in dict.fromkeys(followup_cids):
+            ctx = self._windows.get(cond_id)
+            if ctx is None:
+                continue
+            merge_act = ctx.sm.check_merge(now_ns)
+            if merge_act is not None:
+                self._execute_actions(ctx, [merge_act], now_ns)
+
+    def _apply_shadow_fill(
+        self,
+        ctx: _WindowContext,
+        order: _ShadowOrder,
+        fill_px: float,
+        fee: float,
+        ts_ns: int,
+        *,
+        adverse: bool,
+    ) -> None:
+        cid = order.client_order_id
+        self._shadow_window_cost[ctx.condition_id] = (
+            self._shadow_window_cost.get(ctx.condition_id, 0.0) + order.qty * fill_px + fee
+        )
+        if ctx.condition_id not in self._shadow_window_side:
+            self._shadow_window_side[ctx.condition_id] = order.outcome
+
+        ctx.sm.on_fill(
+            outcome=order.outcome,
+            qty=order.qty,
+            price=fill_px,
+            is_taker=order.is_taker,
+            ts_ns=ts_ns,
+            fee=fee,
+            client_order_id=cid,
+            intent=order.intent,
+            order_closed=True,
+        )
+        if self._store is not None:
+            self._store.record_fill(
+                mode="PAPER",
+                symbol=self.params.symbol,
+                interval_mins=self.params.interval_mins,
+                condition_id=ctx.condition_id,
+                order_id=cid,
+                outcome=order.outcome,
+                side="BUY",
+                intent=order.intent.value,
+                liquidity="TAKER" if order.is_taker else "MAKER",
+                qty=order.qty,
+                price=fill_px,
+                fee=fee,
+                adverse_inflight=adverse,
+                spot_mid=self._last_spot_mid,
+                strategy_id=str(self.strategy_id),
+            )
+
+    def _settle_window(self, ctx: _WindowContext, ts_ns: int) -> None:
+        _ = ts_ns
+        cid = ctx.condition_id
+        if cid in self._shadow_settled_cids:
+            return
+        self._shadow_settled_cids.add(cid)
+
+        # Cancel any lingering shadow orders belonging to this window
+        for oid, order in list(self._shadow_orders.items()):
+            if order.condition_id == cid:
+                self._shadow_orders.pop(oid, None)
+                self._pending_cancel_cids.discard(oid)
+        self._shadow_merges = [m for m in self._shadow_merges if m.condition_id != cid]
+
+        sm = ctx.sm
+        total_cost = self._shadow_window_cost.pop(cid, 0.0)
+        first_side = self._shadow_window_side.pop(cid, None)
+        winner, resolution_source, spot_open, spot_close = self._resolve_window_winner(ctx)
+
+        unmerged_payout = (
+            sm.up_shares if winner == "Up" else (sm.dn_shares if winner == "Down" else 0.0)
+        )
+        payout = sm.merged_shares + unmerged_payout
+        net_pnl = payout - total_cost
+
+        if total_cost > 0.0 or sm.maker_fills + sm.taker_fills > 0:
+            self._shadow_volume_usdc += total_cost
+            if net_pnl > 1e-6:
+                self._live_wins += 1
+            elif net_pnl < -1e-6:
+                self._live_losses += 1
+            self._live_cumulative_pnl += net_pnl
+
+        if self._store is not None:
+            self._store.record_window_result(
+                mode="PAPER",
+                symbol=self.params.symbol,
+                interval_mins=self.params.interval_mins,
+                condition_id=cid,
+                winner=winner or "Unknown",
+                resolution_source=resolution_source,
+                side_traded=first_side or "",
+                spot_open=spot_open,
+                spot_close=spot_close,
+                up_shares=sm.up_shares,
+                dn_shares=sm.dn_shares,
+                merged_shares=sm.merged_shares,
+                total_cost=total_cost,
+                total_fees=sm.total_fees,
+                payout=payout,
+                net_pnl=net_pnl,
+                cumulative_pnl=self._live_cumulative_pnl,
+                maker_fills=sm.maker_fills,
+                taker_fills=sm.taker_fills,
+                flips=sm.flips,
+                strategy_id=str(self.strategy_id),
+            )

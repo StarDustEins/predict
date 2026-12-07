@@ -19,7 +19,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
@@ -275,14 +275,182 @@ class TelegramNotifier:
 
 
 __all__ = [
+    "TelegramCommandPoller",
     "TelegramNotifier",
     "format_circuit_breaker_alert",
     "format_fill_alert",
+    "format_paper_monitors_card",
     "format_service_lifecycle_alert",
+    "format_service_status_card",
     "format_target_header",
+    "format_tg_help_card",
     "format_window_alert",
     "resolve_strategy_label",
 ]
+
+
+_BOT_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("summary", "查看周期运行汇总（实盘 + 模拟纸盘）"),
+    ("paper", "查看模拟纸盘明细（ETH / SOL 5m）"),
+    ("status", "查看服务运行状态与余额"),
+    ("help", "显示全部可用指令"),
+)
+
+_COMMAND_ALIASES: dict[str, str] = {
+    "/summary": "summary",
+    "/s": "summary",
+    "/report": "summary",
+    "/周期": "summary",
+    "/汇总": "summary",
+    "/paper": "paper",
+    "/p": "paper",
+    "/纸盘": "paper",
+    "/模拟": "paper",
+    "/status": "status",
+    "/状态": "status",
+    "/help": "help",
+    "/start": "help",
+    "/帮助": "help",
+}
+
+
+class TelegramCommandPoller:
+    """Authorized, fail-open Telegram Bot command poller (``getUpdates`` long-polling).
+
+    Only responds to commands arriving from ``notifier._chat_id``; all other chats,
+    non-command text, and stale backlog messages before startup are silently ignored.
+    """
+
+    def __init__(
+        self,
+        notifier: TelegramNotifier,
+        handlers: Mapping[str, Callable[[], str]],
+        *,
+        poll_timeout_sec: int = 15,
+    ) -> None:
+        self._notifier = notifier
+        self._handlers = {k.strip().lower(): v for k, v in handlers.items()}
+        self._poll_timeout_sec = max(1, int(poll_timeout_sec))
+        self._offset: int | None = None
+        self._menu_registered: bool = False
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self._notifier.enabled and self._notifier._opener is not None)
+
+    @staticmethod
+    def normalize_command(text: str) -> str | None:
+        """Extract canonical command name from raw message text (e.g. '/summary@Bot')."""
+        stripped = (text or "").strip()
+        if not stripped.startswith("/"):
+            return None
+        first_token = stripped.split()[0]
+        base = first_token.split("@", 1)[0].lower()
+        return _COMMAND_ALIASES.get(base)
+
+    def dispatch_command(self, text: str) -> str | None:
+        """Return reply card for a recognized command text, or ``None`` if unrecognized."""
+        cmd = self.normalize_command(text)
+        if cmd is None:
+            return None
+        handler = self._handlers.get(cmd)
+        if handler is None:
+            return None
+        return handler()
+
+    def _api_post(self, method: str, payload: dict[str, Any], *, timeout: float) -> dict[str, Any]:
+        opener = self._notifier._opener
+        if opener is None or not self._notifier._bot_token:
+            return {}
+        url = f"https://api.telegram.org/bot{self._notifier._bot_token}/{method}"
+        raw = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=raw,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+        parsed = json.loads(body)
+        return parsed if isinstance(parsed, dict) else {}
+
+    def register_menu(self) -> bool:
+        """Register ``/summary``, ``/paper``, ``/status``, ``/help`` in Telegram's bot menu."""
+        if not self.enabled or self._menu_registered:
+            return self._menu_registered
+        try:
+            cmds = [{"command": cmd, "description": desc} for cmd, desc in _BOT_COMMANDS]
+            res = self._api_post("setMyCommands", {"commands": cmds}, timeout=8.0)
+            self._menu_registered = bool(res.get("ok"))
+            return self._menu_registered
+        except Exception as exc:
+            logger.debug("Telegram setMyCommands failed (non-fatal): %s", exc)
+            return False
+
+    def drain_backlog(self) -> int:
+        """Advance update offset past any stale commands queued before service startup."""
+        if not self.enabled:
+            return 0
+        try:
+            res = self._api_post(
+                "getUpdates",
+                {"timeout": 0, "limit": 100, "allowed_updates": ["message"]},
+                timeout=8.0,
+            )
+            updates = res.get("result") or []
+            if isinstance(updates, list) and updates:
+                max_id = max(int(u.get("update_id", 0)) for u in updates if isinstance(u, dict))
+                self._offset = max_id + 1
+                return len(updates)
+        except Exception as exc:
+            logger.debug("Telegram drain_backlog failed (non-fatal): %s", exc)
+        return 0
+
+    def handle_updates(self, updates: Sequence[Mapping[str, Any]]) -> list[str]:
+        """Process fetched update payloads, enforcing strict ``chat_id`` authorization."""
+        replies: list[str] = []
+        allowed_chat = self._notifier._chat_id
+        for upd in updates:
+            uid = upd.get("update_id")
+            if isinstance(uid, int):
+                self._offset = max(self._offset or 0, uid + 1)
+            msg = upd.get("message")
+            if not isinstance(msg, Mapping):
+                continue
+            chat = msg.get("chat")
+            chat_id = str(chat.get("id", "")) if isinstance(chat, Mapping) else ""
+            if not allowed_chat or chat_id != allowed_chat:
+                continue
+            text = msg.get("text")
+            if not isinstance(text, str):
+                continue
+            reply = self.dispatch_command(text)
+            if reply:
+                self._notifier.send(reply)
+                replies.append(reply)
+        return replies
+
+    def poll_once(self) -> list[str]:
+        """Execute one blocking long-poll request (call via ``asyncio.to_thread``)."""
+        if not self.enabled:
+            return []
+        payload: dict[str, Any] = {
+            "timeout": self._poll_timeout_sec,
+            "limit": 20,
+            "allowed_updates": ["message"],
+        }
+        if self._offset is not None:
+            payload["offset"] = self._offset
+        res = self._api_post(
+            "getUpdates",
+            payload,
+            timeout=float(self._poll_timeout_sec) + 8.0,
+        )
+        updates = res.get("result") or []
+        if not isinstance(updates, list) or not updates:
+            return []
+        return self.handle_updates(updates)
 
 
 _INTENT_LABELS = {
@@ -295,7 +463,7 @@ _INTENT_LABELS = {
 _LIFECYCLE_EVENTS: dict[str, tuple[str, str]] = {
     "STARTED": ("🚀", "服务启动"),
     "STOPPED": ("⏹️", "服务停止"),
-    "SUMMARY": ("📊", "运行摘要"),
+    "SUMMARY": ("📊", "周期汇总"),
 }
 
 
@@ -543,6 +711,33 @@ def format_circuit_breaker_alert(
     return _render_alert_card(f"🛑 {prefix}风控熔断 · {mode_tag}", rows)
 
 
+def _pnl_status_dot(pnl: float | None, *, has_trades: bool) -> str:
+    if not has_trades and (pnl is None or abs(pnl) < 0.005):
+        return "⚪"
+    val = float(pnl or 0.0)
+    if val > 1e-6:
+        return "🟢"
+    if val < -1e-6:
+        return "🔴"
+    return "⚪"
+
+
+def _aggregate_wl(items: Sequence[Mapping[str, Any]]) -> tuple[int, int, float, float]:
+    wins = sum(int(item.get("wins") or 0) for item in items)
+    losses = sum(int(item.get("losses") or 0) for item in items)
+    pnl = sum(float(item.get("pnl") or 0.0) for item in items)
+    vol = sum(float(item.get("volume_usdc") or 0.0) for item in items)
+    return wins, losses, pnl, vol
+
+
+def _fmt_wl_badge(wins: int, losses: int) -> str:
+    total = wins + losses
+    if total <= 0:
+        return "待成交"
+    wr = wins / total * 100.0
+    return f"{wins}W/{losses}L ({wr:.0f}%)"
+
+
 def _format_strategy_summary_line(
     item: Mapping[str, Any],
     *,
@@ -550,8 +745,9 @@ def _format_strategy_summary_line(
     compact_startup: bool = False,
     show_mode_tag: bool = False,
     default_mode: str = "LIVE",
+    multiline: bool = False,
 ) -> str:
-    """Format a single numbered strategy line (e.g. ``1️⃣ v5-Chop · BTC 5m ($25)``)."""
+    """Format a numbered strategy entry for startup or beautified periodic summaries."""
     symbol = str(item.get("symbol") or "?").strip().upper()
     raw_interval = item.get("interval_mins")
     interval_mins = int(raw_interval) if raw_interval is not None else 0
@@ -587,19 +783,33 @@ def _format_strategy_summary_line(
     if compact_startup:
         return f"{badge} {mode_tag}{head}"
 
-    parts: list[str] = [head]
     pnl = item.get("pnl")
     wins = item.get("wins")
     losses = item.get("losses")
-    has_trades = (
-        wins is not None and losses is not None and (int(wins) + int(losses)) > 0
-    )
-    if pnl is not None and (has_trades or abs(float(pnl)) >= 0.005):
+    vol = item.get("volume_usdc")
+    w_int = int(wins) if wins is not None else 0
+    l_int = int(losses) if losses is not None else 0
+    has_trades = (w_int + l_int) > 0
+    has_pnl = pnl is not None and (has_trades or abs(float(pnl)) >= 0.005)
+
+    if multiline:
+        dot = _pnl_status_dot(float(pnl) if pnl is not None else None, has_trades=has_trades)
+        metric_parts: list[str] = []
+        if has_pnl and pnl is not None:
+            metric_parts.append(_fmt_signed_usdc(float(pnl)))
+        if has_trades:
+            metric_parts.append(_fmt_wl_badge(w_int, l_int))
+        if vol is not None and float(vol) > 0.0 and pnl is not None:
+            roi = float(pnl) / float(vol) * 100.0
+            metric_parts.append(f"投入 ${float(vol):.2f} ({roi:+.1f}%)")
+        detail = " · ".join(metric_parts) if metric_parts else "待成交"
+        return f"{badge} {dot} {mode_tag}{head}\n   {detail}"
+
+    parts: list[str] = [head]
+    if has_pnl and pnl is not None:
         parts.append(_fmt_signed_usdc(float(pnl)))
-    if has_trades and wins is not None and losses is not None:
-        w_int, l_int = int(wins), int(losses)
-        total = w_int + l_int
-        parts.append(f"{w_int}W/{l_int}L ({w_int / total * 100.0:.0f}%)")
+    if has_trades:
+        parts.append(_fmt_wl_badge(w_int, l_int))
     return f"{badge} {mode_tag}" + " · ".join(parts)
 
 
@@ -613,40 +823,166 @@ def format_service_lifecycle_alert(
     free_usdc: float | None = None,
     total_pnl: float | None = None,
 ) -> str:
-    """Format a compact mobile-friendly service lifecycle or summary card."""
+    """Format a clean, mobile-friendly service lifecycle or periodic summary card.
+
+    When both LIVE and PAPER strategies are present, cleanly separates them into
+    ``━━ ⚡ 实盘策略 ━━`` and ``━━ 📝 模拟纸盘（仅周期）━━`` sections so paper
+    results never mix visually with live bankroll balances.
+    """
     _ = service_name
     _is_live, prefix = _mode_prefix(mode)
     ev_key = event.strip().upper()
     icon, title = _LIFECYCLE_EVENTS.get(ev_key, ("ℹ️", f"服务通知 ({ev_key})"))
     t_str = _short_time(time_bj)
     is_startup = ev_key == "STARTED"
+    is_summary = ev_key == "SUMMARY"
 
-    normalized_modes = {
-        _mode_prefix(str(item.get("mode") or mode))[1] for item in strategies
-    }
-    is_mixed = len(normalized_modes) > 1
+    live_items: list[Mapping[str, Any]] = []
+    paper_items: list[Mapping[str, Any]] = []
+    for item in strategies:
+        item_is_live, _ = _mode_prefix(str(item.get("mode") or mode))
+        if item_is_live:
+            live_items.append(item)
+        else:
+            paper_items.append(item)
 
-    rows: list[str] = [f"🕐 {t_str}"]
+    is_mixed = bool(live_items and paper_items)
+
+    lines: list[str] = [f"🕐 {t_str}"]
     if free_usdc is not None:
-        bal_label = f"{prefix}余额" if is_mixed else "余额"
-        rows.append(f"💵 {bal_label} ${free_usdc:.2f}")
+        bal_label = "实盘余额" if is_mixed else "余额"
+        lines.append(f"💵 {bal_label} ${free_usdc:.2f}")
     if not is_startup and total_pnl is not None:
-        pnl_label = f"{prefix}累计" if is_mixed else "累计"
-        rows.append(f"💰 {pnl_label} {_fmt_signed_usdc(total_pnl)}")
+        pnl_label = "实盘累计" if is_mixed else "累计"
+        primary_group = live_items if is_mixed else list(strategies)
+        gw, gl, _, _ = _aggregate_wl(primary_group)
+        wl_suffix = f" · {_fmt_wl_badge(gw, gl)}" if (gw + gl) > 0 else ""
+        lines.append(f"💰 {pnl_label} {_fmt_signed_usdc(total_pnl)}{wl_suffix}")
 
-    if strategies:
-        for idx, item in enumerate(strategies, start=1):
-            rows.append(
+    if not strategies:
+        lines.append("• 无活跃策略")
+    elif is_mixed:
+        lines.append("")
+        lines.append("━━ ⚡ 实盘策略 ━━")
+        for idx, item in enumerate(live_items, start=1):
+            lines.append(
                 _format_strategy_summary_line(
                     item,
                     index=idx,
                     compact_startup=is_startup,
-                    show_mode_tag=is_mixed,
-                    default_mode=mode,
+                    show_mode_tag=False,
+                    default_mode="LIVE",
+                    multiline=is_summary,
+                )
+            )
+        lines.append("")
+        lines.append("━━ 📝 模拟纸盘（仅周期）━━")
+        if not is_startup:
+            pw, pl, ppnl, _ = _aggregate_wl(paper_items)
+            lines.append(
+                f"💼 纸盘合计 {_fmt_signed_usdc(ppnl)} · {_fmt_wl_badge(pw, pl)}"
+            )
+        for idx, item in enumerate(paper_items, start=1):
+            lines.append(
+                _format_strategy_summary_line(
+                    item,
+                    index=idx,
+                    compact_startup=is_startup,
+                    show_mode_tag=False,
+                    default_mode="PAPER",
+                    multiline=is_summary,
                 )
             )
     else:
-        rows.append("• 无活跃策略")
+        if is_summary:
+            lines.append("")
+        for idx, item in enumerate(strategies, start=1):
+            lines.append(
+                _format_strategy_summary_line(
+                    item,
+                    index=idx,
+                    compact_startup=is_startup,
+                    show_mode_tag=False,
+                    default_mode=mode,
+                    multiline=is_summary,
+                )
+            )
 
     header = f"{icon} {title}" if is_mixed else f"{icon} {prefix}{title}"
-    return _render_alert_card(header, rows)
+    return "\n".join([header, "", *lines])
+
+
+def format_paper_monitors_card(
+    *,
+    time_bj: str,
+    paper_strategies: Sequence[Mapping[str, Any]],
+) -> str:
+    """Format a dedicated Telegram card for ``/paper`` showing all paper strategies."""
+    t_str = _short_time(time_bj)
+    lines: list[str] = [f"🕐 {t_str}"]
+    if not paper_strategies:
+        lines.append("• 当前未启用模拟纸盘策略")
+        return "\n".join(["📝 模拟纸盘明细", "", *lines])
+
+    pw, pl, ppnl, pvol = _aggregate_wl(paper_strategies)
+    tot_line = f"💼 纸盘合计 {_fmt_signed_usdc(ppnl)} · {_fmt_wl_badge(pw, pl)}"
+    if pvol > 0.0:
+        tot_line += f" · 投入 ${pvol:.2f} ({ppnl / pvol * 100.0:+.1f}%)"
+    lines.append(tot_line)
+    lines.append("")
+    for idx, item in enumerate(paper_strategies, start=1):
+        lines.append(
+            _format_strategy_summary_line(
+                item,
+                index=idx,
+                compact_startup=False,
+                show_mode_tag=False,
+                default_mode="PAPER",
+                multiline=True,
+            )
+        )
+    return "\n".join(["📝 模拟纸盘明细（仅周期）", "", *lines])
+
+
+def format_service_status_card(
+    *,
+    time_bj: str,
+    service_name: str,
+    uptime_sec: float,
+    free_usdc: float | None,
+    live_count: int,
+    paper_count: int,
+    summary_mins: int,
+    h1_tp_lock_enabled: bool | None = None,
+) -> str:
+    """Format a concise operational status card for the ``/status`` TG command."""
+    t_str = _short_time(time_bj)
+    total_mins = max(0, int(uptime_sec // 60))
+    hrs, mins = divmod(total_mins, 60)
+    up_str = f"{hrs}h {mins}m" if hrs > 0 else f"{mins}m"
+
+    lines: list[str] = [
+        f"🕐 {t_str}",
+        f"🖥️ 服务 {service_name} · 已运行 {up_str}",
+    ]
+    if free_usdc is not None:
+        lines.append(f"💵 实盘余额 ${free_usdc:.2f}")
+    lines.append(f"🧩 策略 {live_count} 实盘 + {paper_count} 模拟纸盘（同进程）")
+    lines.append(f"⏱️ 周期汇总 每 {summary_mins} 分钟 · 纸盘实时推送：关闭")
+    if h1_tp_lock_enabled is not None:
+        lines.append(f"🔒 1h 锁利：{'开启' if h1_tp_lock_enabled else '关闭'}")
+    lines.append("💡 指令：/summary · /paper · /help")
+    return "\n".join(["🩺 服务运行状态", "", *lines])
+
+
+def format_tg_help_card() -> str:
+    """Format the Telegram command help menu for ``/help`` and ``/start``."""
+    lines = [
+        "📊 /summary — 立即查看美化周期汇总（实盘 + 纸盘）",
+        "📝 /paper — 查看 ETH / SOL 模拟纸盘明细",
+        "🩺 /status — 查看服务运行状态、余额与配置开关",
+        "❓ /help — 显示本指令菜单",
+        "",
+        "支持中文别名：/周期 · /纸盘 · /状态 · /帮助",
+    ]
+    return "\n".join(["🤖 poly-mm TG 指令菜单", "", *lines])

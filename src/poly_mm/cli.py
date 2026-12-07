@@ -962,6 +962,115 @@ def test_tg(
     console.print("[green]Telegram test message sent successfully.[/green]")
 
 
+@app.command("tg-summary")
+def tg_summary(
+    manifest: Annotated[
+        Path,
+        typer.Option(
+            "--manifest",
+            "-m",
+            help="Path to ServiceManifest JSON (reads live + paper strategy stats from SQLite).",
+        ),
+    ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
+    db_path: Annotated[
+        Path | None,
+        typer.Option("--db-path", help="Optional SQLite trades.db override."),
+    ] = None,
+    card: Annotated[
+        str,
+        typer.Option("--card", help="Card type to render: summary, paper, or help."),
+    ] = "summary",
+    send: Annotated[
+        bool,
+        typer.Option("--send/--no-send", help="Push rendered card to Telegram."),
+    ] = False,
+    proxy: Annotated[
+        str | None,
+        typer.Option("--proxy", help="Optional HTTP/SOCKS proxy URL."),
+    ] = None,
+) -> None:
+    """Render (and optionally push) the beautified periodic Telegram summary card."""
+    from datetime import datetime, timedelta, timezone
+
+    from poly_mm.service import _read_paper_monitor_row, _resolve_unique_strategy_ids
+    from poly_mm.telegram import (
+        format_paper_monitors_card,
+        format_service_lifecycle_alert,
+        format_tg_help_card,
+    )
+
+    loaded = load_service_manifest(manifest)
+    eff_db = db_path if db_path is not None else Path(loaded.db_path)
+    enabled = loaded.enabled_strategies
+    params_list = [load_params(slot.config) for slot in enabled]
+    sids = _resolve_unique_strategy_ids(enabled, params_list, mode=loaded.mode)
+
+    rows: list[dict[str, object]] = []
+    live_pnl = 0.0
+    for slot, p, sid in zip(enabled, params_list, sids, strict=True):
+        slot_mode = (slot.mode or loaded.mode).upper()
+        w, lo, pnl = TradeStore.query_target_stats(
+            eff_db,
+            mode=slot_mode,
+            symbol=p.symbol,
+            interval_mins=p.interval_mins,
+            strategy_id=sid.value,
+        )
+        if slot_mode == "LIVE":
+            live_pnl += pnl
+        row: dict[str, object] = {
+            "id": sid.value,
+            "label": slot.label or p.strategy_label or sid.value,
+            "strategy_type": p.strategy_type,
+            "symbol": p.symbol,
+            "interval_mins": p.interval_mins,
+            "mode": slot_mode,
+            "wins": w,
+            "losses": lo,
+            "pnl": pnl,
+        }
+        if slot_mode == "LIVE":
+            budget = slot.allocated_budget_usdc or p.allocated_budget_usdc
+            if budget is not None:
+                row["budget_usdc"] = budget
+        rows.append(row)
+
+    if loaded.tg_include_paper_monitors:
+        for mon in loaded.enabled_paper_monitors:
+            rows.append(_read_paper_monitor_row(mon))
+
+    bj_now = datetime.now(timezone(timedelta(hours=8))).strftime("%m-%d %H:%M:%S")
+    kind = card.strip().lower()
+    if kind == "paper":
+        paper_rows = [r for r in rows if str(r.get("mode") or "").upper() == "PAPER"]
+        rendered = format_paper_monitors_card(time_bj=bj_now, paper_strategies=paper_rows)
+    elif kind == "help":
+        rendered = format_tg_help_card()
+    else:
+        rendered = format_service_lifecycle_alert(
+            mode=loaded.mode.upper(),
+            event="SUMMARY",
+            time_bj=bj_now,
+            service_name=loaded.service_name,
+            strategies=rows,
+            total_pnl=live_pnl,
+        )
+
+    console.print(rendered)
+    if send:
+        creds = LiveCredentials.from_env()
+        notifier = TelegramNotifier.from_env(proxy_url=proxy or creds.polymarket_proxy_url)
+        if not notifier.enabled:
+            console.print("[red]TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set.[/red]")
+            raise typer.Exit(code=1)
+        ok = notifier.send_sync(rendered)
+        notifier.stop()
+        if not ok:
+            console.print("[red]Telegram push failed.[/red]")
+            raise typer.Exit(code=1)
+        console.print("[green]Telegram summary card sent successfully.[/green]")
+
+
 @app.command("stats")
 def stats(
     db: Annotated[

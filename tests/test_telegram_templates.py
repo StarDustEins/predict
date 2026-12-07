@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import poly_mm.telegram as tg
 from poly_mm.telegram import (
+    TelegramCommandPoller,
     _fmt_signed_usdc,
     _render_alert_card,
     format_circuit_breaker_alert,
     format_fill_alert,
+    format_paper_monitors_card,
     format_service_lifecycle_alert,
+    format_service_status_card,
     format_target_header,
+    format_tg_help_card,
     format_window_alert,
     resolve_strategy_label,
 )
@@ -17,6 +21,7 @@ from poly_mm.telegram import (
 
 def test_public_exports_include_all_template_functions() -> None:
     expected = {
+        "TelegramCommandPoller",
         "TelegramNotifier",
         "format_target_header",
         "resolve_strategy_label",
@@ -24,6 +29,9 @@ def test_public_exports_include_all_template_functions() -> None:
         "format_window_alert",
         "format_circuit_breaker_alert",
         "format_service_lifecycle_alert",
+        "format_paper_monitors_card",
+        "format_service_status_card",
+        "format_tg_help_card",
     }
     assert expected.issubset(set(tg.__all__))
     for name in expected:
@@ -355,13 +363,16 @@ def test_format_service_lifecycle_alert_events_and_multi_strategy_list() -> None
         total_pnl=17.15,
     )
     assert summary == (
-        "📊 实盘运行摘要\n\n"
+        "📊 实盘周期汇总\n\n"
         "🕐 00:00:00\n"
         "💵 余额 $75.00\n"
-        "💰 累计 +$17.15\n"
-        "1️⃣ v5-Chop · BTC 5m ($25) · +$18.40 · 12W/3L (80%)\n"
-        "2️⃣ Sniper-15m · BTC 15m ($25) · -$1.25 · 2W/1L (67%)\n"
-        "3️⃣ Sniper-1h · BTC 1h ($25)"
+        "💰 累计 +$17.15 · 14W/4L (78%)\n\n"
+        "1️⃣ 🟢 v5-Chop · BTC 5m ($25)\n"
+        "   +$18.40 · 12W/3L (80%)\n"
+        "2️⃣ 🔴 Sniper-15m · BTC 15m ($25)\n"
+        "   -$1.25 · 2W/1L (67%)\n"
+        "3️⃣ ⚪ Sniper-1h · BTC 1h ($25)\n"
+        "   待成交"
     )
 
     empty = format_service_lifecycle_alert(
@@ -419,10 +430,12 @@ def test_format_service_lifecycle_alert_mixed_live_and_paper() -> None:
     )
     assert started == (
         "🚀 服务启动\n\n"
-        "🕐 01:30:00\n"
-        "1️⃣ [实盘] v5-Chop · BTC 5m ($25)\n"
-        "2️⃣ [实盘] Sniper-15m · BTC 15m ($25)\n"
-        "3️⃣ [模拟] ETH-Paper · ETH 5m"
+        "🕐 01:30:00\n\n"
+        "━━ ⚡ 实盘策略 ━━\n"
+        "1️⃣ v5-Chop · BTC 5m ($25)\n"
+        "2️⃣ Sniper-15m · BTC 15m ($25)\n\n"
+        "━━ 📝 模拟纸盘（仅周期）━━\n"
+        "1️⃣ ETH-Paper · ETH 5m"
     )
 
     summary = format_service_lifecycle_alert(
@@ -435,14 +448,112 @@ def test_format_service_lifecycle_alert_mixed_live_and_paper() -> None:
         total_pnl=1.25,
     )
     assert summary == (
-        "📊 运行摘要\n\n"
+        "📊 周期汇总\n\n"
         "🕐 02:00:00\n"
         "💵 实盘余额 $73.58\n"
-        "💰 实盘累计 +$1.25\n"
-        "1️⃣ [实盘] v5-Chop · BTC 5m ($25) · +$1.25 · 1W/0L (100%)\n"
-        "2️⃣ [实盘] Sniper-15m · BTC 15m ($25)\n"
-        "3️⃣ [模拟] ETH-Paper · ETH 5m · -$44.59 · 47W/35L (57%)"
+        "💰 实盘累计 +$1.25 · 1W/0L (100%)\n\n"
+        "━━ ⚡ 实盘策略 ━━\n"
+        "1️⃣ 🟢 v5-Chop · BTC 5m ($25)\n"
+        "   +$1.25 · 1W/0L (100%)\n"
+        "2️⃣ ⚪ Sniper-15m · BTC 15m ($25)\n"
+        "   待成交\n\n"
+        "━━ 📝 模拟纸盘（仅周期）━━\n"
+        "💼 纸盘合计 -$44.59 · 47W/35L (57%)\n"
+        "1️⃣ 🔴 ETH-Paper · ETH 5m\n"
+        "   -$44.59 · 47W/35L (57%)"
     )
+
+
+def test_paper_status_help_cards_and_command_poller_auth() -> None:
+    paper_card = format_paper_monitors_card(
+        time_bj="2026-12-07 14:00:00",
+        paper_strategies=[
+            {
+                "label": "ETH-5m-Paper",
+                "symbol": "ETH",
+                "interval_mins": 5,
+                "mode": "PAPER",
+                "wins": 2,
+                "losses": 0,
+                "pnl": 0.52,
+                "volume_usdc": 9.0,
+            },
+            {
+                "label": "SOL-5m-Paper",
+                "symbol": "SOL",
+                "interval_mins": 5,
+                "mode": "PAPER",
+                "wins": 0,
+                "losses": 0,
+                "pnl": 0.0,
+            },
+        ],
+    )
+    assert "📝 模拟纸盘明细（仅周期）" in paper_card
+    assert "💼 纸盘合计 +$0.52 · 2W/0L (100%) · 投入 $9.00 (+5.8%)" in paper_card
+    assert "1️⃣ 🟢 ETH-5m-Paper · ETH 5m" in paper_card
+    assert "2️⃣ ⚪ SOL-5m-Paper · SOL 5m\n   待成交" in paper_card
+
+    status_card = format_service_status_card(
+        time_bj="14:00:00",
+        service_name="poly-mm-btc-hybrid",
+        uptime_sec=7500.0,
+        free_usdc=85.09,
+        live_count=3,
+        paper_count=2,
+        summary_mins=30,
+        h1_tp_lock_enabled=False,
+    )
+    assert "🩺 服务运行状态" in status_card
+    assert "2h 5m" in status_card
+    assert "3 实盘 + 2 模拟纸盘（同进程）" in status_card
+    assert "🔒 1h 锁利：关闭" in status_card
+
+    help_card = format_tg_help_card()
+    assert "/summary" in help_card
+    assert "/paper" in help_card
+    assert "/status" in help_card
+
+    sent: list[str] = []
+
+    class _FakeNotifier:
+        enabled = True
+        _chat_id = "12345"
+        _bot_token = "tok"
+        _opener = object()
+
+        def send(self, text: str) -> bool:
+            sent.append(text)
+            return True
+
+    poller = TelegramCommandPoller(
+        _FakeNotifier(),  # type: ignore[arg-type]
+        {
+            "summary": lambda: "SUMMARY_OK",
+            "paper": lambda: "PAPER_OK",
+            "status": lambda: "STATUS_OK",
+            "help": lambda: "HELP_OK",
+        },
+    )
+    assert poller.normalize_command("/summary@MyPolyBot") == "summary"
+    assert poller.normalize_command("/周期") == "summary"
+    assert poller.normalize_command("/纸盘") == "paper"
+    assert poller.normalize_command("/状态") == "status"
+    assert poller.normalize_command("/帮助") == "help"
+    assert poller.normalize_command("hello") is None
+
+    # Unauthorized chat_id MUST be ignored; authorized commands reply cleanly
+    replies = poller.handle_updates(
+        [
+            {"update_id": 10, "message": {"chat": {"id": 99999}, "text": "/summary"}},
+            {"update_id": 11, "message": {"chat": {"id": 12345}, "text": "/周期"}},
+            {"update_id": 12, "message": {"chat": {"id": 12345}, "text": "/paper@Bot"}},
+            {"update_id": 13, "message": {"chat": {"id": 12345}, "text": "random text"}},
+        ]
+    )
+    assert replies == ["SUMMARY_OK", "PAPER_OK"]
+    assert sent == ["SUMMARY_OK", "PAPER_OK"]
+    assert poller._offset == 14
 
 
 def test_telegram_notifier_retries_transient_connection_reset() -> None:

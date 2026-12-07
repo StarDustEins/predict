@@ -552,15 +552,23 @@ def test_btc_5m_v5_research_configs_and_multi_manifest() -> None:
     assert manifest.tg_notify_circuit_breakers is True
     assert manifest.tg_notify_lifecycle is True
     assert manifest.tg_notify_summary is True
-    assert manifest.tg_include_paper_monitors is False
+    assert manifest.tg_include_paper_monitors is True
     assert manifest.enabled_paper_monitors == []
-    assert len(manifest.enabled_strategies) == 3
+    assert len(manifest.enabled_strategies) == 5
     ids = [s.id for s in manifest.enabled_strategies]
     labels = [s.label for s in manifest.enabled_strategies]
+    modes = [s.mode for s in manifest.enabled_strategies]
     budgets = [s.allocated_budget_usdc for s in manifest.enabled_strategies]
-    assert ids == ["POLY-PURE-BTC15M", "POLY-PURE-BTC5M", "POLY-PURE-BTC60M"]
-    assert labels == ["Pure-15m", "Pure-5m-FAK", "Pure-1h"]
-    assert budgets == [pytest.approx(44.0), pytest.approx(16.0), pytest.approx(20.0)]
+    assert ids == [
+        "POLY-PURE-BTC15M",
+        "POLY-PURE-BTC5M",
+        "POLY-PURE-BTC60M",
+        "POLY-PAPER-ETH5M",
+        "POLY-PAPER-SOL5M",
+    ]
+    assert labels == ["Pure-15m", "Pure-5m-FAK", "Pure-1h", "ETH-5m-Paper", "SOL-5m-Paper"]
+    assert modes == ["live", "live", "live", "paper", "paper"]
+    assert budgets == [pytest.approx(44.0), pytest.approx(16.0), pytest.approx(20.0), None, None]
 
 
 def test_cli_service_dry_run_live_btc_multi() -> None:
@@ -581,17 +589,23 @@ def test_cli_service_dry_run_live_btc_multi() -> None:
     assert "POLY-PURE-BTC15M" in out
     assert "POLY-PURE-BTC5M" in out
     assert "POLY-PURE-BTC60M" in out
+    assert "POLY-PAPER-ETH5M" in out
+    assert "POLY-PAPER-SOL5M" in out
     assert "Pure-15m" in out
     assert "Pure-5m-FAK" in out
     assert "Pure-1h" in out
+    assert "ETH-5m-Paper (ETH 5m, in-process shadow)" in out
+    assert "SOL-5m-Paper (SOL 5m, in-process shadow)" in out
     assert "ETHUSDT.BINANCE" not in out
     assert "100% Polymarket-Native" in out
-    assert "ETH-Paper" not in out
     assert "$44.00" in out
     assert "$16.00" in out
     assert "$20.00" in out
     assert "total=$80.00" in out
-    assert "cid-routed (3 isolated strategies)" in out
+    assert "fills=3/5" in out
+    assert "settlements=3/5" in out
+    assert "paper=on (summary-only)" in out
+    assert "cid-routed (5 isolated strategies)" in out
 
 
 def test_cli_service_dry_run_paper_manifest(tmp_path: Path) -> None:
@@ -763,20 +777,23 @@ def test_tg_notification_switches_precedence_and_paper_monitors(tmp_path: Path) 
         assert runtime._emit_lifecycle_alert("SUMMARY") is True
         assert len(sent) == 2
         assert "🚀 服务启动" in sent[0]
-        assert "1️⃣ [实盘] Inherit · BTC 5m ($25)" in sent[0]
-        assert "3️⃣ [模拟] ETH-Paper · ETH 5m" in sent[0]
+        assert "━━ ⚡ 实盘策略 ━━" in sent[0]
+        assert "1️⃣ Inherit · BTC 5m ($25)" in sent[0]
+        assert "━━ 📝 模拟纸盘（仅周期）━━" in sent[0]
+        assert "1️⃣ ETH-Paper · ETH 5m" in sent[0]
         assert "Missing-Paper" not in sent[0]
 
-        assert "📊 运行摘要" in sent[1]
-        assert "💰 实盘累计 +$3.20" in sent[1]
-        assert "1️⃣ [实盘] Inherit · BTC 5m ($25) · +$3.20 · 2W/1L (67%)" in sent[1]
-        assert "3️⃣ [模拟] ETH-Paper · ETH 5m · -$1.50 · 1W/1L (50%)" in sent[1]
+        assert "📊 周期汇总" in sent[1]
+        assert "💰 实盘累计 +$3.20 · 2W/1L (67%)" in sent[1]
+        assert "1️⃣ 🟢 Inherit · BTC 5m ($25)\n   +$3.20 · 2W/1L (67%)" in sent[1]
+        assert "💼 纸盘合计 -$1.50 · 1W/1L (50%)" in sent[1]
+        assert "1️⃣ 🔴 ETH-Paper · ETH 5m\n   -$1.50 · 1W/1L (50%)" in sent[1]
 
         # Turning off switches suppresses lifecycle/summary and hides paper monitors
         runtime.tg_include_paper_monitors = False
         assert runtime._emit_lifecycle_alert("SUMMARY") is True
         assert "ETH-Paper" not in sent[-1]
-        assert "📊 实盘运行摘要" in sent[-1]
+        assert "📊 实盘周期汇总" in sent[-1]
 
         runtime.tg_notify_summary = False
         runtime.tg_notify_lifecycle = False
@@ -852,3 +869,141 @@ def test_allocated_budget_below_wallet_min_free_does_not_false_trip_circuit_brea
     monkeypatch.setattr(strat, "_wallet_free_collateral", lambda: 17.50)
     assert strat._check_build_circuit_breakers(ctx, required_usdc=3.50) is False
     assert ctx.sm.blocked_by_reason.get("circuit_breaker_balance", 0) == 1
+
+
+def test_unified_hybrid_manifest_shadow_paper_isolation_and_h1_no_tp_lock(
+    tmp_path: Path,
+) -> None:
+    """Unified 5-slot live service hosts ETH/SOL shadow paper safely with 1h TP_LOCK off."""
+    from poly_mm.paper import ShadowPaperBuyOnlyMMStrategy
+    from poly_mm.state_machine import BookTop, OrderIntent, PlaceTakerBuy
+
+    gc.collect()
+    hybrid_manifest = load_service_manifest(RESEARCH_DIR / "live_service_btc_hybrid_1h_har.json")
+    runtime = build_multi_strategy_runtime(hybrid_manifest, dry_run=True)
+    try:
+        assert len(runtime.slots) == 5
+        assert [s.mode for s in runtime.slots] == ["live", "live", "live", "paper", "paper"]
+        assert isinstance(runtime.slots[3].strategy, ShadowPaperBuyOnlyMMStrategy)
+        assert isinstance(runtime.slots[4].strategy, ShadowPaperBuyOnlyMMStrategy)
+
+        # 1h TP_LOCK must be disabled
+        assert runtime._h1_tp_lock_enabled() is False
+        h1_pure = load_params(RESEARCH_DIR / "btc_1h_pure_poly_canary.json")
+        assert h1_pure.pure_poly.get("tp_lock_enabled") is False
+
+        # Shadow paper slots NEVER send real-time fills/settlements/CB and NEVER touch live venue
+        for paper_slot in runtime.slots[3:]:
+            strat = paper_slot.strategy
+            assert strat._tg_fills_enabled() is False
+            assert strat._tg_settlements_enabled() is False
+            assert strat._tg_circuit_breakers_enabled() is False
+            assert strat.config.merge_callback is None
+            assert strat.config.redeem_callback is None
+            assert strat.config.notifier is None
+            with pytest.raises(RuntimeError, match="must NEVER submit"):
+                strat.submit_order(object())
+            with pytest.raises(RuntimeError, match="must NEVER cancel"):
+                strat.cancel_order(object())
+
+        # Verify simulated FAK fill + window settlement records mode='PAPER' in TradeStore
+        db_path = tmp_path / "shadow_test.db"
+        store = TradeStore(db_path)
+        eth_p = load_params(RESEARCH_DIR / "eth_5m_pure_taker_paper.json")
+        cfg = BuyOnlyMMConfig(
+            spot_instrument_id=None,  # type: ignore[arg-type]
+            params=eth_p,
+            store=store,
+            strategy_label="ETH-5m-Paper",
+            strategy_id=StrategyId("POLY-PAPER-ETH5M"),
+        )
+        shadow = ShadowPaperBuyOnlyMMStrategy(
+            cfg,
+            taker_latency_ms=100,
+            use_binance_feed=False,
+        )
+        start_ns = 1_760_000_000 * 1_000_000_000
+        end_ns = start_ns + 300 * 1_000_000_000
+        sm = shadow._create_state_machine(
+            condition_id="0xeth5m",
+            window_start_ns=start_ns,
+            window_end_ns=end_ns,
+        )
+        ctx = _WindowContext(
+            condition_id="0xeth5m",
+            up_instrument_id=InstrumentId.from_str("0xeth5m-up.POLYMARKET"),
+            down_instrument_id=InstrumentId.from_str("0xeth5m-dn.POLYMARKET"),
+            sm=sm,
+            book_up=BookTop(bid=0.90, ask=0.91, bid_size=50.0, ask_size=50.0),
+            book_dn=BookTop(bid=0.09, ask=0.10, bid_size=50.0, ask_size=50.0),
+        )
+        shadow._windows["0xeth5m"] = ctx
+        t_order = start_ns + 150 * 1_000_000_000
+        shadow._execute_actions(
+            ctx,
+            [PlaceTakerBuy(outcome="Up", shares=5.0, max_price=0.93, intent=OrderIntent.BUILD)],
+            t_order,
+        )
+        shadow._step_shadow_orders(t_order + 200 * 1_000_000)
+        assert ctx.sm.up_shares == pytest.approx(5.0)
+        assert ctx.sm.taker_fills == 1
+
+        shadow._settle_window(ctx, end_ns)
+        store.close(wait_sec=2.0)
+        assert shadow._live_wins == 1
+        assert shadow._live_losses == 0
+        assert shadow._live_cumulative_pnl > 0.0
+        w, lo, pnl = TradeStore.query_target_stats(
+            db_path,
+            mode="PAPER",
+            symbol="ETH",
+            interval_mins=5,
+            strategy_id="POLY-PAPER-ETH5M",
+        )
+        assert (w, lo) == (1, 0)
+        assert pnl == pytest.approx(shadow._live_cumulative_pnl)
+
+        # Verify TG command poller replies cleanly with beautified summary & paper cards
+        poller = runtime.build_command_poller()
+        sum_reply = poller.dispatch_command("/summary")
+        assert sum_reply is not None
+        assert "📊 周期汇总" in sum_reply
+        assert "━━ ⚡ 实盘策略 ━━" in sum_reply
+        assert "━━ 📝 模拟纸盘（仅周期）━━" in sum_reply
+        assert "ETH-5m-Paper" in sum_reply
+        assert "SOL-5m-Paper" in sum_reply
+
+        paper_reply = poller.dispatch_command("/纸盘")
+        assert paper_reply is not None
+        assert "📝 模拟纸盘明细（仅周期）" in paper_reply
+        assert "ETH-5m-Paper" in paper_reply
+        assert "SOL-5m-Paper" in paper_reply
+
+        status_reply = poller.dispatch_command("/status")
+        assert status_reply is not None
+        assert "🔒 1h 锁利：关闭" in status_reply
+        assert "3 实盘 + 2 模拟纸盘（同进程）" in status_reply
+    finally:
+        runtime.close()
+
+
+def test_cli_tg_summary_preview_no_send(tmp_path: Path) -> None:
+    db_path = tmp_path / "preview.db"
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        [
+            "tg-summary",
+            "--manifest",
+            str(RESEARCH_DIR / "live_service_btc_hybrid_1h_har.json"),
+            "--db-path",
+            str(db_path),
+            "--no-send",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert "📊 周期汇总" in res.output
+    assert "━━ ⚡ 实盘策略 ━━" in res.output
+    assert "━━ 📝 模拟纸盘（仅周期）━━" in res.output
+    assert "ETH-5m-Paper" in res.output
+    assert "SOL-5m-Paper" in res.output
