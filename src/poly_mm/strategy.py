@@ -192,7 +192,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             else None
         )
         self._har_mr_tracker: Any | None = None
-        if self.params.strategy_type == "btc_1h_har_mr":
+        if self.params.strategy_type in ("btc_1h_har_mr", "btc_5m_preopen_mr"):
             cfg_tracker = getattr(config, "har_mr_tracker", None)
             if cfg_tracker is not None:
                 self._har_mr_tracker = cfg_tracker
@@ -1206,6 +1206,26 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 window_start_ns=window_start_ns,
                 window_end_ns=window_end_ns,
                 params=har_params,
+                tracker=self._har_mr_tracker,
+            )
+
+        if self.params.strategy_type == "btc_5m_preopen_mr":
+            from poly_mm.preopen_mr_5m import PreOpenMr5mParams, PreOpenMr5mStateMachine
+
+            po_overrides: dict[str, Any] = {
+                "interval_mins": self.params.interval_mins,
+                "order_size": self.params.clip_shares,
+                "max_net_shares": self.params.max_net_shares,
+                "taker_fee_theta": self.params.taker_fee_theta,
+            }
+            if self.params.preopen_mr_5m:
+                po_overrides.update(self.params.preopen_mr_5m)
+            po_params = PreOpenMr5mParams(**po_overrides)
+            return PreOpenMr5mStateMachine(  # type: ignore[return-value]
+                condition_id=condition_id,
+                window_start_ns=window_start_ns,
+                window_end_ns=window_end_ns,
+                params=po_params,
                 tracker=self._har_mr_tracker,
             )
 

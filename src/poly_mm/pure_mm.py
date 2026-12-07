@@ -73,6 +73,15 @@ class PurePolyParams(BaseModel):
     taker_fee_theta: float = Field(default=0.05, ge=0.0, le=1.0)
     skip_utc_hours: tuple[int, ...] = ()
     entry_band_schedule: tuple[tuple[float, float, float], ...] = ()
+    early_tranche_enabled: bool = False
+    early_tranche_start_sec: float = Field(default=15.0, ge=0.0)
+    early_tranche_end_sec: float = Field(default=120.0, ge=0.0)
+    early_tranche_min_price: float = Field(default=0.75, ge=0.01, le=0.99)
+    early_tranche_max_price: float = Field(default=0.85, ge=0.01, le=0.99)
+    early_tranche_max_spread: float = Field(default=0.02, gt=0.0, le=1.0)
+    early_tranche_min_lead_hold_sec: float = Field(default=5.0, ge=0.0)
+    early_tranche_max_lead_flips: int = Field(default=0, ge=0)
+    early_tranche_shares: float = Field(default=5.0, gt=0.0)
 
     @model_validator(mode="after")
     def _validate(self) -> PurePolyParams:
@@ -80,6 +89,12 @@ class PurePolyParams(BaseModel):
                 or self.hard_sl_loss_cents < self.soft_sl_loss_cents
                 or self.hard_sl_opp_price < self.soft_sl_opp_price):
             raise ValueError("Invalid price band, sizing, or SL thresholds")
+        if self.early_tranche_enabled and (
+            self.early_tranche_min_price > self.early_tranche_max_price
+            or self.early_tranche_start_sec > self.early_tranche_end_sec
+            or self.early_tranche_shares > self.max_net_shares
+        ):
+            raise ValueError("Invalid early_tranche parameters")
         if any(not (0 <= h <= 23) for h in self.skip_utc_hours):
             raise ValueError("skip_utc_hours entries must be in 0..23")
         for max_t, lo, hi in self.entry_band_schedule:
@@ -120,6 +135,9 @@ class PurePolyStateMachine:
         self.cancel_cooldown_until_ns = self._tsl_ns = self._hsl_rej = self._hsl_until = 0
         self._hold_side: _sm.Outcome | None = None
         self._hold_since_ns: int = 0
+        self._early_tranche_filled: bool = False
+        self._late_tranche_filled: bool = False
+        self._pending_tranche: Literal["early", "late"] | None = None
         self._ring, self._cross = deque[tuple[int, float]](), deque[int]()
         self.cancels_by_reason, self.blocked_by_reason = dict[str, int](), dict[str, int]()
 
@@ -201,7 +219,10 @@ class PurePolyStateMachine:
         while self._ring and self._ring[0][0] < keep:
             self._ring.popleft()
         t_rel = (ts_ns - self.window_start_ns) / 1e9
-        band_min, _ = self._entry_band(t_rel)
+        if p.early_tranche_enabled and t_rel < p.entry_start_sec - 1e-9:
+            band_min = p.early_tranche_min_price
+        else:
+            band_min, _ = self._entry_band(t_rel)
         fav_now: _sm.Outcome = "Up" if up.bid >= dn.bid else "Down"
         fav_ref = (
             (up.ask if fav_now == "Up" else dn.ask)
@@ -269,7 +290,12 @@ class PurePolyStateMachine:
             self.phase = _WP.EXPIRED
             return acts + self._cancel("window_expired")
         mid_up, p = self._update_mid(ts_ns, book_up, book_dn), self.params
-        if t_rel < p.entry_start_sec - 1e-9:
+        eff_start = (
+            min(p.entry_start_sec, p.early_tranche_start_sec)
+            if p.early_tranche_enabled
+            else p.entry_start_sec
+        )
+        if t_rel < eff_start - 1e-9:
             return self._block("pre_open", acts)
         dom, opp, qty = self.dominant_side, self.opposite_side, self.abs_net
         vwap, ao = self.dominant_vwap, self.active_order
@@ -324,6 +350,64 @@ class PurePolyStateMachine:
             p.skip_utc_hours and dom is None
             and int((self.window_start_ns // 1_000_000_000) // 3600) % 24 in p.skip_utc_hours
         )
+        if (
+            p.early_tranche_enabled
+            and p.entry_mode == "taker_fak"
+            and t_rel < p.entry_start_sec - 1e-9
+        ):
+            if self._early_tranche_filled or dom is not None:
+                return acts
+            for bad, why, ph in (
+                (ts_ns < self.cancel_cooldown_until_ns, "book_shock_cooldown", _WP.COOLDOWN),
+                (t_rel > p.early_tranche_end_sec + 1e-9, "pre_open", _WP.IDLE),
+                (tp_lockout, "post_tp_lockout", _WP.IDLE),
+                (skip_hour, "skip_utc_hour", _WP.IDLE),
+                (flip, "max_flips", _WP.IDLE),
+                (self.total_lead_flips > p.early_tranche_max_lead_flips,
+                 "early_max_lead_flips", _WP.IDLE),
+                (whip, "book_whipsaw", _WP.IDLE),
+                (mid_up is None, "invalid_book", _WP.IDLE),
+            ):
+                if bad:
+                    return self._block(why, acts, ph)
+            eside: _sm.Outcome = "Up" if mid_up >= 0.50 else "Down"  # type: ignore[operator]
+            esb = book_up if eside == "Up" else book_dn
+            if (p.reject_complement_desync and book_up.bid > 0.0 and book_dn.ask > 0.0
+                    and abs(book_up.bid + book_dn.ask - 1.0) >= _DESYNC_THR):
+                self._record_blocked("complement_desync")
+                return acts
+            eheld = ((ts_ns - self._hold_since_ns) / 1e9
+                     if (self._hold_side == eside and self._hold_since_ns > 0) else 0.0)
+            erem = self.effective_max_net_shares - qty
+            for bad, why, ph in (
+                (self._shock(eside, ts_ns), "book_shock", _WP.COOLDOWN),
+                (esb.ask - esb.bid > p.early_tranche_max_spread + 1e-9,
+                 "early_wide_spread", _WP.IDLE),
+                (erem < _DUST, "max_inventory", _WP.IDLE),
+                (p.early_tranche_min_lead_hold_sec > 0.0
+                 and eheld < p.early_tranche_min_lead_hold_sec - 1e-9,
+                 "early_lead_hold_short", _WP.IDLE),
+                (esb.ask < p.early_tranche_min_price - 1e-9
+                 or esb.ask > p.early_tranche_max_price + 1e-9 or esb.ask >= 0.99,
+                 "early_price_out_of_band", _WP.IDLE),
+            ):
+                if bad:
+                    return self._block(why, acts, ph)
+            if (
+                self._is_taker_sl_inflight(ts_ns)
+                or (self._pending_tranche == "early" and ts_ns - self._tsl_ns < 10_000_000_000)
+                or (esz := min(p.early_tranche_shares, erem)) < _DUST
+            ):
+                return acts
+            epx = min(
+                0.99,
+                round(math.ceil((esb.ask + p.taker_slip_cap) / _TICK - 1e-9) * _TICK, 4),
+            )
+            self._pending_tranche = "early"
+            self.phase = _WP.BUILDING
+            return acts + [_sm.PlaceTakerBuy(eside, esz, epx, _OI.BUILD)]
+        if p.early_tranche_enabled and p.entry_mode == "taker_fak" and self._late_tranche_filled:
+            return self._block("max_inventory", acts)
         for bad, why, ph in (
             (ts_ns < self.cancel_cooldown_until_ns, "book_shock_cooldown", _WP.COOLDOWN),
             (tau <= p.entry_cutoff_sec + 1e-9, "entry_cutoff", _WP.IDLE),
@@ -371,14 +455,27 @@ class PurePolyStateMachine:
                     self.phase = _WP.BUILDING
                     return acts
                 return self._block(why, acts, ph)
-        upper = min(band_max, vwap) if (dom and p.no_add_higher) else band_max
+        allow_late_pyramid = bool(
+            p.early_tranche_enabled and p.entry_mode == "taker_fak"
+            and self._early_tranche_filled and not self._late_tranche_filled
+        )
+        upper = (
+            min(band_max, vwap)
+            if (dom and p.no_add_higher and not allow_late_pyramid)
+            else band_max
+        )
         if p.entry_mode == "taker_fak":
             if sb.ask > upper + 1e-9 or sb.ask >= 0.99:
                 return self._block("price_out_of_band", acts)
-            if (self._is_taker_sl_inflight(ts_ns)
-                    or (sz := min(self.effective_order_size, rem)) < _DUST):
+            if (
+                self._is_taker_sl_inflight(ts_ns)
+                or (self._pending_tranche == "late" and ts_ns - self._tsl_ns < 10_000_000_000)
+                or (sz := min(self.effective_order_size, rem)) < _DUST
+            ):
                 return acts
             px = min(0.99, round(math.ceil((sb.ask + p.taker_slip_cap) / _TICK - 1e-9) * _TICK, 4))
+            if p.early_tranche_enabled:
+                self._pending_tranche = "late"
             self.phase = _WP.BUILDING
             return acts + [_sm.PlaceTakerBuy(side, sz, px, _OI.BUILD)]
         if sb.bid > upper + 1e-9 or (peg is not None and peg > upper + 1e-9):
@@ -441,6 +538,7 @@ class PurePolyStateMachine:
         self._pcid = None if client_order_id in (None, self._pcid) else self._pcid
         if client_order_id in (None, self._pending_taker_sl_id):
             self._pending_taker_sl_id = None
+            self._pending_tranche = None
     def on_order_rejected(self, client_order_id: str | None = None, reason: str = "",
                           ts_ns: int = 0, intent: _sm.OrderIntent | None = None) -> None:
         cid = client_order_id
@@ -480,6 +578,12 @@ class PurePolyStateMachine:
         if (client_order_id == self._pending_taker_sl_id) if client_order_id else is_taker:
             self._hsl_rej = self._hsl_until = 0
             self._pending_taker_sl_id = None if order_closed else self._pending_taker_sl_id
+            if intent == _OI.BUILD or (intent is None and not self._in_sl):
+                if self._pending_tranche == "early":
+                    self._early_tranche_filled = True
+                elif self._pending_tranche == "late":
+                    self._late_tranche_filled = True
+                self._pending_tranche = None
         self.reversals_entered += prev is None and self.sl_exits > 0 and bool(self.dominant_side)
         if prev and outcome != prev and (self.abs_net <= _DUST or self.dominant_side != prev):
             if self._in_sl or intent in _SL_OI or self.phase in _SL_WP:

@@ -21,11 +21,11 @@
       "mode": "live",
       "enabled": true,
       "use_binance_feed": false,
-      "allocated_budget_usdc": 44.0
+      "allocated_budget_usdc": 40.0
     },
     {
-      "id": "POLY-PURE-BTC5M",
-      "label": "Pure-5m-FAK",
+      "id": "POLY-PURE-BTC5M-L1",
+      "label": "Pure-5m-L1+L0",
       "config": "config/research/btc_5m_pure_taker_canary.json",
       "mode": "live",
       "enabled": true,
@@ -40,6 +40,17 @@
       "enabled": true,
       "use_binance_feed": true,
       "allocated_budget_usdc": 20.0
+    },
+    {
+      "id": "POLY-PAPER-BTC5M-PREOPEN",
+      "label": "PreOpen-5m-MR",
+      "config": "config/research/btc_5m_preopen_mr_paper.json",
+      "mode": "paper",
+      "enabled": true,
+      "use_binance_feed": true,
+      "tg_notify_fills": false,
+      "tg_notify_settlements": false,
+      "tg_notify_circuit_breakers": false
     },
     {
       "id": "POLY-PAPER-ETH5M",

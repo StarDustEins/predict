@@ -1002,5 +1002,168 @@ def test_entry_band_schedule_resolves_dynamic_band_by_t_rel() -> None:
         PurePolyParams(entry_band_schedule=((360.0, 0.95, 0.85),))
 
 
+def test_two_tranche_l1_plus_l0_early_breakout_and_late_pyramid() -> None:
+    """Two-tranche L1+L0 buys 5sh early [0.75,0.85] (flips=0, hold=5s) and pyramids 5sh late."""
+    params = PurePolyParams.for_interval(
+        5,
+        entry_mode="taker_fak",
+        sl_enabled=False,
+        order_size=5.0,
+        max_net_shares=10.0,
+        early_tranche_enabled=True,
+        early_tranche_start_sec=15.0,
+        early_tranche_end_sec=120.0,
+        early_tranche_min_price=0.75,
+        early_tranche_max_price=0.85,
+        early_tranche_max_spread=0.02,
+        early_tranche_min_lead_hold_sec=5.0,
+        early_tranche_max_lead_flips=0,
+        early_tranche_shares=5.0,
+        entry_start_sec=120.0,
+        entry_cutoff_sec=60.0,
+        entry_min_price=0.88,
+        entry_max_price=0.96,
+        max_book_spread=0.03,
+        max_window_lead_flips=1,
+        no_add_higher=True,
+        tp_lock_enabled=True,
+        tp_max_opp_price=0.04,
+        tp_min_lock_profit=0.03,
+        tp_min_tau_sec=25.0,
+        book_whipsaw_max_crosses=0,
+        book_shock_cents=0.0,
+    )
+    sm = PurePolyStateMachine("cid-l1-l0", START_NS, START_NS + 300 * SEC, params)
+
+    # Wide spread (3c > 2c) blocked during early tranche; 2c spread starts 5s hold timer
+    assert sm.on_book_update(
+        START_NS + 20 * SEC, BookTop(0.77, 0.80), BookTop(0.20, 0.23)
+    ) == []
+    assert sm.blocked_by_reason["early_wide_spread"] == 1
+    assert sm.on_book_update(
+        START_NS + 22 * SEC, BookTop(0.78, 0.80), BookTop(0.20, 0.22)
+    ) == []
+    assert sm.blocked_by_reason["early_lead_hold_short"] == 1
+
+    # After 6s hold at t=26s -> fires 5sh Early Tranche (L1)
+    acts1 = sm.on_book_update(START_NS + 26 * SEC, BookTop(0.78, 0.80), BookTop(0.20, 0.22))
+    assert len(acts1) == 1 and isinstance(acts1[0], PlaceTakerBuy)
+    assert acts1[0].outcome == "Up" and acts1[0].shares == pytest.approx(5.0)
+    sm.on_taker_submitted("T-E1", START_NS + 26 * SEC, shares=5.0, intent=OrderIntent.BUILD)
+    sm.on_fill(
+        "Up",
+        5.0,
+        0.80,
+        True,
+        START_NS + 27 * SEC,
+        fee=0.04,
+        client_order_id="T-E1",
+        intent=OrderIntent.BUILD,
+    )
+    assert sm._early_tranche_filled is True
+    assert sm._late_tranche_filled is False
+
+    # No second early entry before 120s
+    assert sm.on_book_update(
+        START_NS + 60 * SEC, BookTop(0.81, 0.82), BookTop(0.18, 0.19)
+    ) == []
+
+    # At t=130s, ask hits 0.90 inside [0.88, 0.96] -> pyramids 5sh Late Tranche (L0) on SAME side!
+    acts2 = sm.on_book_update(START_NS + 130 * SEC, BookTop(0.89, 0.90), BookTop(0.10, 0.11))
+    assert len(acts2) == 1 and isinstance(acts2[0], PlaceTakerBuy)
+    assert acts2[0].outcome == "Up" and acts2[0].shares == pytest.approx(5.0)
+    sm.on_taker_submitted("T-L1", START_NS + 130 * SEC, shares=5.0, intent=OrderIntent.BUILD)
+    sm.on_fill(
+        "Up",
+        5.0,
+        0.90,
+        True,
+        START_NS + 131 * SEC,
+        fee=0.0225,
+        client_order_id="T-L1",
+        intent=OrderIntent.BUILD,
+    )
+    assert sm._late_tranche_filled is True
+    assert sm.up_shares == pytest.approx(10.0)
+
+    # Combined 10sh position gets ONE unified TP_LOCK when opposite hits 0.04
+    tp_acts = sm.on_book_update(START_NS + 160 * SEC, BookTop(0.95, 0.96), BookTop(0.04, 0.05))
+    assert len(tp_acts) == 1 and isinstance(tp_acts[0], PlaceMakerBid)
+    assert tp_acts[0].intent == OrderIntent.TP_LOCK and tp_acts[0].size == pytest.approx(10.0)
+
+
+def test_preopen_mr_5m_signal_probes_and_cutoff() -> None:
+    """PreOpenMr5mStateMachine emits -90s/-65s probes, fires only in [-70,-65]s at ask<=0.51."""
+    from poly_mm.har_mr_1h import Closed1mBar
+    from poly_mm.preopen_mr_5m import (
+        PreOpenMr5mParams,
+        PreOpenMr5mStateMachine,
+        compute_mr_price4_from_closes,
+    )
+
+    # Construct 260 synthetic 1m bars with sharp recent selloff -> positive MR score -> buy Up
+    closes: list[float] = [50_000.0] * 200
+    px = 50_000.0
+    for i in range(60):
+        px *= 0.9993 if i >= 45 else 0.99985
+        closes.append(px)
+    res = compute_mr_price4_from_closes(closes)
+    assert res is not None
+    score, rv60 = res
+    assert score > 0.87 and rv60 >= 0.5
+
+    class _FakeTracker:
+        def _causal_bars(self, _cutoff_ns: int) -> list[Closed1mBar]:
+            return [
+                Closed1mBar(
+                    open_ms=i * 60_000,
+                    open=c,
+                    high=c * 1.0001,
+                    low=c * 0.9999,
+                    close=c,
+                )
+                for i, c in enumerate(closes)
+            ]
+
+    sm = PreOpenMr5mStateMachine(
+        "cid-preopen",
+        START_NS,
+        START_NS + 300 * SEC,
+        PreOpenMr5mParams(),
+        tracker=_FakeTracker(),
+    )
+    # At t_rel = -88s -> emits probe_90s, does NOT fire order yet
+    assert sm.on_book_update(
+        START_NS - 88 * SEC, BookTop(0.49, 0.50, 100.0, 500.0), BookTop(0.50, 0.51, 500.0, 100.0)
+    ) == []
+    probes_90 = sm.drain_probes()
+    assert len(probes_90) == 1 and probes_90[0]["tag"] == "probe_90s"
+    assert probes_90[0]["target_side"] == "Up" and probes_90[0]["ask_le_51"] is True
+
+    # At t_rel = -67s -> emits probe_65s AND fires 5sh Capped-FAK at ask<=0.51
+    acts = sm.on_book_update(
+        START_NS - 67 * SEC, BookTop(0.49, 0.50, 100.0, 500.0), BookTop(0.50, 0.51, 500.0, 100.0)
+    )
+    assert len(acts) == 1 and isinstance(acts[0], PlaceTakerBuy)
+    assert acts[0].outcome == "Up" and acts[0].shares == pytest.approx(5.0)
+    assert acts[0].max_price <= 0.51
+    probes_65 = sm.drain_probes()
+    assert len(probes_65) == 1 and probes_65[0]["tag"] == "probe_65s"
+
+    # Separate fresh window at t_rel = -62s (past -65s hard cutoff) -> NEVER enters!
+    sm_late = PreOpenMr5mStateMachine(
+        "cid-preopen-late",
+        START_NS,
+        START_NS + 300 * SEC,
+        PreOpenMr5mParams(),
+        tracker=_FakeTracker(),
+    )
+    assert sm_late.on_book_update(
+        START_NS - 62 * SEC, BookTop(0.49, 0.50), BookTop(0.50, 0.51)
+    ) == []
+    assert sm_late.blocked_by_reason["post_preopen_cutoff"] == 1
+
+
+
 
 

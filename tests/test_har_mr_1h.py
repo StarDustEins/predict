@@ -971,14 +971,18 @@ def test_service_hybrid_manifest_per_slot_binance_isolation() -> None:
     rt = build_multi_strategy_runtime(hybrid_manifest, dry_run=True, tg_enabled=False)
     try:
         assert rt.use_binance_feed is True
-        assert rt.warmup.har_mr_count == 1
+        assert rt.warmup.har_mr_count == 2
+        assert rt.warmup.symbols == ("BTC",)
         assert rt.worker is not None
         assert rt.worker.min_merge_shares == pytest.approx(1.0)
 
         by_id = {str(slot.strategy_id): slot for slot in rt.slots}
         assert by_id["POLY-PURE-BTC15M"].strategy.use_binance_feed is False
-        assert by_id["POLY-PURE-BTC5M"].strategy.use_binance_feed is False
+        assert by_id["POLY-PURE-BTC5M-L1"].strategy.use_binance_feed is False
         assert by_id["POLY-HAR-BTC60M"].strategy.use_binance_feed is True
+        assert by_id["POLY-PAPER-BTC5M-PREOPEN"].strategy.use_binance_feed is True
+        assert by_id["POLY-PAPER-ETH5M"].strategy.use_binance_feed is False
+        assert by_id["POLY-PAPER-SOL5M"].strategy.use_binance_feed is False
 
         har_strat = by_id["POLY-HAR-BTC60M"].strategy
         sm = har_strat._create_state_machine(

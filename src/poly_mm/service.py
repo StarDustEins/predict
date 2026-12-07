@@ -1322,7 +1322,14 @@ def build_multi_strategy_runtime(
     slot_binance_flags: list[bool] = [
         (
             False
-            if (p.strategy_type == "pure_poly" or (manifest.mode == "live" and smode == "paper"))
+            if (
+                p.strategy_type == "pure_poly"
+                or (
+                    manifest.mode == "live"
+                    and smode == "paper"
+                    and p.strategy_type != "btc_5m_preopen_mr"
+                )
+            )
             else (
                 bool(use_binance_feed)
                 if use_binance_feed is not None
@@ -1468,7 +1475,7 @@ def build_multi_strategy_runtime(
                 if p.chop_regime_enabled
                 else None
             )
-            if p.strategy_type == "btc_1h_har_mr":
+            if p.strategy_type in ("btc_1h_har_mr", "btc_5m_preopen_mr"):
                 from poly_mm.har_mr_1h import HarMr1hTracker
 
                 har_tracker = HarMr1hTracker()
@@ -1582,7 +1589,7 @@ def build_multi_strategy_runtime(
                 taker_latency_ms=max(base_latency_ms, 200),
                 cancel_latency_ms=cancel_latency_ms,
                 merge_delay_sec=p.merge_poll_sec,
-                use_binance_feed=False,
+                use_binance_feed=slot_use_binance,
             )
         elif manifest.mode == "paper":
             slot_data_dir = Path(data_dir) / sid.value.lower() if multi_strategy else Path(data_dir)

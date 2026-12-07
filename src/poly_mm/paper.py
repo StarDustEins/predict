@@ -968,6 +968,62 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
         self._step_shadow_orders(now_ns)
         super().on_quote(quote)
         self._step_shadow_orders(now_ns)
+        inst_meta = self._inst_to_window.get(quote.instrument_id)
+        if inst_meta is not None:
+            ctx = self._windows.get(inst_meta[0])
+            if ctx is not None:
+                self._flush_shadow_probes_and_tape(ctx, now_ns)
+
+    def _flush_shadow_probes_and_tape(self, ctx: _WindowContext, ts_ns: int) -> None:
+        if hasattr(ctx.sm, "drain_probes"):
+            for probe in ctx.sm.drain_probes():
+                self.log.info(
+                    f"[PREOPEN-PROBE {self.strategy_id.value}] "
+                    f"{json.dumps(probe, separators=(',', ':'))}"
+                )
+        if (
+            self._store is None
+            or not self.params.record_market_tape
+            or ctx.book_up is None
+            or ctx.book_dn is None
+        ):
+            return
+        t_rel = (ts_ns - ctx.sm.window_start_ns) / 1e9
+        min_t_rel = -120.0 if self.params.strategy_type == "btc_5m_preopen_mr" else 0.0
+        if t_rel < min_t_rel or ts_ns > ctx.sm.window_end_ns:
+            return
+        ts_ms = ts_ns // 1_000_000
+        last_ms = self._last_tape_ts_ms.get(ctx.condition_id)
+        if last_ms is not None and (ts_ms - last_ms) < self.params.record_market_tape_interval_ms:
+            return
+        self._last_tape_ts_ms[ctx.condition_id] = ts_ms
+        self._store.record_market_tape(
+            ts_ms=ts_ms,
+            symbol=self.params.symbol,
+            interval_mins=self.params.interval_mins,
+            condition_id=ctx.condition_id,
+            window_start_sec=ctx.sm.window_start_ns // 1_000_000_000,
+            window_end_sec=ctx.sm.window_end_ns // 1_000_000_000,
+            t_rel=t_rel,
+            btc_mid=self._last_spot_mid,
+            eth_mid=None,
+            spot_open=getattr(ctx.sm, "spot_open", None),
+            up_bid=ctx.book_up.bid,
+            up_ask=ctx.book_up.ask,
+            dn_bid=ctx.book_dn.bid,
+            dn_ask=ctx.book_dn.ask,
+            sigma_1m_bps=getattr(ctx.sm, "last_rv60_bps", None),
+            p_fair_up=getattr(ctx.sm, "last_score_price4", None),
+            session=None,
+            eth_ready=False,
+            btc_ret_60s_bps=None,
+            eth_ret_60s_bps=None,
+            eth_rel_up_bps=None,
+            phase=ctx.sm.phase.value,
+            up_shares=ctx.sm.up_shares,
+            dn_shares=ctx.sm.dn_shares,
+            strategy_id=str(self.strategy_id),
+        )
 
     def on_time_event(self, event: TimeEvent) -> None:
         now_ns = self._now_ns(event.ts_event)
