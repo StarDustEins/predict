@@ -1071,6 +1071,12 @@ class MultiStrategyRuntime:
         )
         dm = self.daily_maintenance
         tz_sign = "+" if dm.timezone_offset_hours >= 0 else ""
+        bk_tag = "keep_all" if dm.backup_retention_days == 0 else f"{dm.backup_retention_days}d"
+        stor_tag = (
+            f"cold_archive={dm.market_tape_retention_days}d"
+            if dm.archive_cold_telemetry
+            else ("prune" if dm.prune_telemetry else "keep_hot")
+        )
         table.add_row(
             "Daily Maintenance",
             (
@@ -1078,8 +1084,8 @@ class MultiStrategyRuntime:
                 f"UTC{tz_sign}{dm.timezone_offset_hours:g} | "
                 f"redeem_sweep={'on' if dm.sweep_unclaimed_redeems else 'off'} | "
                 f"rebalance={'on' if dm.rebalance_portfolio else 'off'} | "
-                f"prune={dm.market_tape_retention_days}d | "
-                f"backup={dm.backup_retention_days}d | "
+                f"{stor_tag} | "
+                f"backup={bk_tag} | "
                 f"env_audit={'on' if dm.run_env_audit else 'off'})"
             )
             if dm.enabled
@@ -1410,7 +1416,8 @@ class MultiStrategyRuntime:
         lines = [
             f"🕐 {bj_now}",
             f"⏰ 下次自动执行：{next_local.strftime('%m-%d %H:%M')} (每日例行)",
-            "📋 例行任务：全量兑换未领盈利 → 净值重算配额 → 遥测清理 → SQLite 热备 → 环境巡检",
+            "📋 例行任务：全量兑换未领盈利 → 净值重算配额 → "
+            "冷热库归档(零删除) → SQLite 热备 → 环境巡检",
         ]
         if runs:
             r = runs[0]

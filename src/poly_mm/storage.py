@@ -1695,6 +1695,229 @@ class TradeStore:
         }
 
     @staticmethod
+    def archive_cold_telemetry(
+        db_path: str | Path,
+        *,
+        cold_dir: str | Path | None = None,
+        market_tape_hot_days: int = 7,
+        order_events_hot_days: int = 14,
+        wal_truncate: bool = True,
+    ) -> dict[str, Any]:
+        """Zero-loss hot/cold separation: move aged telemetry rows into monthly cold SQLite DBs.
+
+        Guarantees zero data loss:
+        - Copies aged ``market_tape`` and ``order_events`` rows into
+          ``<cold_dir>/telemetry-YYYY-MM.db`` first, commits the cold DB, verifies
+          exact row counts, and ONLY THEN removes those archived rows from the hot DB.
+        - Never touches ``fills``, ``window_results``, ``capital_events``,
+          ``strategy_risk_state``, ``risk_tier_events``, or ``open_positions_checkpoint``.
+        """
+        path = Path(db_path)
+        if not path.exists():
+            return {
+                "exists": False,
+                "tape_archived": 0,
+                "order_events_archived": 0,
+                "cold_files": [],
+                "size_before_mb": 0.0,
+                "size_after_mb": 0.0,
+            }
+
+        before_bytes = path.stat().st_size
+        wal_p = Path(f"{path}-wal")
+        if wal_p.exists():
+            before_bytes += wal_p.stat().st_size
+
+        dst_dir = Path(cold_dir) if cold_dir is not None else (path.parent / "archive")
+        dst_dir.mkdir(parents=True, exist_ok=True)
+
+        now_ms = int(time.time() * 1000)
+        tape_cutoff_ms = now_ms - max(1, int(market_tape_hot_days)) * 86_400_000
+        oe_cutoff_ms = now_ms - max(1, int(order_events_hot_days)) * 86_400_000
+
+        tape_archived = 0
+        oe_archived = 0
+        cold_files_touched: set[str] = set()
+
+        def _ensure_cold_schema(cold_conn: sqlite3.Connection) -> None:
+            cold_conn.executescript(
+                """
+                PRAGMA journal_mode = WAL;
+                PRAGMA synchronous = NORMAL;
+                CREATE TABLE IF NOT EXISTS market_tape (
+                    source_id INTEGER PRIMARY KEY,
+                    ts_ms INTEGER NOT NULL,
+                    ts_bj TEXT NOT NULL,
+                    strategy_id TEXT NOT NULL DEFAULT '',
+                    symbol TEXT NOT NULL,
+                    interval_mins INTEGER NOT NULL,
+                    condition_id TEXT NOT NULL,
+                    window_start_sec INTEGER NOT NULL,
+                    window_end_sec INTEGER NOT NULL,
+                    t_rel REAL NOT NULL,
+                    btc_mid REAL,
+                    eth_mid REAL,
+                    spot_open REAL,
+                    up_bid REAL,
+                    up_ask REAL,
+                    dn_bid REAL,
+                    dn_ask REAL,
+                    sigma_1m_bps REAL,
+                    p_fair_up REAL,
+                    session TEXT,
+                    eth_ready INTEGER NOT NULL DEFAULT 0,
+                    btc_ret_60s_bps REAL,
+                    eth_ret_60s_bps REAL,
+                    eth_rel_up_bps REAL,
+                    phase TEXT,
+                    up_shares REAL NOT NULL DEFAULT 0.0,
+                    dn_shares REAL NOT NULL DEFAULT 0.0
+                );
+                CREATE INDEX IF NOT EXISTS idx_cold_tape_ts ON market_tape(ts_ms);
+                CREATE INDEX IF NOT EXISTS idx_cold_tape_cond ON market_tape(condition_id, ts_ms);
+
+                CREATE TABLE IF NOT EXISTS order_events (
+                    source_id INTEGER PRIMARY KEY,
+                    ts_ms INTEGER NOT NULL,
+                    ts_bj TEXT NOT NULL,
+                    strategy_id TEXT NOT NULL DEFAULT '',
+                    symbol TEXT NOT NULL,
+                    interval_mins INTEGER NOT NULL,
+                    condition_id TEXT NOT NULL,
+                    order_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    outcome TEXT,
+                    intent TEXT,
+                    price REAL,
+                    qty REAL,
+                    reason TEXT,
+                    latency_ms REAL,
+                    adverse_inflight INTEGER NOT NULL DEFAULT 0,
+                    btc_mid REAL,
+                    eth_mid REAL,
+                    up_bid REAL,
+                    up_ask REAL,
+                    dn_bid REAL,
+                    dn_ask REAL,
+                    p_fair_up REAL,
+                    sigma_1m_bps REAL,
+                    session TEXT,
+                    eth_rel_bps REAL
+                );
+                CREATE INDEX IF NOT EXISTS idx_cold_oe_ts ON order_events(ts_ms);
+                CREATE INDEX IF NOT EXISTS idx_cold_oe_order ON order_events(order_id);
+                """
+            )
+
+        hot_conn = sqlite3.connect(path, timeout=15.0)
+        try:
+            tables = {
+                str(r[0])
+                for r in hot_conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+
+            for tbl_name, cutoff_ms in (
+                ("market_tape", tape_cutoff_ms),
+                ("order_events", oe_cutoff_ms),
+            ):
+                if tbl_name not in tables:
+                    continue
+                cols = [
+                    str(r[1])
+                    for r in hot_conn.execute(f"PRAGMA table_info({tbl_name})").fetchall()
+                ]
+                col_csv = ", ".join(cols)
+                rows = hot_conn.execute(
+                    f"SELECT {col_csv} FROM {tbl_name} WHERE ts_ms < ? ORDER BY id ASC",
+                    (cutoff_ms,),
+                ).fetchall()
+                if not rows:
+                    continue
+
+                # Partition aged rows by YYYY-MM (UTC) into monthly cold SQLite files
+                by_month: dict[str, list[tuple[Any, ...]]] = {}
+                ts_idx = cols.index("ts_ms")
+                id_idx = cols.index("id")
+                for row in rows:
+                    month_key = datetime.fromtimestamp(
+                        float(row[ts_idx]) / 1000.0, tz=UTC
+                    ).strftime("%Y-%m")
+                    by_month.setdefault(month_key, []).append(row)
+
+                cold_cols = ["source_id" if c == "id" else c for c in cols]
+                cold_csv = ", ".join(cold_cols)
+                placeholders = ", ".join("?" for _ in cold_cols)
+                archived_ids: list[int] = []
+
+                for month_key, m_rows in sorted(by_month.items()):
+                    cold_path = dst_dir / f"telemetry-{month_key}.db"
+                    cold_conn = sqlite3.connect(cold_path, timeout=15.0)
+                    try:
+                        _ensure_cold_schema(cold_conn)
+                        cold_conn.executemany(
+                            f"INSERT OR IGNORE INTO {tbl_name} ({cold_csv}) "
+                            f"VALUES ({placeholders})",
+                            m_rows,
+                        )
+                        cold_conn.commit()
+                        # Strict count verification before removing from hot DB
+                        m_ids = [int(r[id_idx]) for r in m_rows]
+                        verified = 0
+                        for i in range(0, len(m_ids), 500):
+                            chunk = m_ids[i : i + 500]
+                            qmarks = ", ".join("?" for _ in chunk)
+                            cnt = cold_conn.execute(
+                                f"SELECT COUNT(*) FROM {tbl_name} "
+                                f"WHERE source_id IN ({qmarks})",
+                                tuple(chunk),
+                            ).fetchone()
+                            verified += int(cnt[0]) if cnt else 0
+                        if verified != len(m_ids):
+                            msg = (
+                                f"Cold archive verification mismatch for {tbl_name} "
+                                f"({verified}/{len(m_ids)}); aborting hot removal"
+                            )
+                            raise RuntimeError(msg)
+                        archived_ids.extend(m_ids)
+                        cold_files_touched.add(str(cold_path))
+                    finally:
+                        cold_conn.close()
+
+                # Delete verified rows from hot DB in safe chunks
+                for i in range(0, len(archived_ids), 500):
+                    chunk = archived_ids[i : i + 500]
+                    qmarks = ", ".join("?" for _ in chunk)
+                    hot_conn.execute(
+                        f"DELETE FROM {tbl_name} WHERE id IN ({qmarks})",
+                        tuple(chunk),
+                    )
+                hot_conn.commit()
+
+                if tbl_name == "market_tape":
+                    tape_archived = len(archived_ids)
+                else:
+                    oe_archived = len(archived_ids)
+
+            if wal_truncate:
+                hot_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            hot_conn.close()
+
+        after_bytes = path.stat().st_size
+        if wal_p.exists():
+            after_bytes += wal_p.stat().st_size
+        return {
+            "exists": True,
+            "tape_archived": tape_archived,
+            "order_events_archived": oe_archived,
+            "cold_files": sorted(cold_files_touched),
+            "size_before_mb": round(before_bytes / (1024.0 * 1024.0), 2),
+            "size_after_mb": round(after_bytes / (1024.0 * 1024.0), 2),
+        }
+
+    @staticmethod
     def record_maintenance_run(
         db_path: str | Path,
         report_dict: dict[str, Any],

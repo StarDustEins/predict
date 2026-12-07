@@ -60,14 +60,15 @@ class DailyMaintenanceConfig(BaseModel):
     # 2. Portfolio quota & risk rebalance after redemption
     rebalance_portfolio: bool = True
 
-    # 3. SQLite telemetry pruning & WAL maintenance
-    prune_telemetry: bool = True
+    # 3. Zero-loss hot/cold telemetry archiving (NEVER deletes data by default)
+    archive_cold_telemetry: bool = True
+    prune_telemetry: bool = False
     market_tape_retention_days: int = Field(default=7, ge=1, le=365)
     order_events_retention_days: int = Field(default=14, ge=1, le=365)
 
-    # 4. SQLite hot online backup & rotation
+    # 4. SQLite hot online backup (retention_days=0 keeps all backups forever)
     backup_sqlite: bool = True
-    backup_retention_days: int = Field(default=7, ge=1, le=90)
+    backup_retention_days: int = Field(default=0, ge=0, le=3650)
 
     # 5. Server health, latency & environment audit
     run_env_audit: bool = True
@@ -136,6 +137,7 @@ class DailyMaintenanceReport:
     wallet_equity_after_usdc: float | None
     redeem_sweep: RedeemSweepResult | None = None
     rebalance_summary: dict[str, Any] | None = None
+    archive_result: dict[str, Any] | None = None
     prune_result: dict[str, Any] | None = None
     backup_result: BackupResult | None = None
     env_audit: EnvironmentAuditReport | None = None
@@ -162,6 +164,7 @@ class DailyMaintenanceReport:
             "wallet_equity_after_usdc": self.wallet_equity_after_usdc,
             "redeem_sweep": self.redeem_sweep.to_dict() if self.redeem_sweep else None,
             "rebalance_summary": self.rebalance_summary,
+            "archive_result": self.archive_result,
             "prune_result": self.prune_result,
             "backup_result": self.backup_result.to_dict() if self.backup_result else None,
             "env_audit": self.env_audit.to_dict() if self.env_audit else None,
@@ -512,18 +515,19 @@ def backup_sqlite_ledger(
         tmp_dst.replace(dst)
         size_mb = round(dst.stat().st_size / (1024.0 * 1024.0), 2)
 
-        # Rotate old backup files beyond retention_days
+        # Rotate old backup files only when retention_days > 0 (0 = keep forever)
         rotated = 0
-        cutoff_ts = ts.timestamp() - max(1, int(retention_days)) * 86_400.0
-        for old in dst_dir.glob(f"{src.stem}-*.db"):
-            if old == dst:
-                continue
-            try:
-                if old.stat().st_mtime < cutoff_ts:
-                    old.unlink()
-                    rotated += 1
-            except OSError:
-                pass
+        if retention_days > 0:
+            cutoff_ts = ts.timestamp() - int(retention_days) * 86_400.0
+            for old in dst_dir.glob(f"{src.stem}-*.db"):
+                if old == dst:
+                    continue
+                try:
+                    if old.stat().st_mtime < cutoff_ts:
+                        old.unlink()
+                        rotated += 1
+                except OSError:
+                    pass
 
         return BackupResult(
             ok=True,
@@ -626,13 +630,25 @@ async def run_daily_maintenance(
     if eq_after is None and rebalance_summary is not None:
         eq_after = rebalance_summary.get("wallet_equity_usdc")
 
-    # Step 3: Clean stale >24h expired checkpoints + prune old SQLite telemetry & truncate WAL
+    # Step 3: Clean stale >24h expired checkpoints + zero-loss hot/cold telemetry archiving
     stale_cleaned = 0
+    archive_res: dict[str, Any] | None = None
     prune_res: dict[str, Any] | None = None
     if db_path is not None and db_path.exists():
         if not dry_run:
             stale_cleaned = await asyncio.to_thread(cleanup_stale_checkpoints, db_path)
-        if config.prune_telemetry and not dry_run:
+        if config.archive_cold_telemetry and not dry_run:
+            try:
+                archive_res = await asyncio.to_thread(
+                    TradeStore.archive_cold_telemetry,
+                    db_path,
+                    market_tape_hot_days=config.market_tape_retention_days,
+                    order_events_hot_days=config.order_events_retention_days,
+                    wal_truncate=True,
+                )
+            except Exception as exc:
+                errors.append(f"cold_archive_failed: {exc}")
+        elif config.prune_telemetry and not dry_run:
             try:
                 prune_res = await asyncio.to_thread(
                     TradeStore.prune_old_telemetry,
@@ -683,6 +699,7 @@ async def run_daily_maintenance(
         wallet_equity_after_usdc=eq_after,
         redeem_sweep=sweep_res,
         rebalance_summary=rebalance_summary,
+        archive_result=archive_res,
         prune_result=prune_res,
         backup_result=backup_res,
         env_audit=env_audit,

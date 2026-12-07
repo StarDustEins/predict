@@ -231,7 +231,86 @@ def test_live_manifest_daily_maintenance_default_0600_bj() -> None:
     assert dm.timezone_offset_hours == pytest.approx(8.0)
     assert dm.sweep_unclaimed_redeems is True
     assert dm.rebalance_portfolio is True
+    assert dm.archive_cold_telemetry is True
+    assert dm.prune_telemetry is False
     assert dm.backup_sqlite is True
+    assert dm.backup_retention_days == 0
+
+
+def test_archive_cold_telemetry_zero_data_loss_and_idempotent(tmp_path: Path) -> None:
+    """Hot->cold monthly archive preserves 100% of rows across hot+cold DBs with zero deletion."""
+    import sqlite3
+
+    db_path = tmp_path / "hot.db"
+    cold_dir = tmp_path / "archive"
+    store = TradeStore(db_path)
+    now_ms = int(time.time() * 1000)
+    old_ms = now_ms - 10 * 86_400_000
+    try:
+        for ts_ms in (old_ms, old_ms + 5000, now_ms):
+            store.record_market_tape(
+                ts_ms=ts_ms,
+                symbol="BTC",
+                interval_mins=5,
+                condition_id=f"0xtape_{ts_ms}",
+                window_start_sec=0,
+                window_end_sec=300,
+                t_rel=10.0,
+                btc_mid=50000.0,
+                eth_mid=None,
+                spot_open=50000.0,
+                up_bid=0.5,
+                up_ask=0.51,
+                dn_bid=0.49,
+                dn_ask=0.5,
+                sigma_1m_bps=5.0,
+                p_fair_up=0.5,
+                session=None,
+                eth_ready=False,
+                btc_ret_60s_bps=None,
+                eth_ret_60s_bps=None,
+                eth_rel_up_bps=None,
+                phase="IDLE",
+                up_shares=0.0,
+                dn_shares=0.0,
+                strategy_id="POLY-PURE-BTC5M-L1",
+            )
+    finally:
+        store.close(wait_sec=2.0)
+
+    res = TradeStore.archive_cold_telemetry(
+        db_path,
+        cold_dir=cold_dir,
+        market_tape_hot_days=7,
+        order_events_hot_days=14,
+    )
+    assert res["tape_archived"] == 2
+    assert len(res["cold_files"]) == 1
+
+    # Verify exact row conservation: 1 hot + 2 cold = 3 total (ZERO loss!)
+    with sqlite3.connect(db_path) as hc:
+        hot_cnt = hc.execute("SELECT COUNT(*) FROM market_tape").fetchone()[0]
+    with sqlite3.connect(res["cold_files"][0]) as cc:
+        cold_cnt = cc.execute("SELECT COUNT(*) FROM market_tape").fetchone()[0]
+    assert hot_cnt == 1
+    assert cold_cnt == 2
+
+    # Second run is a clean idempotent no-op
+    res2 = TradeStore.archive_cold_telemetry(
+        db_path, cold_dir=cold_dir, market_tape_hot_days=7
+    )
+    assert res2["tape_archived"] == 0
+
+    # Backup with retention_days=0 NEVER deletes existing backups
+    bdir = tmp_path / "backups"
+    bdir.mkdir()
+    ancient = bdir / "hot-20200101.db"
+    ancient.write_bytes(b"keep-me")
+    os.utime(ancient, (time.time() - 365 * 86_400, time.time() - 365 * 86_400))
+    bk = backup_sqlite_ledger(db_path, backup_dir=bdir, retention_days=0)
+    assert bk.ok is True
+    assert bk.rotated_count == 0
+    assert ancient.exists()
 
 
 def test_parse_data_api_v2_positions_filters_winners_only() -> None:

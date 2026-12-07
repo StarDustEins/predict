@@ -1164,17 +1164,24 @@ def format_daily_maintenance_card(
             usdc_s = f" (${float(usdc):.2f})" if usdc is not None else ""
             lines.append(f"   • {badge} {item['label']}：{pct:.1f}%{usdc_s}")
 
-    # 3. DB prune & backup
+    # 3. Hot/cold archiving & backup (zero data deletion)
+    ar = getattr(report, "archive_result", None)
     pr = report.prune_result
     bk = report.backup_result
     db_parts: list[str] = []
-    if pr is not None:
+    if ar is not None:
+        db_parts.append(
+            f"冷热归档 tape={ar.get('tape_archived', 0)}/oe={ar.get('order_events_archived', 0)} "
+            f"(热库 {ar.get('size_before_mb', 0):.1f}→{ar.get('size_after_mb', 0):.1f}MB)"
+        )
+    elif pr is not None:
         db_parts.append(
             f"清理 tape={pr.get('tape_deleted', 0)}/oe={pr.get('order_events_deleted', 0)} "
             f"({pr.get('size_before_mb', 0):.1f}→{pr.get('size_after_mb', 0):.1f}MB)"
         )
     if bk is not None and bk.ok:
-        db_parts.append(f"热备 {bk.size_mb:.1f}MB (轮转-{bk.rotated_count})")
+        rot_tag = f" 轮转-{bk.rotated_count}" if bk.rotated_count > 0 else " 全量留存"
+        db_parts.append(f"热备 {bk.size_mb:.1f}MB{rot_tag}")
     if db_parts:
         lines.append("🗄️ 数据库：" + " · ".join(db_parts))
 

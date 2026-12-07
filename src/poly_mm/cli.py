@@ -2242,6 +2242,51 @@ def ops_upgrade(
         raise typer.Exit(code=1)
 
 
+@ops_app.command("archive-cold")
+def ops_archive_cold(
+    manifest: Annotated[
+        Path,
+        typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
+    ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
+    db_path: Annotated[
+        Path | None,
+        typer.Option("--db-path", help="Override hot SQLite DB path."),
+    ] = None,
+    cold_dir: Annotated[
+        Path | None,
+        typer.Option("--cold-dir", help="Cold archive directory (default <db_dir>/archive)."),
+    ] = None,
+    tape_hot_days: Annotated[
+        int,
+        typer.Option("--tape-hot-days", min=1, help="Days to retain market_tape in hot DB."),
+    ] = 7,
+    order_events_hot_days: Annotated[
+        int,
+        typer.Option(
+            "--order-events-hot-days", min=1, help="Days to retain order_events in hot DB."
+        ),
+    ] = 14,
+) -> None:
+    """Zero-loss hot->cold archive: move aged telemetry to monthly cold SQLite DBs."""
+    from poly_mm.service import load_service_manifest
+    from poly_mm.storage import TradeStore
+
+    eff_db = db_path if db_path is not None else Path(load_service_manifest(manifest).db_path)
+    res = TradeStore.archive_cold_telemetry(
+        eff_db,
+        cold_dir=cold_dir,
+        market_tape_hot_days=tape_hot_days,
+        order_events_hot_days=order_events_hot_days,
+        wal_truncate=True,
+    )
+    console.print(
+        f"[green]Cold-archived {eff_db}[/green]: "
+        f"market_tape={res['tape_archived']} rows, "
+        f"order_events={res['order_events_archived']} rows -> {res['cold_files'] or 'none'} | "
+        f"hot size {res['size_before_mb']:.2f}MB -> {res['size_after_mb']:.2f}MB"
+    )
+
+
 @ops_app.command("prune-db")
 def ops_prune_db(
     manifest: Annotated[
