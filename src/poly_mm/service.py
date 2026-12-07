@@ -204,6 +204,8 @@ class ServiceManifest(BaseModel):
     tg_notify_summary: bool = True
     tg_include_paper_monitors: bool = True
     paper_monitors: list[PaperMonitorSpec] = Field(default_factory=list)
+    database: dict[str, Any] | None = None
+    streaming: dict[str, Any] | None = None
     strategies: list[StrategySlotSpec]
 
     @field_validator("backend", mode="before")
@@ -1593,16 +1595,20 @@ def build_multi_strategy_runtime(
             strategy_id=sid,
         )
 
+        from poly_mm.strategies.registry import default_registry
+
+        registry = default_registry()
         strat: BuyOnlyFavoriteMMStrategy
         if is_shadow_paper:
-            strat = ShadowPaperBuyOnlyMMStrategy(
+            strat = registry.create_strategy(
                 strategy_cfg,
+                mode="paper",
+                use_binance_feed=slot_use_binance,
                 maker_latency_ms=base_latency_ms,
                 taker_latency_ms=max(base_latency_ms, 200),
                 cancel_latency_ms=cancel_latency_ms,
                 merge_delay_sec=p.merge_poll_sec,
-                use_binance_feed=slot_use_binance,
-            )
+            )  # type: ignore[assignment]
         elif manifest.mode == "paper":
             slot_data_dir = Path(data_dir) / sid.value.lower() if multi_strategy else Path(data_dir)
             strat = PaperBuyOnlyMMStrategy(
@@ -1617,10 +1623,11 @@ def build_multi_strategy_runtime(
                 use_binance_feed=slot_use_binance,
             )
         else:
-            strat = BuyOnlyFavoriteMMStrategy(
+            strat = registry.create_strategy(
                 strategy_cfg,
+                mode="live",
                 use_binance_feed=slot_use_binance,
-            )
+            )  # type: ignore[assignment]
 
         strategies.append(strat)
         resolved_slots.append(
@@ -1650,6 +1657,24 @@ def build_multi_strategy_runtime(
         periods=periods,
     )
     min_interval = min(p.interval_mins for p in params_list)
+
+    from poly_mm.data.database import (
+        DatabaseBackendConfig,
+        StreamingRecordConfig,
+        build_persistence_bundle,
+    )
+
+    db_backend_cfg = (
+        DatabaseBackendConfig.model_validate(manifest.database)
+        if manifest.database
+        else DatabaseBackendConfig.from_env()
+    )
+    stream_rec_cfg = (
+        StreamingRecordConfig.model_validate(manifest.streaming)
+        if manifest.streaming
+        else StreamingRecordConfig(enabled=False)
+    )
+    persistence_bundle = build_persistence_bundle(db_backend_cfg, stream_rec_cfg)
 
     if manifest.mode == "paper":
         include_exec = False
@@ -1683,6 +1708,7 @@ def build_multi_strategy_runtime(
             bypass_logging=dry_run,
             include_exec_client=False,
             include_binance_client=eff_use_binance_feed,
+            cache_config=persistence_bundle.cache,
             environment=Environment.SANDBOX,
             sandbox_exec_config=sandbox_exec_cfg,
         )
@@ -1701,6 +1727,7 @@ def build_multi_strategy_runtime(
             bypass_logging=dry_run,
             include_exec_client=include_exec,
             include_binance_client=eff_use_binance_feed,
+            cache_config=persistence_bundle.cache,
         )
 
     return MultiStrategyRuntime(

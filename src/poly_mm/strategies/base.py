@@ -22,6 +22,7 @@ class BasePolymarketStrategy(BuyOnlyFavoriteMMStrategy):
     (:meth:`_build_window_state_machine`) and explicit class-level metadata.
     """
 
+    _is_registered_live_strategy: bool = True
     STRATEGY_TYPE: ClassVar[str] = "base"
     DEFAULT_LABEL: ClassVar[str] = "Polymarket"
     REQUIRES_BINANCE_FEED: ClassVar[bool] = False

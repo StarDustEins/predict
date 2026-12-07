@@ -112,6 +112,17 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
     quotes and never submits SELL orders.
     """
 
+    _is_paper_strategy: bool = False
+    _is_registered_live_strategy: bool = False
+
+    def _is_live_strategy(self) -> bool:
+        """Return ``True`` for live strategy instances (including registered NT subclasses)."""
+        if getattr(self, "_is_paper_strategy", False):
+            return False
+        return type(self) is BuyOnlyFavoriteMMStrategy or bool(
+            getattr(type(self), "_is_registered_live_strategy", False)
+        )
+
     config: BuyOnlyMMConfig
 
     def __new__(cls, config: BuyOnlyMMConfig, **_kwargs: Any) -> BuyOnlyFavoriteMMStrategy:
@@ -248,7 +259,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self._backtest_fixed_equity: float | None = config.initial_equity_usdc
         self._pending_redeem_usdc: dict[str, tuple[float, float]] = {}
         if (
-            type(self) is BuyOnlyFavoriteMMStrategy
+            self._is_live_strategy()
             and self._store is not None
             and hasattr(self._store, "query_target_stats")
         ):
@@ -590,7 +601,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         until the next fill unless ``query_account`` is invoked explicitly.
         """
         if (
-            type(self) is not BuyOnlyFavoriteMMStrategy
+            not self._is_live_strategy()
             or self.config.up_instrument_id is not None
             or self._backtest_fixed_equity is not None
             or not self.is_running
@@ -782,7 +793,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
 
         winner, resolution_source, spot_open, spot_close = self._resolve_window_winner(ctx)
 
-        if type(self) is BuyOnlyFavoriteMMStrategy and cid not in self._live_settled_cids:
+        if self._is_live_strategy() and cid not in self._live_settled_cids:
             self._live_settled_cids.add(cid)
             unmerged_payout = (
                 sm.up_shares if winner == "Up" else (sm.dn_shares if winner == "Down" else 0.0)
@@ -942,7 +953,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             name="window_housekeeping",
             interval=timedelta(seconds=5),
         )
-        if type(self) is BuyOnlyFavoriteMMStrategy:
+        if self._is_live_strategy():
             self.clock.set_timer(
                 name="live_heartbeat",
                 interval=timedelta(seconds=60),
@@ -980,7 +991,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         for ctx in self._windows.values():
             self._safe_cancel_all_orders(ctx.up_instrument_id)
             self._safe_cancel_all_orders(ctx.down_instrument_id)
-        if type(self) is BuyOnlyFavoriteMMStrategy:
+        if self._is_live_strategy():
             if self._notifier is not None:
                 self._notifier.stop(wait_sec=2.0)
             if self._store is not None:
@@ -1594,7 +1605,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
 
     def _maybe_record_market_tape(self, ctx: _WindowContext, ts_ns: int) -> None:
         if (
-            type(self) is not BuyOnlyFavoriteMMStrategy
+            not self._is_live_strategy()
             or self._store is None
             or not self.params.record_market_tape
             or ctx.book_up is None
@@ -1666,7 +1677,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         adverse_inflight: bool = False,
     ) -> None:
         if (
-            type(self) is not BuyOnlyFavoriteMMStrategy
+            not self._is_live_strategy()
             or self._store is None
             or not self.params.record_market_tape
         ):
@@ -1750,7 +1761,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         Returns True when the BUILD order is allowed to proceed, or False after
         recording the block reason and sending any throttled live TG alert.
         """
-        is_live = type(self) is BuyOnlyFavoriteMMStrategy
+        is_live = self._is_live_strategy()
         strat_label = self._tg_strategy_label()
         strat_id = str(self.strategy_id)
         avail_budget = self.strategy_available_budget_usdc()
@@ -2298,7 +2309,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             self._order_cancel_queued_ts_ms.pop(cid, None)
             self._order_outcome_map.pop(cid, None)
 
-        if type(self) is BuyOnlyFavoriteMMStrategy:
+        if self._is_live_strategy():
             self._record_order_event(
                 ctx=ctx,
                 condition_id=cond_id,
@@ -2594,7 +2605,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 self._recycled_cash_updated_at = now_mono
             self._last_capital_confirm_mono = now_mono
             self._request_live_account_refresh(force=True)
-            if type(self) is BuyOnlyFavoriteMMStrategy and self._store is not None:
+            if self._is_live_strategy() and self._store is not None:
                 self._store.record_capital_event(
                     mode="LIVE",
                     symbol=self.params.symbol,
@@ -2631,7 +2642,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 self._recycled_cash_updated_at = now_mono
             self._last_capital_confirm_mono = now_mono
             self._request_live_account_refresh(force=True)
-            if type(self) is BuyOnlyFavoriteMMStrategy and self._store is not None:
+            if self._is_live_strategy() and self._store is not None:
                 self._store.record_capital_event(
                     mode="LIVE",
                     symbol=self.params.symbol,

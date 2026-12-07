@@ -188,6 +188,8 @@ class PaperLedger:
 class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
     """Thin telemetry & settlement subclass running on native ``SandboxExecutionClient``."""
 
+    _is_paper_strategy: bool = True
+
     def __new__(cls, config: BuyOnlyMMConfig, **_kwargs: Any) -> PaperBuyOnlyMMStrategy:
         return super().__new__(cls, config)
 
@@ -861,6 +863,8 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
       permanently silenced so paper metrics appear strictly in periodic TG summaries
       and on-demand TG commands.
     """
+
+    _is_paper_strategy: bool = True
 
     def __init__(
         self,

@@ -14,6 +14,7 @@ from poly_mm.data.database import (
     build_file_writer_config,
     build_persistence_bundle,
 )
+from poly_mm.storage import TradeStore
 
 __all__ = [
     "CatalogIngestSummary",
@@ -22,6 +23,7 @@ __all__ = [
     "NautilusPersistenceBundle",
     "PolymarketParquetCatalog",
     "StreamingRecordConfig",
+    "TradeStore",
     "build_file_writer_config",
     "build_persistence_bundle",
 ]

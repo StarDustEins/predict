@@ -5,7 +5,7 @@ __pycache__/
 .env
 .session-key.json
 .DS_Store
-data/
+/data/
 archive/twap-exec/target/
 .serena/
 .pytest_cache/

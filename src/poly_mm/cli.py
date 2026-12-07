@@ -421,8 +421,29 @@ def backtest(
             help="Optional starting bankroll (USDC) override when dynamic sizing is enabled.",
         ),
     ] = None,
+    catalog: Annotated[
+        Path | None,
+        typer.Option(
+            "--catalog",
+            help="Optional NautilusTrader ParquetDataCatalog directory to replay.",
+        ),
+    ] = None,
+    tearsheet: Annotated[
+        Path | None,
+        typer.Option(
+            "--tearsheet",
+            help="Export default nautilus_trader[visualization] HTML/PNG tearsheet to this path.",
+        ),
+    ] = None,
+    theme: Annotated[
+        str | None,
+        typer.Option(
+            "--theme",
+            help="NautilusTrader tearsheet theme (e.g. nautilus_dark, plotly_white).",
+        ),
+    ] = None,
 ) -> None:
-    """Run NautilusTrader 2.0 BacktestEngine simulation or 4-scenario latency ablation suite."""
+    """Run NautilusTrader 2.0 BacktestEngine with PortfolioAnalyzer metrics and tearsheet."""
     params = load_params(config)
     spot_path_str = str(spot_file) if spot_file is not None else None
 
@@ -435,6 +456,27 @@ def backtest(
             base_latency_ms=base_latency_ms,
         )
         _render_ablation_tables(summaries)
+    elif catalog is not None or tearsheet is not None:
+        from poly_mm.analytics import run_framework_backtest
+        from poly_mm.strategies import default_registry
+
+        spec = default_registry().get(params.strategy_type)
+        result = run_framework_backtest(
+            params,
+            n_windows=windows,
+            seed=seed,
+            base_latency_ms=base_latency_ms,
+            cancel_latency_ms=cancel_latency_ms,
+            initial_bankroll_usdc=initial_bankroll or 1000.0,
+            output_tearsheet=tearsheet,
+            tearsheet_theme=theme,
+            catalog_path=catalog,
+            strategy_cls=spec.strategy_cls,
+        )
+        _render_backtest_summary(result.summary)
+        _render_nautilus_metrics(result.metrics)
+        if result.tearsheet_path is not None:
+            console.print(f"[green]Tearsheet saved:[/green] {result.tearsheet_path}")
     else:
         summary = run_backtest(
             params,
@@ -1188,3 +1230,166 @@ def stats(
                 f"{r['cumulative_pnl']:+.2f}",
             )
         console.print(rt)
+
+
+def _render_nautilus_metrics(metrics: object) -> None:
+    """Render native NautilusTrader PortfolioAnalyzer statistics table."""
+    to_dict = getattr(metrics, "to_dict", None)
+    if not callable(to_dict):
+        return
+    data = to_dict()
+    mt = Table(
+        title="NautilusTrader PortfolioAnalyzer Metrics",
+        show_header=True,
+        header_style="bold green",
+    )
+    mt.add_column("Group", style="bold")
+    mt.add_column("Statistic", style="cyan")
+    mt.add_column("Value", justify="right")
+    for grp_key, grp_label in (
+        ("stats_returns", "Returns"),
+        ("stats_general", "General"),
+    ):
+        section = data.get(grp_key) or {}
+        for k, v in section.items():
+            val_str = f"{v:.4f}" if isinstance(v, float) else str(v)
+            mt.add_row(grp_label, str(k), val_str)
+    console.print(mt)
+
+
+@app.command("strategies")
+def list_strategies() -> None:
+    """List all registered NautilusTrader Strategy classes in StrategyRegistry."""
+    from poly_mm.strategies import default_registry
+
+    registry = default_registry()
+    table = Table(
+        title="Registered NautilusTrader Strategies",
+        show_header=True,
+        header_style="bold cyan",
+    )
+    table.add_column("strategy_type", style="bold")
+    table.add_column("Strategy Class")
+    table.add_column("Default Label")
+    table.add_column("Binance Feed", justify="center")
+    table.add_column("Description")
+    for spec in registry.list_specs():
+        cls_path = f"{spec.strategy_cls.__module__}.{spec.strategy_cls.__name__}"
+        feed = "[yellow]yes[/yellow]" if spec.requires_binance_feed else "[green]no[/green]"
+        table.add_row(
+            spec.strategy_type,
+            cls_path,
+            spec.default_label,
+            feed,
+            spec.description,
+        )
+    console.print(table)
+
+
+@app.command("catalog-ingest")
+def catalog_ingest(
+    db: Annotated[
+        Path,
+        typer.Option("--db", help="Source SQLite TradeStore database containing market_tape."),
+    ] = Path("data/trades.db"),
+    catalog: Annotated[
+        Path,
+        typer.Option("--catalog", help="Target NautilusTrader ParquetDataCatalog directory."),
+    ] = Path("data/catalog"),
+    symbol: Annotated[
+        str,
+        typer.Option("--symbol", help="Market symbol to ingest (e.g. BTC, ETH, SOL)."),
+    ] = "BTC",
+    interval_mins: Annotated[
+        int,
+        typer.Option("--interval-mins", min=1, help="Window duration in minutes."),
+    ] = 5,
+    limit_windows: Annotated[
+        int | None,
+        typer.Option("--limit-windows", min=1, help="Optional max windows to ingest."),
+    ] = None,
+) -> None:
+    """Ingest SQLite market_tape into a native NautilusTrader ParquetDataCatalog."""
+    from poly_mm.data import PolymarketParquetCatalog
+
+    cat = PolymarketParquetCatalog(catalog)
+    summary = cat.ingest_sqlite_market_tape(
+        db,
+        symbol=symbol,
+        interval_mins=interval_mins,
+        limit_windows=limit_windows,
+    )
+    info = cat.summary()
+    table = Table(title="NautilusTrader ParquetDataCatalog Ingest", header_style="bold cyan")
+    table.add_column("Metric", style="bold")
+    table.add_column("Value", justify="right")
+    table.add_row("Catalog Path", str(info["catalog_path"]))
+    table.add_row("Windows Ingested", str(summary.windows_ingested))
+    table.add_row("Instruments Written", str(summary.instruments_written))
+    table.add_row("QuoteTicks Written", str(summary.quotes_written))
+    table.add_row("Parquet Files", str(info["parquet_file_count"]))
+    console.print(table)
+
+
+@app.command("visualize")
+def visualize(
+    config: Annotated[
+        Path,
+        typer.Option("--config", "-c", help="Path to StrategyParams JSON config."),
+    ] = Path("config/research/btc_5m_pure_taker_canary.json"),
+    output: Annotated[
+        Path,
+        typer.Option("--output", "-o", help="Output HTML or PNG tearsheet path."),
+    ] = Path("data/reports/tearsheet.html"),
+    windows: Annotated[
+        int,
+        typer.Option("--windows", "-w", min=1, help="Number of windows to simulate."),
+    ] = 16,
+    catalog: Annotated[
+        Path | None,
+        typer.Option("--catalog", help="Optional ParquetDataCatalog path to replay."),
+    ] = None,
+    theme: Annotated[
+        str | None,
+        typer.Option("--theme", help="Tearsheet theme (e.g. nautilus_dark, plotly_white)."),
+    ] = None,
+    base_latency_ms: Annotated[
+        int,
+        typer.Option("--base-latency-ms", min=0, help="Base network latency (ms)."),
+    ] = 50,
+    cancel_latency_ms: Annotated[
+        int,
+        typer.Option("--cancel-latency-ms", min=0, help="Cancel latency (ms)."),
+    ] = 50,
+    seed: Annotated[
+        int,
+        typer.Option("--seed", help="Random seed for synthetic window generation."),
+    ] = 42,
+) -> None:
+    """Run NautilusTrader framework backtest and export default Plotly tearsheet."""
+    from poly_mm.analytics import run_framework_backtest
+    from poly_mm.strategies import default_registry
+
+    params = load_params(config)
+    spec = default_registry().get(params.strategy_type)
+    result = run_framework_backtest(
+        params,
+        n_windows=windows,
+        seed=seed,
+        base_latency_ms=base_latency_ms,
+        cancel_latency_ms=cancel_latency_ms,
+        output_tearsheet=output,
+        tearsheet_theme=theme,
+        catalog_path=catalog,
+        strategy_cls=spec.strategy_cls,
+    )
+    _render_backtest_summary(result.summary)
+    _render_nautilus_metrics(result.metrics)
+    console.print(
+        Panel(
+            "Default NautilusTrader tearsheet generated:\n"
+            f"[bold cyan]{result.tearsheet_path}[/bold cyan]",
+            title="nautilus_trader[visualization]",
+            border_style="green",
+        )
+    )

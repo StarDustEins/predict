@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from poly_mm import analytics, core, data, live, strategies
 from poly_mm.backtest import run_ablation_suite, run_backtest
 from poly_mm.chop_regime import ChopRegimeMonitor, ChopRegimeName, ChopRegimeSnapshot
 from poly_mm.config import BuyOnlyMMConfig, StrategyParams
@@ -44,11 +45,16 @@ __all__ = [
     "StrategyParams",
     "StrategySlotSpec",
     "__version__",
+    "analytics",
     "build_live_node",
     "build_multi_strategy_runtime",
     "compute_dynamic_sizing",
+    "core",
+    "data",
     "evaluate_session_regime",
+    "live",
     "load_service_manifest",
     "run_ablation_suite",
     "run_backtest",
+    "strategies",
 ]

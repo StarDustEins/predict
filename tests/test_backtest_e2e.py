@@ -235,5 +235,5 @@ def test_cli_live_dry_run() -> None:
     )
     assert res.exit_code == 0, res.output
     assert "LiveNode Dry-Run Validation" in res.output
-    assert "BuyOnlyFavoriteMMStrategy" in res.output
+    assert "FavoriteMMStrategy" in res.output
     assert "DryRunRelayerBackend" in res.output
