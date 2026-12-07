@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Polymarket market-making system built on NautilusTrader 2.0"
 requires-python = ">=3.15,<3.16"
 dependencies = [
-    "nautilus-trader>=2.0.0rc9",
+    "nautilus-trader[visualization]>=2.0.0rc10",
     "polymarket-client>=0.21.0",
     "httpx>=0.28",
     "websockets>=15.0",
