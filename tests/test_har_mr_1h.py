@@ -980,22 +980,29 @@ def test_service_hybrid_manifest_per_slot_binance_isolation() -> None:
         assert by_id["POLY-PURE-BTC15M"].strategy.use_binance_feed is False
         assert by_id["POLY-PURE-BTC5M-L1"].strategy.use_binance_feed is False
         assert by_id["POLY-HAR-BTC60M"].strategy.use_binance_feed is True
-        assert by_id["POLY-TWAP-END-5M"].strategy.use_binance_feed is True
-        assert by_id["POLY-PAPER-TWAP-15M"].strategy.use_binance_feed is True
+        assert by_id["POLY-TWAP-END-15M"].strategy.use_binance_feed is True
+        assert by_id["POLY-TWAP-END-1H"].strategy.use_binance_feed is True
+        assert by_id["POLY-TWAP-END-4H"].strategy.use_binance_feed is True
         assert by_id["POLY-PAPER-BTC5M-PREOPEN"].strategy.use_binance_feed is True
         assert by_id["POLY-PAPER-ETH5M"].strategy.use_binance_feed is False
         assert by_id["POLY-PAPER-SOL5M"].strategy.use_binance_feed is False
 
         from poly_mm.twap_endgame import TwapEndgameStateMachine
 
-        te_strat = by_id["POLY-TWAP-END-5M"].strategy
-        te_sm = te_strat._create_state_machine(
-            condition_id="0xtest_twap_5m",
-            window_start_ns=1_765_094_400_000_000_000,
-            window_end_ns=1_765_094_700_000_000_000,
-        )
-        assert isinstance(te_sm, TwapEndgameStateMachine)
-        assert te_sm.twap_tracker is te_strat._spot_twap
+        for sid, iv_sec, exp_last in (
+            ("POLY-TWAP-END-15M", 900, 180.0),
+            ("POLY-TWAP-END-1H", 3600, 600.0),
+            ("POLY-TWAP-END-4H", 14400, 1800.0),
+        ):
+            te_strat = by_id[sid].strategy
+            te_sm = te_strat._create_state_machine(
+                condition_id=f"0xtest_{sid.lower()}",
+                window_start_ns=1_765_094_400_000_000_000,
+                window_end_ns=(1_765_094_400 + iv_sec) * 1_000_000_000,
+            )
+            assert isinstance(te_sm, TwapEndgameStateMachine)
+            assert te_sm.params.entry_last_sec == pytest.approx(exp_last)
+            assert te_sm.twap_tracker is te_strat._spot_twap
 
         har_strat = by_id["POLY-HAR-BTC60M"].strategy
         sm = har_strat._create_state_machine(

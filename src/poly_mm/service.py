@@ -1496,7 +1496,11 @@ def build_multi_strategy_runtime(
                     "HAR-MR-1h"
                     if p.strategy_type == "btc_1h_har_mr"
                     else (
-                        f"TWAP-Endgame-{p.interval_mins}m"
+                        (
+                            f"TWAP-Endgame-{p.interval_mins // 60}h"
+                            if p.interval_mins >= 60 and p.interval_mins % 60 == 0
+                            else f"TWAP-Endgame-{p.interval_mins}m"
+                        )
                         if p.strategy_type == "twap_endgame"
                         else None
                     )

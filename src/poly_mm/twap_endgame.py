@@ -118,10 +118,10 @@ class TwapEndgameParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     # Market & timing window
-    interval_mins: int = Field(default=5, gt=0)
+    interval_mins: int = Field(default=15, gt=0)
     twap_window_sec: float = Field(default=60.0, gt=0.0, le=300.0)
-    entry_last_sec: float = Field(default=60.0, gt=2.0, le=300.0)
-    cancel_cutoff_sec: float = Field(default=2.0, ge=0.0, le=30.0)
+    entry_last_sec: float = Field(default=180.0, gt=2.0, le=3600.0)
+    cancel_cutoff_sec: float = Field(default=3.0, ge=0.0, le=60.0)
 
     # Opening 60s TWAP integrity guards (never fabricate K mid-window)
     min_open_twap_coverage_sec: float = Field(default=45.0, ge=0.0, le=60.0)
@@ -164,7 +164,7 @@ class TwapEndgameParams(BaseModel):
     allow_maker: bool = True
     allow_taker: bool = True
     prefer_maker: bool = True
-    taker_only_below_tau_sec: float = Field(default=15.0, ge=0.0, le=120.0)
+    taker_only_below_tau_sec: float = Field(default=45.0, ge=0.0, le=1800.0)
     maker_improve_ticks: int = Field(default=1, ge=0, le=5)
     min_maker_ev: float = Field(default=0.010, ge=0.0, le=0.20)
     min_taker_ev: float = Field(default=0.010, ge=0.0, le=0.20)
@@ -180,6 +180,9 @@ class TwapEndgameParams(BaseModel):
 
     @model_validator(mode="after")
     def _validate_consistency(self) -> TwapEndgameParams:
+        if self.entry_last_sec >= self.interval_mins * 60.0:
+            msg = "entry_last_sec must be strictly less than interval_mins * 60"
+            raise ValueError(msg)
         if self.cancel_cutoff_sec >= self.entry_last_sec:
             msg = "cancel_cutoff_sec must be strictly less than entry_last_sec"
             raise ValueError(msg)

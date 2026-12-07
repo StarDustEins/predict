@@ -188,6 +188,7 @@ POLYMARKET_UPDOWN_SERIES_IDS: dict[tuple[str, int], int] = {
     ("btc", 5): 10684,
     ("btc", 15): 10192,
     ("btc", 60): 10114,
+    ("btc", 240): 10331,
     ("eth", 5): 10683,
     ("sol", 5): 10686,
 }
