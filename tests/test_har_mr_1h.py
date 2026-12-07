@@ -1009,3 +1009,65 @@ def test_service_hybrid_manifest_per_slot_binance_isolation() -> None:
     finally:
         del rt_pure
         gc.collect()
+
+
+def test_preopen_mr_5m_spot_tick_and_probe_bounds() -> None:
+    """PreOpenMr5mStateMachine accepts 4-arg on_spot_tick and bounds probes to pre-open."""
+    from poly_mm.preopen_mr_5m import PreOpenMr5mParams, PreOpenMr5mStateMachine
+
+    w_start_ms = UTC_09_START_SEC * 1000
+    w_start_ns = w_start_ms * NS_PER_MS
+    w_end_ns = w_start_ns + 300 * NS_PER_SEC
+
+    tracker = HarMr1hTracker()
+    # Strong oversold drift -> positive MR_Price4 score (>= +0.87) -> buys Up
+    bars = _make_synthetic_bars(
+        w_start_ms - 2 * MS_PER_MIN,
+        count=260,
+        base_price=98_000.0,
+        drift_bps_per_bar=-1.2,
+        osc_bps=3.0,
+        hl_bps=6.0,
+        volume=50.0,
+        taker_buy_frac=0.35,
+    )
+    tracker.seed_closed_1m_bars(bars, now_ns=w_start_ns - 60 * NS_PER_SEC)
+
+    sm = PreOpenMr5mStateMachine(
+        condition_id="0xpreopen_test",
+        window_start_ns=w_start_ns,
+        window_end_ns=w_end_ns,
+        params=PreOpenMr5mParams(),
+        tracker=tracker,
+    )
+    book_up = BookTop(bid=0.49, ask=0.50, bid_size=100.0, ask_size=100.0)
+    book_dn = BookTop(bid=0.49, ask=0.50, bid_size=100.0, ask_size=100.0)
+
+    # 4-arg on_spot_tick at t_rel = -90s emits probe_90s without raising TypeError
+    actions_90 = sm.on_spot_tick(95_000.0, w_start_ns - 90 * NS_PER_SEC, book_up, book_dn)
+    assert actions_90 == []
+    probes_90 = sm.drain_probes()
+    assert len(probes_90) == 1
+    assert probes_90[0]["tag"] == "probe_90s"
+
+    # 4-arg on_spot_tick at t_rel = -68s emits probe_65s and PlaceTakerBuy("Up")
+    actions_68 = sm.on_spot_tick(95_000.0, w_start_ns - 68 * NS_PER_SEC, book_up, book_dn)
+    probes_68 = sm.drain_probes()
+    assert len(probes_68) == 1
+    assert probes_68[0]["tag"] == "probe_65s"
+    assert len(actions_68) == 1
+    assert isinstance(actions_68[0], PlaceTakerBuy)
+    assert actions_68[0].outcome == "Up"
+    assert actions_68[0].max_price == pytest.approx(0.50)
+
+    # Window created after open (t_rel = +40s) must NOT emit a bogus post-open probe_65s
+    sm_late = PreOpenMr5mStateMachine(
+        condition_id="0xpreopen_late",
+        window_start_ns=w_start_ns,
+        window_end_ns=w_end_ns,
+        params=PreOpenMr5mParams(),
+        tracker=tracker,
+    )
+    assert sm_late.on_spot_tick(95_000.0, w_start_ns + 40 * NS_PER_SEC, book_up, book_dn) == []
+    assert sm_late.drain_probes() == []
+

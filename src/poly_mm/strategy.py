@@ -1440,10 +1440,15 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 sm = ctx.sm
                 if sm.phase == WindowPhase.EXPIRED:
                     continue
-                # Skip far-future pre-open windows (>5s before open) on the spot hot path
-                # to eliminate redundant per-tick evaluations across 20+ rolling windows.
+                # Skip far-future pre-open windows (>5s before open, or >120s for pre-open MR)
+                # on the spot hot path to eliminate redundant per-tick evaluations.
+                spot_preopen_lead_ns = (
+                    120_000_000_000
+                    if self.params.strategy_type == "btc_5m_preopen_mr"
+                    else 5_000_000_000
+                )
                 if (
-                    ts_ns + 5_000_000_000 < sm.window_start_ns
+                    ts_ns + spot_preopen_lead_ns < sm.window_start_ns
                     and sm.active_order is None
                     and sm.up_shares <= 0.0
                     and sm.dn_shares <= 0.0
@@ -1499,9 +1504,12 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         if sm.phase == WindowPhase.EXPIRED:
             return
         # Keep top-of-book warm for future windows, but skip heavy book evaluation & tape
-        # until window_start_ns so future rolling windows don't starve the event loop.
+        # until window_start_ns (or -120s for pre-open MR) so future windows don't starve loop.
+        book_preopen_lead_ns = (
+            120_000_000_000 if self.params.strategy_type == "btc_5m_preopen_mr" else 0
+        )
         if (
-            ts_ns < sm.window_start_ns
+            ts_ns + book_preopen_lead_ns < sm.window_start_ns
             and sm.active_order is None
             and sm.up_shares <= 0.0
             and sm.dn_shares <= 0.0

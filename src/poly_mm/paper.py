@@ -973,6 +973,10 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
             ctx = self._windows.get(inst_meta[0])
             if ctx is not None:
                 self._flush_shadow_probes_and_tape(ctx, now_ns)
+        elif self.params.strategy_type == "btc_5m_preopen_mr":
+            for ctx in self._windows.values():
+                if getattr(ctx.sm, "pending_probes", None):
+                    self._flush_shadow_probes_and_tape(ctx, now_ns)
 
     def _flush_shadow_probes_and_tape(self, ctx: _WindowContext, ts_ns: int) -> None:
         if hasattr(ctx.sm, "drain_probes"):
@@ -1044,9 +1048,11 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
         if m["blocked_by_reason"]:
             reason, cnt = max(m["blocked_by_reason"].items(), key=lambda kv: kv[1])
             top_block = f" top_block={reason}:{cnt}"
+        feed = "binance+poly" if self._use_binance_feed else "poly-native"
         return (
-            f"[SHADOW-PAPER {self.params.symbol.upper()} {self.params.interval_mins}m] "
-            f"feed=poly-native pnl={self._live_cumulative_pnl:+.2f} "
+            f"[SHADOW-PAPER {self.strategy_id.value} {self.params.symbol.upper()} "
+            f"{self.params.interval_mins}m] "
+            f"feed={feed} pnl={self._live_cumulative_pnl:+.2f} "
             f"wl={self._live_wins}W/{self._live_losses}L "
             f"active_win={len(self._windows)} orders={self._orders_submitted} "
             f"fills={m['maker_fills']}M/{m['taker_fills']}T "

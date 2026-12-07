@@ -274,7 +274,10 @@ class PreOpenMr5mStateMachine:
             self._record_blocked("preopen_too_early")
             return []
 
-        if not self._probe_65_done and t_rel >= p.entry_start_t_rel - 1e-9:
+        if (
+            not self._probe_65_done
+            and p.entry_start_t_rel - 1e-9 <= t_rel <= p.entry_cutoff_t_rel + 5.0
+        ):
             self._probe_65_done = True
             self._emit_probe("probe_65s", t_rel, book_up, book_dn, self._compute_score(ts_ns))
 
@@ -335,8 +338,17 @@ class PreOpenMr5mStateMachine:
         self._now = max(ts_ns, self._now)
         return []
 
-    def on_spot_tick(self, spot_mid: float, ts_ns: int) -> list[_sm.Action]:
-        _ = (spot_mid, ts_ns)
+    def on_spot_tick(
+        self,
+        spot_mid: float,
+        ts_ns: int,
+        book_up: _sm.BookTop | None = None,
+        book_dn: _sm.BookTop | None = None,
+    ) -> list[_sm.Action]:
+        _ = spot_mid
+        if book_up is not None and book_dn is not None:
+            return self.on_book_update(ts_ns, book_up, book_dn)
+        self._now = max(ts_ns, self._now)
         return []
 
     def on_order_acked(
