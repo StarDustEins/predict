@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -14,6 +14,7 @@ _WP, _OI = _sm.WindowPhase, _sm.OrderIntent
 _HEDGE, _SL_OI, _SL_WP = (_OI.SOFT_SL, _OI.TP_LOCK), (_OI.SOFT_SL, _OI.HARD_SL), (
     _WP.SOFT_SL, _WP.HARD_SL)
 _TICK, _DUST, _STALE_SEC, _WHIP_DB, _LEAD_LOST_BID = 0.01, 1.0, 45.0, 0.005, 0.48
+_LEAD_FLIP_DB, _DESYNC_THR = 0.04, 0.015
 _MERGE_POLL_NS, _TAKER_INFLIGHT_NS = 15_000_000_000, 1_500_000_000
 _HARD_SL_BACKOFF_MS: tuple[int, ...] = (200, 400, 800, 1500)
 _FAK_KEYS = ("no orders found to match", "fak", "fok", "ioc", "no_match", "no match")
@@ -30,6 +31,8 @@ class PurePolyParams(BaseModel):
     """Compact, zero-Binance orderbook-only parameters supporting 5m / 15m / 1h."""
     model_config = ConfigDict(extra="forbid")
     interval_mins: int = Field(default=5, gt=0)
+    entry_mode: Literal["maker", "taker_fak"] = "maker"
+    sl_enabled: bool = True
     entry_start_sec: float = Field(default=15.0, ge=0.0)
     entry_cutoff_sec: float = Field(default=60.0, ge=0.0)
     early_ramp_sec: float = Field(default=60.0, ge=0.0)
@@ -49,6 +52,8 @@ class PurePolyParams(BaseModel):
     min_lead_hold_sec: float = Field(default=0.0, ge=0.0)
     post_tp_lockout: bool = False
     max_book_spread: float = Field(default=0.04, gt=0.0, le=1.0)
+    max_window_lead_flips: int = Field(default=-1, ge=-1)
+    reject_complement_desync: bool = False
     book_whipsaw_max_crosses: int = Field(default=3, ge=0)
     book_whipsaw_window_sec: float = Field(default=30.0, gt=0.0)
     book_shock_cents: float = Field(default=0.06, ge=0.0, le=1.0)
@@ -94,12 +99,15 @@ class PurePolyStateMachine:
             params.order_size, params.max_net_shares)
         self.spot_open = self.sizing_decision = self.active_order = self._pcid = None
         self._pending_taker_sl_id = self.last_mid_up = self.last_best_bid_peg = None
+        self._pending_taker_intent: _sm.OrderIntent | None = None
         self.last_p_twap_bs_up, self.sizing_frozen = None, False
         self.phase, self._in_sl = _WP.IDLE, False
         self.up_shares = self.dn_shares = self.up_cost = self.dn_cost = 0.0
         self.merged_shares = self.pending_merge_shares = self.total_fees = 0.0
         self.flips = self.sl_exits = self.reversals_entered = self.tp_cycles = 0
         self.maker_fills = self.taker_fills = self.merge_requests = self.total_whipsaw_crosses = 0
+        self.total_lead_flips = 0
+        self._lead_side: _sm.Outcome | None = None
         self._now = self.last_add_ns = self.last_merge_req_ns = self._shock_ns = self._sign = 0
         self.cancel_cooldown_until_ns = self._tsl_ns = self._hsl_rej = self._hsl_until = 0
         self._hold_side: _sm.Outcome | None = None
@@ -191,6 +199,12 @@ class PurePolyStateMachine:
         self._sign = sign or self._sign
         while self._cross and self._cross[0] < ts_ns - int(p.book_whipsaw_window_sec * 1e9):
             self._cross.popleft()
+        ls: _sm.Outcome | None = ("Up" if mid >= 0.50 + _LEAD_FLIP_DB else (
+            "Down" if mid <= 0.50 - _LEAD_FLIP_DB else None))
+        if ls is not None:
+            if self._lead_side is not None and ls != self._lead_side:
+                self.total_lead_flips += 1
+            self._lead_side = ls
         return mid
     def _shock(self, side: _sm.Outcome, ts_ns: int) -> bool:
         p, cur = self.params, self.last_mid_up
@@ -242,7 +256,8 @@ class PurePolyStateMachine:
             ob = book_dn if opp == "Down" else book_up
             peg, ask = self._bid_peg(ob), ob.ask
             ea = 0.0 if ask <= 0.0 else min(0.999, ask + p.taker_fee_theta * ask * (1.0 - ask))
-            if ask >= p.hard_sl_opp_price - 1e-9 and ea + vwap >= 1.0 + p.hard_sl_loss_cents - 1e-9:
+            if (p.sl_enabled and ask >= p.hard_sl_opp_price - 1e-9
+                    and ea + vwap >= 1.0 + p.hard_sl_loss_cents - 1e-9):
                 if (over := ask > p.hard_sl_max_taker_price + 1e-9) or ts_ns < self._hsl_until:
                     self._record_blocked("hard_sl_max_price" if over else "hard_sl_backoff")
                 else:
@@ -260,7 +275,7 @@ class PurePolyStateMachine:
                 if peg <= min(p.tp_max_opp_price, 1.0 - vwap - p.tp_min_lock_profit) + 1e-9:
                     self.phase, self._in_sl = _WP.TP_LOCKING, False
                     return acts + self._reconcile(opp, peg, qty, _OI.TP_LOCK, ts_ns)
-            if peg is not None and peg >= max(
+            if p.sl_enabled and peg is not None and peg >= max(
                 p.soft_sl_opp_price, 1.0 + p.soft_sl_loss_cents - vwap
             ) - 1e-9:
                 self.phase, self._in_sl, c = _WP.SOFT_SL, True, self.effective_order_size
@@ -273,6 +288,7 @@ class PurePolyStateMachine:
             self.phase = _WP.COOLDOWN
             return acts + self._cancel("book_shock")
         whip = p.book_whipsaw_max_crosses > 0 and len(self._cross) >= p.book_whipsaw_max_crosses
+        lead_flp = p.max_window_lead_flips >= 0 and self.total_lead_flips > p.max_window_lead_flips
         flip = self.flips > p.max_flips or (
             dom is None and self.sl_exits > 0 and self.reversals_entered >= p.max_flips)
         tp_lockout = p.post_tp_lockout and dom is None and self.tp_cycles > 0
@@ -280,13 +296,17 @@ class PurePolyStateMachine:
             (ts_ns < self.cancel_cooldown_until_ns, "book_shock_cooldown", _WP.COOLDOWN),
             (tau <= p.entry_cutoff_sec + 1e-9, "entry_cutoff", _WP.IDLE),
             (tp_lockout, "post_tp_lockout", _WP.IDLE),
-            (flip, "max_flips", _WP.IDLE), (whip, "book_whipsaw", _WP.IDLE),
-            (mid_up is None, "invalid_book", _WP.IDLE),
+            (flip, "max_flips", _WP.IDLE), (lead_flp, "max_lead_flips", _WP.IDLE),
+            (whip, "book_whipsaw", _WP.IDLE), (mid_up is None, "invalid_book", _WP.IDLE),
         ):
             if bad:
                 return self._block(why, acts, ph)
         side: _sm.Outcome = dom if dom else ("Up" if mid_up >= 0.50 else "Down")  # type: ignore[operator]
         sb = book_up if side == "Up" else book_dn
+        if (p.reject_complement_desync and ao is None and book_up.bid > 0.0 and book_dn.ask > 0.0
+                and abs(book_up.bid + book_dn.ask - 1.0) >= _DESYNC_THR):
+            self._record_blocked("complement_desync")
+            return acts
         peg = self.last_best_bid_peg = self._bid_peg(sb, p.bid_offset_ticks)
         early = p.early_ramp_sec > 0.0 and t_rel < p.early_ramp_sec
         rem = self.effective_max_net_shares * (p.early_cap_frac if early else 1.0) - qty
@@ -295,13 +315,14 @@ class PurePolyStateMachine:
         held = ((ts_ns - self._hold_since_ns) / 1e9
                 if (self._hold_side == side and self._hold_since_ns > 0) else 0.0)
         hold_short = p.min_lead_hold_sec > 0.0 and held < p.min_lead_hold_sec - 1e-9
+        ref_px = sb.ask if p.entry_mode == "taker_fak" else sb.bid
         for bad, why, ph in (
             (self._shock(side, ts_ns), "book_shock", _WP.COOLDOWN),
-            (peg is None, "invalid_book", _WP.IDLE),
+            (peg is None and p.entry_mode == "maker", "invalid_book", _WP.IDLE),
             (sb.ask - sb.bid > p.max_book_spread + 1e-9, "wide_spread", _WP.IDLE),
             (rem < _DUST, cap_why, _WP.IDLE), (bool(add_cd), "add_cooldown", _WP.IDLE),
             (hold_short, "lead_hold_short", _WP.IDLE),
-            (sb.bid < p.entry_min_price - 1e-9, "price_out_of_band", _WP.IDLE),
+            (ref_px < p.entry_min_price - 1e-9, "price_out_of_band", _WP.IDLE),
         ):
             if bad:
                 if (p.sticky_resting_bid and ao and ao.intent == _OI.BUILD
@@ -314,6 +335,15 @@ class PurePolyStateMachine:
                     return acts
                 return self._block(why, acts, ph)
         upper = min(p.entry_max_price, vwap) if (dom and p.no_add_higher) else p.entry_max_price
+        if p.entry_mode == "taker_fak":
+            if sb.ask > upper + 1e-9 or sb.ask >= 0.99:
+                return self._block("price_out_of_band", acts)
+            if (self._is_taker_sl_inflight(ts_ns)
+                    or (sz := min(self.effective_order_size, rem)) < _DUST):
+                return acts
+            px = min(0.99, round(math.ceil((sb.ask + p.taker_slip_cap) / _TICK - 1e-9) * _TICK, 4))
+            self.phase = _WP.BUILDING
+            return acts + [_sm.PlaceTakerBuy(side, sz, px, _OI.BUILD)]
         if sb.bid > upper + 1e-9 or (peg is not None and peg > upper + 1e-9):
             keep = bool((p.keep_cheap_resting_bid or p.sticky_resting_bid)
                         and ao and ao.intent == _OI.BUILD)
@@ -365,9 +395,9 @@ class PurePolyStateMachine:
             self.active_order.accepted_ns = self.active_order.accepted_ns or ts_ns
     def on_taker_submitted(self, client_order_id: str, ts_ns: int, shares: float = 0.0,
                            intent: _sm.OrderIntent | None = None) -> None:
-        _ = (shares, intent)
+        _ = shares
         self._pending_taker_sl_id, self._now = client_order_id, max(ts_ns, self._now)
-        self._tsl_ns = self._now
+        self._pending_taker_intent, self._tsl_ns = intent, self._now
     def on_order_canceled(self, client_order_id: str | None = None) -> None:
         if self.active_order and client_order_id in (None, self.active_order.client_order_id):
             self.active_order = None
@@ -377,8 +407,12 @@ class PurePolyStateMachine:
     def on_order_rejected(self, client_order_id: str | None = None, reason: str = "",
                           ts_ns: int = 0, intent: _sm.OrderIntent | None = None) -> None:
         cid = client_order_id
-        was_sl = (intent == _OI.HARD_SL or (cid is not None and cid == self._pending_taker_sl_id)
-                  or (intent is None and self.phase == _WP.HARD_SL and self.active_order is None))
+        was_sl = (
+            intent == _OI.HARD_SL
+            or (cid is not None and cid == self._pending_taker_sl_id
+                and self._pending_taker_intent != _OI.BUILD)
+            or (intent is None and self.phase == _WP.HARD_SL and self.active_order is None)
+        )
         self.on_order_canceled(cid)
         if was_sl and (not reason or any(k in reason.lower() for k in _FAK_KEYS)):
             now = self._now = max(ts_ns, self._now) if ts_ns > 0 else self._now

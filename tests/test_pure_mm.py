@@ -692,3 +692,68 @@ def test_champion_sticky_lead_hold_offset_and_post_tp_lockout() -> None:
     assert sm.blocked_by_reason["post_tp_lockout"] >= 1
 
 
+def test_btc_5m_pure_taker_fak_lead_flips_desync_and_tp_lock() -> None:
+    """A3_pure_taker_tp04: Capped-FAK, lead-flip gate, desync guard, SL off, TP_LOCK <=0.04."""
+    p = PurePolyParams.for_interval(
+        5,
+        entry_mode="taker_fak",
+        sl_enabled=False,
+        order_size=5.0,
+        max_net_shares=5.0,
+        entry_start_sec=120.0,
+        entry_cutoff_sec=60.0,
+        early_ramp_sec=0.0,
+        early_cap_frac=1.0,
+        entry_min_price=0.88,
+        entry_max_price=0.96,
+        max_book_spread=0.03,
+        max_window_lead_flips=1,
+        reject_complement_desync=True,
+        book_whipsaw_max_crosses=0,
+        book_shock_cents=0.0,
+        tp_lock_enabled=True,
+        tp_max_opp_price=0.04,
+        tp_min_lock_profit=0.03,
+        tp_min_tau_sec=25.0,
+        post_tp_lockout=True,
+        taker_slip_cap=0.04,
+    )
+    sm = PurePolyStateMachine("cid-5m-fak", START_NS, START_NS + 300 * SEC, p)
+
+    # Async WS complement desync (up_bid + dn_ask = 0.89 + 0.14 = 1.03) blocks new submit
+    assert sm.on_book_update(
+        START_NS + 125 * SEC, BookTop(0.89, 0.90), BookTop(0.11, 0.14)
+    ) == []
+    assert sm.blocked_by_reason["complement_desync"] == 1
+
+    # Clean synced book in [0.88, 0.96] -> emits Capped Limit FAK PlaceTakerBuy(BUILD)
+    acts = sm.on_book_update(START_NS + 130 * SEC, BookTop(0.89, 0.91), BookTop(0.09, 0.11))
+    assert len(acts) == 1 and isinstance(acts[0], PlaceTakerBuy)
+    assert acts[0].intent == OrderIntent.BUILD and acts[0].outcome == "Up"
+    assert acts[0].max_price == pytest.approx(0.95)
+    sm.on_taker_submitted("T-1", START_NS + 130 * SEC, shares=5.0, intent=OrderIntent.BUILD)
+    sm.on_fill("Up", 5.0, 0.91, is_taker=True, ts_ns=START_NS + 131 * SEC, client_order_id="T-1")
+
+    # SL is disabled: even if opp spikes to 0.80, zero SL emitted
+    assert sm.on_book_update(
+        START_NS + 140 * SEC, BookTop(0.20, 0.22), BookTop(0.78, 0.80)
+    ) == []
+
+    # Tail TP_LOCK <= 0.04 -> posts Maker Bid on Down
+    tp_acts = sm.on_book_update(START_NS + 200 * SEC, BookTop(0.96, 0.97), BookTop(0.03, 0.04))
+    assert len(tp_acts) == 1 and isinstance(tp_acts[0], PlaceMakerBid)
+    assert tp_acts[0].intent == OrderIntent.TP_LOCK and tp_acts[0].price == pytest.approx(0.03)
+
+    # 2 lead flips (Up -> Down -> Up) blocks a fresh window
+    sm2 = PurePolyStateMachine("cid-5m-flp", START_NS, START_NS + 300 * SEC, p)
+    sm2.on_book_update(START_NS + 20 * SEC, BookTop(0.60, 0.62), BookTop(0.38, 0.40))
+    sm2.on_book_update(START_NS + 40 * SEC, BookTop(0.38, 0.40), BookTop(0.60, 0.62))
+    sm2.on_book_update(START_NS + 60 * SEC, BookTop(0.60, 0.62), BookTop(0.38, 0.40))
+    assert sm2.total_lead_flips == 2
+    assert sm2.on_book_update(
+        START_NS + 130 * SEC, BookTop(0.89, 0.91), BookTop(0.09, 0.11)
+    ) == []
+    assert sm2.blocked_by_reason["max_lead_flips"] == 1
+
+
+
