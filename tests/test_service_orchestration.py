@@ -554,13 +554,13 @@ def test_btc_5m_v5_research_configs_and_multi_manifest() -> None:
     assert manifest.tg_notify_summary is True
     assert manifest.tg_include_paper_monitors is False
     assert manifest.enabled_paper_monitors == []
-    assert len(manifest.enabled_strategies) == 2
+    assert len(manifest.enabled_strategies) == 3
     ids = [s.id for s in manifest.enabled_strategies]
     labels = [s.label for s in manifest.enabled_strategies]
     budgets = [s.allocated_budget_usdc for s in manifest.enabled_strategies]
-    assert ids == ["POLY-PURE-BTC15M", "POLY-PURE-BTC60M"]
-    assert labels == ["Pure-15m", "Pure-1h"]
-    assert budgets == [pytest.approx(45.0), pytest.approx(12.0)]
+    assert ids == ["POLY-PURE-BTC15M", "POLY-PURE-BTC5M", "POLY-PURE-BTC60M"]
+    assert labels == ["Pure-15m", "Pure-5m-FAK", "Pure-1h"]
+    assert budgets == [pytest.approx(45.0), pytest.approx(15.0), pytest.approx(12.0)]
 
 
 def test_cli_service_dry_run_live_btc_multi() -> None:
@@ -579,16 +579,19 @@ def test_cli_service_dry_run_live_btc_multi() -> None:
     assert result.exit_code == 0, result.output
     out = result.output
     assert "POLY-PURE-BTC15M" in out
+    assert "POLY-PURE-BTC5M" in out
     assert "POLY-PURE-BTC60M" in out
     assert "Pure-15m" in out
+    assert "Pure-5m-FAK" in out
     assert "Pure-1h" in out
     assert "ETHUSDT.BINANCE" not in out
     assert "100% Polymarket-Native" in out
     assert "ETH-Paper" not in out
     assert "$45.00" in out
+    assert "$15.00" in out
     assert "$12.00" in out
-    assert "total=$57.00" in out
-    assert "cid-routed (2 isolated strategies)" in out
+    assert "total=$72.00" in out
+    assert "cid-routed (3 isolated strategies)" in out
 
 
 def test_cli_service_dry_run_paper_manifest(tmp_path: Path) -> None:

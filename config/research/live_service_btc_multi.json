@@ -22,6 +22,13 @@
       "allocated_budget_usdc": 45.0
     },
     {
+      "id": "POLY-PURE-BTC5M",
+      "label": "Pure-5m-FAK",
+      "config": "config/research/btc_5m_pure_taker_canary.json",
+      "enabled": true,
+      "allocated_budget_usdc": 15.0
+    },
+    {
       "id": "POLY-PURE-BTC60M",
       "label": "Pure-1h",
       "config": "config/research/btc_1h_pure_poly_canary.json",
