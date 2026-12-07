@@ -1412,6 +1412,35 @@ class MultiStrategyRuntime:
                 )
                 await asyncio.sleep(3.0)
 
+    def drain_sentinel_path(self) -> Path | None:
+        db = self._effective_db_path()
+        return (db.parent / "drain.flag") if db is not None else None
+
+    def checkpoint_all_live_strategies(self) -> int:
+        """Flush open-position checkpoints across all live strategies immediately."""
+        saved = 0
+        for slot in self.slots:
+            if slot.mode == "live" and not slot.demoted_from_live:
+                saved += slot.strategy.checkpoint_open_positions()
+        return saved
+
+    def _sync_drain_flag(self) -> bool:
+        sentinel = self.drain_sentinel_path()
+        draining = bool(sentinel is not None and sentinel.exists())
+        for slot in self.slots:
+            if slot.mode == "live" and not slot.demoted_from_live:
+                slot.strategy.set_draining(draining)
+        return draining
+
+    async def _drain_watch_loop(self) -> None:
+        """Poll drain sentinel file every 2s so upgrades can enter zero-new-entry drain live."""
+        while True:
+            await asyncio.sleep(2.0)
+            try:
+                self._sync_drain_flag()
+            except Exception as exc:
+                print(f"[OPS] drain watch error: {exc}", file=sys.stderr, flush=True)
+
     async def _risk_rebalance_loop(self) -> None:
         """Periodic permanent portfolio risk-tiering & dynamic pool rebalance loop."""
         interval_sec = max(5.0, float(self.portfolio_risk.rebalance_interval_sec))
@@ -1445,6 +1474,7 @@ class MultiStrategyRuntime:
         summary_task: asyncio.Task[None] | None = None
         command_task: asyncio.Task[None] | None = None
         risk_task: asyncio.Task[None] | None = None
+        drain_task: asyncio.Task[None] | None = None
         if self.notifier.enabled and self.tg_notify_summary and self.tg_summary_mins > 0:
             summary_task = asyncio.create_task(
                 self._summary_loop(),
@@ -1460,10 +1490,18 @@ class MultiStrategyRuntime:
                 self._risk_rebalance_loop(),
                 name="poly-mm-risk-rebalance",
             )
+        if self.mode == "live":
+            self._sync_drain_flag()
+            drain_task = asyncio.create_task(
+                self._drain_watch_loop(),
+                name="poly-mm-drain-watch",
+            )
         try:
             await self.node.run_async()
         finally:
-            for bg_task in (risk_task, command_task, summary_task):
+            if self.mode == "live":
+                self.checkpoint_all_live_strategies()
+            for bg_task in (drain_task, risk_task, command_task, summary_task):
                 if bg_task is not None:
                     bg_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):

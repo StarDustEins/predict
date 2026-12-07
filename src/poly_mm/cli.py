@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.metadata
+import json
 import sys
 from enum import StrEnum
 from pathlib import Path
@@ -1871,3 +1872,371 @@ def risk_promote(
         "[dim]Note: if the strategy booted in ShadowPaper mode at service startup, "
         "restart poly-mm.service cleanly when flat to re-attach live execution.[/dim]"
     )
+
+
+# ------------------------------------------------------------------
+# Production Operations CLI: Health, Latency, Env Audit & Zero-Loss Upgrade
+# ------------------------------------------------------------------
+
+ops_app = typer.Typer(
+    help="Server health, network latency benchmark, environment audit, and zero-loss upgrades."
+)
+app.add_typer(ops_app, name="ops")
+
+
+def _render_server_health(srv: Any) -> None:
+    table = Table(
+        title=f"Server Health — {srv.hostname} ({srv.platform_summary})",
+        header_style="bold cyan",
+    )
+    table.add_column("Metric", style="bold")
+    table.add_column("Value")
+    la_s = f"{srv.load_avg[0]} / {srv.load_avg[1]} / {srv.load_avg[2]}" if srv.load_avg else "n/a"
+    table.add_row("CPU / Load (1/5/15m)", f"{srv.cpu_count} vCPU | {la_s}")
+    if srv.ram_total_mb is not None:
+        table.add_row(
+            "Memory",
+            f"avail {srv.ram_avail_mb:.0f} MB / {srv.ram_total_mb:.0f} MB "
+            f"({srv.ram_used_pct:.1f}% used)",
+        )
+    table.add_row(
+        f"Disk ({srv.disk_path})",
+        f"free {srv.disk_free_gb:.1f} GB / {srv.disk_total_gb:.1f} GB "
+        f"({srv.disk_used_pct:.1f}% used)",
+    )
+    table.add_row("Open FD Limit", f"soft={srv.nofile_soft} | hard={srv.nofile_hard}")
+    if srv.db_path:
+        table.add_row(
+            "SQLite Ledger",
+            (
+                f"{srv.db_path} | size={srv.db_size_mb:.2f}MB wal={srv.db_wal_size_mb:.2f}MB "
+                f"mode={srv.db_journal_mode} integrity={'OK' if srv.db_integrity_ok else 'FAIL'} "
+                f"open_checkpoints={srv.open_checkpoints}"
+            )
+            if srv.db_exists
+            else f"{srv.db_path} (not created yet)",
+        )
+    if srv.systemd.available:
+        sd = srv.systemd
+        table.add_row(
+            f"systemd ({sd.unit})",
+            f"state={sd.active_state}/{sd.sub_state} pid={sd.main_pid} "
+            f"restarts={sd.n_restarts} rss={sd.memory_mb}MB err_1h={sd.recent_error_count}",
+        )
+    console.print(table)
+
+
+def _render_latency_report(lat: Any) -> None:
+    skew_tag = (
+        f"Clock Skew={lat.clock_skew_ms:+.1f}ms ({lat.clock_source})"
+        if lat.clock_skew_ms is not None
+        else "Clock Skew=n/a"
+    )
+    table = Table(
+        title=f"Network Latency Benchmark ({skew_tag})",
+        header_style="bold cyan",
+    )
+    table.add_column("Endpoint", style="bold")
+    table.add_column("OK", justify="right")
+    table.add_column("TCP p50", justify="right")
+    table.add_column("TLS p50", justify="right")
+    table.add_column("TTFB p50", justify="right")
+    table.add_column("TTFB p95", justify="right")
+    table.add_column("Jitter", justify="right")
+    table.add_column("Status / Note")
+
+    for ep in lat.endpoints:
+        ok_s = f"{ep.successes}/{ep.samples}"
+        tcp_s = f"{ep.tcp_p50_ms:.1f}ms" if ep.tcp_p50_ms is not None else "-"
+        tls_s = f"{ep.tls_p50_ms:.1f}ms" if ep.tls_p50_ms is not None else "-"
+        p50_s = f"{ep.ttfb_p50_ms:.1f}ms" if ep.ttfb_p50_ms is not None else "-"
+        p95_s = f"{ep.ttfb_p95_ms:.1f}ms" if ep.ttfb_p95_ms is not None else "-"
+        jit_s = f"{ep.jitter_ms:.1f}ms" if ep.jitter_ms is not None else "-"
+        note = ep.error or (f"HTTP {ep.http_status}" if ep.http_status else "OK")
+        if ep.clock_skew_ms is not None:
+            note += f" (skew {ep.clock_skew_ms:+.0f}ms)"
+        table.add_row(ep.name, ok_s, tcp_s, tls_s, p50_s, p95_s, jit_s, note)
+    console.print(table)
+
+
+def _render_env_audit(report: Any) -> None:
+    color = {"A": "green", "B": "cyan", "C": "yellow", "FAIL": "red"}[report.grade]
+    table = Table(
+        title=(
+            f"Trading Environment Assessment — Grade [{color}]{report.grade}[/{color}] "
+            f"({report.score}/100 | PASS={report.passed} WARN={report.warnings} "
+            f"FAIL={report.failures})"
+        ),
+        header_style="bold cyan",
+    )
+    table.add_column("Category", style="bold")
+    table.add_column("Check")
+    table.add_column("Status")
+    table.add_column("Detail")
+    for item in report.checks:
+        st_color = {"PASS": "green", "WARN": "yellow", "FAIL": "red"}[item.status]
+        table.add_row(
+            item.category,
+            item.name,
+            f"[{st_color}]{item.status}[/{st_color}]",
+            item.detail,
+        )
+    console.print(table)
+
+
+@ops_app.command("health")
+def ops_health(
+    manifest: Annotated[
+        Path,
+        typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
+    ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
+    db_path: Annotated[
+        Path | None,
+        typer.Option("--db-path", help="Override SQLite DB path."),
+    ] = None,
+    service_name: Annotated[
+        str,
+        typer.Option("--service", help="Systemd service unit name."),
+    ] = "poly-mm.service",
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Print JSON output."),
+    ] = False,
+) -> None:
+    """Inspect server CPU/RAM/Disk, SQLite WAL integrity, checkpoints, and systemd status."""
+    from poly_mm.ops import collect_server_health
+    from poly_mm.service import load_service_manifest
+
+    eff_db = db_path
+    if eff_db is None and manifest.exists():
+        eff_db = Path(load_service_manifest(manifest).db_path)
+    srv = collect_server_health(db_path=eff_db, service_name=service_name)
+    if as_json:
+        console.print(json.dumps(srv.to_dict(), indent=2))
+        return
+    _render_server_health(srv)
+
+
+@ops_app.command("latency")
+def ops_latency(
+    samples: Annotated[
+        int,
+        typer.Option("--samples", "-n", min=1, max=20, help="Probes per endpoint."),
+    ] = 5,
+    timeout: Annotated[
+        float,
+        typer.Option("--timeout", min=1.0, max=30.0, help="Per-probe timeout seconds."),
+    ] = 5.0,
+    proxy: Annotated[
+        str | None,
+        typer.Option("--proxy", help="Optional HTTP/HTTPS proxy URL."),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Print JSON output."),
+    ] = False,
+) -> None:
+    """Benchmark TCP/TLS/HTTP/WS latency and clock skew against Polymarket, Binance & TG."""
+    from poly_mm.ops import run_network_latency_suite
+
+    lat = run_network_latency_suite(samples=samples, timeout_sec=timeout, proxy_url=proxy)
+    if as_json:
+        console.print(json.dumps(lat.to_dict(), indent=2))
+        return
+    _render_latency_report(lat)
+
+
+@ops_app.command("env-check")
+def ops_env_check(
+    manifest: Annotated[
+        Path,
+        typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
+    ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
+    db_path: Annotated[
+        Path | None,
+        typer.Option("--db-path", help="Override SQLite DB path."),
+    ] = None,
+    service_name: Annotated[
+        str,
+        typer.Option("--service", help="Systemd service unit name."),
+    ] = "poly-mm.service",
+    skip_latency: Annotated[
+        bool,
+        typer.Option("--skip-latency", help="Skip live network latency probes."),
+    ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Print JSON output."),
+    ] = False,
+) -> None:
+    """Evaluate trading environment readiness (0-100 score and A/B/C/FAIL grade)."""
+    from poly_mm.ops import evaluate_environment
+
+    report = evaluate_environment(
+        manifest_path=manifest if manifest.exists() else None,
+        db_path=db_path,
+        service_name=service_name,
+        include_latency=not skip_latency,
+    )
+    if as_json:
+        console.print(json.dumps(report.to_dict(), indent=2))
+        return
+    _render_env_audit(report)
+
+
+@ops_app.command("audit")
+def ops_audit(
+    manifest: Annotated[
+        Path,
+        typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
+    ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
+    db_path: Annotated[
+        Path | None,
+        typer.Option("--db-path", help="Override SQLite DB path."),
+    ] = None,
+    service_name: Annotated[
+        str,
+        typer.Option("--service", help="Systemd service unit name."),
+    ] = "poly-mm.service",
+    samples: Annotated[
+        int,
+        typer.Option("--samples", "-n", min=1, max=20, help="Latency probes per endpoint."),
+    ] = 5,
+    proxy: Annotated[
+        str | None,
+        typer.Option("--proxy", help="Optional proxy URL for latency probes."),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Print JSON output."),
+    ] = False,
+) -> None:
+    """Run all-in-one Server Health + Network Latency + Environment Readiness Audit."""
+    from poly_mm.ops import evaluate_environment, run_network_latency_suite
+
+    lat = run_network_latency_suite(samples=samples, proxy_url=proxy)
+    report = evaluate_environment(
+        manifest_path=manifest if manifest.exists() else None,
+        db_path=db_path,
+        service_name=service_name,
+        latency_report=lat,
+        include_latency=True,
+    )
+    if as_json:
+        console.print(json.dumps(report.to_dict(), indent=2))
+        return
+    if report.server is not None:
+        _render_server_health(report.server)
+    if report.latency is not None:
+        _render_latency_report(report.latency)
+    _render_env_audit(report)
+
+
+@ops_app.command("checkpoints")
+def ops_checkpoints(
+    manifest: Annotated[
+        Path,
+        typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
+    ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
+    db_path: Annotated[
+        Path | None,
+        typer.Option("--db-path", help="Override SQLite DB path."),
+    ] = None,
+) -> None:
+    """List crash-safe / zero-loss upgrade open-position checkpoints in SQLite."""
+    from poly_mm.service import load_service_manifest
+    from poly_mm.storage import TradeStore
+
+    eff_db = db_path if db_path is not None else Path(load_service_manifest(manifest).db_path)
+    rows = TradeStore.query_open_position_checkpoints(eff_db)
+    table = Table(
+        title=f"Open Position Checkpoints ({eff_db})",
+        header_style="bold cyan",
+    )
+    table.add_column("Strategy", style="bold")
+    table.add_column("Market")
+    table.add_column("Condition ID")
+    table.add_column("Up / Dn / Merged", justify="right")
+    table.add_column("Cost $", justify="right")
+    table.add_column("Pend Redeem $", justify="right")
+    table.add_column("Updated (UTC)")
+    for r in rows:
+        table.add_row(
+            str(r["strategy_id"]),
+            f"{r['symbol']} {r['interval_mins']}m",
+            str(r["condition_id"])[:14],
+            f"{r['up_shares']:.1f} / {r['dn_shares']:.1f} / {r['merged_shares']:.1f}",
+            f"${r['total_cost']:.2f}",
+            f"${r['pending_redeem_usdc']:.2f}",
+            str(r["updated_at_utc"])[:19],
+        )
+    if not rows:
+        console.print(f"[dim]No active open-position checkpoints in {eff_db} (all flat).[/dim]")
+        return
+    console.print(table)
+
+
+@ops_app.command("upgrade")
+def ops_upgrade(
+    manifest: Annotated[
+        Path,
+        typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
+    ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
+    service_name: Annotated[
+        str,
+        typer.Option("--service", help="Systemd service unit name."),
+    ] = "poly-mm.service",
+    mode: Annotated[
+        str,
+        typer.Option("--mode", help="Restart mode: 'checkpoint' (instant zero-loss) or 'drain'."),
+    ] = "checkpoint",
+    drain_timeout: Annotated[
+        float,
+        typer.Option("--drain-timeout", min=5.0, help="Max wait seconds in drain mode."),
+    ] = 180.0,
+    verify_sec: Annotated[
+        float,
+        typer.Option("--verify-sec", min=1.0, help="Post-restart health verification window."),
+    ] = 12.0,
+    skip_dry_run: Annotated[
+        bool,
+        typer.Option("--skip-dry-run", help="Skip pre-flight manifest dry-run."),
+    ] = False,
+    dry_run_only: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Validate pre-flight without restarting systemd."),
+    ] = False,
+) -> None:
+    """Zero-loss upgrade & restart (pre-flight dry-run -> checkpoint/drain -> restart -> verify)."""
+    from poly_mm.ops import safe_upgrade_restart
+
+    clean_mode = mode.strip().lower()
+    if clean_mode not in ("checkpoint", "drain"):
+        console.print("[red]--mode must be 'checkpoint' or 'drain'[/red]")
+        raise typer.Exit(code=2)
+
+    res = safe_upgrade_restart(
+        manifest_path=manifest,
+        service_name=service_name,
+        mode=clean_mode,  # type: ignore[arg-type]
+        drain_timeout_sec=drain_timeout,
+        verify_sec=verify_sec,
+        skip_dry_run=skip_dry_run,
+        execute_restart=not dry_run_only,
+    )
+    border = "green" if res.ok else "red"
+    console.print(
+        Panel(
+            f"Mode: {res.mode} | Service: {res.service_name}\n"
+            f"Dry-Run: {'PASS' if res.dry_run_ok else 'FAIL'} | "
+            f"PID: {res.new_pid} | State: {res.active_state} | "
+            f"Restarts: {res.n_restarts} | ERR(1h): {res.recent_errors}\n"
+            f"Checkpoints: pre={res.pre_checkpoints} -> post={res.post_checkpoints} | "
+            f"Duration: {res.duration_sec:.1f}s\n"
+            f"Result: {res.message}",
+            title="Zero-Loss Upgrade / Restart",
+            border_style=border,
+        )
+    )
+    if not res.ok:
+        raise typer.Exit(code=1)

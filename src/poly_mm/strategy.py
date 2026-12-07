@@ -301,6 +301,20 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self._demoted_paper_pnl: float = 0.0
         self._demoted_paper_volume_usdc: float = 0.0
 
+        # Zero-loss upgrade / crash-safe checkpoint & graceful drain state
+        self._draining: bool = False
+        self._hydrated_checkpoints: dict[str, dict[str, Any]] = {}
+        if (
+            self._is_live_strategy()
+            and self._store is not None
+            and hasattr(self._store, "query_open_position_checkpoints")
+        ):
+            for ckpt in self._store.query_open_position_checkpoints(
+                self._store.db_path,
+                strategy_id=str(self.strategy_id),
+            ):
+                self._hydrated_checkpoints[str(ckpt["condition_id"])] = ckpt
+
     @property
     def use_binance_feed(self) -> bool:
         """Whether this strategy consumes an external Binance spot feed."""
@@ -557,6 +571,189 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
     @property
     def is_demoted_to_paper(self) -> bool:
         return self._demoted_to_paper
+
+    @property
+    def is_draining(self) -> bool:
+        return self._draining
+
+    def set_draining(self, enabled: bool) -> None:
+        """Enable/disable graceful upgrade drain mode (blocks new BUILD, keeps exits/redeems)."""
+        was_draining = self._draining
+        self._draining = bool(enabled)
+        if self._draining and not was_draining:
+            for ctx in self._windows.values():
+                ao = ctx.sm.active_order
+                if ao is not None and ao.intent == OrderIntent.BUILD:
+                    order_cid = ao.client_order_id
+                    if order_cid not in self._demoted_shadow_orders:
+                        if order_cid in self._unaccepted_cids:
+                            self._deferred_emergency_cancels[order_cid] = "upgrade_drain"
+                        else:
+                            self._pending_cancel_cids.add(order_cid)
+                            self._cancel_reasons[order_cid] = "upgrade_drain"
+                            try:
+                                self.cancel_order(ClientOrderId(order_cid))
+                            except RuntimeError:
+                                pass
+
+    def _checkpoint_window(
+        self,
+        ctx: _WindowContext,
+        *,
+        pending_redeem_usdc: float = 0.0,
+    ) -> bool:
+        """Persist one active live window's position state into SQLite for zero-loss restart."""
+        if not self._is_live_strategy() or self._store is None:
+            return False
+        cid = ctx.condition_id
+        if cid in self._demoted_window_cids:
+            return False
+        sm = ctx.sm
+        has_state = (
+            sm.up_shares > self.params.dust_shares
+            or sm.dn_shares > self.params.dust_shares
+            or sm.merged_shares > 0.0
+            or self._live_window_cost.get(cid, 0.0) > 1e-6
+            or pending_redeem_usdc > 1e-6
+        )
+        if not has_state:
+            return False
+        self._store.upsert_open_position_checkpoint(
+            self._store.db_path,
+            strategy_id=str(self.strategy_id),
+            condition_id=cid,
+            symbol=self.params.symbol,
+            interval_mins=self.params.interval_mins,
+            window_start_ns=sm.window_start_ns,
+            window_end_ns=sm.window_end_ns,
+            up_shares=sm.up_shares,
+            dn_shares=sm.dn_shares,
+            merged_shares=sm.merged_shares,
+            total_cost=self._live_window_cost.get(cid, 0.0),
+            total_fees=sm.total_fees,
+            side_traded=self._live_window_side.get(cid, ""),
+            spot_open=getattr(sm, "spot_open", None),
+            maker_fills=sm.maker_fills,
+            taker_fills=sm.taker_fills,
+            flips=sm.flips,
+            dominant_vwap=sm.dominant_vwap,
+            tp_cycles=int(getattr(sm, "tp_cycles", 0) or 0),
+            pending_redeem_usdc=pending_redeem_usdc,
+        )
+        return True
+
+    def checkpoint_open_positions(self) -> int:
+        """Flush checkpoints for every active live window with inventory or pending redeem."""
+        if not self._is_live_strategy() or self._store is None:
+            return 0
+        saved = 0
+        for cid, ctx in self._windows.items():
+            pend = self._pending_redeem_usdc.get(cid, (0.0, 0.0))[0]
+            if self._checkpoint_window(ctx, pending_redeem_usdc=pend):
+                saved += 1
+        return saved
+
+    def _hydrate_window_from_checkpoint(self, ctx: _WindowContext) -> bool:
+        """Restore live inventory & cost basis from SQLite checkpoint into a newly registered SM."""
+        cid = ctx.condition_id
+        ckpt = self._hydrated_checkpoints.pop(cid, None)
+        if ckpt is None:
+            return False
+        sm = ctx.sm
+        up_sh = float(ckpt.get("up_shares") or 0.0)
+        dn_sh = float(ckpt.get("dn_shares") or 0.0)
+        merged_sh = float(ckpt.get("merged_shares") or 0.0)
+        total_cost = float(ckpt.get("total_cost") or 0.0)
+        total_fees = float(ckpt.get("total_fees") or 0.0)
+        maker_fills = int(ckpt.get("maker_fills") or 0)
+        taker_fills = int(ckpt.get("taker_fills") or 0)
+        flips = int(ckpt.get("flips") or 0)
+        tp_cycles = int(ckpt.get("tp_cycles") or 0)
+        vwap = ckpt.get("dominant_vwap")
+        spot_open = ckpt.get("spot_open")
+        side_traded = str(ckpt.get("side_traded") or "")
+
+        sm.up_shares = up_sh
+        sm.dn_shares = dn_sh
+        sm.merged_shares = merged_sh
+        sm.total_fees = total_fees
+        sm.maker_fills = maker_fills
+        sm.taker_fills = taker_fills
+        sm.flips = flips
+        if hasattr(sm, "tp_cycles"):
+            sm.tp_cycles = tp_cycles
+
+        # Reconstruct up_cost / dn_cost so dominant_vwap & open_inventory_value_usdc match exactly
+        est_open_cost = max(0.0, total_cost - merged_sh - total_fees)
+        if hasattr(sm, "up_cost") and hasattr(sm, "dn_cost"):
+            if up_sh > dn_sh + 1e-6:
+                px = float(vwap) if vwap is not None and float(vwap) > 0.0 else (
+                    est_open_cost / up_sh if up_sh > 1e-9 else 0.5
+                )
+                sm.up_cost = up_sh * px
+                sm.dn_cost = max(0.0, est_open_cost - sm.up_cost) if dn_sh > 1e-9 else 0.0
+            elif dn_sh > up_sh + 1e-6:
+                px = float(vwap) if vwap is not None and float(vwap) > 0.0 else (
+                    est_open_cost / dn_sh if dn_sh > 1e-9 else 0.5
+                )
+                sm.dn_cost = dn_sh * px
+                sm.up_cost = max(0.0, est_open_cost - sm.dn_cost) if up_sh > 1e-9 else 0.0
+
+        if spot_open is not None and float(spot_open) > 0.0:
+            sm.set_spot_open(float(spot_open))
+
+        # Prevent double-entry on resumed windows across all strategy state machines
+        if up_sh > 1e-6 or dn_sh > 1e-6 or merged_sh > 1e-6:
+            for opt_attr, opt_val in (
+                ("entries_count", max(1, maker_fills + taker_fills)),
+                ("_late_tranche_filled", True),
+                ("_early_tranche_filled", True),
+            ):
+                if hasattr(sm, opt_attr):
+                    setattr(sm, opt_attr, opt_val)
+            sm.freeze_sizing()
+
+        if total_cost > 1e-9:
+            self._live_window_cost[cid] = total_cost
+        if side_traded:
+            self._live_window_side[cid] = side_traded
+
+        self.log.info(
+            f"[LIVE-RECOVER {self.strategy_id.value}] Hydrated active window {cid[:12]} "
+            f"up={up_sh:.2f} dn={dn_sh:.2f} merged={merged_sh:.2f} cost=${total_cost:.2f}"
+        )
+        return True
+
+    def recover_expired_checkpoints(self, now_ns: int | None = None) -> int:
+        """Enqueue Relayer redemptions for checkpoints that expired while the service restarted."""
+        if not self._is_live_strategy() or not self._hydrated_checkpoints:
+            return 0
+        cur_ns = now_ns if now_ns is not None else int(time.time() * 1_000_000_000)
+        recovered = 0
+        for cid, ckpt in list(self._hydrated_checkpoints.items()):
+            win_end_ns = int(ckpt.get("window_end_ns") or 0)
+            if win_end_ns > cur_ns:
+                continue
+            self._hydrated_checkpoints.pop(cid, None)
+            up_sh = float(ckpt.get("up_shares") or 0.0)
+            dn_sh = float(ckpt.get("dn_shares") or 0.0)
+            pend = float(ckpt.get("pending_redeem_usdc") or 0.0)
+            est_usdc = max(pend, max(up_sh, dn_sh))
+            if est_usdc >= self.params.min_redeem_usdc and self.config.redeem_callback is not None:
+                self._pending_redeem_usdc[cid] = (est_usdc, time.monotonic())
+                self.config.redeem_callback(cid, est_usdc)
+                recovered += 1
+                self.log.info(
+                    f"[LIVE-RECOVER {self.strategy_id.value}] Enqueued post-restart redeem "
+                    f"cid={cid[:12]} est=${est_usdc:.2f}"
+                )
+            elif self._store is not None:
+                self._store.delete_open_position_checkpoint(
+                    self._store.db_path,
+                    strategy_id=str(self.strategy_id),
+                    condition_id=cid,
+                )
+        return recovered
 
     def apply_risk_directive(
         self,
@@ -997,7 +1194,14 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             pair = self._account_balance_pair()
             if pair is not None:
                 self._redeem_enqueue_acct_free[cid] = pair[0]
+            self._checkpoint_window(ctx, pending_redeem_usdc=est_usdc)
             self.config.redeem_callback(cid, est_usdc)
+        elif self._is_live_strategy() and self._store is not None:
+            self._store.delete_open_position_checkpoint(
+                self._store.db_path,
+                strategy_id=str(self.strategy_id),
+                condition_id=cid,
+            )
 
     def _on_window_expiring(self, ctx: _WindowContext, now_ns: int) -> None:
         """Lifecycle hook called right before an expired window is unsubscribed and pruned."""
@@ -1088,6 +1292,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             interval=timedelta(seconds=5),
         )
         if self._is_live_strategy():
+            self.recover_expired_checkpoints()
             self.clock.set_timer(
                 name="live_heartbeat",
                 interval=timedelta(seconds=60),
@@ -1120,8 +1325,10 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 self.on_instrument(inst)
 
     def on_stop(self) -> None:
-        """Cancel all open Polymarket orders cleanly across every active window."""
+        """Checkpoint open live positions, cancel resting orders, and close store cleanly."""
         self._stopping = True
+        if self._is_live_strategy():
+            self.checkpoint_open_positions()
         for ctx in self._windows.values():
             self._safe_cancel_all_orders(ctx.up_instrument_id)
             self._safe_cancel_all_orders(ctx.down_instrument_id)
@@ -1138,6 +1345,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             self._step_demoted_paper_orders(now_ns)
         if event.name == "window_housekeeping":
             self._prune_expired_windows(now_ns)
+            if self._is_live_strategy() and not self._is_flat_across_windows():
+                self.checkpoint_open_positions()
         elif event.name == "live_heartbeat":
             self.log.info(self.format_live_heartbeat_line(now_ns))
 
@@ -1499,6 +1708,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self._windows[condition_id] = ctx
         self._inst_to_window[up_instrument_id] = (condition_id, "Up")
         self._inst_to_window[down_instrument_id] = (condition_id, "Down")
+        if self._is_live_strategy():
+            self._hydrate_window_from_checkpoint(ctx)
 
         self.subscribe_quotes(up_instrument_id)
         self.subscribe_quotes(down_instrument_id)
@@ -1908,6 +2119,9 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         recording the block reason and sending any throttled live TG alert.
         """
         is_live = self._is_live_strategy()
+        if self._draining:
+            ctx.sm._record_blocked("draining_upgrade")
+            return False
         strat_label = self._tg_strategy_label()
         strat_id = str(self.strategy_id)
         avail_budget = self.strategy_available_budget_usdc()
@@ -2800,6 +3014,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     )
                 )
 
+        if self._is_live_strategy():
+            self._checkpoint_window(ctx)
         merge_action = ctx.sm.check_merge(ts_ns)
         if merge_action is not None:
             self._execute_actions(ctx, [merge_action], ts_ns)
@@ -3052,11 +3268,18 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         ctx = self._windows.get(condition_id)
         if ctx is not None:
             ctx.sm.on_merge_confirmed(merged_shares)
+            self._checkpoint_window(ctx)
 
     def confirm_redeem(self, condition_id: str, est_usdc: float) -> None:
         """Confirm completed on-chain/relayer redemption and credit recycled cash."""
         self._pending_redeem_usdc.pop(condition_id, None)
         base_free = self._redeem_enqueue_acct_free.pop(condition_id, None)
+        if self._is_live_strategy() and self._store is not None:
+            self._store.delete_open_position_checkpoint(
+                self._store.db_path,
+                strategy_id=str(self.strategy_id),
+                condition_id=condition_id,
+            )
         if est_usdc > 0.0:
             pair = self._account_balance_pair()
             if base_free is not None and pair is not None:
@@ -3091,6 +3314,12 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         """Clear provisional pending-redeem bridge after auto-settlement and refresh balance."""
         removed = self._pending_redeem_usdc.pop(condition_id, None)
         self._redeem_enqueue_acct_free.pop(condition_id, None)
+        if self._is_live_strategy() and self._store is not None:
+            self._store.delete_open_position_checkpoint(
+                self._store.db_path,
+                strategy_id=str(self.strategy_id),
+                condition_id=condition_id,
+            )
         if removed is not None:
             self._last_capital_confirm_mono = time.monotonic()
             self._request_live_account_refresh(force=True)

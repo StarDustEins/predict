@@ -185,6 +185,30 @@ CREATE TABLE IF NOT EXISTS risk_tier_events (
     net_pnl REAL,
     trades INTEGER
 );
+
+CREATE TABLE IF NOT EXISTS open_positions_checkpoint (
+    strategy_id TEXT NOT NULL,
+    condition_id TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    interval_mins INTEGER NOT NULL,
+    window_start_ns INTEGER NOT NULL,
+    window_end_ns INTEGER NOT NULL,
+    up_shares REAL NOT NULL DEFAULT 0.0,
+    dn_shares REAL NOT NULL DEFAULT 0.0,
+    merged_shares REAL NOT NULL DEFAULT 0.0,
+    total_cost REAL NOT NULL DEFAULT 0.0,
+    total_fees REAL NOT NULL DEFAULT 0.0,
+    side_traded TEXT NOT NULL DEFAULT '',
+    spot_open REAL,
+    maker_fills INTEGER NOT NULL DEFAULT 0,
+    taker_fills INTEGER NOT NULL DEFAULT 0,
+    flips INTEGER NOT NULL DEFAULT 0,
+    dominant_vwap REAL,
+    tp_cycles INTEGER NOT NULL DEFAULT 0,
+    pending_redeem_usdc REAL NOT NULL DEFAULT 0.0,
+    updated_at_utc TEXT NOT NULL,
+    PRIMARY KEY (strategy_id, condition_id)
+);
 """
 
 _INDEX_SQL = """
@@ -205,6 +229,7 @@ CREATE INDEX IF NOT EXISTS idx_tape_ts ON market_tape(ts_ms);
 CREATE INDEX IF NOT EXISTS idx_oe_cond_ts ON order_events(condition_id, ts_ms);
 CREATE INDEX IF NOT EXISTS idx_oe_order ON order_events(order_id);
 CREATE INDEX IF NOT EXISTS idx_risk_events_sid_ts ON risk_tier_events(strategy_id, id);
+CREATE INDEX IF NOT EXISTS idx_checkpoint_sid ON open_positions_checkpoint(strategy_id);
 """
 
 _INSERT_FILL_SQL = """
@@ -1430,6 +1455,157 @@ class TradeStore:
             paper_pnl_since_demotion=p_pnl,
             paper_cost_since_demotion=p_cost,
         )
+
+    # ------------------------------------------------------------------
+    # Crash-Safe / Zero-Loss Upgrade Open Position Checkpoints
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def upsert_open_position_checkpoint(
+        db_path: str | Path,
+        *,
+        strategy_id: str,
+        condition_id: str,
+        symbol: str,
+        interval_mins: int,
+        window_start_ns: int,
+        window_end_ns: int,
+        up_shares: float,
+        dn_shares: float,
+        merged_shares: float,
+        total_cost: float,
+        total_fees: float,
+        side_traded: str = "",
+        spot_open: float | None = None,
+        maker_fills: int = 0,
+        taker_fills: int = 0,
+        flips: int = 0,
+        dominant_vwap: float | None = None,
+        tp_cycles: int = 0,
+        pending_redeem_usdc: float = 0.0,
+    ) -> None:
+        """Atomically persist an active live window position for zero-loss restarts."""
+        TradeStore.ensure_risk_tables(db_path)
+        now_utc = datetime.now(UTC).isoformat()
+        conn = sqlite3.connect(Path(db_path), timeout=5.0)
+        try:
+            conn.execute(
+                """
+                INSERT INTO open_positions_checkpoint (
+                    strategy_id, condition_id, symbol, interval_mins,
+                    window_start_ns, window_end_ns,
+                    up_shares, dn_shares, merged_shares,
+                    total_cost, total_fees, side_traded, spot_open,
+                    maker_fills, taker_fills, flips, dominant_vwap,
+                    tp_cycles, pending_redeem_usdc, updated_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(strategy_id, condition_id) DO UPDATE SET
+                    symbol = excluded.symbol,
+                    interval_mins = excluded.interval_mins,
+                    window_start_ns = excluded.window_start_ns,
+                    window_end_ns = excluded.window_end_ns,
+                    up_shares = excluded.up_shares,
+                    dn_shares = excluded.dn_shares,
+                    merged_shares = excluded.merged_shares,
+                    total_cost = excluded.total_cost,
+                    total_fees = excluded.total_fees,
+                    side_traded = excluded.side_traded,
+                    spot_open = excluded.spot_open,
+                    maker_fills = excluded.maker_fills,
+                    taker_fills = excluded.taker_fills,
+                    flips = excluded.flips,
+                    dominant_vwap = excluded.dominant_vwap,
+                    tp_cycles = excluded.tp_cycles,
+                    pending_redeem_usdc = excluded.pending_redeem_usdc,
+                    updated_at_utc = excluded.updated_at_utc
+                """,
+                (
+                    strategy_id.strip(),
+                    condition_id.strip(),
+                    symbol.strip().upper().removesuffix("USDT"),
+                    int(interval_mins),
+                    int(window_start_ns),
+                    int(window_end_ns),
+                    float(up_shares),
+                    float(dn_shares),
+                    float(merged_shares),
+                    float(total_cost),
+                    float(total_fees),
+                    str(side_traded or ""),
+                    float(spot_open) if spot_open is not None else None,
+                    int(maker_fills),
+                    int(taker_fills),
+                    int(flips),
+                    float(dominant_vwap) if dominant_vwap is not None else None,
+                    int(tp_cycles),
+                    float(pending_redeem_usdc),
+                    now_utc,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def delete_open_position_checkpoint(
+        db_path: str | Path,
+        *,
+        strategy_id: str,
+        condition_id: str,
+    ) -> None:
+        """Remove a settled/redeemed checkpoint row once safely finalized."""
+        path = Path(db_path)
+        if not path.exists():
+            return
+        conn = sqlite3.connect(path, timeout=5.0)
+        try:
+            tbl = conn.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type='table' AND name='open_positions_checkpoint'"
+            ).fetchone()
+            if tbl is None:
+                return
+            conn.execute(
+                "DELETE FROM open_positions_checkpoint WHERE strategy_id = ? AND condition_id = ?",
+                (strategy_id.strip(), condition_id.strip()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def query_open_position_checkpoints(
+        db_path: str | Path,
+        *,
+        strategy_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read all persisted open-position checkpoints (optionally scoped to one strategy)."""
+        path = Path(db_path)
+        if not path.exists():
+            return []
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            tbl = conn.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type='table' AND name='open_positions_checkpoint'"
+            ).fetchone()
+            if tbl is None:
+                return []
+            if strategy_id is not None and strategy_id.strip():
+                rows = conn.execute(
+                    "SELECT * FROM open_positions_checkpoint "
+                    "WHERE strategy_id = ? ORDER BY window_end_ns ASC",
+                    (strategy_id.strip(),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM open_positions_checkpoint "
+                    "ORDER BY strategy_id ASC, window_end_ns ASC"
+                ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
 
 
 __all__ = ["TradeStore"]
