@@ -1112,6 +1112,21 @@ def test_dynamic_allocated_budget_pct_scaling_and_manifest_guard() -> None:
             assert dec.clip_shares >= 5.0
             assert dec.max_net_shares >= dec.clip_shares
 
+    # Verify live strategy._free_collateral() & _sizing_balances() have zero recursion with pct
+    p15 = load_params(RESEARCH_DIR / "btc_15m_pure_poly_live.json")
+    cfg = BuyOnlyMMConfig(
+        spot_instrument_id=None,  # type: ignore[arg-type]
+        params=p15,
+        allocated_budget_pct=0.38,
+        strategy_id=StrategyId("POLY-PURE-BTC15M-PCT"),
+    )
+    strat = BuyOnlyFavoriteMMStrategy(cfg, use_binance_feed=False)
+    strat._account_balance_pair = lambda: (100.0, 100.0)  # type: ignore[method-assign]
+    assert strat.effective_allocated_budget_usdc() == pytest.approx(38.0)
+    assert strat.strategy_available_budget_usdc() == pytest.approx(38.0)
+    assert strat._free_collateral() == pytest.approx(38.0)
+    assert strat._sizing_balances() == pytest.approx((38.0, 38.0))
+
     # Manifest validator rejects live allocated_budget_pct sum > 100%
     with pytest.raises(ValidationError, match="exceeds 100%"):
         ServiceManifest.model_validate(

@@ -531,8 +531,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
 
     def _total_wallet_equity_usdc(self) -> float | None:
         """Total live portfolio equity (wallet free + locked + own/sibling open + pending)."""
-        free_cash = self._free_collateral()
-        if free_cash is None:
+        wallet_free = self._wallet_free_collateral()
+        if wallet_free is None:
             return None
         pair = self._account_balance_pair()
         locked = max(0.0, pair[1] - pair[0]) if pair is not None else 0.0
@@ -543,10 +543,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             if self.config.sibling_locked_collateral_fn is not None
             else 0.0
         )
-        wallet_free_for_eq = (
-            pair[0] + self._recycled_cash_credit if pair is not None else free_cash
-        )
-        return max(0.0, wallet_free_for_eq + locked + open_inv + pending_redeem + sibling_locked)
+        return max(0.0, wallet_free + locked + open_inv + pending_redeem + sibling_locked)
 
     def effective_allocated_budget_usdc(self) -> float | None:
         """Return this strategy's dynamic or static virtual bankroll budget cap, or None."""
