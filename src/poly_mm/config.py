@@ -21,7 +21,8 @@ class StrategyParams(BaseModel):
     # Market & horizon
     symbol: str = "BTC"
     interval_mins: int = Field(default=5, gt=0)
-    strategy_type: Literal["favorite_mm", "mtf_sniper"] = "favorite_mm"
+    strategy_type: Literal["favorite_mm", "mtf_sniper", "pure_poly"] = "favorite_mm"
+    pure_poly: dict[str, Any] | None = None
     strategy_label: str | None = None
     allocated_budget_usdc: float | None = Field(default=None, gt=0.0)
     taker_fee_theta: float = Field(default=0.05, ge=0.0, le=1.0)

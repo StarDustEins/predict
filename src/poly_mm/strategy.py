@@ -126,8 +126,10 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         super().__init__(config)
         self.params: StrategyParams = config.params
         cfg_use_binance = getattr(config, "use_binance_feed", None)
-        if use_binance_feed is not None:
-            self._use_binance_feed: bool = bool(use_binance_feed) and (
+        if self.params.strategy_type == "pure_poly":
+            self._use_binance_feed: bool = False
+        elif use_binance_feed is not None:
+            self._use_binance_feed = bool(use_binance_feed) and (
                 config.spot_instrument_id is not None
             )
         elif cfg_use_binance is not None:
@@ -1151,6 +1153,24 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 window_start_ns=window_start_ns,
                 window_end_ns=window_end_ns,
                 params=self.params,
+            )
+
+        if self.params.strategy_type == "pure_poly":
+            from poly_mm.pure_mm import PurePolyParams, PurePolyStateMachine
+
+            overrides: dict[str, Any] = {
+                "order_size": self.params.clip_shares,
+                "max_net_shares": self.params.max_net_shares,
+                "taker_fee_theta": self.params.taker_fee_theta,
+            }
+            if self.params.pure_poly:
+                overrides.update(self.params.pure_poly)
+            pure_params = PurePolyParams.for_interval(self.params.interval_mins, **overrides)
+            return PurePolyStateMachine(  # type: ignore[return-value]
+                condition_id=condition_id,
+                window_start_ns=window_start_ns,
+                window_end_ns=window_end_ns,
+                params=pure_params,
             )
 
         if self.params.strategy_type == "mtf_sniper":

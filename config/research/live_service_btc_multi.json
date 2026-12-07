@@ -1,38 +1,32 @@
 {
-  "service_name": "poly-mm-btc-multi",
+  "service_name": "poly-mm-btc-pure",
   "mode": "live",
   "db_path": "/var/lib/poly-mm/trades.db",
   "backend": "auto",
   "log_level": "INFO",
+  "use_binance_feed": false,
   "tg_summary_mins": 30,
   "tg_notify_fills": true,
   "tg_notify_settlements": true,
   "tg_notify_circuit_breakers": true,
   "tg_notify_lifecycle": true,
   "tg_notify_summary": true,
-  "tg_include_paper_monitors": true,
+  "tg_include_paper_monitors": false,
   "paper_monitors": [],
   "strategies": [
     {
-      "id": "POLY-MM-BTC5M",
-      "label": "v5-Chop",
-      "config": "config/research/btc_5m_v5_compound_v2.json",
+      "id": "POLY-PURE-BTC15M",
+      "label": "Pure-15m",
+      "config": "config/research/btc_15m_pure_poly_live.json",
       "enabled": true,
       "allocated_budget_usdc": 45.0
     },
     {
-      "id": "POLY-SNIPER-BTC15M",
-      "label": "Sniper-15m",
-      "config": "config/research/btc_15m_mtf_sniper_live_v2.json",
+      "id": "POLY-PURE-BTC60M",
+      "label": "Pure-1h",
+      "config": "config/research/btc_1h_pure_poly_canary.json",
       "enabled": true,
       "allocated_budget_usdc": 12.0
-    },
-    {
-      "id": "POLY-SNIPER-BTC60M",
-      "label": "Sniper-1h",
-      "config": "config/research/btc_1h_mtf_sniper_live_v2.json",
-      "enabled": true,
-      "allocated_budget_usdc": 8.0
     }
   ]
 }

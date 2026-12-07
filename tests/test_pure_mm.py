@@ -634,3 +634,61 @@ def test_hard_sl_backoff_resets_on_fill_and_compat_helpers() -> None:
     m2 = sm.check_merge(t0 + 19 * SEC)
     assert isinstance(m2, RequestMerge) and m2.matched_shares == pytest.approx(25.0)
 
+
+def test_champion_sticky_lead_hold_offset_and_post_tp_lockout() -> None:
+    """Champion 15m: bid_offset_ticks, min_lead_hold_sec, sticky resting, post_tp_lockout."""
+    p = PurePolyParams.for_interval(
+        15,
+        order_size=10.0,
+        max_net_shares=10.0,
+        entry_min_price=0.70,
+        entry_max_price=0.92,
+        bid_offset_ticks=1,
+        lazy_requote_max_ticks=4,
+        min_order_rest_sec=10.0,
+        sticky_resting_bid=True,
+        min_lead_hold_sec=15.0,
+        book_shock_cents=0.0,
+        tp_max_opp_price=0.04,
+        tp_min_lock_profit=0.05,
+        tp_min_tau_sec=90.0,
+        post_tp_lockout=True,
+    )
+    sm = PurePolyStateMachine("cid-champ", START_NS, START_NS + 900 * SEC, p)
+    up_ok, dn_ok = BookTop(0.75, 0.77), BookTop(0.23, 0.25)
+
+    # Hold timer starts at 350s; at 360s only held 10s (<15s) -> blocked
+    sm.on_book_update(START_NS + 350 * SEC, up_ok, dn_ok)
+    assert sm.on_book_update(START_NS + 360 * SEC, up_ok, dn_ok) == []
+    assert sm.blocked_by_reason["lead_hold_short"] == 1
+
+    # At 366s held 16s >= 15s -> posts shaded bid (0.75 - 0.01 = 0.74)
+    acts = sm.on_book_update(START_NS + 366 * SEC, up_ok, dn_ok)
+    assert len(acts) == 1 and isinstance(acts[0], PlaceMakerBid)
+    assert acts[0].price == pytest.approx(0.74)
+    sm.on_order_acked("B-1", "Up", 0.74, 10.0, OrderIntent.BUILD, START_NS + 366 * SEC)
+    sm.on_order_venue_accepted("B-1", START_NS + 367 * SEC)
+
+    # Sticky resting bid survives transient wide spread & drop to 0.65 (>= 0.48), zero cancel churn!
+    assert sm.on_book_update(START_NS + 370 * SEC, BookTop(0.74, 0.82), BookTop(0.18, 0.26)) == []
+    assert sm.on_book_update(START_NS + 372 * SEC, BookTop(0.65, 0.67), BookTop(0.33, 0.35)) == []
+    assert sm.active_order is not None and sm.cancels_by_reason == {}
+
+    # Lead truly lost (< 0.48) -> cancels cleanly
+    cxls = sm.on_book_update(START_NS + 375 * SEC, BookTop(0.45, 0.47), BookTop(0.53, 0.55))
+    assert len(cxls) == 1 and isinstance(cxls[0], CancelOrder) and cxls[0].reason == "lead_lost"
+    sm.on_order_canceled("B-1")
+
+    # Fill + TP_LOCK -> post_tp_lockout blocks any second build
+    sm.on_fill(
+        "Up", 10.0, 0.74, is_taker=False, ts_ns=START_NS + 400 * SEC, intent=OrderIntent.BUILD
+    )
+    sm.on_fill(
+        "Down", 10.0, 0.04, is_taker=False, ts_ns=START_NS + 420 * SEC, intent=OrderIntent.TP_LOCK
+    )
+    sm.on_merge_complete(10.0)
+    assert sm.tp_cycles == 1
+    assert sm.on_book_update(START_NS + 450 * SEC, up_ok, dn_ok) == []
+    assert sm.blocked_by_reason["post_tp_lockout"] >= 1
+
+
