@@ -1161,7 +1161,7 @@ class MultiStrategyRuntime:
                 )
 
     async def _command_loop(self) -> None:
-        """Interactive TG command loop (``/summary``, ``/paper``, ``/status``, ``/help``)."""
+        """Interactive TG command loop (HTTP poll in worker thread; handlers on main loop)."""
         poller = self.build_command_poller(poll_timeout_sec=15)
         if not poller.enabled:
             return
@@ -1169,7 +1169,11 @@ class MultiStrategyRuntime:
         await asyncio.to_thread(poller.drain_backlog)
         while True:
             try:
-                await asyncio.to_thread(poller.poll_once)
+                updates = await asyncio.to_thread(poller.fetch_updates)
+                if updates:
+                    # Execute strategy-reading handlers strictly on the main asyncio thread
+                    # because PyO3 NautilusTrader Strategy/Cache handles are !Send.
+                    poller.handle_updates(updates)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

@@ -983,6 +983,46 @@ def test_unified_hybrid_manifest_shadow_paper_isolation_and_h1_no_tp_lock(
         assert status_reply is not None
         assert "🔒 1h 锁利：关闭" in status_reply
         assert "3 实盘 + 2 模拟纸盘（同进程）" in status_reply
+
+        # Regression test: _command_loop MUST run fetch_updates off-thread and
+        # handle_updates (PyO3 Strategy access) strictly on the main thread.
+        import threading
+
+        seen_threads: dict[str, int] = {}
+        main_tid = threading.get_ident()
+        fetch_calls = 0
+
+        class _ThreadCheckPoller:
+            enabled = True
+
+            def register_menu(self) -> bool:
+                return True
+
+            def drain_backlog(self) -> int:
+                return 0
+
+            def fetch_updates(self) -> list[dict[str, Any]]:
+                nonlocal fetch_calls
+                fetch_calls += 1
+                seen_threads["fetch"] = threading.get_ident()
+                if fetch_calls == 1:
+                    return [{"update_id": 1, "message": {"chat": {"id": 1}, "text": "/summary"}}]
+                raise asyncio.CancelledError
+
+            def handle_updates(self, updates: list[dict[str, Any]]) -> list[str]:
+                assert len(updates) == 1
+                seen_threads["handle"] = threading.get_ident()
+                return ["OK"]
+
+        runtime.build_command_poller = lambda **_kw: _ThreadCheckPoller()  # type: ignore[method-assign,assignment]
+
+        async def _run_once() -> None:
+            with pytest.raises(asyncio.CancelledError):
+                await runtime._command_loop()
+
+        asyncio.run(_run_once())
+        assert seen_threads["fetch"] != main_tid
+        assert seen_threads["handle"] == main_tid
     finally:
         runtime.close()
 

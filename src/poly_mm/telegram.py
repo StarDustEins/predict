@@ -431,8 +431,12 @@ class TelegramCommandPoller:
                 replies.append(reply)
         return replies
 
-    def poll_once(self) -> list[str]:
-        """Execute one blocking long-poll request (call via ``asyncio.to_thread``)."""
+    def fetch_updates(self) -> list[dict[str, Any]]:
+        """Execute one blocking ``getUpdates`` HTTP long-poll (safe in worker thread).
+
+        Does NOT invoke command handlers or touch any PyO3 Strategy objects; callers
+        MUST pass the returned updates to :meth:`handle_updates` on the main event loop.
+        """
         if not self.enabled:
             return []
         payload: dict[str, Any] = {
@@ -448,7 +452,14 @@ class TelegramCommandPoller:
             timeout=float(self._poll_timeout_sec) + 8.0,
         )
         updates = res.get("result") or []
-        if not isinstance(updates, list) or not updates:
+        if not isinstance(updates, list):
+            return []
+        return [u for u in updates if isinstance(u, dict)]
+
+    def poll_once(self) -> list[str]:
+        """Convenience synchronous fetch + dispatch (use only on main thread or tests)."""
+        updates = self.fetch_updates()
+        if not updates:
             return []
         return self.handle_updates(updates)
 
