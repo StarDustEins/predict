@@ -153,6 +153,7 @@ class StrategySlotSpec(BaseModel):
     mode: Literal["live", "paper"] | None = None
     enabled: bool = True
     allocated_budget_usdc: float | None = Field(default=None, gt=0.0)
+    allocated_budget_pct: float | None = Field(default=None, gt=0.0, le=1.0)
     use_binance_feed: bool | None = None
     tg_notify_fills: bool | None = None
     tg_notify_settlements: bool | None = None
@@ -224,6 +225,16 @@ class ServiceManifest(BaseModel):
     def _validate_non_empty(self) -> ServiceManifest:
         if not self.strategies:
             msg = "ServiceManifest.strategies must contain at least one StrategySlotSpec"
+            raise ValueError(msg)
+        live_pct_sum = sum(
+            s.allocated_budget_pct
+            for s in self.strategies
+            if s.enabled
+            and (s.mode or self.mode) == "live"
+            and s.allocated_budget_pct is not None
+        )
+        if live_pct_sum > 1.0 + 1e-6:
+            msg = f"Enabled live allocated_budget_pct sum ({live_pct_sum:.2%}) exceeds 100%"
             raise ValueError(msg)
         return self
 
@@ -754,6 +765,7 @@ class ResolvedStrategySlot:
     allocated_budget_usdc: float | None
     strategy: BuyOnlyFavoriteMMStrategy
     mode: Literal["live", "paper"] = "live"
+    allocated_budget_pct: float | None = None
 
 
 @dataclass
@@ -837,28 +849,40 @@ class MultiStrategyRuntime:
         )
         table.add_row("Strategy Type", ", ".join(p.strategy_type for p in params_list))
 
-        has_budgets = any(slot.allocated_budget_usdc is not None for slot in self.slots)
+        has_budgets = any(
+            slot.allocated_budget_usdc is not None or slot.allocated_budget_pct is not None
+            for slot in self.slots
+        )
         if has_budgets:
             total_budget = sum(
                 slot.allocated_budget_usdc
                 for slot in self.slots
                 if slot.allocated_budget_usdc is not None
             )
-            budget_parts = [
-                (
-                    f"{slot.strategy_id}"
-                    + (f" {rich_escape(f'[{slot.label}]')}" if slot.label else "")
-                    + (
-                        f": ${slot.allocated_budget_usdc:.2f}"
-                        if slot.allocated_budget_usdc is not None
-                        else ": shared"
-                    )
-                )
+            total_pct = sum(
+                slot.allocated_budget_pct
                 for slot in self.slots
-            ]
+                if slot.allocated_budget_pct is not None
+            )
+            budget_parts = []
+            for slot in self.slots:
+                lbl = f" {rich_escape(f'[{slot.label}]')}" if slot.label else ""
+                if slot.allocated_budget_pct is not None:
+                    tag = f": {slot.allocated_budget_pct * 100:.0f}% (dynamic)"
+                elif slot.allocated_budget_usdc is not None:
+                    tag = f": ${slot.allocated_budget_usdc:.2f}"
+                else:
+                    tag = ": shared"
+                budget_parts.append(f"{slot.strategy_id}{lbl}{tag}")
+            if total_pct > 0.0 and total_budget > 0.0:
+                total_label = f"total=dynamic {total_pct * 100:.0f}% + ${total_budget:.2f}"
+            elif total_pct > 0.0:
+                total_label = f"total=dynamic {total_pct * 100:.0f}%"
+            else:
+                total_label = f"total=${total_budget:.2f}"
             table.add_row(
                 "Allocated Budgets",
-                f"{' | '.join(budget_parts)} (total=${total_budget:.2f})",
+                f"{' | '.join(budget_parts)} ({total_label})",
             )
         else:
             table.add_row("Allocated Budgets", "Shared wallet (no per-strategy cap)")
@@ -1034,10 +1058,11 @@ class MultiStrategyRuntime:
         rows: list[dict[str, Any]] = []
         for slot in self.slots:
             strat = slot.strategy
+            budget_pct = (
+                strat.effective_allocated_budget_pct() if slot.mode == "live" else None
+            )
             budget = (
-                (strat.config.allocated_budget_usdc or strat.params.allocated_budget_usdc)
-                if slot.mode == "live"
-                else None
+                strat.effective_allocated_budget_usdc() if slot.mode == "live" else None
             )
             row: dict[str, Any] = {
                 "id": str(strat.strategy_id),
@@ -1052,6 +1077,8 @@ class MultiStrategyRuntime:
             }
             if isinstance(strat, ShadowPaperBuyOnlyMMStrategy) and strat._shadow_volume_usdc > 0.0:
                 row["volume_usdc"] = strat._shadow_volume_usdc
+            if budget_pct is not None:
+                row["budget_pct"] = budget_pct
             if budget is not None:
                 row["budget_usdc"] = budget
             rows.append(row)
@@ -1510,9 +1537,18 @@ def build_multi_strategy_runtime(
             )
         )
         is_shadow_paper = manifest.mode == "live" and slot_mode == "paper"
-        eff_budget = (
+        eff_budget_pct = (
             None
             if is_shadow_paper
+            else (
+                slot.allocated_budget_pct
+                if slot.allocated_budget_pct is not None
+                else p.allocated_budget_pct
+            )
+        )
+        eff_budget = (
+            None
+            if (is_shadow_paper or eff_budget_pct is not None)
             else (
                 slot.allocated_budget_usdc
                 if slot.allocated_budget_usdc is not None
@@ -1589,6 +1625,7 @@ def build_multi_strategy_runtime(
             sibling_cumulative_pnl_fn=sib_pnl_fn,
             strategy_label=slot.label if slot.label else p.strategy_label,
             allocated_budget_usdc=eff_budget,
+            allocated_budget_pct=eff_budget_pct,
             tg_notify_fills=eff_slot_fills,
             tg_notify_settlements=eff_slot_settlements,
             tg_notify_circuit_breakers=eff_slot_cb,
@@ -1640,6 +1677,7 @@ def build_multi_strategy_runtime(
                 allocated_budget_usdc=eff_budget,
                 strategy=strat,
                 mode=slot_mode,
+                allocated_budget_pct=eff_budget_pct,
             )
         )
 

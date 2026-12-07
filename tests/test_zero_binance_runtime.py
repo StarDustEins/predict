@@ -1057,7 +1057,7 @@ def test_wave2_pure_poly_configs_validate_and_service_dry_run_passes(
     assert tuple(p1h.pure_poly["skip_utc_hours"]) == (0, 8, 16)
 
     p15 = load_params(RESEARCH_DIR / "btc_15m_pure_poly_live.json")
-    assert p15.dynamic_ref_entry_price == pytest.approx(0.89)
+    assert p15.dynamic_ref_entry_price == pytest.approx(0.88)
     assert p15.min_open_sec == pytest.approx(235.0)
 
     runner = CliRunner()

@@ -521,8 +521,40 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         """Per-strategy realized cumulative PnL used for isolated budget accounting."""
         return self._live_cumulative_pnl
 
+    def effective_allocated_budget_pct(self) -> float | None:
+        """Return dynamic wallet-equity share in (0, 1] if configured, else None."""
+        if self.config.allocated_budget_pct is not None:
+            return float(self.config.allocated_budget_pct)
+        if self.params.allocated_budget_pct is not None:
+            return float(self.params.allocated_budget_pct)
+        return None
+
+    def _total_wallet_equity_usdc(self) -> float | None:
+        """Total live portfolio equity (wallet free + locked + own/sibling open + pending)."""
+        free_cash = self._free_collateral()
+        if free_cash is None:
+            return None
+        pair = self._account_balance_pair()
+        locked = max(0.0, pair[1] - pair[0]) if pair is not None else 0.0
+        open_inv = sum(ctx.sm.open_inventory_value_usdc() for ctx in self._windows.values())
+        pending_redeem = self._pending_redeem_total()
+        sibling_locked = (
+            max(0.0, float(self.config.sibling_locked_collateral_fn()))
+            if self.config.sibling_locked_collateral_fn is not None
+            else 0.0
+        )
+        wallet_free_for_eq = (
+            pair[0] + self._recycled_cash_credit if pair is not None else free_cash
+        )
+        return max(0.0, wallet_free_for_eq + locked + open_inv + pending_redeem + sibling_locked)
+
     def effective_allocated_budget_usdc(self) -> float | None:
-        """Return this strategy's isolated virtual bankroll budget cap, or None if shared."""
+        """Return this strategy's dynamic or static virtual bankroll budget cap, or None."""
+        pct = self.effective_allocated_budget_pct()
+        if pct is not None:
+            wallet_eq = self._total_wallet_equity_usdc()
+            if wallet_eq is not None and wallet_eq > 0.0:
+                return wallet_eq * pct
         if self.config.allocated_budget_usdc is not None:
             return float(self.config.allocated_budget_usdc)
         if self.params.allocated_budget_usdc is not None:
@@ -530,7 +562,12 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         return None
 
     def strategy_available_budget_usdc(self) -> float | None:
-        """Return isolated available budget ``max(0, budget + pnl - own_locked)``, or None."""
+        """Return isolated available budget, or None if using shared wallet."""
+        pct = self.effective_allocated_budget_pct()
+        if pct is not None:
+            wallet_eq = self._total_wallet_equity_usdc()
+            if wallet_eq is not None:
+                return max(0.0, wallet_eq * pct - self.locked_collateral_usdc())
         eff_budget = self.effective_allocated_budget_usdc()
         if eff_budget is None:
             return None
@@ -642,6 +679,13 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             if self.config.sibling_locked_collateral_fn is not None
             else 0.0
         )
+        pct = self.effective_allocated_budget_pct()
+        if pct is not None:
+            wallet_eq = self._total_wallet_equity_usdc()
+            if wallet_eq is not None:
+                pool_eq = max(0.0, wallet_eq * pct)
+                avail = max(0.0, pool_eq - self.locked_collateral_usdc())
+                return (pool_eq, min(free_cash, avail))
         eff_budget = self.effective_allocated_budget_usdc()
         if eff_budget is not None:
             avail = self.strategy_available_budget_usdc()

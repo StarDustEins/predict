@@ -35,6 +35,7 @@ class StrategyParams(BaseModel):
     twap_endgame: dict[str, Any] | None = None
     strategy_label: str | None = None
     allocated_budget_usdc: float | None = Field(default=None, gt=0.0)
+    allocated_budget_pct: float | None = Field(default=None, gt=0.0, le=1.0)
     taker_fee_theta: float = Field(default=0.05, ge=0.0, le=1.0)
 
     # Sizing & caps (reverse-engineered from mo-money / almach / bosona)
@@ -613,6 +614,7 @@ class BuyOnlyMMConfig(StrategyConfig):
     sibling_cumulative_pnl_fn: Callable[[], float] | None
     strategy_label: str | None
     allocated_budget_usdc: float | None
+    allocated_budget_pct: float | None
     tg_notify_fills: bool | None
     tg_notify_settlements: bool | None
     tg_notify_circuit_breakers: bool | None
@@ -641,6 +643,7 @@ class BuyOnlyMMConfig(StrategyConfig):
         sibling_cumulative_pnl_fn: Callable[[], float] | None = None,
         strategy_label: str | None = None,
         allocated_budget_usdc: float | None = None,
+        allocated_budget_pct: float | None = None,
         tg_notify_fills: bool | None = None,
         tg_notify_settlements: bool | None = None,
         tg_notify_circuit_breakers: bool | None = None,
@@ -648,6 +651,9 @@ class BuyOnlyMMConfig(StrategyConfig):
     ) -> BuyOnlyMMConfig:
         if allocated_budget_usdc is not None and allocated_budget_usdc <= 0.0:
             msg = f"allocated_budget_usdc ({allocated_budget_usdc}) must be > 0.0"
+            raise ValueError(msg)
+        if allocated_budget_pct is not None and not (0.0 < allocated_budget_pct <= 1.0):
+            msg = f"allocated_budget_pct ({allocated_budget_pct}) must be in (0.0, 1.0]"
             raise ValueError(msg)
         inst = super().__new__(cls, **kwargs)
         inst.spot_instrument_id = spot_instrument_id
@@ -673,6 +679,9 @@ class BuyOnlyMMConfig(StrategyConfig):
         inst.strategy_label = strategy_label
         inst.allocated_budget_usdc = (
             float(allocated_budget_usdc) if allocated_budget_usdc is not None else None
+        )
+        inst.allocated_budget_pct = (
+            float(allocated_budget_pct) if allocated_budget_pct is not None else None
         )
         inst.tg_notify_fills = tg_notify_fills
         inst.tg_notify_settlements = tg_notify_settlements

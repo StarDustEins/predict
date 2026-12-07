@@ -199,14 +199,18 @@ def compute_dynamic_sizing(
     net_after_liq = min(risk_max_shares, liq_net_cap)
 
     # 9. Dual Free-Cash Affordability Clamp (Entry Reserve + Full SL Hedge Headroom)
-    if params.strategy_type in ("pure_poly", "btc_1h_har_mr"):
-        sub_cfg = (
-            (params.pure_poly or {})
-            if params.strategy_type == "pure_poly"
-            else (params.har_mr_1h or {})
-        )
-        default_sl = params.strategy_type == "pure_poly"
-        sl_on = bool(sub_cfg.get("sl_enabled", default_sl))
+    if params.strategy_type in ("pure_poly", "btc_1h_har_mr", "twap_endgame", "btc_5m_preopen_mr"):
+        if params.strategy_type in ("twap_endgame", "btc_5m_preopen_mr"):
+            sl_on = False
+            sub_cfg: dict[str, object] = {}
+        else:
+            sub_cfg = (
+                (params.pure_poly or {})
+                if params.strategy_type == "pure_poly"
+                else (params.har_mr_1h or {})
+            )
+            default_sl = params.strategy_type == "pure_poly"
+            sl_on = bool(sub_cfg.get("sl_enabled", default_sl))
         if sl_on:
             soft_opp = float(sub_cfg.get("soft_sl_opp_price", params.soft_sl_opp_price))
             hard_opp = float(sub_cfg.get("hard_sl_opp_price", params.hard_sl_opp_price))

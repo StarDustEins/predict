@@ -787,8 +787,13 @@ def _format_strategy_summary_line(
         mode_tag = f"[{item_prefix}] "
 
     head = f"{name} · {market}" if name else market
+    budget_pct = item.get("budget_pct")
     budget = item.get("budget_usdc")
-    if budget is not None:
+    if budget_pct is not None and budget is not None:
+        head = f"{head} ({float(budget_pct) * 100:.0f}%·${_fmt_num(float(budget), 2)})"
+    elif budget_pct is not None:
+        head = f"{head} ({float(budget_pct) * 100:.0f}%)"
+    elif budget is not None:
         head = f"{head} (${_fmt_num(float(budget), 2)})"
 
     if compact_startup:

@@ -1083,3 +1083,52 @@ def test_cli_start_all_one_click_dry_run_and_paper() -> None:
     res_paper = runner.invoke(app, ["start", "--paper", "--dry-run"], env={"COLUMNS": "220"})
     assert res_paper.exit_code == 0, res_paper.output
     assert "PAPER, 9 strategies" in res_paper.output
+
+
+def test_dynamic_allocated_budget_pct_scaling_and_manifest_guard() -> None:
+    """All 6 live slots use dynamic wallet-% allocation (sum=100%) and size cleanly at $94.64+."""
+    from pydantic import ValidationError
+
+    from poly_mm.sizing import compute_dynamic_sizing
+
+    manifest = load_service_manifest(RESEARCH_DIR / "live_service_btc_hybrid_1h_har.json")
+    live_slots = [s for s in manifest.enabled_strategies if (s.mode or manifest.mode) == "live"]
+    pcts = [s.allocated_budget_pct for s in live_slots]
+    assert all(p is not None and 0.0 < p <= 1.0 for p in pcts)
+    assert sum(float(p) for p in pcts if p is not None) == pytest.approx(1.0)
+
+    # Every live strategy must be active (not paused) at current $94.64 wallet equity
+    for wallet_eq in (94.64, 200.0, 500.0):
+        for slot in live_slots:
+            params = load_params(RESEARCH_DIR.parent.parent / slot.config)
+            pool = wallet_eq * float(slot.allocated_budget_pct or 0.0)
+            dec = compute_dynamic_sizing(
+                equity_usdc=pool,
+                free_usdc=pool,
+                peak_equity_usdc=pool,
+                params=params,
+            )
+            assert dec.pause_build is False, f"{slot.id} paused at ${wallet_eq}: {dec.reason}"
+            assert dec.clip_shares >= 5.0
+            assert dec.max_net_shares >= dec.clip_shares
+
+    # Manifest validator rejects live allocated_budget_pct sum > 100%
+    with pytest.raises(ValidationError, match="exceeds 100%"):
+        ServiceManifest.model_validate(
+            {
+                "service_name": "bad-pct",
+                "mode": "live",
+                "strategies": [
+                    {
+                        "id": "S1",
+                        "config": "config/research/btc_15m_pure_poly_live.json",
+                        "allocated_budget_pct": 0.60,
+                    },
+                    {
+                        "id": "S2",
+                        "config": "config/research/btc_1h_har_mr_taker.json",
+                        "allocated_budget_pct": 0.50,
+                    },
+                ],
+            }
+        )
