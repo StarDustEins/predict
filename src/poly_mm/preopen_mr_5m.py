@@ -142,6 +142,7 @@ class PreOpenMr5mStateMachine:
         self.pending_merge_shares: float = 0.0
         self.total_fees: float = 0.0
         self.flips: int = 0
+        self.tp_cycles: int = 0
         self.maker_fills: int = 0
         self.taker_fills: int = 0
         self.merge_requests: int = 0
@@ -185,6 +186,28 @@ class PreOpenMr5mStateMachine:
         if self.dn_shares > self.up_shares + 1e-6:
             return "Down"
         return None
+
+    @property
+    def dominant_vwap(self) -> float | None:
+        side = self.dominant_side
+        if side == "Up" and self.up_shares > 1e-9:
+            return self.up_cost / self.up_shares
+        if side == "Down" and self.dn_shares > 1e-9:
+            return self.dn_cost / self.dn_shares
+        return None
+
+    def open_inventory_value_usdc(self) -> float:
+        matched = self.matched_shares
+        net_up = max(0.0, self.up_shares - matched)
+        net_dn = max(0.0, self.dn_shares - matched)
+        mid_up = self.last_mid_up if self.last_mid_up is not None else 0.5
+        mid_up = max(0.01, min(0.99, mid_up))
+        return matched + net_up * mid_up + net_dn * (1.0 - mid_up)
+
+    def set_spot_open(self, spot_open: float, *, clean: bool = True) -> None:
+        _ = clean
+        if spot_open > 0.0:
+            self.spot_open = float(spot_open)
 
     def _record_blocked(self, reason: str) -> None:
         self.blocked_by_reason[reason] = self.blocked_by_reason.get(reason, 0) + 1

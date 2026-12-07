@@ -1071,3 +1071,13 @@ def test_preopen_mr_5m_spot_tick_and_probe_bounds() -> None:
     assert sm_late.on_spot_tick(95_000.0, w_start_ns + 40 * NS_PER_SEC, book_up, book_dn) == []
     assert sm_late.drain_probes() == []
 
+    # Full strategy interface contract (_summarize_window / open_inventory / set_spot_open)
+    sm.set_spot_open(95_123.45, clean=True)
+    assert sm.spot_open == pytest.approx(95_123.45)
+    assert sm.dominant_vwap is None
+    assert sm.tp_cycles == 0
+    assert sm.open_inventory_value_usdc() == pytest.approx(0.0)
+    sm.on_fill("Up", 5.0, 0.50, is_taker=True, ts_ns=w_start_ns - 67 * NS_PER_SEC)
+    assert sm.dominant_vwap == pytest.approx(0.50)
+    assert sm.open_inventory_value_usdc() > 0.0
+
