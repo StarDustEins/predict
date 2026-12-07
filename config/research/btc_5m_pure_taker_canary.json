@@ -2,7 +2,7 @@
   "symbol": "BTC",
   "interval_mins": 5,
   "strategy_type": "pure_poly",
-  "strategy_label": "Pure-5m-L1+L0",
+  "strategy_label": "Pure-5m-L0",
   "taker_fee_theta": 0.05,
   "clip_shares": 5.0,
   "max_net_shares": 10.0,
@@ -38,7 +38,7 @@
   "pure_poly": {
     "entry_mode": "taker_fak",
     "sl_enabled": false,
-    "early_tranche_enabled": true,
+    "early_tranche_enabled": false,
     "early_tranche_start_sec": 15.0,
     "early_tranche_end_sec": 120.0,
     "early_tranche_min_price": 0.75,

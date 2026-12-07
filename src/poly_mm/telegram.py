@@ -280,6 +280,8 @@ __all__ = [
     "format_circuit_breaker_alert",
     "format_fill_alert",
     "format_paper_monitors_card",
+    "format_risk_allocation_card",
+    "format_risk_tier_change_alert",
     "format_service_lifecycle_alert",
     "format_service_status_card",
     "format_target_header",
@@ -291,6 +293,7 @@ __all__ = [
 
 _BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("summary", "查看周期运行汇总（实盘 + 模拟纸盘）"),
+    ("risk", "查看动态风控分池、下注档位与纸盘降级状态"),
     ("paper", "查看模拟纸盘明细（ETH / SOL 5m）"),
     ("status", "查看服务运行状态与余额"),
     ("help", "显示全部可用指令"),
@@ -302,6 +305,10 @@ _COMMAND_ALIASES: dict[str, str] = {
     "/report": "summary",
     "/周期": "summary",
     "/汇总": "summary",
+    "/risk": "risk",
+    "/r": "risk",
+    "/风控": "risk",
+    "/配额": "risk",
     "/paper": "paper",
     "/p": "paper",
     "/纸盘": "paper",
@@ -795,6 +802,13 @@ def _format_strategy_summary_line(
         head = f"{head} ({float(budget_pct) * 100:.0f}%)"
     elif budget is not None:
         head = f"{head} (${_fmt_num(float(budget), 2)})"
+    risk_tier = item.get("risk_tier")
+    if risk_tier:
+        tier_s = str(risk_tier).upper()
+        if tier_s == "SMALL_LOSS":
+            head = f"{head} [最小池]"
+        elif tier_s == "DEMOTED_PAPER":
+            head = f"{head} [风控降级纸盘]"
 
     if compact_startup:
         return f"{badge} {mode_tag}{head}"
@@ -987,18 +1001,118 @@ def format_service_status_card(
     lines.append(f"⏱️ 周期汇总 每 {summary_mins} 分钟 · 纸盘实时推送：关闭")
     if h1_tp_lock_enabled is not None:
         lines.append(f"🔒 1h 锁利：{'开启' if h1_tp_lock_enabled else '关闭'}")
-    lines.append("💡 指令：/summary · /paper · /help")
+    lines.append("💡 指令：/summary · /risk · /paper · /help")
     return "\n".join(["🩺 服务运行状态", "", *lines])
+
+
+def format_risk_allocation_card(
+    *,
+    time_bj: str,
+    wallet_equity_usdc: float | None,
+    decisions: Sequence[Any],
+    total_allocated_pct: float,
+    idle_cash_pct: float,
+) -> str:
+    """Format a Telegram card for ``/risk`` showing live dynamic tiers & pool shares."""
+    from poly_mm.risk_allocator import BetSizeMode, format_tier_badge
+
+    t_str = _short_time(time_bj)
+    lines: list[str] = [f"🕐 {t_str}"]
+    if wallet_equity_usdc is not None:
+        lines.append(
+            f"💼 实盘净值 ${wallet_equity_usdc:.2f} · "
+            f"已分配 {total_allocated_pct * 100.0:.0f}% · 闲置 {idle_cash_pct * 100.0:.0f}%"
+        )
+    else:
+        lines.append(
+            f"💼 实盘分配 {total_allocated_pct * 100.0:.0f}% · 闲置 {idle_cash_pct * 100.0:.0f}%"
+        )
+    lines.append("")
+    if not decisions:
+        lines.append("• 当前未启用动态风控分池")
+        return "\n".join(["🛡️ 实盘动态风控分池", "", *lines])
+
+    for idx, d in enumerate(decisions, start=1):
+        badge = _index_badge(idx)
+        t_badge = format_tier_badge(d.tier)
+        pct_s = f"{d.allocated_budget_pct * 100.0:.0f}%"
+        usdc_s = (
+            f" (${d.allocated_budget_usdc:.2f})"
+            if d.allocated_budget_usdc is not None
+            else ""
+        )
+        if d.bet_size_mode == BetSizeMode.PAPER_ONLY:
+            bet_s = "纸盘隔离"
+        elif d.bet_size_mode == BetSizeMode.MIN_FLOOR:
+            bet_s = "最小单注"
+        else:
+            bet_s = f"比例下注 {d.risk_scale:.2f}x"
+        m = d.metrics
+        stat_s = (
+            f"{_fmt_signed_usdc(m.net_pnl)} · {m.wins}W/{m.losses}L ({m.roi * 100.0:+.1f}%)"
+            if m.trades > 0
+            else "观察期(0笔)"
+        )
+        lines.append(f"{badge} {t_badge} {d.label} · {pct_s}{usdc_s} · {bet_s}")
+        lines.append(f"   {stat_s} · {d.reason}")
+    return "\n".join(["🛡️ 实盘动态风控分池", "", *lines])
+
+
+def format_risk_tier_change_alert(
+    *,
+    time_bj: str,
+    decision: Any,
+    wallet_equity_usdc: float | None = None,
+) -> str:
+    """Format an immediate Telegram alert whenever a strategy changes risk tier."""
+    from poly_mm.risk_allocator import RiskTier, format_tier_badge
+
+    t_str = _short_time(time_bj)
+    prev_s = format_tier_badge(decision.previous_tier) if decision.previous_tier else "初始"
+    new_s = format_tier_badge(decision.tier)
+    if decision.tier == RiskTier.DEMOTED_PAPER:
+        header = "🔻 风控触发：实盘降级纸盘"
+        action = "已撤销新开仓挂单并切入纸盘隔离（实盘配额 → 0%，释放资金自动回流盈利池）"
+    elif decision.tier == RiskTier.SMALL_LOSS:
+        header = "🟡 风控降档：切换最小配额"
+        action = (
+            f"分池收缩至 {decision.allocated_budget_pct * 100.0:.0f}% 并锁定最小下注档"
+            "（多余资金自动回流盈利池）"
+        )
+    elif decision.tier == RiskTier.PROFIT:
+        header = "🟢 风控提权：恢复盈利按比例分池"
+        action = (
+            f"动态分池 {decision.allocated_budget_pct * 100.0:.0f}% · "
+            f"下注比例系数 {decision.risk_scale:.2f}x"
+        )
+    else:
+        header = "ℹ️ 风控档位变更"
+        action = f"动态分池 {decision.allocated_budget_pct * 100.0:.0f}%"
+
+    m = decision.metrics
+    lines: list[str] = [
+        f"🕐 {t_str}",
+        f"🎯 策略：{decision.label} ({decision.strategy_id})",
+        f"🔄 档位：{prev_s} → {new_s}",
+        f"⚡ 动作：{action}",
+        f"📊 实盘：{_fmt_signed_usdc(m.net_pnl)} · {m.wins}W/{m.losses}L · "
+        f"ROI {m.roi * 100.0:+.1f}% · 近{m.rolling_trades}笔 {_fmt_signed_usdc(m.rolling_pnl)}",
+        f"📝 原因：{decision.reason}",
+    ]
+    if wallet_equity_usdc is not None:
+        lines.append(f"💵 当前实盘净值：${wallet_equity_usdc:.2f}")
+    return "\n".join([header, "", *lines])
 
 
 def format_tg_help_card() -> str:
     """Format the Telegram command help menu for ``/help`` and ``/start``."""
     lines = [
         "📊 /summary — 立即查看美化周期汇总（实盘 + 纸盘）",
+        "🛡️ /risk — 查看实盘动态风控分池、下注档位与降级状态",
         "📝 /paper — 查看 ETH / SOL 模拟纸盘明细",
         "🩺 /status — 查看服务运行状态、余额与配置开关",
         "❓ /help — 显示本指令菜单",
         "",
-        "支持中文别名：/周期 · /纸盘 · /状态 · /帮助",
+        "支持中文别名：/周期 · /风控 · /纸盘 · /状态 · /帮助",
     ]
     return "\n".join(["🤖 poly-mm TG 指令菜单", "", *lines])

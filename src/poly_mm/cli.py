@@ -7,7 +7,7 @@ import importlib.metadata
 import sys
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 from rich.console import Console
@@ -1525,4 +1525,349 @@ def visualize(
             title="nautilus_trader[visualization]",
             border_style="green",
         )
+    )
+
+
+# ------------------------------------------------------------------
+# Permanent Portfolio Risk-Tiering & Dynamic Allocation CLI
+# ------------------------------------------------------------------
+
+risk_app = typer.Typer(
+    help="Permanent portfolio risk-tiering, dynamic % pool allocation, and paper demotion controls."
+)
+app.add_typer(risk_app, name="risk")
+
+
+def _evaluate_manifest_risk(
+    manifest_path: Path,
+    *,
+    db_path: Path | None = None,
+    wallet_equity_usdc: float | None = None,
+    apply: bool = False,
+) -> tuple[Any, Path]:
+    from poly_mm.risk_allocator import (
+        PersistedRiskState,
+        evaluate_portfolio_risk,
+    )
+    from poly_mm.service import _resolve_unique_strategy_ids, load_service_manifest
+    from poly_mm.storage import TradeStore
+
+    loaded = load_service_manifest(manifest_path)
+    eff_db = Path(db_path) if db_path is not None else Path(loaded.db_path)
+    enabled = loaded.enabled_strategies
+    params_list = [load_params(slot.config) for slot in enabled]
+    sids = _resolve_unique_strategy_ids(enabled, params_list, mode=loaded.mode)
+
+    live_entries = [
+        (slot, p, sid)
+        for slot, p, sid in zip(enabled, params_list, sids, strict=True)
+        if (slot.mode or loaded.mode) == "live"
+    ]
+    prev_states = TradeStore.query_strategy_risk_states(eff_db) if eff_db.exists() else {}
+
+    raw_bases = [
+        float(
+            slot.allocated_budget_pct
+            or p.allocated_budget_pct
+            or (1.0 / max(1, len(live_entries)))
+        )
+        for slot, p, _ in live_entries
+    ]
+    base_sum = sum(raw_bases) or 1.0
+    norm_bases = [b / base_sum if base_sum > 1.0 else b for b in raw_bases]
+
+    metrics_list = []
+    for (slot, p, sid), base_w in zip(live_entries, norm_bases, strict=True):
+        prev = prev_states.get(sid.value)
+        m = TradeStore.build_strategy_performance_metrics(
+            eff_db,
+            strategy_id=sid.value,
+            label=slot.label or p.strategy_label or sid.value,
+            base_weight_pct=base_w,
+            rolling_window=loaded.portfolio_risk.rolling_window_trades,
+            since_utc=prev.evaluation_epoch_utc if prev is not None else None,
+            demoted_at_utc=prev.demoted_at_utc if prev is not None else None,
+        )
+        metrics_list.append(m)
+
+    plan = evaluate_portfolio_risk(
+        metrics_list,
+        previous_states=prev_states,
+        wallet_equity_usdc=wallet_equity_usdc,
+        config=loaded.portfolio_risk,
+    )
+    if apply:
+        for dec in plan.decisions.values():
+            TradeStore.upsert_strategy_risk_state(
+                eff_db,
+                PersistedRiskState(
+                    strategy_id=dec.strategy_id,
+                    tier=dec.tier,
+                    allocated_budget_pct=dec.allocated_budget_pct,
+                    bet_size_mode=dec.bet_size_mode,
+                    risk_scale=dec.risk_scale,
+                    reason=dec.reason,
+                    updated_at_utc=plan.evaluated_at_utc,
+                    demoted_at_utc=dec.demoted_at_utc,
+                    evaluation_epoch_utc=dec.evaluation_epoch_utc,
+                    manual_override=dec.manual_override,
+                ),
+            )
+            if dec.changed:
+                TradeStore.record_risk_tier_event(
+                    eff_db,
+                    strategy_id=dec.strategy_id,
+                    prev_tier=dec.previous_tier.value if dec.previous_tier else None,
+                    new_tier=dec.tier.value,
+                    allocated_budget_pct=dec.allocated_budget_pct,
+                    bet_size_mode=dec.bet_size_mode.value,
+                    reason=dec.reason,
+                    wallet_equity_usdc=wallet_equity_usdc,
+                    net_pnl=dec.metrics.net_pnl,
+                    trades=dec.metrics.trades,
+                )
+    return plan, eff_db
+
+
+def _render_risk_plan_table(plan: Any, db_path: Path) -> None:
+    from poly_mm.risk_allocator import format_tier_badge
+    from poly_mm.storage import TradeStore
+
+    eq_label = (
+        f"Wallet=${plan.wallet_equity_usdc:.2f}"
+        if plan.wallet_equity_usdc is not None
+        else "Wallet=auto"
+    )
+    table = Table(
+        title=(
+            f"Portfolio Risk Allocation ({eq_label} | "
+            f"Allocated={plan.total_allocated_pct * 100:.1f}% | "
+            f"Idle={plan.idle_cash_pct * 100:.1f}%)"
+        ),
+        header_style="bold cyan",
+    )
+    table.add_column("Strategy", style="bold")
+    table.add_column("Tier")
+    table.add_column("W/L", justify="right")
+    table.add_column("PnL / ROI", justify="right")
+    table.add_column("Roll / DD", justify="right")
+    table.add_column("Base -> Dyn%", justify="right")
+    table.add_column("Pool $", justify="right")
+    table.add_column("Bet Mode")
+    table.add_column("Reason")
+
+    for d in plan.decisions.values():
+        m = d.metrics
+        wl = f"{m.wins}W/{m.losses}L" if m.trades > 0 else "0/0"
+        pnl_s = f"{m.net_pnl:+.2f} ({m.roi * 100:+.1f}%)" if m.trades > 0 else "-"
+        roll_s = f"{m.rolling_pnl:+.2f} / DD${m.drawdown_usdc:.2f}" if m.trades > 0 else "-"
+        pct_s = f"{d.base_weight_pct * 100:.0f}% -> {d.allocated_budget_pct * 100:.1f}%"
+        pool_s = f"${d.allocated_budget_usdc:.2f}" if d.allocated_budget_usdc is not None else "-"
+        bet_s = (
+            f"{d.bet_size_mode.value} ({d.risk_scale:.2f}x)"
+            if d.bet_size_mode.value == "PERCENTAGE"
+            else d.bet_size_mode.value
+        )
+        table.add_row(
+            f"{d.label}\n[dim]{d.strategy_id}[/dim]",
+            format_tier_badge(d.tier),
+            wl,
+            pnl_s,
+            roll_s,
+            pct_s,
+            pool_s,
+            bet_s,
+            d.reason,
+        )
+    console.print(table)
+
+    events = TradeStore.query_recent_risk_events(db_path, limit=8) if db_path.exists() else []
+    if events:
+        ev_tbl = Table(title="Recent Risk Tier Events", header_style="bold magenta")
+        ev_tbl.add_column("Time (BJ)")
+        ev_tbl.add_column("Strategy")
+        ev_tbl.add_column("Transition")
+        ev_tbl.add_column("Dyn%")
+        ev_tbl.add_column("Reason")
+        for ev in events:
+            ev_tbl.add_row(
+                str(ev["ts_bj"]),
+                str(ev["strategy_id"]),
+                f"{ev['prev_tier'] or 'INIT'} -> {ev['new_tier']}",
+                f"{float(ev['allocated_budget_pct']) * 100:.1f}%",
+                str(ev["reason"]),
+            )
+        console.print(ev_tbl)
+
+
+@risk_app.command("status")
+def risk_status(
+    manifest: Annotated[
+        Path,
+        typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
+    ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
+    db_path: Annotated[
+        Path | None,
+        typer.Option("--db-path", help="Override SQLite DB path."),
+    ] = None,
+    wallet: Annotated[
+        float | None,
+        typer.Option("--wallet", help="Reference wallet equity (USDC) for dollar preview."),
+    ] = None,
+) -> None:
+    """Inspect live portfolio risk tiers, dynamic % pools, bet modes, and audit history."""
+    plan, eff_db = _evaluate_manifest_risk(
+        manifest, db_path=db_path, wallet_equity_usdc=wallet, apply=False
+    )
+    _render_risk_plan_table(plan, eff_db)
+
+
+@risk_app.command("evaluate")
+def risk_evaluate(
+    manifest: Annotated[
+        Path,
+        typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
+    ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
+    db_path: Annotated[
+        Path | None,
+        typer.Option("--db-path", help="Override SQLite DB path."),
+    ] = None,
+    wallet: Annotated[
+        float | None,
+        typer.Option("--wallet", help="Reference wallet equity (USDC) for evaluation."),
+    ] = None,
+    apply: Annotated[
+        bool,
+        typer.Option("--apply", help="Persist evaluated risk states & events into SQLite."),
+    ] = False,
+) -> None:
+    """Evaluate (dry-run by default, or --apply) portfolio risk tiers against SQLite ledger."""
+    plan, eff_db = _evaluate_manifest_risk(
+        manifest, db_path=db_path, wallet_equity_usdc=wallet, apply=apply
+    )
+    _render_risk_plan_table(plan, eff_db)
+    if apply:
+        console.print(f"[green]Persisted portfolio risk state to {eff_db}.[/green]")
+
+
+@risk_app.command("demote")
+def risk_demote(
+    strategy_id: Annotated[str, typer.Argument(help="StrategyId to demote to Shadow Paper.")],
+    manifest: Annotated[
+        Path,
+        typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
+    ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
+    db_path: Annotated[
+        Path | None,
+        typer.Option("--db-path", help="Override SQLite DB path."),
+    ] = None,
+    reason: Annotated[
+        str,
+        typer.Option("--reason", "-r", help="Audit reason for manual demotion."),
+    ] = "manual_demote_to_paper",
+) -> None:
+    """Demote a live strategy to Shadow Paper immediately (hot-applied by running service)."""
+    from datetime import UTC, datetime
+
+    from poly_mm.risk_allocator import BetSizeMode, PersistedRiskState, RiskTier
+    from poly_mm.service import load_service_manifest
+    from poly_mm.storage import TradeStore
+
+    loaded = load_service_manifest(manifest)
+    eff_db = Path(db_path) if db_path is not None else Path(loaded.db_path)
+    prev_map = TradeStore.query_strategy_risk_states(eff_db) if eff_db.exists() else {}
+    prev = prev_map.get(strategy_id)
+    now_utc = datetime.now(UTC).isoformat()
+
+    TradeStore.upsert_strategy_risk_state(
+        eff_db,
+        PersistedRiskState(
+            strategy_id=strategy_id,
+            tier=RiskTier.DEMOTED_PAPER,
+            allocated_budget_pct=0.0,
+            bet_size_mode=BetSizeMode.PAPER_ONLY,
+            risk_scale=0.0,
+            reason=reason,
+            updated_at_utc=now_utc,
+            demoted_at_utc=now_utc,
+            evaluation_epoch_utc=prev.evaluation_epoch_utc if prev else None,
+            manual_override="FORCE_PAPER",
+        ),
+    )
+    TradeStore.record_risk_tier_event(
+        eff_db,
+        strategy_id=strategy_id,
+        prev_tier=prev.tier.value if prev else None,
+        new_tier=RiskTier.DEMOTED_PAPER.value,
+        allocated_budget_pct=0.0,
+        bet_size_mode=BetSizeMode.PAPER_ONLY.value,
+        reason=reason,
+    )
+    console.print(
+        f"[bold red]Demoted {strategy_id} -> DEMOTED_PAPER[/bold red] in {eff_db} "
+        "(running service hot-applies on next rebalance tick)."
+    )
+
+
+@risk_app.command("promote")
+def risk_promote(
+    strategy_id: Annotated[
+        str, typer.Argument(help="StrategyId to promote back to live probation.")
+    ],
+    manifest: Annotated[
+        Path,
+        typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
+    ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
+    db_path: Annotated[
+        Path | None,
+        typer.Option("--db-path", help="Override SQLite DB path."),
+    ] = None,
+    reason: Annotated[
+        str,
+        typer.Option("--reason", "-r", help="Audit reason for promoting back to probation."),
+    ] = "manual_promote_probation",
+) -> None:
+    """Promote a paper-demoted strategy back to live minimum-quota probation."""
+    from datetime import UTC, datetime
+
+    from poly_mm.risk_allocator import BetSizeMode, PersistedRiskState, RiskTier
+    from poly_mm.service import load_service_manifest
+    from poly_mm.storage import TradeStore
+
+    loaded = load_service_manifest(manifest)
+    eff_db = Path(db_path) if db_path is not None else Path(loaded.db_path)
+    prev_map = TradeStore.query_strategy_risk_states(eff_db) if eff_db.exists() else {}
+    prev = prev_map.get(strategy_id)
+    now_utc = datetime.now(UTC).isoformat()
+    min_pct = loaded.portfolio_risk.small_loss_min_pct
+
+    TradeStore.upsert_strategy_risk_state(
+        eff_db,
+        PersistedRiskState(
+            strategy_id=strategy_id,
+            tier=RiskTier.SMALL_LOSS,
+            allocated_budget_pct=min_pct,
+            bet_size_mode=BetSizeMode.MIN_FLOOR,
+            risk_scale=0.5,
+            reason=reason,
+            updated_at_utc=now_utc,
+            demoted_at_utc=None,
+            evaluation_epoch_utc=now_utc,
+            manual_override="PROBATION",
+        ),
+    )
+    TradeStore.record_risk_tier_event(
+        eff_db,
+        strategy_id=strategy_id,
+        prev_tier=prev.tier.value if prev else None,
+        new_tier=RiskTier.SMALL_LOSS.value,
+        allocated_budget_pct=min_pct,
+        bet_size_mode=BetSizeMode.MIN_FLOOR.value,
+        reason=reason,
+    )
+    console.print(
+        f"[bold green]Promoted {strategy_id} -> SMALL_LOSS (probation {min_pct:.0%}, min-bet)"
+        f"[/bold green] in {eff_db}.\n"
+        "[dim]Note: if the strategy booted in ShadowPaper mode at service startup, "
+        "restart poly-mm.service cleanly when flat to re-attach live execution.[/dim]"
     )

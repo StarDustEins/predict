@@ -897,7 +897,8 @@ def test_unified_hybrid_manifest_shadow_paper_isolation_and_h1_no_tp_lock(
         for paper_slot in runtime.slots[6:]:
             assert isinstance(paper_slot.strategy, ShadowPaperBuyOnlyMMStrategy)
         assert runtime.slots[1].params.pure_poly is not None
-        assert runtime.slots[1].params.pure_poly.get("early_tranche_enabled") is True
+        assert runtime.slots[1].params.pure_poly.get("early_tranche_enabled") is False
+        assert runtime.portfolio_risk.enabled is True
         assert runtime.slots[3].params.strategy_type == "twap_endgame"
         assert runtime.slots[4].params.strategy_type == "twap_endgame"
         assert runtime.slots[5].params.strategy_type == "twap_endgame"

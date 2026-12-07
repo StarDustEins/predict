@@ -282,6 +282,25 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self._archived_blocked_by_reason: dict[str, int] = {}
         self._archived_windows: deque[tuple[str, dict[str, Any]]] = deque(maxlen=32)
 
+        # Permanent dynamic portfolio risk-control overrides & hot-demotion state
+        self._risk_tier: str | None = None
+        self._risk_reason: str = ""
+        self._dynamic_budget_pct_override: float | None = None
+        self._risk_scale_override: float = 1.0
+        self._force_min_bet_override: bool = False
+        self._demoted_to_paper: bool = False
+        self._demoted_window_cids: set[str] = set()
+        self._demoted_shadow_orders: dict[str, dict[str, Any]] = {}
+        self._demoted_shadow_merges: list[tuple[str, float, int]] = []
+        self._demoted_window_cost: dict[str, float] = {}
+        self._demoted_window_side: dict[str, str] = {}
+        self._demoted_settled_cids: set[str] = set()
+        self._demoted_order_seq: int = 0
+        self._demoted_paper_wins: int = 0
+        self._demoted_paper_losses: int = 0
+        self._demoted_paper_pnl: float = 0.0
+        self._demoted_paper_volume_usdc: float = 0.0
+
     @property
     def use_binance_feed(self) -> bool:
         """Whether this strategy consumes an external Binance spot feed."""
@@ -522,12 +541,71 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         return self._live_cumulative_pnl
 
     def effective_allocated_budget_pct(self) -> float | None:
-        """Return dynamic wallet-equity share in (0, 1] if configured, else None."""
+        """Return dynamic wallet-equity share in [0, 1] if configured, else None."""
+        if self._dynamic_budget_pct_override is not None:
+            return max(0.0, float(self._dynamic_budget_pct_override))
         if self.config.allocated_budget_pct is not None:
             return float(self.config.allocated_budget_pct)
         if self.params.allocated_budget_pct is not None:
             return float(self.params.allocated_budget_pct)
         return None
+
+    @property
+    def risk_tier(self) -> str | None:
+        return self._risk_tier
+
+    @property
+    def is_demoted_to_paper(self) -> bool:
+        return self._demoted_to_paper
+
+    def apply_risk_directive(
+        self,
+        *,
+        tier: str,
+        allocated_budget_pct: float,
+        risk_scale: float = 1.0,
+        force_min_bet: bool = False,
+        demoted_to_paper: bool = False,
+        reason: str = "",
+    ) -> None:
+        """Apply live portfolio risk-control directive (safe to call on main asyncio thread)."""
+        was_demoted = self._demoted_to_paper
+        self._risk_tier = str(tier)
+        self._risk_reason = str(reason)
+        self._dynamic_budget_pct_override = max(0.0, min(1.0, float(allocated_budget_pct)))
+        self._risk_scale_override = max(0.0, min(1.5, float(risk_scale)))
+        self._force_min_bet_override = bool(force_min_bet)
+        self._demoted_to_paper = bool(demoted_to_paper)
+
+        if self._demoted_to_paper and not was_demoted:
+            # Hot-demote: cancel all resting live BUILD orders; leave existing live positions
+            # untouched so they finish/merge/redeem naturally, and mark flat windows as paper.
+            for cid, ctx in self._windows.items():
+                has_live_pos = (
+                    ctx.sm.up_shares > self.params.dust_shares
+                    or ctx.sm.dn_shares > self.params.dust_shares
+                    or ctx.sm.merged_shares > 0.0
+                    or cid in self._live_window_cost
+                )
+                ao = ctx.sm.active_order
+                if ao is not None and ao.intent == OrderIntent.BUILD:
+                    order_cid = ao.client_order_id
+                    if order_cid not in self._demoted_shadow_orders:
+                        if order_cid in self._unaccepted_cids:
+                            self._deferred_emergency_cancels[order_cid] = "risk_demoted_paper"
+                        else:
+                            self._pending_cancel_cids.add(order_cid)
+                            self._cancel_reasons[order_cid] = "risk_demoted_paper"
+                            try:
+                                self.cancel_order(ClientOrderId(order_cid))
+                            except RuntimeError:
+                                pass
+                if not has_live_pos and ao is None:
+                    self._demoted_window_cids.add(cid)
+        elif not self._demoted_to_paper and was_demoted:
+            # Promoted back from hot-demoted paper to live probation; keep already-active
+            # paper windows finishing in paper, while future windows trade live.
+            pass
 
     def _total_wallet_equity_usdc(self) -> float | None:
         """Total live portfolio equity (wallet free + locked + own/sibling open + pending)."""
@@ -536,7 +614,11 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             return None
         pair = self._account_balance_pair()
         locked = max(0.0, pair[1] - pair[0]) if pair is not None else 0.0
-        open_inv = sum(ctx.sm.open_inventory_value_usdc() for ctx in self._windows.values())
+        open_inv = sum(
+            ctx.sm.open_inventory_value_usdc()
+            for cid, ctx in self._windows.items()
+            if cid not in self._demoted_window_cids
+        )
         pending_redeem = self._pending_redeem_total()
         sibling_locked = (
             max(0.0, float(self.config.sibling_locked_collateral_fn()))
@@ -583,7 +665,11 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
 
     def locked_collateral_usdc(self) -> float:
         """Open inventory + pending redeems + provisional recycled credit owned by this strategy."""
-        open_inv = sum(ctx.sm.open_inventory_value_usdc() for ctx in self._windows.values())
+        open_inv = sum(
+            ctx.sm.open_inventory_value_usdc()
+            for cid, ctx in self._windows.items()
+            if cid not in self._demoted_window_cids
+        )
         return open_inv + self._pending_redeem_total() + max(0.0, self._recycled_cash_credit)
 
     def _tg_strategy_label(self) -> str | None:
@@ -736,6 +822,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             allow_withdrawal_rebase=self._allow_withdrawal_rebase(),
             allow_hwm_update=self._allow_hwm_update(),
             session_risk_mult=sess.risk_mult * chop_mult,
+            portfolio_risk_scale=self._risk_scale_override,
+            force_min_bet=self._force_min_bet_override,
         )
         if rebased and self._bankroll_tracker.peak_equity_usdc is not None:
             self.log.warning(
@@ -829,6 +917,9 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         _ = ts_ns
         sm = ctx.sm
         cid = ctx.condition_id
+        if cid in self._demoted_window_cids:
+            self._settle_demoted_paper_window(ctx)
+            return
         total_cost = self._live_window_cost.pop(cid, 0.0)
         first_side = self._live_window_side.pop(cid, None)
 
@@ -974,6 +1065,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     cumulative_pnl=self._sizing_cumulative_pnl(),
                     allow_withdrawal_rebase=self._allow_withdrawal_rebase(),
                     allow_hwm_update=self._allow_hwm_update(),
+                    portfolio_risk_scale=self._risk_scale_override,
+                    force_min_bet=self._force_min_bet_override,
                 )
 
     # ------------------------------------------------------------------
@@ -1040,10 +1133,12 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
 
     def on_time_event(self, event: TimeEvent) -> None:
         """Handle native NautilusTrader periodic housekeeping timers."""
+        now_ns = self._now_ns(event.ts_event)
+        if self._demoted_shadow_orders or self._demoted_shadow_merges:
+            self._step_demoted_paper_orders(now_ns)
         if event.name == "window_housekeeping":
-            self._prune_expired_windows(self._now_ns(event.ts_event))
+            self._prune_expired_windows(now_ns)
         elif event.name == "live_heartbeat":
-            now_ns = self._now_ns(event.ts_event)
             self.log.info(self.format_live_heartbeat_line(now_ns))
 
     def format_live_heartbeat_line(self, now_ns: int) -> str:
@@ -1113,6 +1208,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                         session_risk_mult=(
                             (sess_prof.risk_mult if sess_prof is not None else 1.0) * chop_mult
                         ),
+                        portfolio_risk_scale=self._risk_scale_override,
+                        force_min_bet=self._force_min_bet_override,
                     )
             if dec is not None:
                 sz_str = f" {dec.format_heartbeat()}"
@@ -1122,13 +1219,19 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             if self._use_binance_feed
             else "feed=poly-native"
         )
+        tier_str = ""
+        if self._risk_tier is not None:
+            pct = self.effective_allocated_budget_pct()
+            pct_tag = f"({pct * 100.0:.0f}%)" if pct is not None else ""
+            tier_str = f" tier={self._risk_tier}{pct_tag}"
+        prefix = "DEMOTED-PAPER" if self._demoted_to_paper else "LIVE"
         return (
-            f"[LIVE {self.params.symbol.upper()} {self.params.interval_mins}m] "
+            f"[{prefix} {self.params.symbol.upper()} {self.params.interval_mins}m] "
             f"{feed_str} free_pusd={free_str} "
             f"active_win={len(self._windows)} orders={m['orders_submitted']} "
             f"fills={m['maker_fills']}M/{m['taker_fills']}T "
             f"merges={m['merged_shares']:.1f}sh fees=${m['total_fees']:.4f}"
-            f"{sess_str}{chop_str}{eth_str}{top_block}{ma_str}{sz_str}"
+            f"{sess_str}{chop_str}{eth_str}{top_block}{ma_str}{sz_str}{tier_str}"
         )
 
     def on_instrument_close(self, close: InstrumentClose) -> None:
@@ -1501,6 +1604,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             return
 
         ts_ns = self._now_ns(quote.ts_event)
+        if self._demoted_shadow_orders or self._demoted_shadow_merges:
+            self._step_demoted_paper_orders(ts_ns)
 
         if (
             self._use_binance_feed
@@ -1985,6 +2090,32 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         )
 
     def _execute_actions(self, ctx: _WindowContext, actions: list[Action], ts_ns: int) -> None:
+        if ctx.condition_id in self._demoted_window_cids:
+            self._execute_demoted_paper_actions(ctx, actions, ts_ns)
+            return
+        if self._demoted_to_paper:
+            has_live_pos = (
+                ctx.sm.up_shares > self.params.dust_shares
+                or ctx.sm.dn_shares > self.params.dust_shares
+                or ctx.sm.merged_shares > 0.0
+                or ctx.condition_id in self._live_window_cost
+            )
+            if not has_live_pos and ctx.sm.active_order is None:
+                self._demoted_window_cids.add(ctx.condition_id)
+                self._execute_demoted_paper_actions(ctx, actions, ts_ns)
+                return
+            # Window already holds live inventory: block any new BUILD, allow live exits/cancels.
+            actions = [
+                a
+                for a in actions
+                if not (
+                    isinstance(a, (PlaceMakerBid, PlaceTakerBuy))
+                    and a.intent == OrderIntent.BUILD
+                )
+            ]
+            if not actions:
+                return
+
         for action in actions:
             if isinstance(action, CancelOrder):
                 cid = action.client_order_id
@@ -2166,6 +2297,268 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
 
             elif isinstance(action, RequestMerge):
                 self._handle_merge_request(action.condition_id, action.matched_shares, ts_ns)
+
+    # ------------------------------------------------------------------
+    # Hot-Demoted In-Process Shadow Paper Execution (Zero Live Orders)
+    # ------------------------------------------------------------------
+
+    def _execute_demoted_paper_actions(
+        self,
+        ctx: _WindowContext,
+        actions: list[Action],
+        ts_ns: int,
+    ) -> None:
+        """Simulate actions locally in PAPER mode for a risk-demoted strategy window."""
+        for action in actions:
+            if isinstance(action, CancelOrder):
+                rec = self._demoted_shadow_orders.get(action.client_order_id)
+                if rec is None or rec["cancel_at_ns"] is not None:
+                    continue
+                rec["cancel_at_ns"] = ts_ns + 120_000_000
+                self._pending_cancel_cids.add(action.client_order_id)
+            elif isinstance(action, PlaceMakerBid):
+                if (
+                    self.params.min_order_shares > 0.0
+                    and action.size < self.params.min_order_shares - 1e-9
+                ):
+                    ctx.sm._record_blocked("below_min_order_size")
+                    continue
+                self._demoted_order_seq += 1
+                cid = f"DEMP-{self.strategy_id.value}-{self._demoted_order_seq}"
+                self._order_to_window[cid] = (ctx.condition_id, action.intent)
+                self._order_outcome_map[cid] = action.outcome
+                ctx.sm.on_order_acked(
+                    client_order_id=cid,
+                    outcome=action.outcome,
+                    price=action.price,
+                    size=action.size,
+                    intent=action.intent,
+                    ts_ns=ts_ns,
+                )
+                self._orders_submitted += 1
+                self._demoted_shadow_orders[cid] = {
+                    "cid": cid,
+                    "condition_id": ctx.condition_id,
+                    "outcome": action.outcome,
+                    "intent": action.intent,
+                    "is_taker": False,
+                    "limit_price": action.price,
+                    "qty": action.size,
+                    "ready_ts_ns": ts_ns + 120_000_000,
+                    "accepted": False,
+                    "cancel_at_ns": None,
+                }
+            elif isinstance(action, PlaceTakerBuy):
+                if (
+                    self.params.min_order_shares > 0.0
+                    and action.shares < self.params.min_order_shares - 1e-9
+                ):
+                    ctx.sm._record_blocked("below_min_order_size")
+                    continue
+                self._demoted_order_seq += 1
+                cid = f"DEMP-{self.strategy_id.value}-{self._demoted_order_seq}"
+                self._order_to_window[cid] = (ctx.condition_id, action.intent)
+                self._order_outcome_map[cid] = action.outcome
+                ctx.sm.on_taker_submitted(cid, ts_ns, shares=action.shares, intent=action.intent)
+                self._orders_submitted += 1
+                self._demoted_shadow_orders[cid] = {
+                    "cid": cid,
+                    "condition_id": ctx.condition_id,
+                    "outcome": action.outcome,
+                    "intent": action.intent,
+                    "is_taker": True,
+                    "limit_price": action.max_price,
+                    "qty": action.shares,
+                    "ready_ts_ns": ts_ns + 200_000_000,
+                    "accepted": False,
+                    "cancel_at_ns": None,
+                }
+            elif isinstance(action, RequestMerge):
+                self._demoted_shadow_merges.append(
+                    (
+                        action.condition_id,
+                        action.matched_shares,
+                        ts_ns + int(self.params.merge_poll_sec * 1_000_000_000),
+                    )
+                )
+
+    def _step_demoted_paper_orders(self, now_ns: int) -> None:
+        if now_ns <= 0:
+            return
+        if self._demoted_shadow_merges:
+            still: list[tuple[str, float, int]] = []
+            for cond_id, m_sh, confirm_ns in self._demoted_shadow_merges:
+                if now_ns >= confirm_ns:
+                    ctx = self._windows.get(cond_id)
+                    if ctx is not None:
+                        actual = min(m_sh, ctx.sm.matched_shares)
+                        if actual > 0.0:
+                            ctx.sm.on_merge_confirmed(actual)
+                else:
+                    still.append((cond_id, m_sh, confirm_ns))
+            self._demoted_shadow_merges = still
+
+        if not self._demoted_shadow_orders:
+            return
+        to_remove: list[str] = []
+        followup_cids: list[str] = []
+        for cid, rec in list(self._demoted_shadow_orders.items()):
+            ctx = self._windows.get(rec["condition_id"])
+            if ctx is None:
+                to_remove.append(cid)
+                self._pending_cancel_cids.discard(cid)
+                continue
+            book = ctx.book_up if rec["outcome"] == "Up" else ctx.book_dn
+            if rec["is_taker"]:
+                if now_ns < rec["ready_ts_ns"]:
+                    continue
+                to_remove.append(cid)
+                if book is not None and 0.0 < book.ask <= rec["limit_price"] + 1e-9:
+                    fill_px = book.ask
+                    fee = (
+                        rec["qty"]
+                        * self.params.taker_fee_theta
+                        * fill_px
+                        * max(0.0, 1.0 - fill_px)
+                    )
+                    self._apply_demoted_paper_fill(ctx, rec, fill_px, fee, now_ns, adverse=False)
+                    followup_cids.append(ctx.condition_id)
+                else:
+                    ctx.sm.on_order_rejected(
+                        client_order_id=cid,
+                        reason="demoted_paper_fak_no_match",
+                        ts_ns=now_ns,
+                        intent=rec["intent"],
+                    )
+                continue
+            if not rec["accepted"] and now_ns >= rec["ready_ts_ns"]:
+                rec["accepted"] = True
+                ctx.sm.on_order_venue_accepted(cid, now_ns)
+            if (
+                rec["accepted"]
+                and book is not None
+                and 0.0 < book.ask <= rec["limit_price"] + 1e-9
+            ):
+                adverse = rec["cancel_at_ns"] is not None
+                to_remove.append(cid)
+                self._pending_cancel_cids.discard(cid)
+                self._apply_demoted_paper_fill(
+                    ctx, rec, rec["limit_price"], 0.0, now_ns, adverse=adverse
+                )
+                followup_cids.append(ctx.condition_id)
+                continue
+            if rec["cancel_at_ns"] is not None and now_ns >= rec["cancel_at_ns"]:
+                to_remove.append(cid)
+                self._pending_cancel_cids.discard(cid)
+                ctx.sm.on_order_canceled(cid)
+
+        for cid in to_remove:
+            self._demoted_shadow_orders.pop(cid, None)
+
+        for cond_id in dict.fromkeys(followup_cids):
+            ctx = self._windows.get(cond_id)
+            if ctx is not None:
+                merge_act = ctx.sm.check_merge(now_ns)
+                if merge_act is not None:
+                    self._execute_demoted_paper_actions(ctx, [merge_act], now_ns)
+
+    def _apply_demoted_paper_fill(
+        self,
+        ctx: _WindowContext,
+        rec: dict[str, Any],
+        fill_px: float,
+        fee: float,
+        ts_ns: int,
+        *,
+        adverse: bool,
+    ) -> None:
+        cid = rec["cid"]
+        self._demoted_window_cost[ctx.condition_id] = (
+            self._demoted_window_cost.get(ctx.condition_id, 0.0) + rec["qty"] * fill_px + fee
+        )
+        if ctx.condition_id not in self._demoted_window_side:
+            self._demoted_window_side[ctx.condition_id] = rec["outcome"]
+        ctx.sm.on_fill(
+            outcome=rec["outcome"],
+            qty=rec["qty"],
+            price=fill_px,
+            is_taker=rec["is_taker"],
+            ts_ns=ts_ns,
+            fee=fee,
+            client_order_id=cid,
+            intent=rec["intent"],
+            order_closed=True,
+        )
+        if self._store is not None:
+            self._store.record_fill(
+                mode="PAPER",
+                symbol=self.params.symbol,
+                interval_mins=self.params.interval_mins,
+                condition_id=ctx.condition_id,
+                order_id=cid,
+                outcome=rec["outcome"],
+                side="BUY",
+                intent=rec["intent"].value,
+                liquidity="TAKER" if rec["is_taker"] else "MAKER",
+                qty=rec["qty"],
+                price=fill_px,
+                fee=fee,
+                adverse_inflight=adverse,
+                spot_mid=self._last_spot_mid,
+                strategy_id=str(self.strategy_id),
+            )
+
+    def _settle_demoted_paper_window(self, ctx: _WindowContext) -> None:
+        cid = ctx.condition_id
+        self._demoted_window_cids.discard(cid)
+        if cid in self._demoted_settled_cids:
+            return
+        self._demoted_settled_cids.add(cid)
+        for oid, rec in list(self._demoted_shadow_orders.items()):
+            if rec["condition_id"] == cid:
+                self._demoted_shadow_orders.pop(oid, None)
+                self._pending_cancel_cids.discard(oid)
+        self._demoted_shadow_merges = [m for m in self._demoted_shadow_merges if m[0] != cid]
+        sm = ctx.sm
+        total_cost = self._demoted_window_cost.pop(cid, 0.0)
+        first_side = self._demoted_window_side.pop(cid, None)
+        winner, resolution_source, spot_open, spot_close = self._resolve_window_winner(ctx)
+        unmerged_payout = (
+            sm.up_shares if winner == "Up" else (sm.dn_shares if winner == "Down" else 0.0)
+        )
+        payout = sm.merged_shares + unmerged_payout
+        net_pnl = payout - total_cost
+        if total_cost > 0.0 or sm.maker_fills + sm.taker_fills > 0:
+            self._demoted_paper_volume_usdc += total_cost
+            if net_pnl > 1e-6:
+                self._demoted_paper_wins += 1
+            elif net_pnl < -1e-6:
+                self._demoted_paper_losses += 1
+            self._demoted_paper_pnl += net_pnl
+        if self._store is not None:
+            self._store.record_window_result(
+                mode="PAPER",
+                symbol=self.params.symbol,
+                interval_mins=self.params.interval_mins,
+                condition_id=cid,
+                winner=winner or "Unknown",
+                resolution_source=resolution_source,
+                side_traded=first_side or "",
+                spot_open=spot_open,
+                spot_close=spot_close,
+                up_shares=sm.up_shares,
+                dn_shares=sm.dn_shares,
+                merged_shares=sm.merged_shares,
+                total_cost=total_cost,
+                total_fees=sm.total_fees,
+                payout=payout,
+                net_pnl=net_pnl,
+                cumulative_pnl=self._demoted_paper_pnl,
+                maker_fills=sm.maker_fills,
+                taker_fills=sm.taker_fills,
+                flips=sm.flips,
+                strategy_id=str(self.strategy_id),
+            )
 
     def _make_price(self, instrument_id: InstrumentId, value: float) -> Price:
         inst = self.cache.instrument(instrument_id)

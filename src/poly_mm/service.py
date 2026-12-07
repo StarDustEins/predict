@@ -55,12 +55,21 @@ from poly_mm.node import (
     build_sandbox_exec_config,
 )
 from poly_mm.paper import PaperBuyOnlyMMStrategy, ShadowPaperBuyOnlyMMStrategy
+from poly_mm.risk_allocator import (
+    PersistedRiskState,
+    PortfolioAllocationPlan,
+    PortfolioRiskConfig,
+    RiskTier,
+    evaluate_portfolio_risk,
+)
 from poly_mm.storage import TradeStore
 from poly_mm.strategy import BuyOnlyFavoriteMMStrategy
 from poly_mm.telegram import (
     TelegramCommandPoller,
     TelegramNotifier,
     format_paper_monitors_card,
+    format_risk_allocation_card,
+    format_risk_tier_change_alert,
     format_service_lifecycle_alert,
     format_service_status_card,
     format_tg_help_card,
@@ -207,6 +216,9 @@ class ServiceManifest(BaseModel):
     paper_monitors: list[PaperMonitorSpec] = Field(default_factory=list)
     database: dict[str, Any] | None = None
     streaming: dict[str, Any] | None = None
+    portfolio_risk: PortfolioRiskConfig = Field(
+        default_factory=lambda: PortfolioRiskConfig(enabled=False)
+    )
     strategies: list[StrategySlotSpec]
 
     @field_validator("backend", mode="before")
@@ -766,6 +778,7 @@ class ResolvedStrategySlot:
     strategy: BuyOnlyFavoriteMMStrategy
     mode: Literal["live", "paper"] = "live"
     allocated_budget_pct: float | None = None
+    demoted_from_live: bool = False
 
 
 @dataclass
@@ -797,6 +810,11 @@ class MultiStrategyRuntime:
     tg_notify_summary: bool = True
     tg_include_paper_monitors: bool = True
     paper_monitors: list[PaperMonitorSpec] = field(default_factory=list)
+    db_path: Path | None = None
+    portfolio_risk: PortfolioRiskConfig = field(
+        default_factory=lambda: PortfolioRiskConfig(enabled=False)
+    )
+    last_risk_plan: PortfolioAllocationPlan | None = None
     started_monotonic: float = field(default_factory=time.monotonic)
 
     @property
@@ -1028,6 +1046,18 @@ class MultiStrategyRuntime:
             in_proc_paper or (self.tg_include_paper_monitors and self.paper_monitors)
         )
         table.add_row(
+            "Portfolio Risk",
+            (
+                f"Enabled (rebalance={self.portfolio_risk.rebalance_interval_sec:.0f}s | "
+                f"small_loss={self.portfolio_risk.small_loss_min_pct:.0%}-"
+                f"{self.portfolio_risk.small_loss_max_pct:.0%} min-bet | "
+                f"major_loss>={self.portfolio_risk.major_loss_pool_pct:.0%}/"
+                f"${self.portfolio_risk.major_loss_min_usdc:.0f} -> PAPER)"
+            )
+            if self.portfolio_risk.enabled
+            else "Disabled (static manifest pct)",
+        )
+        table.add_row(
             "TG Alerts",
             f"summary={'on' if self.tg_notify_summary else 'off'} ({self.tg_summary_mins}m) | "
             f"lifecycle={'on' if self.tg_notify_lifecycle else 'off'} | "
@@ -1035,7 +1065,7 @@ class MultiStrategyRuntime:
             f"settlements={settle_on}/{n_strats} | "
             f"cb={cb_on}/{n_strats} | "
             f"paper={'on (summary-only)' if has_paper_tg else 'off'} | "
-            f"commands=on (/summary /paper /status /help)",
+            f"commands=on (/summary /risk /paper /status /help)",
         )
         return table
 
@@ -1054,15 +1084,179 @@ class MultiStrategyRuntime:
                 return free_val
         return None
 
+    def _current_wallet_equity_usdc(self) -> float | None:
+        for slot in self.slots:
+            if slot.mode == "live" and not slot.demoted_from_live:
+                eq = slot.strategy._total_wallet_equity_usdc()
+                if eq is not None and eq > 0.0:
+                    return eq
+        return self._current_free_usdc()
+
+    def _effective_db_path(self) -> Path | None:
+        if self.store is not None:
+            return self.store.db_path
+        return self.db_path
+
+    def rebalance_portfolio_risk(
+        self,
+        *,
+        persist: bool = True,
+        notify: bool = True,
+    ) -> PortfolioAllocationPlan | None:
+        """Evaluate live performance, update dynamic % pools, min-bet floors & paper demotions."""
+        if not self.portfolio_risk.enabled or self.mode != "live":
+            return None
+
+        governed_slots = [
+            slot for slot in self.slots if slot.mode == "live" or slot.demoted_from_live
+        ]
+        if not governed_slots:
+            return None
+
+        db_path = self._effective_db_path()
+        prev_states = (
+            TradeStore.query_strategy_risk_states(db_path)
+            if db_path is not None and db_path.exists()
+            else {}
+        )
+
+        # Normalize base weights if manifest omits allocated_budget_pct on any live slot
+        raw_bases = [
+            (
+                float(slot.allocated_budget_pct)
+                if slot.allocated_budget_pct is not None and slot.allocated_budget_pct > 0.0
+                else 1.0 / len(governed_slots)
+            )
+            for slot in governed_slots
+        ]
+        base_sum = sum(raw_bases) or 1.0
+        norm_bases = [b / base_sum if base_sum > 1.0 else b for b in raw_bases]
+
+        metrics_list = []
+        for slot, base_w in zip(governed_slots, norm_bases, strict=True):
+            sid = str(slot.strategy_id)
+            prev = prev_states.get(sid)
+            if db_path is not None and db_path.exists():
+                m = TradeStore.build_strategy_performance_metrics(
+                    db_path,
+                    strategy_id=sid,
+                    label=slot.label or sid,
+                    base_weight_pct=base_w,
+                    rolling_window=self.portfolio_risk.rolling_window_trades,
+                    since_utc=prev.evaluation_epoch_utc if prev is not None else None,
+                    demoted_at_utc=prev.demoted_at_utc if prev is not None else None,
+                )
+            else:
+                from poly_mm.risk_allocator import StrategyPerformanceMetrics
+
+                m = StrategyPerformanceMetrics(
+                    strategy_id=sid,
+                    label=slot.label or sid,
+                    base_weight_pct=base_w,
+                )
+            metrics_list.append(m)
+
+        wallet_eq = self._current_wallet_equity_usdc()
+        plan = evaluate_portfolio_risk(
+            metrics_list,
+            previous_states=prev_states,
+            wallet_equity_usdc=wallet_eq,
+            config=self.portfolio_risk,
+        )
+        self.last_risk_plan = plan
+
+        bj_now = datetime.now(timezone(timedelta(hours=8))).strftime("%m-%d %H:%M:%S")
+        for slot in governed_slots:
+            sid = str(slot.strategy_id)
+            dec = plan.decisions.get(sid)
+            if dec is None:
+                continue
+            if not isinstance(slot.strategy, ShadowPaperBuyOnlyMMStrategy):
+                slot.strategy.apply_risk_directive(
+                    tier=dec.tier.value,
+                    allocated_budget_pct=dec.allocated_budget_pct,
+                    risk_scale=dec.risk_scale,
+                    force_min_bet=dec.force_min_bet,
+                    demoted_to_paper=dec.demoted_to_paper,
+                    reason=dec.reason,
+                )
+            if persist and db_path is not None:
+                TradeStore.upsert_strategy_risk_state(
+                    db_path,
+                    PersistedRiskState(
+                        strategy_id=sid,
+                        tier=dec.tier,
+                        allocated_budget_pct=dec.allocated_budget_pct,
+                        bet_size_mode=dec.bet_size_mode,
+                        risk_scale=dec.risk_scale,
+                        reason=dec.reason,
+                        updated_at_utc=plan.evaluated_at_utc,
+                        demoted_at_utc=dec.demoted_at_utc,
+                        evaluation_epoch_utc=dec.evaluation_epoch_utc,
+                        manual_override=dec.manual_override,
+                    ),
+                )
+                if dec.changed:
+                    TradeStore.record_risk_tier_event(
+                        db_path,
+                        strategy_id=sid,
+                        prev_tier=dec.previous_tier.value if dec.previous_tier else None,
+                        new_tier=dec.tier.value,
+                        allocated_budget_pct=dec.allocated_budget_pct,
+                        bet_size_mode=dec.bet_size_mode.value,
+                        reason=dec.reason,
+                        wallet_equity_usdc=wallet_eq,
+                        net_pnl=dec.metrics.net_pnl,
+                        trades=dec.metrics.trades,
+                    )
+            if (
+                notify
+                and dec.changed
+                and self.portfolio_risk.notify_tier_changes
+                and self.notifier.enabled
+            ):
+                self.notifier.send(
+                    format_risk_tier_change_alert(
+                        time_bj=bj_now,
+                        decision=dec,
+                        wallet_equity_usdc=wallet_eq,
+                    )
+                )
+        return plan
+
+    def build_risk_card(self) -> str:
+        """Render the ``/risk`` Telegram card showing live dynamic risk tiers & shares."""
+        bj_now = datetime.now(timezone(timedelta(hours=8))).strftime("%m-%d %H:%M:%S")
+        plan = self.last_risk_plan
+        if plan is None and self.portfolio_risk.enabled:
+            plan = self.rebalance_portfolio_risk(persist=False, notify=False)
+        if plan is None:
+            return format_risk_allocation_card(
+                time_bj=bj_now,
+                wallet_equity_usdc=self._current_wallet_equity_usdc(),
+                decisions=[],
+                total_allocated_pct=0.0,
+                idle_cash_pct=1.0,
+            )
+        return format_risk_allocation_card(
+            time_bj=bj_now,
+            wallet_equity_usdc=plan.wallet_equity_usdc,
+            decisions=list(plan.decisions.values()),
+            total_allocated_pct=plan.total_allocated_pct,
+            idle_cash_pct=plan.idle_cash_pct,
+        )
+
     def _lifecycle_strategy_rows(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         for slot in self.slots:
             strat = slot.strategy
+            is_demoted = slot.demoted_from_live or strat.is_demoted_to_paper
+            eff_mode = "PAPER" if (slot.mode == "paper" or is_demoted) else "LIVE"
             budget_pct = (
-                strat.effective_allocated_budget_pct() if slot.mode == "live" else None
+                strat.effective_allocated_budget_pct() if eff_mode == "LIVE" else None
             )
             budget = (
-                strat.effective_allocated_budget_usdc() if slot.mode == "live" else None
+                strat.effective_allocated_budget_usdc() if eff_mode == "LIVE" else None
             )
             row: dict[str, Any] = {
                 "id": str(strat.strategy_id),
@@ -1070,11 +1264,15 @@ class MultiStrategyRuntime:
                 "strategy_type": strat.params.strategy_type,
                 "symbol": strat.params.symbol,
                 "interval_mins": strat.params.interval_mins,
-                "mode": slot.mode.upper(),
+                "mode": eff_mode,
                 "wins": strat._live_wins,
                 "losses": strat._live_losses,
                 "pnl": strat._live_cumulative_pnl,
             }
+            if is_demoted:
+                row["risk_tier"] = RiskTier.DEMOTED_PAPER.value
+            elif strat.risk_tier is not None:
+                row["risk_tier"] = strat.risk_tier
             if isinstance(strat, ShadowPaperBuyOnlyMMStrategy) and strat._shadow_volume_usdc > 0.0:
                 row["volume_usdc"] = strat._shadow_volume_usdc
             if budget_pct is not None:
@@ -1156,6 +1354,7 @@ class MultiStrategyRuntime:
             self.notifier,
             {
                 "summary": lambda: self.build_summary_card("SUMMARY"),
+                "risk": self.build_risk_card,
                 "paper": self.build_paper_card,
                 "status": self.build_status_card,
                 "help": format_tg_help_card,
@@ -1213,6 +1412,20 @@ class MultiStrategyRuntime:
                 )
                 await asyncio.sleep(3.0)
 
+    async def _risk_rebalance_loop(self) -> None:
+        """Periodic permanent portfolio risk-tiering & dynamic pool rebalance loop."""
+        interval_sec = max(5.0, float(self.portfolio_risk.rebalance_interval_sec))
+        while True:
+            await asyncio.sleep(interval_sec)
+            try:
+                self.rebalance_portfolio_risk(persist=not self.dry_run, notify=True)
+            except Exception as exc:
+                print(
+                    f"[RISK] portfolio rebalance error: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
     async def run_async(self, *, logger: Any | None = None) -> None:
         """Warm up optional Binance feeds, start worker, and run the LiveNode."""
         if self.node is None:
@@ -1226,9 +1439,12 @@ class MultiStrategyRuntime:
             )
         if self.worker is not None:
             await self.worker.start()
+        if self.portfolio_risk.enabled and self.mode == "live":
+            self.rebalance_portfolio_risk(persist=not self.dry_run, notify=False)
         self._emit_lifecycle_alert("STARTED")
         summary_task: asyncio.Task[None] | None = None
         command_task: asyncio.Task[None] | None = None
+        risk_task: asyncio.Task[None] | None = None
         if self.notifier.enabled and self.tg_notify_summary and self.tg_summary_mins > 0:
             summary_task = asyncio.create_task(
                 self._summary_loop(),
@@ -1239,10 +1455,15 @@ class MultiStrategyRuntime:
                 self._command_loop(),
                 name="poly-mm-tg-commands",
             )
+        if self.portfolio_risk.enabled and self.mode == "live":
+            risk_task = asyncio.create_task(
+                self._risk_rebalance_loop(),
+                name="poly-mm-risk-rebalance",
+            )
         try:
             await self.node.run_async()
         finally:
-            for bg_task in (command_task, summary_task):
+            for bg_task in (risk_task, command_task, summary_task):
                 if bg_task is not None:
                     bg_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
@@ -1412,6 +1633,27 @@ def build_multi_strategy_runtime(
     )
     store = None if (dry_run or manifest.mode == "paper") else TradeStore(eff_db_path)
 
+    # Load persisted risk states so previously DEMOTED_PAPER live slots boot directly
+    # into isolated ShadowPaper mode on restart (zero chance of accidental live orders).
+    persisted_risk_states: dict[str, PersistedRiskState] = (
+        TradeStore.query_strategy_risk_states(eff_db_path)
+        if (
+            manifest.mode == "live"
+            and manifest.portfolio_risk.enabled
+            and eff_db_path.exists()
+        )
+        else {}
+    )
+    demoted_slot_flags = [
+        (
+            manifest.mode == "live"
+            and smode == "live"
+            and sid.value in persisted_risk_states
+            and persisted_risk_states[sid.value].tier == RiskTier.DEMOTED_PAPER
+        )
+        for sid, smode in zip(strategy_ids, slot_modes, strict=True)
+    ]
+
     multi_strategy = len(enabled_slots) > 1
     worker: BatchMergeRedeemWorker | None = None
     router: MergeRedeemRouter | None = None
@@ -1437,7 +1679,11 @@ def build_multi_strategy_runtime(
     extra_spot_syms: list[str] = []
     warmup = SharedWarmupCoordinator()
 
-    live_strategy_indices = [i for i, sm in enumerate(slot_modes) if sm == "live"]
+    live_strategy_indices = [
+        i
+        for i, (sm, dem) in enumerate(zip(slot_modes, demoted_slot_flags, strict=True))
+        if sm == "live" and not dem
+    ]
     multi_live = len(live_strategy_indices) > 1
     if worker is not None and multi_live:
         router = MergeRedeemRouter(worker, strategies)
@@ -1447,7 +1693,7 @@ def build_multi_strategy_runtime(
             return sum(
                 s.locked_collateral_usdc()
                 for j, s in enumerate(strategies)
-                if j != owner_idx and slot_modes[j] == "live"
+                if j != owner_idx and slot_modes[j] == "live" and not demoted_slot_flags[j]
             )
 
         return _fn
@@ -1457,7 +1703,7 @@ def build_multi_strategy_runtime(
             return sum(
                 s._live_cumulative_pnl
                 for j, s in enumerate(strategies)
-                if j != owner_idx and slot_modes[j] == "live"
+                if j != owner_idx and slot_modes[j] == "live" and not demoted_slot_flags[j]
             )
 
         return _fn
@@ -1536,7 +1782,8 @@ def build_multi_strategy_runtime(
                 )
             )
         )
-        is_shadow_paper = manifest.mode == "live" and slot_mode == "paper"
+        is_demoted_startup = demoted_slot_flags[idx]
+        is_shadow_paper = manifest.mode == "live" and (slot_mode == "paper" or is_demoted_startup)
         eff_budget_pct = (
             None
             if is_shadow_paper
@@ -1676,8 +1923,13 @@ def build_multi_strategy_runtime(
                 label=eff_label,
                 allocated_budget_usdc=eff_budget,
                 strategy=strat,
-                mode=slot_mode,
-                allocated_budget_pct=eff_budget_pct,
+                mode="paper" if is_demoted_startup else slot_mode,
+                allocated_budget_pct=(
+                    slot.allocated_budget_pct
+                    if slot.allocated_budget_pct is not None
+                    else p.allocated_budget_pct
+                ),
+                demoted_from_live=is_demoted_startup,
             )
         )
 
@@ -1768,7 +2020,7 @@ def build_multi_strategy_runtime(
             cache_config=persistence_bundle.cache,
         )
 
-    return MultiStrategyRuntime(
+    runtime = MultiStrategyRuntime(
         service_name=manifest.service_name,
         mode=manifest.mode,
         slots=resolved_slots,
@@ -1794,7 +2046,12 @@ def build_multi_strategy_runtime(
         tg_notify_summary=eff_tg_summary,
         tg_include_paper_monitors=eff_tg_include_paper,
         paper_monitors=list(manifest.enabled_paper_monitors),
+        db_path=eff_db_path,
+        portfolio_risk=manifest.portfolio_risk,
     )
+    if manifest.mode == "live" and manifest.portfolio_risk.enabled:
+        runtime.rebalance_portfolio_risk(persist=False, notify=False)
+    return runtime
 
 
 __all__ = [

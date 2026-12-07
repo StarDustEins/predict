@@ -1,0 +1,571 @@
+"""Tests for permanent dynamic portfolio risk-tiering, allocation, and paper demotion."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from nautilus_trader.model import StrategyId
+
+from poly_mm.config import BuyOnlyMMConfig, StrategyParams
+from poly_mm.paper import ShadowPaperBuyOnlyMMStrategy
+from poly_mm.risk_allocator import (
+    BetSizeMode,
+    PersistedRiskState,
+    PortfolioRiskConfig,
+    RiskTier,
+    StrategyPerformanceMetrics,
+    evaluate_portfolio_risk,
+)
+from poly_mm.service import (
+    ServiceManifest,
+    StrategySlotSpec,
+    build_multi_strategy_runtime,
+    load_service_manifest,
+)
+from poly_mm.sizing import compute_dynamic_sizing
+from poly_mm.state_machine import BookTop, OrderIntent, PlaceMakerBid, PlaceTakerBuy
+from poly_mm.storage import TradeStore
+from poly_mm.strategy import BuyOnlyFavoriteMMStrategy, _WindowContext
+from poly_mm.telegram import format_risk_allocation_card, format_risk_tier_change_alert
+
+
+def _make_metrics(
+    sid: str,
+    *,
+    label: str | None = None,
+    base_pct: float = 0.30,
+    trades: int = 10,
+    wins: int = 9,
+    losses: int = 1,
+    net_pnl: float = 10.0,
+    total_cost: float = 100.0,
+    drawdown_usdc: float = 0.0,
+    rolling_trades: int | None = None,
+    rolling_pnl: float | None = None,
+    rolling_cost: float | None = None,
+    consecutive_losses: int = 0,
+    paper_trades: int = 0,
+    paper_wins: int = 0,
+    paper_losses: int = 0,
+    paper_pnl: float = 0.0,
+    paper_cost: float = 0.0,
+) -> StrategyPerformanceMetrics:
+    rt = trades if rolling_trades is None else rolling_trades
+    rp = net_pnl if rolling_pnl is None else rolling_pnl
+    rc = total_cost if rolling_cost is None else rolling_cost
+    return StrategyPerformanceMetrics(
+        strategy_id=sid,
+        label=label or sid,
+        base_weight_pct=base_pct,
+        trades=trades,
+        wins=wins,
+        losses=losses,
+        net_pnl=net_pnl,
+        total_cost=total_cost,
+        peak_pnl=max(0.0, net_pnl + drawdown_usdc),
+        drawdown_usdc=drawdown_usdc,
+        rolling_trades=rt,
+        rolling_wins=wins if rolling_trades is None else max(0, rt - losses),
+        rolling_losses=losses if rolling_trades is None else min(rt, losses),
+        rolling_pnl=rp,
+        rolling_cost=rc,
+        consecutive_losses=consecutive_losses,
+        paper_trades_since_demotion=paper_trades,
+        paper_wins_since_demotion=paper_wins,
+        paper_losses_since_demotion=paper_losses,
+        paper_pnl_since_demotion=paper_pnl,
+        paper_cost_since_demotion=paper_cost,
+    )
+
+
+def test_profit_percentage_allocation_and_warmup_protection() -> None:
+    """Profitable strategies split pool by performance %; 0-trade strategies stay WARMUP."""
+    metrics = [
+        _make_metrics(
+            "POLY-PURE-BTC15M",
+            label="Pure-15m-FLB",
+            base_pct=0.38,
+            trades=19,
+            wins=17,
+            losses=2,
+            net_pnl=15.21,
+            total_cost=220.0,
+            drawdown_usdc=0.0,
+        ),
+        _make_metrics(
+            "POLY-HAR-BTC60M",
+            label="HAR-MR-1h",
+            base_pct=0.30,
+            trades=5,
+            wins=5,
+            losses=0,
+            net_pnl=12.57,
+            total_cost=32.66,
+            drawdown_usdc=0.0,
+        ),
+        _make_metrics(
+            "POLY-PURE-BTC5M-L1",
+            label="Pure-5m-L0",
+            base_pct=0.11,
+            trades=26,
+            wins=23,
+            losses=3,
+            net_pnl=1.47,
+            total_cost=115.0,
+            drawdown_usdc=0.5,
+        ),
+        _make_metrics(
+            "POLY-TWAP-END-15M",
+            base_pct=0.07,
+            trades=0,
+            wins=0,
+            losses=0,
+            net_pnl=0.0,
+            total_cost=0.0,
+        ),
+        _make_metrics(
+            "POLY-TWAP-END-1H",
+            base_pct=0.07,
+            trades=0,
+            wins=0,
+            losses=0,
+            net_pnl=0.0,
+            total_cost=0.0,
+        ),
+        _make_metrics(
+            "POLY-TWAP-END-4H",
+            base_pct=0.07,
+            trades=0,
+            wins=0,
+            losses=0,
+            net_pnl=0.0,
+            total_cost=0.0,
+        ),
+    ]
+    plan = evaluate_portfolio_risk(metrics, wallet_equity_usdc=96.80)
+
+    assert plan.total_allocated_pct == pytest.approx(1.0, abs=1e-4)
+    assert plan.decisions["POLY-PURE-BTC15M"].tier == RiskTier.PROFIT
+    assert plan.decisions["POLY-HAR-BTC60M"].tier == RiskTier.PROFIT
+    assert plan.decisions["POLY-PURE-BTC5M-L1"].tier == RiskTier.PROFIT
+    assert plan.decisions["POLY-TWAP-END-15M"].tier == RiskTier.WARMUP
+    assert plan.decisions["POLY-TWAP-END-15M"].allocated_budget_pct == pytest.approx(0.07)
+
+    # Strong ROI strategy (HAR-MR-1h) gets boosted share & higher risk_scale than weak 5m
+    assert plan.decisions["POLY-HAR-BTC60M"].allocated_budget_pct > 0.30
+    assert (
+        plan.decisions["POLY-HAR-BTC60M"].risk_scale
+        > plan.decisions["POLY-PURE-BTC5M-L1"].risk_scale
+    )
+    assert all(d.allocated_budget_pct <= 0.50 + 1e-6 for d in plan.decisions.values())
+
+
+def test_small_loss_clamps_to_minimum_quota_and_min_bet_floor() -> None:
+    """Small loss shrinks pool to minimum operable floor and locks bet size to MIN_FLOOR."""
+    metrics = [
+        _make_metrics(
+            "S_WIN1", base_pct=0.45, trades=15, wins=14, losses=1, net_pnl=18.0, total_cost=180.0
+        ),
+        _make_metrics(
+            "S_WIN2", base_pct=0.35, trades=10, wins=9, losses=1, net_pnl=12.0, total_cost=90.0
+        ),
+        _make_metrics(
+            "S_SMALL_LOSS",
+            base_pct=0.20,
+            trades=8,
+            wins=6,
+            losses=2,
+            net_pnl=-2.50,
+            total_cost=70.0,
+            drawdown_usdc=2.50,
+        ),
+    ]
+    plan = evaluate_portfolio_risk(metrics, wallet_equity_usdc=100.0)
+    d_small = plan.decisions["S_SMALL_LOSS"]
+    assert d_small.tier == RiskTier.SMALL_LOSS
+    assert d_small.bet_size_mode == BetSizeMode.MIN_FLOOR
+    assert d_small.force_min_bet is True
+    assert d_small.demoted_to_paper is False
+    assert d_small.allocated_budget_pct == pytest.approx(0.06, abs=1e-4)
+
+    # Freed 14% flows cleanly to the two PROFIT strategies (capped at 50% each -> 94% + 6% = 100%)
+    assert plan.decisions["S_WIN1"].allocated_budget_pct + plan.decisions[
+        "S_WIN2"
+    ].allocated_budget_pct == pytest.approx(0.94, abs=1e-4)
+
+    # Verify sizing.py respects force_min_bet=True strictly
+    params = StrategyParams(
+        dynamic_sizing_enabled=True,
+        dynamic_max_risk_pct=0.40,
+        dynamic_ref_entry_price=0.85,
+        dynamic_min_clip_shares=5.0,
+        dynamic_max_clip_shares=25.0,
+        dynamic_max_net_shares_cap=30.0,
+        min_free_balance_usdc=1.0,
+        dynamic_min_free_reserve_pct=0.10,
+        strategy_type="pure_poly",
+        pure_poly={"sl_enabled": False},
+    )
+    sz = compute_dynamic_sizing(
+        equity_usdc=50.0,
+        free_usdc=50.0,
+        peak_equity_usdc=50.0,
+        params=params,
+        force_min_bet=True,
+    )
+    assert sz.pause_build is False
+    assert sz.clip_shares == pytest.approx(5.0)
+    assert sz.max_net_shares == pytest.approx(5.0)
+    assert "risk_min_floor" in sz.reason
+
+
+@pytest.mark.parametrize(
+    "case_kwargs",
+    [
+        {"net_pnl": -16.0, "trades": 3, "wins": 0, "losses": 3, "total_cost": 30.0},  # hard loss
+        {"net_pnl": -9.0, "trades": 6, "wins": 3, "losses": 3, "total_cost": 60.0},  # pool loss
+        {
+            "net_pnl": 2.0,
+            "trades": 12,
+            "wins": 7,
+            "losses": 5,
+            "total_cost": 120.0,
+            "rolling_trades": 6,
+            "rolling_pnl": -7.0,
+            "rolling_cost": 55.0,
+        },  # rolling ROI deterioration
+        {
+            "net_pnl": -3.0,
+            "trades": 6,
+            "wins": 2,
+            "losses": 4,
+            "total_cost": 50.0,
+            "consecutive_losses": 4,
+        },  # loss streak
+    ],
+)
+def test_major_loss_demotes_to_paper_and_reclaims_budget(case_kwargs: dict[str, object]) -> None:
+    """Major loss triggers DEMOTED_PAPER with 0% live pool and flows capital to PROFIT."""
+    metrics = [
+        _make_metrics(
+            "S_PROFIT", base_pct=0.50, trades=15, wins=14, losses=1, net_pnl=20.0, total_cost=150.0
+        ),
+        _make_metrics("S_BLOWN", base_pct=0.30, **case_kwargs),  # type: ignore[arg-type]
+    ]
+    plan = evaluate_portfolio_risk(metrics, wallet_equity_usdc=100.0)
+    blown = plan.decisions["S_BLOWN"]
+    assert blown.tier == RiskTier.DEMOTED_PAPER
+    assert blown.demoted_to_paper is True
+    assert blown.allocated_budget_pct == 0.0
+    assert blown.bet_size_mode == BetSizeMode.PAPER_ONLY
+
+    # Single remaining PROFIT strategy is capped at max_strategy_pct=0.50; excess stays idle!
+    assert plan.decisions["S_PROFIT"].allocated_budget_pct == pytest.approx(0.50)
+    assert plan.idle_cash_pct == pytest.approx(0.50)
+
+
+def test_never_forces_capital_into_losing_strategies_when_no_profit_exists() -> None:
+    """When zero PROFIT strategies exist, idle cash stays unallocated rather than feeding losers."""
+    metrics = [
+        _make_metrics(
+            "L1", base_pct=0.50, trades=6, wins=4, losses=2, net_pnl=-2.0, total_cost=50.0
+        ),
+        _make_metrics(
+            "L2", base_pct=0.50, trades=6, wins=1, losses=5, net_pnl=-15.0, total_cost=50.0
+        ),
+    ]
+    plan = evaluate_portfolio_risk(metrics, wallet_equity_usdc=100.0)
+    assert plan.decisions["L1"].tier == RiskTier.SMALL_LOSS
+    assert plan.decisions["L2"].tier == RiskTier.DEMOTED_PAPER
+    assert plan.total_allocated_pct == pytest.approx(0.06, abs=1e-4)
+    assert plan.idle_cash_pct == pytest.approx(0.94, abs=1e-4)
+
+
+def test_sqlite_risk_persistence_rolling_metrics_and_probation_hysteresis(tmp_path: Path) -> None:
+    """TradeStore persists risk states/events and evaluates epoch-scoped rolling metrics."""
+    db_path = tmp_path / "risk_test.db"
+    store = TradeStore(db_path)
+    try:
+        # Record 5 losing live windows for S1
+        for i in range(5):
+            store.record_window_result(
+                mode="LIVE",
+                symbol="BTC",
+                interval_mins=5,
+                condition_id=f"0xwin{i}",
+                winner="Down",
+                resolution_source="test",
+                side_traded="Up",
+                spot_open=50000.0,
+                spot_close=49900.0,
+                up_shares=5.0,
+                dn_shares=0.0,
+                merged_shares=0.0,
+                total_cost=4.25,
+                total_fees=0.05,
+                payout=0.0,
+                net_pnl=-4.25,
+                cumulative_pnl=-4.25 * (i + 1),
+                maker_fills=0,
+                taker_fills=1,
+                flips=0,
+                strategy_id="POLY-TEST-5M",
+            )
+    finally:
+        store.close(wait_sec=2.0)
+
+    m = TradeStore.build_strategy_performance_metrics(
+        db_path,
+        strategy_id="POLY-TEST-5M",
+        label="Test-5m",
+        base_weight_pct=0.20,
+        rolling_window=10,
+    )
+    assert m.trades == 5
+    assert m.losses == 5
+    assert m.consecutive_losses == 5
+    assert m.net_pnl == pytest.approx(-21.25)
+
+    plan = evaluate_portfolio_risk([m], wallet_equity_usdc=100.0)
+    dec = plan.decisions["POLY-TEST-5M"]
+    assert dec.tier == RiskTier.DEMOTED_PAPER
+
+    TradeStore.upsert_strategy_risk_state(
+        db_path,
+        PersistedRiskState(
+            strategy_id=dec.strategy_id,
+            tier=dec.tier,
+            allocated_budget_pct=dec.allocated_budget_pct,
+            bet_size_mode=dec.bet_size_mode,
+            risk_scale=dec.risk_scale,
+            reason=dec.reason,
+            updated_at_utc=plan.evaluated_at_utc,
+            demoted_at_utc=dec.demoted_at_utc,
+            evaluation_epoch_utc=dec.evaluation_epoch_utc,
+            manual_override=dec.manual_override,
+        ),
+    )
+    TradeStore.record_risk_tier_event(
+        db_path,
+        strategy_id=dec.strategy_id,
+        prev_tier="PROFIT",
+        new_tier=dec.tier.value,
+        allocated_budget_pct=0.0,
+        bet_size_mode=dec.bet_size_mode.value,
+        reason=dec.reason,
+        wallet_equity_usdc=100.0,
+        net_pnl=m.net_pnl,
+        trades=m.trades,
+    )
+
+    loaded = TradeStore.query_strategy_risk_states(db_path)
+    assert loaded["POLY-TEST-5M"].tier == RiskTier.DEMOTED_PAPER
+    events = TradeStore.query_recent_risk_events(db_path, limit=5)
+    assert len(events) == 1
+    assert events[0]["new_tier"] == "DEMOTED_PAPER"
+
+    # Sticky demotion unless auto_promote enabled and paper recovery met
+    sticky_plan = evaluate_portfolio_risk([m], previous_states=loaded, wallet_equity_usdc=100.0)
+    assert sticky_plan.decisions["POLY-TEST-5M"].tier == RiskTier.DEMOTED_PAPER
+
+    # Manual probation hysteresis: stays SMALL_LOSS until probation_min_trades fresh trades
+    prob_state = {
+        "POLY-TEST-5M": PersistedRiskState(
+            strategy_id="POLY-TEST-5M",
+            tier=RiskTier.SMALL_LOSS,
+            allocated_budget_pct=0.06,
+            bet_size_mode=BetSizeMode.MIN_FLOOR,
+            risk_scale=0.5,
+            reason="manual_promote",
+            updated_at_utc="2099-01-01T00:00:00+00:00",
+            evaluation_epoch_utc="2099-01-01T00:00:00+00:00",
+            manual_override="PROBATION",
+        )
+    }
+    fresh_m = _make_metrics(
+        "POLY-TEST-5M", base_pct=0.20, trades=1, wins=1, losses=0, net_pnl=1.0, total_cost=5.0
+    )
+    prob_plan = evaluate_portfolio_risk(
+        [fresh_m], previous_states=prob_state, wallet_equity_usdc=100.0
+    )
+    assert prob_plan.decisions["POLY-TEST-5M"].tier == RiskTier.SMALL_LOSS
+    assert prob_plan.decisions["POLY-TEST-5M"].force_min_bet is True
+
+    # Once >= 3 fresh profitable trades complete, graduates back to PROFIT!
+    grad_m = _make_metrics(
+        "POLY-TEST-5M", base_pct=0.20, trades=3, wins=3, losses=0, net_pnl=3.0, total_cost=15.0
+    )
+    grad_plan = evaluate_portfolio_risk(
+        [grad_m], previous_states=prob_state, wallet_equity_usdc=100.0
+    )
+    assert grad_plan.decisions["POLY-TEST-5M"].tier == RiskTier.PROFIT
+
+
+def test_strategy_hot_demotion_blocks_live_orders_and_simulates_paper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hot-demoted strategy never calls submit_order and simulates paper fills/settlements."""
+    params = StrategyParams(
+        symbol="BTC",
+        interval_mins=5,
+        strategy_type="pure_poly",
+        min_order_shares=5.0,
+    )
+    cfg = BuyOnlyMMConfig(
+        spot_instrument_id=None,  # type: ignore[arg-type]
+        params=params,
+        allocated_budget_pct=0.20,
+        strategy_id=StrategyId("POLY-HOT-DEMOTE"),
+    )
+    strat = BuyOnlyFavoriteMMStrategy(cfg, use_binance_feed=False)
+
+    live_submits: list[object] = []
+    monkeypatch.setattr(strat, "submit_order", lambda o: live_submits.append(o))
+
+    # Build a flat window context
+    sm = strat._create_state_machine(
+        condition_id="0xhot1",
+        window_start_ns=0,
+        window_end_ns=300_000_000_000,
+    )
+    ctx = _WindowContext(
+        condition_id="0xhot1",
+        up_instrument_id=SimpleNamespace(value="UP.POLY"),  # type: ignore[arg-type]
+        down_instrument_id=SimpleNamespace(value="DN.POLY"),  # type: ignore[arg-type]
+        sm=sm,
+        book_up=BookTop(bid=0.87, ask=0.89),
+        book_dn=BookTop(bid=0.10, ask=0.12),
+    )
+    strat._windows["0xhot1"] = ctx
+
+    # Apply DEMOTED_PAPER directive
+    strat.apply_risk_directive(
+        tier=RiskTier.DEMOTED_PAPER.value,
+        allocated_budget_pct=0.0,
+        risk_scale=0.0,
+        force_min_bet=True,
+        demoted_to_paper=True,
+        reason="major_loss_test",
+    )
+    assert strat.is_demoted_to_paper is True
+    assert strat.effective_allocated_budget_pct() == 0.0
+
+    # Executing BUILD actions must NOT touch live submit_order; must go to local paper sim
+    strat._execute_actions(
+        ctx,
+        [PlaceTakerBuy(outcome="Up", max_price=0.90, shares=5.0, intent=OrderIntent.BUILD)],
+        100_000_000_000,
+    )
+    assert live_submits == []
+    assert len(strat._demoted_shadow_orders) == 1
+
+    # Advance clock past 200ms taker sim latency -> simulated paper fill!
+    strat._step_demoted_paper_orders(100_300_000_000)
+    assert ctx.sm.up_shares == pytest.approx(5.0)
+    # Paper inventory MUST NOT reduce live locked_collateral_usdc
+    assert strat.locked_collateral_usdc() == 0.0
+
+    # Settle paper window -> updates demoted paper counters, NEVER touches live PnL
+    ctx.resolved_winner = "Up"
+    strat._settle_window(ctx, 305_000_000_000)
+    assert strat._live_wins == 0
+    assert strat._live_cumulative_pnl == 0.0
+    assert strat._demoted_paper_wins == 1
+    assert strat._demoted_paper_pnl > 0.0
+
+    # Maker bid also routes purely to demoted paper without live submit
+    strat._execute_actions(
+        ctx,
+        [PlaceMakerBid(outcome="Up", price=0.88, size=5.0, intent=OrderIntent.BUILD)],
+        101_000_000_000,
+    )
+    assert live_submits == []
+
+
+def test_service_startup_boots_persisted_demoted_slot_as_shadow_paper(tmp_path: Path) -> None:
+    """Persisted DEMOTED_PAPER live slot boots directly as ShadowPaper on restart."""
+    db_path = tmp_path / "svc_risk.db"
+    TradeStore.upsert_strategy_risk_state(
+        db_path,
+        PersistedRiskState(
+            strategy_id="POLY-PURE-BTC5M-L1",
+            tier=RiskTier.DEMOTED_PAPER,
+            allocated_budget_pct=0.0,
+            bet_size_mode=BetSizeMode.PAPER_ONLY,
+            risk_scale=0.0,
+            reason="persisted_major_loss",
+            updated_at_utc="2026-12-07T00:00:00+00:00",
+            demoted_at_utc="2026-12-07T00:00:00+00:00",
+        ),
+    )
+
+    manifest = ServiceManifest(
+        service_name="test-risk-svc",
+        mode="live",
+        db_path=str(db_path),
+        portfolio_risk=PortfolioRiskConfig(enabled=True),
+        strategies=[
+            StrategySlotSpec(
+                id="POLY-PURE-BTC15M",
+                label="Pure-15m",
+                config="config/research/btc_15m_pure_poly_live.json",
+                mode="live",
+                allocated_budget_pct=0.60,
+            ),
+            StrategySlotSpec(
+                id="POLY-PURE-BTC5M-L1",
+                label="Pure-5m",
+                config="config/research/btc_5m_pure_taker_canary.json",
+                mode="live",
+                allocated_budget_pct=0.40,
+            ),
+        ],
+    )
+    rt = build_multi_strategy_runtime(manifest, dry_run=True, db_path=db_path)
+    try:
+        slot_by_id = {str(s.strategy_id): s for s in rt.slots}
+        assert not isinstance(slot_by_id["POLY-PURE-BTC15M"].strategy, ShadowPaperBuyOnlyMMStrategy)
+        assert isinstance(slot_by_id["POLY-PURE-BTC5M-L1"].strategy, ShadowPaperBuyOnlyMMStrategy)
+        assert slot_by_id["POLY-PURE-BTC5M-L1"].demoted_from_live is True
+        assert slot_by_id["POLY-PURE-BTC5M-L1"].mode == "paper"
+        # Hard guard: demoted ShadowPaper strategy physically cannot submit live orders
+        with pytest.raises(RuntimeError, match="must NEVER submit orders"):
+            slot_by_id["POLY-PURE-BTC5M-L1"].strategy.submit_order(None)
+    finally:
+        rt.close()
+
+
+def test_live_manifest_loads_with_permanent_portfolio_risk_and_pure_5m_l0() -> None:
+    """Production manifest has permanent portfolio_risk enabled and Pure-5m tightened to L0."""
+    manifest = load_service_manifest("config/research/live_service_btc_hybrid_1h_har.json")
+    assert manifest.portfolio_risk.enabled is True
+    assert manifest.portfolio_risk.auto_promote_from_paper is False
+    assert manifest.portfolio_risk.small_loss_min_pct == pytest.approx(0.06)
+    assert manifest.portfolio_risk.major_loss_pool_pct == pytest.approx(0.25)
+
+    slot_5m = next(s for s in manifest.strategies if s.id == "POLY-PURE-BTC5M-L1")
+    assert slot_5m.label == "Pure-5m-L0"
+
+    # Verify TG cards render cleanly
+    m = _make_metrics(
+        "POLY-PURE-BTC15M", label="Pure-15m-FLB", base_pct=0.38, net_pnl=15.0, total_cost=200.0
+    )
+    plan = evaluate_portfolio_risk([m], wallet_equity_usdc=96.8)
+    card = format_risk_allocation_card(
+        time_bj="12-07 18:40:00",
+        wallet_equity_usdc=96.8,
+        decisions=list(plan.decisions.values()),
+        total_allocated_pct=plan.total_allocated_pct,
+        idle_cash_pct=plan.idle_cash_pct,
+    )
+    assert "实盘动态风控分池" in card
+    assert "Pure-15m-FLB" in card
+
+    alert = format_risk_tier_change_alert(
+        time_bj="12-07 18:40:00",
+        decision=plan.decisions["POLY-PURE-BTC15M"],
+        wallet_equity_usdc=96.8,
+    )
+    assert "Pure-15m-FLB" in alert

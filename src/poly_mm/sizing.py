@@ -77,6 +77,8 @@ def compute_dynamic_sizing(
     params: StrategyParams,
     sigma_1m_bps: float | None = None,
     session_risk_mult: float = 1.0,
+    portfolio_risk_scale: float = 1.0,
+    force_min_bet: bool = False,
 ) -> SizingDecision:
     """Deterministically compute per-window (clip_shares, max_net_shares) and BUILD guards.
 
@@ -188,7 +190,11 @@ def compute_dynamic_sizing(
                 params.dynamic_alpha_high_eq_pct - params.dynamic_max_risk_pct
             )
     eff_session_mult = min(1.0, max(0.0, float(session_risk_mult)))
-    eff_risk_pct = eff_alpha * dd_mult * vol_mult * eff_session_mult
+    eff_portfolio_mult = min(1.5, max(0.0, float(portfolio_risk_scale)))
+    eff_risk_pct = min(
+        0.50,
+        eff_alpha * dd_mult * vol_mult * eff_session_mult * eff_portfolio_mult,
+    )
     raw_max_shares = (eq * eff_risk_pct) / params.dynamic_ref_entry_price
     risk_max_shares = max(min_clip, _floor_step(raw_max_shares, step))
 
@@ -279,8 +285,13 @@ def compute_dynamic_sizing(
     capped_by_cash = affordable_max_shares < net_after_liq - 1e-9
     eff_max_net = max(min_clip, min(net_after_liq, affordable_max_shares))
 
+    if force_min_bet:
+        eff_clip = min_clip
+        eff_max_net = min_clip
+        capped_by_liquidity = False
+        capped_by_cash = False
     # 10. Clip Derivation & No-Orphan-Stub Quantization
-    if eff_max_net < min_clip + min_order - 1e-9:
+    elif eff_max_net < min_clip + min_order - 1e-9:
         # Clean defensive single-clip window (graceful 5/5 floor at small equity / deep brake)
         eff_clip = min(eff_max_net, liq_clip_cap)
         if eff_clip < eff_max_net - 1e-9:
@@ -309,12 +320,16 @@ def compute_dynamic_sizing(
                 eff_max_net = round(eff_max_net - rem, 6)
 
     parts: list[str] = []
+    if force_min_bet:
+        parts.append("risk_min_floor")
     if brake_tag:
         parts.append(brake_tag)
     if vol_tag:
         parts.append(vol_tag)
     if eff_session_mult < 1.0 - 1e-9:
         parts.append("session_scale")
+    if abs(eff_portfolio_mult - 1.0) > 1e-6 and not force_min_bet:
+        parts.append(f"risk_{eff_portfolio_mult:.2f}x")
     if capped_by_liquidity:
         parts.append("liquidity_cap")
     if capped_by_cash:
@@ -412,6 +427,8 @@ class BankrollTracker:
         allow_withdrawal_rebase: bool = True,
         allow_hwm_update: bool = True,
         session_risk_mult: float = 1.0,
+        portfolio_risk_scale: float = 1.0,
+        force_min_bet: bool = False,
     ) -> tuple[SizingDecision, bool]:
         """Observe balances, update HWM when flat, and compute SizingDecision."""
         eq = max(0.0, float(equity_usdc))
@@ -434,6 +451,8 @@ class BankrollTracker:
             params=params,
             sigma_1m_bps=sigma_1m_bps,
             session_risk_mult=session_risk_mult,
+            portfolio_risk_scale=portfolio_risk_scale,
+            force_min_bet=force_min_bet,
         )
         self.last_equity_usdc = eq
         self.last_free_usdc = free

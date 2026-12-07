@@ -157,6 +157,34 @@ CREATE TABLE IF NOT EXISTS order_events (
     session TEXT,
     eth_rel_bps REAL
 );
+
+CREATE TABLE IF NOT EXISTS strategy_risk_state (
+    strategy_id TEXT PRIMARY KEY,
+    tier TEXT NOT NULL,
+    allocated_budget_pct REAL NOT NULL,
+    bet_size_mode TEXT NOT NULL,
+    risk_scale REAL NOT NULL DEFAULT 1.0,
+    reason TEXT NOT NULL DEFAULT '',
+    updated_at_utc TEXT NOT NULL,
+    demoted_at_utc TEXT,
+    evaluation_epoch_utc TEXT,
+    manual_override TEXT
+);
+
+CREATE TABLE IF NOT EXISTS risk_tier_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_utc TEXT NOT NULL,
+    ts_bj TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    prev_tier TEXT,
+    new_tier TEXT NOT NULL,
+    allocated_budget_pct REAL NOT NULL,
+    bet_size_mode TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    wallet_equity_usdc REAL,
+    net_pnl REAL,
+    trades INTEGER
+);
 """
 
 _INDEX_SQL = """
@@ -176,6 +204,7 @@ CREATE INDEX IF NOT EXISTS idx_tape_ts ON market_tape(ts_ms);
 
 CREATE INDEX IF NOT EXISTS idx_oe_cond_ts ON order_events(condition_id, ts_ms);
 CREATE INDEX IF NOT EXISTS idx_oe_order ON order_events(order_id);
+CREATE INDEX IF NOT EXISTS idx_risk_events_sid_ts ON risk_tier_events(strategy_id, id);
 """
 
 _INSERT_FILL_SQL = """
@@ -1078,6 +1107,329 @@ class TradeStore:
             }
         finally:
             conn.close()
+
+    # ------------------------------------------------------------------
+    # Portfolio Risk-Tier Persistence & Rolling Strategy Metrics
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def ensure_risk_tables(db_path: str | Path) -> None:
+        """Idempotently ensure risk state and event tables exist on ``db_path``."""
+        path = Path(db_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(path, timeout=5.0)
+        try:
+            conn.executescript(_SCHEMA_SQL)
+            conn.executescript(_INDEX_SQL)
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def query_strategy_risk_states(db_path: str | Path) -> dict[str, Any]:
+        """Load persisted ``PersistedRiskState`` rows keyed by ``strategy_id``."""
+        from poly_mm.risk_allocator import BetSizeMode, PersistedRiskState, RiskTier
+
+        path = Path(db_path)
+        if not path.exists():
+            return {}
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='strategy_risk_state'"
+            ).fetchone()
+            if tbl is None:
+                return {}
+            out: dict[str, PersistedRiskState] = {}
+            for r in conn.execute("SELECT * FROM strategy_risk_state").fetchall():
+                try:
+                    tier = RiskTier(str(r["tier"]))
+                except ValueError:
+                    tier = RiskTier.WARMUP
+                try:
+                    bet_mode = BetSizeMode(str(r["bet_size_mode"]))
+                except ValueError:
+                    bet_mode = BetSizeMode.PERCENTAGE
+                sid = str(r["strategy_id"])
+                out[sid] = PersistedRiskState(
+                    strategy_id=sid,
+                    tier=tier,
+                    allocated_budget_pct=float(r["allocated_budget_pct"]),
+                    bet_size_mode=bet_mode,
+                    risk_scale=float(r["risk_scale"]),
+                    reason=str(r["reason"] or ""),
+                    updated_at_utc=str(r["updated_at_utc"] or ""),
+                    demoted_at_utc=(
+                        str(r["demoted_at_utc"]) if r["demoted_at_utc"] is not None else None
+                    ),
+                    evaluation_epoch_utc=(
+                        str(r["evaluation_epoch_utc"])
+                        if r["evaluation_epoch_utc"] is not None
+                        else None
+                    ),
+                    manual_override=(
+                        str(r["manual_override"]) if r["manual_override"] is not None else None
+                    ),
+                )
+            return out
+        finally:
+            conn.close()
+
+    @staticmethod
+    def upsert_strategy_risk_state(db_path: str | Path, state: Any) -> None:
+        """Atomically persist one ``PersistedRiskState`` row into SQLite."""
+        TradeStore.ensure_risk_tables(db_path)
+        conn = sqlite3.connect(Path(db_path), timeout=5.0)
+        try:
+            conn.execute(
+                """
+                INSERT INTO strategy_risk_state (
+                    strategy_id, tier, allocated_budget_pct, bet_size_mode, risk_scale,
+                    reason, updated_at_utc, demoted_at_utc, evaluation_epoch_utc, manual_override
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(strategy_id) DO UPDATE SET
+                    tier = excluded.tier,
+                    allocated_budget_pct = excluded.allocated_budget_pct,
+                    bet_size_mode = excluded.bet_size_mode,
+                    risk_scale = excluded.risk_scale,
+                    reason = excluded.reason,
+                    updated_at_utc = excluded.updated_at_utc,
+                    demoted_at_utc = excluded.demoted_at_utc,
+                    evaluation_epoch_utc = excluded.evaluation_epoch_utc,
+                    manual_override = excluded.manual_override
+                """,
+                (
+                    str(state.strategy_id),
+                    str(state.tier.value if hasattr(state.tier, "value") else state.tier),
+                    float(state.allocated_budget_pct),
+                    str(
+                        state.bet_size_mode.value
+                        if hasattr(state.bet_size_mode, "value")
+                        else state.bet_size_mode
+                    ),
+                    float(state.risk_scale),
+                    str(state.reason),
+                    str(state.updated_at_utc),
+                    state.demoted_at_utc,
+                    state.evaluation_epoch_utc,
+                    state.manual_override,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def record_risk_tier_event(
+        db_path: str | Path,
+        *,
+        strategy_id: str,
+        prev_tier: str | None,
+        new_tier: str,
+        allocated_budget_pct: float,
+        bet_size_mode: str,
+        reason: str,
+        wallet_equity_usdc: float | None = None,
+        net_pnl: float | None = None,
+        trades: int | None = None,
+    ) -> None:
+        """Append an immutable audit record to ``risk_tier_events``."""
+        TradeStore.ensure_risk_tables(db_path)
+        now = datetime.now(UTC)
+        ts_utc = now.isoformat()
+        ts_bj = now.astimezone(_BJ_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        conn = sqlite3.connect(Path(db_path), timeout=5.0)
+        try:
+            conn.execute(
+                """
+                INSERT INTO risk_tier_events (
+                    ts_utc, ts_bj, strategy_id, prev_tier, new_tier,
+                    allocated_budget_pct, bet_size_mode, reason,
+                    wallet_equity_usdc, net_pnl, trades
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts_utc,
+                    ts_bj,
+                    strategy_id,
+                    prev_tier,
+                    new_tier,
+                    float(allocated_budget_pct),
+                    bet_size_mode,
+                    reason,
+                    float(wallet_equity_usdc) if wallet_equity_usdc is not None else None,
+                    float(net_pnl) if net_pnl is not None else None,
+                    int(trades) if trades is not None else None,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def query_recent_risk_events(
+        db_path: str | Path,
+        *,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Read the latest ``limit`` risk-tier transition audit events."""
+        path = Path(db_path)
+        if not path.exists():
+            return []
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='risk_tier_events'"
+            ).fetchone()
+            if tbl is None:
+                return []
+            rows = conn.execute(
+                """
+                SELECT ts_utc, ts_bj, strategy_id, prev_tier, new_tier,
+                       allocated_budget_pct, bet_size_mode, reason,
+                       wallet_equity_usdc, net_pnl, trades
+                FROM risk_tier_events
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def query_strategy_window_history(
+        db_path: str | Path,
+        *,
+        strategy_id: str,
+        mode: str = "LIVE",
+        since_utc: str | None = None,
+    ) -> list[tuple[str, float, float]]:
+        """Return chronological ``(settled_at_utc, total_cost, net_pnl)`` for traded windows."""
+        path = Path(db_path)
+        if not path.exists():
+            return []
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+        try:
+            cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(window_results)").fetchall()
+            }
+            if not cols or "strategy_id" not in cols:
+                return []
+            clauses = [
+                "mode = ?",
+                "strategy_id = ?",
+                "(total_cost > 1e-9 OR ABS(net_pnl) > 1e-9)",
+            ]
+            args: list[Any] = [mode.upper(), strategy_id.strip()]
+            if since_utc:
+                clauses.append("settled_at_utc >= ?")
+                args.append(since_utc)
+            sql = (
+                "SELECT settled_at_utc, total_cost, net_pnl FROM window_results "
+                f"WHERE {' AND '.join(clauses)} ORDER BY id ASC"
+            )
+            return [
+                (str(r[0]), float(r[1]), float(r[2]))
+                for r in conn.execute(sql, tuple(args)).fetchall()
+            ]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def build_strategy_performance_metrics(
+        db_path: str | Path,
+        *,
+        strategy_id: str,
+        label: str,
+        base_weight_pct: float,
+        rolling_window: int = 10,
+        since_utc: str | None = None,
+        demoted_at_utc: str | None = None,
+    ) -> Any:
+        """Compute full lifetime, drawdown, streak, rolling & paper-recovery metrics."""
+        from poly_mm.risk_allocator import StrategyPerformanceMetrics
+
+        live_rows = TradeStore.query_strategy_window_history(
+            db_path,
+            strategy_id=strategy_id,
+            mode="LIVE",
+            since_utc=since_utc,
+        )
+        trades = len(live_rows)
+        wins = 0
+        losses = 0
+        net_pnl = 0.0
+        total_cost = 0.0
+        peak_pnl = 0.0
+        max_dd = 0.0
+        cur_dd = 0.0
+        streak = 0
+
+        for _, cost, pnl in live_rows:
+            total_cost += cost
+            net_pnl += pnl
+            if pnl > 1e-6:
+                wins += 1
+                streak = 0
+            elif pnl < -1e-6:
+                losses += 1
+                streak += 1
+            if net_pnl > peak_pnl:
+                peak_pnl = net_pnl
+            cur_dd = max(0.0, peak_pnl - net_pnl)
+            if cur_dd > max_dd:
+                max_dd = cur_dd
+
+        roll = live_rows[-max(1, int(rolling_window)) :] if live_rows else []
+        roll_trades = len(roll)
+        roll_wins = sum(1 for _, _, p in roll if p > 1e-6)
+        roll_losses = sum(1 for _, _, p in roll if p < -1e-6)
+        roll_pnl = sum(p for _, _, p in roll)
+        roll_cost = sum(c for _, c, _ in roll)
+
+        p_trades = p_wins = p_losses = 0
+        p_pnl = p_cost = 0.0
+        if demoted_at_utc:
+            paper_rows = TradeStore.query_strategy_window_history(
+                db_path,
+                strategy_id=strategy_id,
+                mode="PAPER",
+                since_utc=demoted_at_utc,
+            )
+            p_trades = len(paper_rows)
+            p_wins = sum(1 for _, _, p in paper_rows if p > 1e-6)
+            p_losses = sum(1 for _, _, p in paper_rows if p < -1e-6)
+            p_pnl = sum(p for _, _, p in paper_rows)
+            p_cost = sum(c for _, c, _ in paper_rows)
+
+        return StrategyPerformanceMetrics(
+            strategy_id=strategy_id,
+            label=label,
+            base_weight_pct=base_weight_pct,
+            trades=trades,
+            wins=wins,
+            losses=losses,
+            net_pnl=net_pnl,
+            total_cost=total_cost,
+            peak_pnl=peak_pnl,
+            drawdown_usdc=cur_dd,
+            rolling_trades=roll_trades,
+            rolling_wins=roll_wins,
+            rolling_losses=roll_losses,
+            rolling_pnl=roll_pnl,
+            rolling_cost=roll_cost,
+            consecutive_losses=streak,
+            paper_trades_since_demotion=p_trades,
+            paper_wins_since_demotion=p_wins,
+            paper_losses_since_demotion=p_losses,
+            paper_pnl_since_demotion=p_pnl,
+            paper_cost_since_demotion=p_cost,
+        )
 
 
 __all__ = ["TradeStore"]
