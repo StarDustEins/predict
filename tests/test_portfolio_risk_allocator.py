@@ -322,7 +322,7 @@ def test_sqlite_risk_persistence_rolling_metrics_and_probation_hysteresis(tmp_pa
         db_path,
         strategy_id="POLY-TEST-5M",
         label="Test-5m",
-        base_weight_pct=0.20,
+        base_weight_pct=0.25,
         rolling_window=10,
     )
     assert m.trades == 5
@@ -545,13 +545,21 @@ def test_live_manifest_loads_with_permanent_portfolio_risk_and_pure_5m_l0() -> N
     assert manifest.portfolio_risk.enabled is True
     assert manifest.portfolio_risk.cash_reserve_pct == pytest.approx(0.30)
     assert manifest.portfolio_risk.upgrades_only_at_daily_maintenance is True
+    assert manifest.portfolio_risk.allow_intraday_small_loss_recovery is False
+    assert manifest.portfolio_risk.min_trades_for_eval == 20
     assert manifest.portfolio_risk.auto_promote_from_paper is True
-    assert manifest.portfolio_risk.max_strategy_pct == pytest.approx(0.35)
+    assert manifest.portfolio_risk.max_strategy_pct == pytest.approx(0.25)
     assert manifest.portfolio_risk.small_loss_min_pct == pytest.approx(0.06)
-    assert manifest.portfolio_risk.major_loss_pool_pct == pytest.approx(0.25)
-
-    slot_5m = next(s for s in manifest.strategies if s.id == "POLY-PURE-BTC5M-L1")
-    assert slot_5m.label == "Pure-5m-L0"
+    assert manifest.portfolio_risk.major_loss_pool_pct == pytest.approx(0.32)
+    assert manifest.portfolio_risk.eliminate_pool_roi_pct == pytest.approx(-1.0)
+    assert len(manifest.strategies) == 15
+    live_slots = [s for s in manifest.strategies if (s.mode or manifest.mode) == "live"]
+    paper_slots = [s for s in manifest.strategies if (s.mode or manifest.mode) == "paper"]
+    assert len(live_slots) == 6
+    assert len(paper_slots) == 9
+    assert all(s.risk_group == "low_risk" for s in live_slots)
+    assert sum(1 for s in paper_slots if s.risk_group == "medium_risk") == 6
+    assert sum(1 for s in paper_slots if s.risk_group == "low_risk") == 3
 
     # Verify TG cards render cleanly
     m = _make_metrics(
@@ -813,7 +821,7 @@ def test_intraday_downgrade_only_and_daily_0600_upgrade_ratchet() -> None:
             trades=6,
             wins=2,
             losses=4,
-            net_pnl=-10.0,
+            net_pnl=-6.0,
             total_cost=50.0,
             paper_trades=12,
             paper_wins=12,
@@ -860,3 +868,363 @@ def test_intraday_downgrade_only_and_daily_0600_upgrade_ratchet() -> None:
     assert daily.decisions["S_PROFIT_HOLD"].allocated_budget_pct <= 0.35 + 1e-6
     assert daily.total_allocated_pct <= 0.70 + 1e-6
     assert daily.idle_cash_pct >= 0.30 - 1e-6
+
+
+def test_sl_aware_small_loss_and_warmup_floor_prevents_cash_deadlock() -> None:
+    """SL-enabled strategies in SMALL_LOSS/WARMUP must receive enough cash for 5sh + SL hedge."""
+    from poly_mm.config import load_params
+    from poly_mm.service import _slot_min_operable_floor_usdc
+
+    repo_root = Path(__file__).resolve().parent.parent
+    almach_params = load_params(repo_root / "config/research/btc_5m_almach_live.json")
+    floor_usdc = _slot_min_operable_floor_usdc(almach_params)
+    assert floor_usdc == pytest.approx(7.30)
+
+    # Non-SL strategies must keep floor=0.0 so existing SMALL_LOSS caps stay unchanged
+    pure15_params = load_params(repo_root / "config/research/btc_15m_pure_poly_live.json")
+    assert _slot_min_operable_floor_usdc(pure15_params) == 0.0
+
+    cfg = PortfolioRiskConfig(
+        warmup_max_pct=0.08,
+        small_loss_min_pct=0.06,
+        small_loss_max_pct=0.08,
+        min_order_floor_usdc=5.25,
+    )
+    metrics = [
+        StrategyPerformanceMetrics(
+            strategy_id="POLY-ALMACH-BTC5M",
+            label="Almach-5m-Opt",
+            base_weight_pct=0.10,
+            trades=2,
+            wins=1,
+            losses=1,
+            net_pnl=-3.74,
+            total_cost=12.0,
+            rolling_trades=2,
+            rolling_wins=1,
+            rolling_losses=1,
+            rolling_pnl=-3.74,
+            rolling_cost=12.0,
+            min_operable_floor_usdc=floor_usdc,
+        ),
+        StrategyPerformanceMetrics(
+            strategy_id="POLY-NONSL-SMALL",
+            label="NonSL",
+            base_weight_pct=0.22,
+            trades=5,
+            wins=3,
+            losses=2,
+            net_pnl=-2.0,
+            total_cost=40.0,
+            rolling_trades=5,
+            rolling_wins=3,
+            rolling_losses=2,
+            rolling_pnl=-2.0,
+            rolling_cost=40.0,
+            min_operable_floor_usdc=0.0,
+        ),
+        StrategyPerformanceMetrics(
+            strategy_id="POLY-ALMACH-WARMUP",
+            label="Almach-Warmup",
+            base_weight_pct=0.10,
+            trades=0,
+            min_operable_floor_usdc=floor_usdc,
+        ),
+    ]
+    plan = evaluate_portfolio_risk(metrics, wallet_equity_usdc=85.0, config=cfg)
+
+    # SL-enabled SMALL_LOSS gets ~$7.30 (~8.59%), clearing sizing.py's hedge threshold
+    almach_dec = plan.decisions["POLY-ALMACH-BTC5M"]
+    assert almach_dec.tier == RiskTier.SMALL_LOSS
+    assert almach_dec.allocated_budget_usdc is not None
+    assert almach_dec.allocated_budget_usdc >= 7.29
+    sz = compute_dynamic_sizing(
+        equity_usdc=almach_dec.allocated_budget_usdc,
+        free_usdc=almach_dec.allocated_budget_usdc,
+        peak_equity_usdc=almach_dec.allocated_budget_usdc,
+        params=almach_params,
+        force_min_bet=True,
+    )
+    assert sz.pause_build is False
+    assert sz.clip_shares == pytest.approx(5.0)
+
+    # Non-SL SMALL_LOSS stays strictly capped at small_loss_max_pct (<= 8%)
+    nonsl_dec = plan.decisions["POLY-NONSL-SMALL"]
+    assert nonsl_dec.tier == RiskTier.SMALL_LOSS
+    assert nonsl_dec.allocated_budget_pct <= 0.08 + 1e-6
+
+    # SL-enabled WARMUP also rises above warmup_max_pct=0.08 up to needed floor (<= base 0.10)
+    warmup_dec = plan.decisions["POLY-ALMACH-WARMUP"]
+    assert warmup_dec.tier == RiskTier.WARMUP
+    assert warmup_dec.allocated_budget_usdc is not None
+    assert warmup_dec.allocated_budget_usdc >= 7.29
+
+
+def test_negative_100pct_roi_permanently_eliminates_without_paper_retention(
+    tmp_path: Path,
+) -> None:
+    """Strategies hitting <= -100% pool ROI are permanently ELIMINATED with NO paper slot."""
+    import gc
+
+    from poly_mm.risk_allocator import BetSizeMode
+    from poly_mm.service import (
+        ServiceManifest,
+        StrategySlotSpec,
+        build_multi_strategy_runtime,
+    )
+
+    cfg = PortfolioRiskConfig(eliminate_pool_roi_pct=-1.0, eliminate_trade_roi_pct=-1.0)
+    # 1) Small 3-trade cold streak (-$13.50 on $36 pool = -37.5%) -> MAJOR_LOSS, NOT eliminated
+    m_cold = _make_metrics(
+        "S_COLD",
+        base_pct=0.24,
+        trades=3,
+        wins=0,
+        losses=3,
+        net_pnl=-13.50,
+        total_cost=13.50,
+        consecutive_losses=3,
+    )
+    # 2) Full pool wipeout (-$15.50 on $15 pool = -103.3% <= -100%) -> ELIMINATED permanently
+    m_wiped = _make_metrics(
+        "S_WIPED",
+        base_pct=0.10,
+        trades=5,
+        wins=1,
+        losses=4,
+        net_pnl=-15.50,
+        total_cost=22.0,
+        consecutive_losses=4,
+        paper_trades=15,
+        paper_wins=15,
+        paper_losses=0,
+        paper_pnl=10.0,
+        paper_cost=50.0,
+    )
+    plan = evaluate_portfolio_risk(
+        [m_cold, m_wiped],
+        wallet_equity_usdc=150.0,
+        config=cfg,
+        allow_upgrades=True,
+    )
+    assert plan.decisions["S_COLD"].tier == RiskTier.DEMOTED_PAPER
+    dec_wiped = plan.decisions["S_WIPED"]
+    assert dec_wiped.tier == RiskTier.ELIMINATED
+    assert dec_wiped.bet_size_mode == BetSizeMode.ELIMINATED
+    assert dec_wiped.allocated_budget_pct == 0.0
+    assert dec_wiped.demoted_to_paper is False
+    assert "eliminated_pool_wipeout" in dec_wiped.reason
+
+    # 3) Sticky permanence: even with allow_upgrades=True & strong metrics, stays ELIMINATED
+    prev = {
+        "S_WIPED": PersistedRiskState(
+            strategy_id="S_WIPED",
+            tier=RiskTier.ELIMINATED,
+            allocated_budget_pct=0.0,
+            bet_size_mode=BetSizeMode.ELIMINATED,
+            risk_scale=0.0,
+            reason=dec_wiped.reason,
+            updated_at_utc=plan.evaluated_at_utc,
+            demoted_at_utc=dec_wiped.demoted_at_utc,
+            evaluation_epoch_utc=dec_wiped.evaluation_epoch_utc,
+        )
+    }
+    plan2 = evaluate_portfolio_risk(
+        [
+            _make_metrics(
+                "S_WIPED",
+                base_pct=0.10,
+                trades=10,
+                wins=10,
+                losses=0,
+                net_pnl=20.0,
+                total_cost=50.0,
+            )
+        ],
+        previous_states=prev,
+        wallet_equity_usdc=150.0,
+        config=cfg,
+        allow_upgrades=True,
+    )
+    assert plan2.decisions["S_WIPED"].tier == RiskTier.ELIMINATED
+    assert plan2.decisions["S_WIPED"].demoted_to_paper is False
+
+    # 4) Boot runtime skips ELIMINATED slot completely (NO paper shadow created)
+    db_path = tmp_path / "elim.db"
+    TradeStore.upsert_strategy_risk_state(
+        db_path,
+        PersistedRiskState(
+            strategy_id="POLY-PURE-BTC15M",
+            tier=RiskTier.ELIMINATED,
+            allocated_budget_pct=0.0,
+            bet_size_mode=BetSizeMode.ELIMINATED,
+            risk_scale=0.0,
+            reason="eliminated_pool_wipeout(pnl=-$22.00, pool_roi=-104.8% <= -100%)",
+            updated_at_utc="2026-12-08T03:00:00Z",
+        ),
+    )
+    manifest = ServiceManifest(
+        service_name="elim-test",
+        mode="live",
+        db_path=str(db_path),
+        portfolio_risk=cfg,
+        strategies=[
+            StrategySlotSpec(
+                id="POLY-PURE-BTC15M",
+                label="Pure-15m",
+                risk_group="low_risk",
+                config="config/research/btc_15m_pure_poly_live.json",
+                mode="live",
+                allocated_budget_pct=0.14,
+            ),
+            StrategySlotSpec(
+                id="POLY-ALMACH-BTC5M",
+                label="Almach-5m",
+                risk_group="low_risk",
+                config="config/research/btc_5m_almach_live.json",
+                mode="live",
+                allocated_budget_pct=0.24,
+            ),
+        ],
+    )
+    gc.collect()
+    rt = build_multi_strategy_runtime(manifest, dry_run=True, tg_enabled=False)
+    try:
+        slot_ids = [str(s.strategy_id) for s in rt.slots]
+        assert slot_ids == ["POLY-ALMACH-BTC5M"]
+        assert rt.slots[0].spec.risk_group == "low_risk"
+    finally:
+        rt.close()
+
+
+def _warmup(sid: str, base_pct: float) -> StrategyPerformanceMetrics:
+    return _make_metrics(
+        sid,
+        base_pct=base_pct,
+        trades=0,
+        wins=0,
+        losses=0,
+        net_pnl=0.0,
+        total_cost=0.0,
+    )
+
+
+def _state(
+    sid: str,
+    *,
+    tier: RiskTier = RiskTier.WARMUP,
+    allocated: float = 0.10,
+    pin: float | None = None,
+    control_only: bool = False,
+    manual_override: str | None = None,
+) -> PersistedRiskState:
+    return PersistedRiskState(
+        strategy_id=sid,
+        tier=tier,
+        allocated_budget_pct=allocated,
+        bet_size_mode=BetSizeMode.PERCENTAGE,
+        risk_scale=1.0,
+        reason="prev",
+        updated_at_utc="2026-12-09T00:00:00+00:00",
+        manual_override=manual_override,
+        control_only=control_only,
+        operator_quota_pct=pin,
+    )
+
+
+def test_operator_quota_overrides_intraday_ratchet_and_shrinks_unpinned() -> None:
+    cfg = PortfolioRiskConfig(
+        upgrades_only_at_daily_maintenance=True,
+        max_strategy_pct=0.60,
+        warmup_max_pct=0.40,
+        cash_reserve_pct=0.30,
+    )
+    plan = evaluate_portfolio_risk(
+        [_warmup("A", 0.10), _warmup("B", 0.10)],
+        previous_states={"A": _state("A", allocated=0.10, pin=0.20)},
+        wallet_equity_usdc=1000.0,
+        config=cfg,
+        allow_upgrades=False,
+    )
+    decision_a = plan.decisions["A"]
+    assert decision_a.tier == RiskTier.WARMUP
+    assert decision_a.allocated_budget_pct == 0.20
+    assert decision_a.operator_quota_pct == 0.20
+    assert plan.total_allocated_pct <= 0.70 + 1e-9
+
+    crowded = evaluate_portfolio_risk(
+        [_warmup("A", 0.10), _warmup("B", 0.40)],
+        previous_states={"A": _state("A", allocated=0.10, pin=0.50)},
+        wallet_equity_usdc=1000.0,
+        config=cfg,
+        allow_upgrades=False,
+    )
+    assert crowded.decisions["A"].allocated_budget_pct == 0.50
+    assert crowded.decisions["A"].operator_quota_pct == 0.50
+    assert crowded.decisions["B"].allocated_budget_pct == 0.20
+    assert crowded.decisions["B"].operator_quota_pct is None
+    assert abs(crowded.total_allocated_pct - 0.70) < 1e-6
+
+    both = evaluate_portfolio_risk(
+        [_warmup("A", 0.10), _warmup("B", 0.10)],
+        previous_states={
+            "A": _state("A", pin=0.50),
+            "B": _state("B", pin=0.40),
+        },
+        wallet_equity_usdc=1000.0,
+        config=cfg,
+        allow_upgrades=False,
+    )
+    assert abs(
+        both.decisions["A"].allocated_budget_pct + both.decisions["B"].allocated_budget_pct
+        - 0.70
+    ) < 1e-4
+    assert both.decisions["A"].operator_quota_pct == 0.50
+    assert both.decisions["B"].operator_quota_pct == 0.40
+    assert both.decisions["A"].allocated_budget_pct < 0.50
+
+    demoted = evaluate_portfolio_risk(
+        [_warmup("A", 0.10)],
+        previous_states={
+            "A": _state("A", tier=RiskTier.DEMOTED_PAPER, allocated=0.0, pin=0.20),
+        },
+        wallet_equity_usdc=1000.0,
+        config=cfg,
+        allow_upgrades=False,
+    )
+    assert demoted.decisions["A"].tier == RiskTier.DEMOTED_PAPER
+    assert demoted.decisions["A"].allocated_budget_pct == 0.0
+    assert demoted.decisions["A"].operator_quota_pct is None
+
+
+def test_control_only_quota_does_not_freeze_warmup_tier() -> None:
+    metrics = _make_metrics(
+        "POLY-HAR-BTC60M",
+        base_pct=0.18,
+        trades=30,
+        wins=20,
+        losses=10,
+        net_pnl=20.0,
+        total_cost=40.0,
+    )
+    plan = evaluate_portfolio_risk(
+        [metrics],
+        previous_states={
+            "POLY-HAR-BTC60M": _state(
+                "POLY-HAR-BTC60M",
+                allocated=0.0,
+                pin=0.20,
+                control_only=True,
+            )
+        },
+        wallet_equity_usdc=1000.0,
+        config=PortfolioRiskConfig(
+            upgrades_only_at_daily_maintenance=True,
+            max_strategy_pct=0.25,
+        ),
+        allow_upgrades=False,
+    )
+    decision = plan.decisions["POLY-HAR-BTC60M"]
+    assert decision.tier == RiskTier.PROFIT
+    assert decision.allocated_budget_pct == 0.20
+    assert decision.operator_quota_pct == 0.20

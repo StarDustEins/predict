@@ -6,7 +6,7 @@ import importlib.metadata
 import random
 import sqlite3
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -40,6 +40,19 @@ from poly_mm.api.schemas import (
     WindowResultRow,
 )
 from poly_mm.config import StrategyParams, load_params
+from poly_mm.operator_control import (
+    describe_demote,
+    describe_paper_promote,
+    describe_pause,
+    describe_promote,
+    describe_resume,
+    persist_demote,
+    persist_pause,
+    persist_promote,
+    persist_quota,
+    persist_resume,
+    resolve_quota,
+)
 from poly_mm.ops.diagnostics import (
     DEFAULT_LATENCY_TARGETS,
     collect_server_health,
@@ -204,10 +217,17 @@ def _row_to_fill(row: sqlite3.Row | dict[str, Any]) -> FillRow:
     )
 
 
-def _row_to_checkpoint(row: sqlite3.Row | dict[str, Any]) -> CheckpointRow:
+def _row_to_checkpoint(
+    row: sqlite3.Row | dict[str, Any],
+    *,
+    mode: str = "LIVE",
+    strategy_label: str | None = None,
+) -> CheckpointRow:
     r = dict(row)
     return CheckpointRow(
         strategy_id=str(r["strategy_id"]),
+        mode=mode.upper(),
+        strategy_label=strategy_label,
         condition_id=str(r["condition_id"]),
         symbol=str(r["symbol"]).upper(),
         interval_mins=int(r["interval_mins"]),
@@ -232,6 +252,48 @@ def _row_to_checkpoint(row: sqlite3.Row | dict[str, Any]) -> CheckpointRow:
     )
 
 
+def _window_was_traded(window: WindowResultRow) -> bool:
+    """A settled window counts as a shot when it spent capital or booked PnL."""
+    return window.total_cost > 1e-9 or abs(window.net_pnl) > 1e-9
+
+
+def _activity_by_strategy(
+    windows: list[WindowResultRow],
+) -> dict[tuple[str, str], tuple[int, int, float | None, str]]:
+    """Map (strategy_id, MODE) to settled, traded, participation %, last BJ time.
+
+    Rows stay in input order. Callers pass windows oldest-first, so the last row
+    is the latest settlement for that slot.
+    """
+    grouped: dict[tuple[str, str], list[WindowResultRow]] = {}
+    for window in windows:
+        grouped.setdefault((window.strategy_id, window.mode.upper()), []).append(window)
+    activity: dict[tuple[str, str], tuple[int, int, float | None, str]] = {}
+    for key, rows in grouped.items():
+        settled = len(rows)
+        traded = sum(1 for row in rows if _window_was_traded(row))
+        pct = round((traded / settled) * 100.0, 2) if settled else None
+        activity[key] = (settled, traded, pct, rows[-1].settled_at_bj)
+    return activity
+
+
+def _strategy_activity_fields(
+    activity: dict[tuple[str, str], tuple[int, int, float | None, str]],
+    open_keys: set[tuple[str, str]],
+    strategy_id: str,
+    mode: str,
+) -> dict[str, Any]:
+    key = (strategy_id, mode.upper())
+    settled, traded, pct, last_bj = activity.get(key, (0, 0, None, ""))
+    return {
+        "settled_windows": settled,
+        "participation_trades": traded,
+        "participation_pct": pct,
+        "in_position": key in open_keys,
+        "last_settled_at_bj": last_bj,
+    }
+
+
 def _compute_metrics_from_windows(
     windows: list[WindowResultRow],
     *,
@@ -249,7 +311,7 @@ def _compute_metrics_from_windows(
         for w in windows
         if w.strategy_id == strategy_id
         and w.mode == target_mode
-        and (w.total_cost > 1e-9 or abs(w.net_pnl) > 1e-9)
+        and _window_was_traded(w)
         and (since_utc is None or w.settled_at_utc >= since_utc)
     ]
     trades = len(primary)
@@ -289,7 +351,7 @@ def _compute_metrics_from_windows(
             for w in windows
             if w.strategy_id == strategy_id
             and w.mode == "PAPER"
-            and (w.total_cost > 1e-9 or abs(w.net_pnl) > 1e-9)
+            and _window_was_traded(w)
             and w.settled_at_utc >= demoted_at_utc
         ]
         p_trades = len(paper_rows)
@@ -384,6 +446,7 @@ class ConsoleBackend:
         self._demo_dataset: _DemoDataset | None = None
         self._demo_risk_overrides: dict[str, PersistedRiskState] = {}
         self._demo_risk_events: list[RiskEventRow] = []
+        self._demo_paused: dict[str, bool] = {}
 
     def _resolve_slots(self) -> list[_ResolvedSlot]:
         all_slots = list(self.manifest.strategies)
@@ -665,6 +728,8 @@ class ConsoleBackend:
             checkpoints.append(
                 CheckpointRow(
                     strategy_id=slot.strategy_id,
+                    mode=slot.mode.upper(),
+                    strategy_label=slot.label,
                     condition_id=ckpt_cid,
                     symbol=slot.symbol,
                     interval_mins=slot.interval_mins,
@@ -903,6 +968,62 @@ class ConsoleBackend:
         finally:
             conn.close()
 
+    def _query_latest_wallet_equity_sqlite(self) -> float | None:
+        """Latest recorded wallet equity from SQLite (read-only), or ``None``.
+
+        Prefers the newest non-null ``risk_tier_events.wallet_equity_usdc`` and
+        falls back to the newest non-null ``maintenance_runs.wallet_after_usdc``.
+        """
+        if not self.db_path.exists():
+            return None
+        try:
+            conn = _connect_ro(self.db_path)
+        except sqlite3.Error:
+            return None
+        try:
+            for table, column in (
+                ("risk_tier_events", "wallet_equity_usdc"),
+                ("maintenance_runs", "wallet_after_usdc"),
+            ):
+                if not _table_exists(conn, table) or column not in _table_columns(
+                    conn, table
+                ):
+                    continue
+                row = conn.execute(
+                    f"SELECT {column} AS v FROM {table} "
+                    f"WHERE {column} IS NOT NULL ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                if row is not None and row["v"] is not None:
+                    return float(row["v"])
+            return None
+        except sqlite3.Error:
+            return None
+        finally:
+            conn.close()
+
+    def _resolve_wallet_equity(self, source: DataSource) -> float | None:
+        """Explicit ``wallet_equity_usdc`` wins; otherwise auto-resolve from SQLite."""
+        if self.wallet_equity_usdc is not None:
+            return self.wallet_equity_usdc
+        if source == "sqlite":
+            return self._query_latest_wallet_equity_sqlite()
+        return None
+
+    def _slot_mode_and_label(self, strategy_id: str) -> tuple[str, str | None]:
+        slot = self._slot_map.get(strategy_id)
+        if slot is None:
+            return ("LIVE", None)
+        return (slot.mode.upper(), slot.label)
+
+    def _load_checkpoints(self, source: DataSource) -> list[CheckpointRow]:
+        if source == "demo":
+            return list(self._get_demo_dataset().checkpoints)
+        checkpoints: list[CheckpointRow] = []
+        for r in TradeStore.query_open_position_checkpoints(self.db_path):
+            mode, label = self._slot_mode_and_label(str(dict(r)["strategy_id"]))
+            checkpoints.append(_row_to_checkpoint(r, mode=mode, strategy_label=label))
+        return checkpoints
+
     def _query_risk_events_sqlite(self, limit: int = 50) -> list[RiskEventRow]:
         if not self.db_path.exists():
             return []
@@ -1038,7 +1159,7 @@ class ConsoleBackend:
                 if self.db_path.exists()
                 else {}
             )
-            wallet_eq = self.wallet_equity_usdc
+            wallet_eq = self._resolve_wallet_equity("sqlite")
             metrics_list = [
                 TradeStore.build_strategy_performance_metrics(
                     self.db_path,
@@ -1078,8 +1199,17 @@ class ConsoleBackend:
             key = (w.strategy_id, w.mode)
             merged_by_key[key] = merged_by_key.get(key, 0.0) + w.merged_shares
 
+        activity = _activity_by_strategy(all_windows)
+        open_keys = {
+            (row.strategy_id, (row.mode or "").upper())
+            for row in self._load_checkpoints(self.data_source())
+        }
         summaries: list[StrategySummary] = []
+        pause_flags = self._pause_flags()
         for s in self._slots:
+            activity_fields = _strategy_activity_fields(
+                activity, open_keys, s.strategy_id, s.mode
+            )
             if s.mode == "live" and s.strategy_id in plan.decisions:
                 dec = plan.decisions[s.strategy_id]
                 m = dec.metrics
@@ -1119,6 +1249,8 @@ class ConsoleBackend:
                         merged_shares=round(merged_by_key.get((s.strategy_id, "LIVE"), 0.0), 2),
                         reason=dec.reason,
                         demoted_to_paper=dec.demoted_to_paper,
+                        paused=pause_flags.get(s.strategy_id, False),
+                        **activity_fields,
                     )
                 )
             else:
@@ -1165,6 +1297,8 @@ class ConsoleBackend:
                         ),
                         reason="paper_shadow_strategy" if s.mode == "paper" else "disabled",
                         demoted_to_paper=False,
+                        paused=pause_flags.get(s.strategy_id, False),
+                        **activity_fields,
                     )
                 )
         return summaries
@@ -1192,14 +1326,10 @@ class ConsoleBackend:
             demo = self._get_demo_dataset()
             all_windows = demo.windows
             all_fills = demo.fills
-            checkpoints = demo.checkpoints
         else:
             all_windows = self._query_windows_sqlite()
             all_fills = []
-            checkpoints = [
-                _row_to_checkpoint(r)
-                for r in TradeStore.query_open_position_checkpoints(self.db_path)
-            ]
+        checkpoints = self._load_checkpoints(source)
 
         plan = self._evaluate_risk_plan(source=source, all_windows=all_windows)
         all_strategies = self._build_strategy_summaries(plan=plan, all_windows=all_windows)
@@ -1211,8 +1341,9 @@ class ConsoleBackend:
         )
 
         total_windows = len(filtered_windows)
-        traded_windows = sum(
-            1 for w in filtered_windows if w.total_cost > 1e-9 or abs(w.net_pnl) > 1e-9
+        traded_windows = sum(1 for w in filtered_windows if _window_was_traded(w))
+        participation_pct = (
+            round((traded_windows / total_windows) * 100.0, 2) if total_windows else None
         )
         wins = sum(1 for w in filtered_windows if w.net_pnl > 1e-6)
         losses = sum(1 for w in filtered_windows if w.net_pnl < -1e-6)
@@ -1281,6 +1412,7 @@ class ConsoleBackend:
             ),
             allocated_pct=round(plan.total_allocated_pct * 100.0, 2),
             idle_cash_pct=round(plan.idle_cash_pct * 100.0, 2),
+            participation_pct=participation_pct,
         )
 
         equity_curve = _build_equity_curve(filtered_windows)
@@ -1536,13 +1668,7 @@ class ConsoleBackend:
 
     def get_checkpoints(self) -> CheckpointsResponse:
         source = self.data_source()
-        if source == "demo":
-            checkpoints = list(self._get_demo_dataset().checkpoints)
-        else:
-            checkpoints = [
-                _row_to_checkpoint(r)
-                for r in TradeStore.query_open_position_checkpoints(self.db_path)
-            ]
+        checkpoints = self._load_checkpoints(source)
         return CheckpointsResponse(
             data_source=source,
             count=len(checkpoints),
@@ -1562,7 +1688,12 @@ class ConsoleBackend:
 
         plan = self._evaluate_risk_plan(source=source, all_windows=all_windows)
         decisions = [
-            RiskDecisionRow.model_validate(dec.to_dict())
+            RiskDecisionRow.model_validate(
+                {
+                    **dec.to_dict(),
+                    "mode": self._slot_mode_and_label(dec.strategy_id)[0],
+                }
+            )
             for dec in plan.decisions.values()
         ]
         return RiskResponse(
@@ -1579,6 +1710,163 @@ class ConsoleBackend:
             decisions=decisions,
             events=events,
         )
+
+    def _pause_flags(self) -> dict[str, bool]:
+        """Paused flags from the demo overlay, or from the shared SQLite risk rows."""
+        if self.data_source() == "demo":
+            with self._lock:
+                return dict(self._demo_paused)
+        if not self.db_path.exists():
+            return {}
+        states = TradeStore.query_strategy_risk_states(self.db_path)
+        return {sid: bool(state.paused) for sid, state in states.items()}
+
+    def _risk_action_from_control(self, result: Any, source: DataSource) -> RiskActionResponse:
+        return RiskActionResponse(
+            ok=result.ok,
+            strategy_id=result.strategy_id,
+            action=result.action,
+            new_tier=result.new_tier,
+            paused=result.paused,
+            message=result.message,
+            data_source=source,
+        )
+
+    def pause_strategy(
+        self, strategy_id: str, *, reason: str | None = None
+    ) -> RiskActionResponse:
+        if strategy_id not in self._slot_map:
+            raise KeyError(strategy_id)
+        source = self.data_source()
+        if source == "demo":
+            with self._lock:
+                already = bool(self._demo_paused.get(strategy_id))
+                self._demo_paused[strategy_id] = True
+                override = self._demo_risk_overrides.get(strategy_id)
+            return RiskActionResponse(
+                ok=True,
+                strategy_id=strategy_id,
+                action="pause",
+                new_tier=override.tier.value if override is not None else "PAUSED",
+                paused=True,
+                message=describe_pause(strategy_id, changed=not already),
+                data_source=source,
+            )
+        result = persist_pause(
+            self.db_path,
+            strategy_id,
+            reason=(reason or "").strip() or "operator_pause",
+        )
+        return self._risk_action_from_control(result, source)
+
+    def resume_strategy(
+        self, strategy_id: str, *, reason: str | None = None
+    ) -> RiskActionResponse:
+        if strategy_id not in self._slot_map:
+            raise KeyError(strategy_id)
+        source = self.data_source()
+        if source == "demo":
+            with self._lock:
+                was_paused = bool(self._demo_paused.get(strategy_id))
+                self._demo_paused[strategy_id] = False
+                override = self._demo_risk_overrides.get(strategy_id)
+            demoted = False
+            new_tier = "RUNNING"
+            if override is not None:
+                new_tier = override.tier.value
+                demoted = override.tier in {
+                    RiskTier.DEMOTED_PAPER,
+                    RiskTier.ELIMINATED,
+                } or override.manual_override == "FORCE_PAPER"
+            return RiskActionResponse(
+                ok=True,
+                strategy_id=strategy_id,
+                action="resume",
+                new_tier=new_tier,
+                paused=False,
+                message=describe_resume(strategy_id, changed=was_paused, demoted=demoted),
+                data_source=source,
+            )
+        result = persist_resume(
+            self.db_path,
+            strategy_id,
+            reason=(reason or "").strip() or "operator_resume",
+        )
+        return self._risk_action_from_control(result, source)
+
+    def _apply_demo_quota(self, strategy_id: str, result: Any) -> None:
+        """Store a demo pin on the in-memory risk row. Caller holds ``_lock``."""
+        prev = self._demo_risk_overrides.get(strategy_id)
+        now_utc = datetime.now(UTC).isoformat()
+        if result.reason == "operator_quota_clear":
+            if prev is None:
+                return
+            updated = replace(prev, operator_quota_pct=None, updated_at_utc=now_utc)
+            if updated.control_only and not updated.paused:
+                self._demo_risk_overrides.pop(strategy_id, None)
+            else:
+                self._demo_risk_overrides[strategy_id] = updated
+            return
+        pin = result.allocated_budget_pct
+        if prev is None:
+            self._demo_risk_overrides[strategy_id] = PersistedRiskState(
+                strategy_id=strategy_id,
+                tier=RiskTier.WARMUP,
+                allocated_budget_pct=0.0,
+                bet_size_mode=BetSizeMode.PERCENTAGE,
+                risk_scale=1.0,
+                reason="operator_quota",
+                updated_at_utc=now_utc,
+                control_only=True,
+                operator_quota_pct=pin,
+            )
+            return
+        self._demo_risk_overrides[strategy_id] = replace(
+            prev,
+            operator_quota_pct=pin,
+            updated_at_utc=now_utc,
+        )
+
+    def set_quota(
+        self,
+        strategy_id: str,
+        *,
+        quota_fraction: float | None,
+        clear: bool,
+        reason: str | None = None,
+    ) -> RiskActionResponse:
+        if strategy_id not in self._slot_map:
+            raise KeyError(strategy_id)
+        _ = reason
+        slot = self._slot_map[strategy_id]
+        cfg = self.manifest.portfolio_risk
+        source = self.data_source()
+        if source == "demo":
+            with self._lock:
+                result = resolve_quota(
+                    strategy_id=strategy_id,
+                    slots=self._slots,
+                    states=dict(self._demo_risk_overrides),
+                    manifest_mode=slot.mode,
+                    quota_fraction=quota_fraction,
+                    clear=clear,
+                    max_strategy_pct=float(cfg.max_strategy_pct),
+                    cash_reserve_pct=float(cfg.cash_reserve_pct),
+                )
+                if result.ok and result.changed:
+                    self._apply_demo_quota(strategy_id, result)
+            return self._risk_action_from_control(result, source)
+        result = persist_quota(
+            self.db_path,
+            strategy_id,
+            slots=self._slots,
+            manifest_mode=slot.mode,
+            quota_fraction=quota_fraction,
+            clear=clear,
+            max_strategy_pct=float(cfg.max_strategy_pct),
+            cash_reserve_pct=float(cfg.cash_reserve_pct),
+        )
+        return self._risk_action_from_control(result, source)
 
     def demote_strategy(
         self, strategy_id: str, *, reason: str | None = None
@@ -1636,52 +1924,18 @@ class ConsoleBackend:
                 strategy_id=strategy_id,
                 action="demote",
                 new_tier=RiskTier.DEMOTED_PAPER.value,
-                message=f"Demoted {strategy_id} to DEMOTED_PAPER in demo preview state.",
+                paused=self._pause_flags().get(strategy_id, False),
+                message=describe_demote(strategy_id),
                 data_source=source,
             )
 
-        prev_map = (
-            TradeStore.query_strategy_risk_states(self.db_path)
-            if self.db_path.exists()
-            else {}
-        )
-        prev = prev_map.get(strategy_id)
-        TradeStore.upsert_strategy_risk_state(
+        result = persist_demote(
             self.db_path,
-            PersistedRiskState(
-                strategy_id=strategy_id,
-                tier=RiskTier.DEMOTED_PAPER,
-                allocated_budget_pct=0.0,
-                bet_size_mode=BetSizeMode.PAPER_ONLY,
-                risk_scale=0.0,
-                reason=eff_reason,
-                updated_at_utc=now_utc,
-                demoted_at_utc=now_utc,
-                evaluation_epoch_utc=prev.evaluation_epoch_utc if prev else None,
-                manual_override="FORCE_PAPER",
-            ),
-        )
-        TradeStore.record_risk_tier_event(
-            self.db_path,
-            strategy_id=strategy_id,
-            prev_tier=prev.tier.value if prev else None,
-            new_tier=RiskTier.DEMOTED_PAPER.value,
-            allocated_budget_pct=0.0,
-            bet_size_mode=BetSizeMode.PAPER_ONLY.value,
+            strategy_id,
             reason=eff_reason,
-            wallet_equity_usdc=self.wallet_equity_usdc,
+            wallet_equity_usdc=self._resolve_wallet_equity("sqlite"),
         )
-        return RiskActionResponse(
-            ok=True,
-            strategy_id=strategy_id,
-            action="demote",
-            new_tier=RiskTier.DEMOTED_PAPER.value,
-            message=(
-                f"Demoted {strategy_id} -> DEMOTED_PAPER in {self.db_path} "
-                "(running service hot-applies on next rebalance tick)."
-            ),
-            data_source=source,
-        )
+        return self._risk_action_from_control(result, source)
 
     def promote_strategy(
         self, strategy_id: str, *, reason: str | None = None
@@ -1691,6 +1945,18 @@ class ConsoleBackend:
 
         eff_reason = (reason or "").strip() or "manual_promote_probation"
         source = self.data_source()
+        slot = self._slot_map[strategy_id]
+        if slot.mode == "paper":
+            return RiskActionResponse(
+                ok=False,
+                strategy_id=strategy_id,
+                action="promote",
+                new_tier="PAPER",
+                paused=self._pause_flags().get(strategy_id, False),
+                message=describe_paper_promote(strategy_id),
+                data_source=source,
+            )
+
         now_dt = datetime.now(UTC)
         now_utc = now_dt.isoformat()
         now_bj = _format_bj(now_dt)
@@ -1737,55 +2003,20 @@ class ConsoleBackend:
                 strategy_id=strategy_id,
                 action="promote",
                 new_tier=RiskTier.SMALL_LOSS.value,
-                message=(
-                    f"Promoted {strategy_id} to SMALL_LOSS probation "
-                    f"({min_pct:.0%}, min-bet) in demo preview state."
-                ),
+                paused=self._pause_flags().get(strategy_id, False),
+                message=describe_promote(strategy_id, min_pct=min_pct),
                 data_source=source,
             )
 
-        prev_map = (
-            TradeStore.query_strategy_risk_states(self.db_path)
-            if self.db_path.exists()
-            else {}
-        )
-        prev = prev_map.get(strategy_id)
-        TradeStore.upsert_strategy_risk_state(
+        result = persist_promote(
             self.db_path,
-            PersistedRiskState(
-                strategy_id=strategy_id,
-                tier=RiskTier.SMALL_LOSS,
-                allocated_budget_pct=min_pct,
-                bet_size_mode=BetSizeMode.MIN_FLOOR,
-                risk_scale=0.5,
-                reason=eff_reason,
-                updated_at_utc=now_utc,
-                demoted_at_utc=None,
-                evaluation_epoch_utc=now_utc,
-                manual_override="PROBATION",
-            ),
-        )
-        TradeStore.record_risk_tier_event(
-            self.db_path,
-            strategy_id=strategy_id,
-            prev_tier=prev.tier.value if prev else None,
-            new_tier=RiskTier.SMALL_LOSS.value,
-            allocated_budget_pct=min_pct,
-            bet_size_mode=BetSizeMode.MIN_FLOOR.value,
+            strategy_id,
             reason=eff_reason,
-            wallet_equity_usdc=self.wallet_equity_usdc,
+            manifest_mode=slot.mode,
+            small_loss_min_pct=min_pct,
+            wallet_equity_usdc=self._resolve_wallet_equity("sqlite"),
         )
-        return RiskActionResponse(
-            ok=True,
-            strategy_id=strategy_id,
-            action="promote",
-            new_tier=RiskTier.SMALL_LOSS.value,
-            message=(
-                f"Promoted {strategy_id} -> SMALL_LOSS (probation {min_pct:.0%}, min-bet) "
-                f"in {self.db_path}."
-            ),
-            data_source=source,
-        )
+        return self._risk_action_from_control(result, source)
 
     def list_reports(self) -> list[ReportItem]:
         if not self.reports_dir.is_dir():

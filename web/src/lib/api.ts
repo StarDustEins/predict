@@ -1,5 +1,4 @@
 import {
-  applyFallbackRiskAction,
   getFallbackCheckpoints,
   getFallbackHealth,
   getFallbackLatency,
@@ -37,6 +36,110 @@ import type {
 } from "./types";
 
 type RawRecord = Record<string, unknown>;
+
+/* -------------------------------------------------------------------------- */
+/*  Errors & connectivity tracking                                            */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Error raised for every failed API call. `status === 0` means the request never
+ * reached an HTTP server (network failure); `unreachable` is also true when the
+ * Next.js proxy route reports that FastAPI itself is down (HTTP 502).
+ */
+export class ApiError extends Error {
+  readonly status: number;
+  readonly detail: string;
+  readonly unreachable: boolean;
+
+  constructor(status: number, detail: string, unreachable = false) {
+    super(
+      status === 0
+        ? `Network error: ${detail}`
+        : unreachable
+          ? `FastAPI unreachable (HTTP ${status}): ${detail}`
+          : `HTTP ${status}: ${detail}`
+    );
+    this.name = "ApiError";
+    this.status = status;
+    this.detail = detail;
+    this.unreachable = unreachable || status === 0;
+  }
+}
+
+export function describeApiError(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === "string") return err;
+  return "Unknown API error";
+}
+
+export type ApiStatusEvent =
+  | { kind: "online"; dataSource: DataSource }
+  | { kind: "offline"; error: string };
+
+type ApiStatusListener = (event: ApiStatusEvent) => void;
+
+let lastDataSource: DataSource | null = null;
+const statusListeners = new Set<ApiStatusListener>();
+
+/** Data source of the most recent read: `"offline"` once a read fell back to preview data. */
+export function getLastDataSource(): DataSource | null {
+  return lastDataSource;
+}
+
+export function subscribeApiStatus(listener: ApiStatusListener): () => void {
+  statusListeners.add(listener);
+  return () => {
+    statusListeners.delete(listener);
+  };
+}
+
+function emitStatus(event: ApiStatusEvent): void {
+  statusListeners.forEach((listener) => {
+    try {
+      listener(event);
+    } catch {
+      // Listener failures must never break data loading.
+    }
+  });
+}
+
+function markOnline(dataSource: DataSource): void {
+  lastDataSource = dataSource;
+  emitStatus({ kind: "online", dataSource });
+}
+
+function markOffline(err: unknown): void {
+  lastDataSource = "offline";
+  emitStatus({ kind: "offline", error: describeApiError(err) });
+}
+
+/**
+ * Read-only queries degrade to bundled preview data so the console stays
+ * navigable, but every fallback is reported (data source -> "offline" plus the
+ * underlying error) so the shell can warn the operator.
+ */
+async function readOrFallback<T extends { data_source: DataSource }>(
+  load: () => Promise<T>,
+  fallback: () => T
+): Promise<T> {
+  try {
+    const result = await load();
+    markOnline(result.data_source);
+    return result;
+  } catch (err) {
+    markOffline(err);
+    return fallback();
+  }
+}
+
+/** Last strategy roster seen from the API, used to enrich sparse payloads. */
+const strategyCache = new Map<string, StrategySummary>();
+
+function rememberStrategies(list: StrategySummary[]): void {
+  for (const s of list) {
+    if (s.strategy_id) strategyCache.set(s.strategy_id, s);
+  }
+}
 
 function asNum(value: unknown, fallback = 0): number {
   if (typeof value === "number" && Number.isFinite(value)) return value;
@@ -138,9 +241,30 @@ function adaptStrategy(raw: RawRecord): StrategySummary {
         ? asNum(raw.trades, 0)
         : asNum(raw.traded_windows, 0),
     total_windows:
-      raw.total_windows !== undefined
-        ? asNum(raw.total_windows, 0)
-        : asNum(raw.trades, 0),
+      raw.settled_windows !== undefined
+        ? asNum(raw.settled_windows, 0)
+        : raw.total_windows !== undefined
+          ? asNum(raw.total_windows, 0)
+          : undefined,
+    settled_windows:
+      raw.settled_windows !== undefined
+        ? asNum(raw.settled_windows, 0)
+        : undefined,
+    participation_trades:
+      raw.participation_trades !== undefined
+        ? asNum(raw.participation_trades, 0)
+        : undefined,
+    participation_pct:
+      raw.participation_pct !== undefined
+        ? asOptNum(raw.participation_pct)
+        : undefined,
+    in_position:
+      raw.in_position !== undefined ? Boolean(raw.in_position) : undefined,
+    paused: raw.paused !== undefined ? Boolean(raw.paused) : undefined,
+    last_settled_at_bj:
+      raw.last_settled_at_bj !== undefined
+        ? asStr(raw.last_settled_at_bj)
+        : undefined,
     win_rate_pct: asNum(raw.win_rate_pct, 0),
     net_pnl: asNum(raw.net_pnl, 0),
     roi_pct: asNum(raw.roi_pct, 0),
@@ -248,11 +372,23 @@ function adaptCheckpoint(raw: RawRecord): CheckpointRecord {
   const dnShares = asNum(raw.dn_shares, 0);
   const domVwap = asOptNum(raw.dominant_vwap);
   const sideTraded = normalizeOutcome(raw.side_traded);
+  const strategyId = asStr(raw.strategy_id);
+  const known = strategyCache.get(strategyId);
+  // Prefer the backend payload; fall back to the strategy roster, and only then
+  // to LIVE (position checkpoints are persisted by live execution slots).
+  const mode = (
+    asStr(raw.mode) ||
+    asStr(raw.slot_mode) ||
+    known?.mode ||
+    "LIVE"
+  ).toUpperCase();
+  const strategyLabel =
+    asStr(raw.strategy_label) || asStr(raw.label) || known?.label || undefined;
 
   return {
-    strategy_id: asStr(raw.strategy_id),
-    strategy_label: asStr(raw.strategy_label) || undefined,
-    mode: asStr(raw.mode, "LIVE").toUpperCase(),
+    strategy_id: strategyId,
+    strategy_label: strategyLabel,
+    mode,
     symbol: asStr(raw.symbol, "BTC"),
     timeframe:
       asStr(raw.timeframe) || intervalMinsToTimeframe(raw.interval_mins),
@@ -286,15 +422,31 @@ function adaptCheckpoint(raw: RawRecord): CheckpointRecord {
 
 function adaptRiskDecision(raw: RawRecord): RiskDecision {
   const hasBackendAlloc = raw.allocated_budget_pct !== undefined;
-  const tier = asStr(raw.tier, "WARMUP");
+  const tier = asStr(raw.tier, "WARMUP").toUpperCase();
   const demoted =
     Boolean(raw.demoted_to_paper) || tier === "DEMOTED_PAPER";
+  // Risk decisions are only emitted for LIVE manifest slots; honour an explicit
+  // slot mode when the backend provides one.
+  const slotMode = (
+    asStr(raw.slot_mode) ||
+    asStr(raw.mode) ||
+    "LIVE"
+  ).toUpperCase();
+  const manualOverride = asStr(raw.manual_override).toUpperCase() || null;
 
   return {
     strategy_id: asStr(raw.strategy_id),
     label: asStr(raw.label) || asStr(raw.strategy_id),
-    mode: demoted ? "PAPER" : asStr(raw.mode, "LIVE").toUpperCase(),
+    mode: demoted ? "PAPER" : slotMode,
+    slot_mode: slotMode,
     tier,
+    previous_tier: asStr(raw.previous_tier) || null,
+    demoted,
+    manual_override: manualOverride,
+    perf_score: asOptNum(raw.perf_score),
+    demoted_at_utc: asStr(raw.demoted_at_utc) || null,
+    evaluation_epoch_utc: asStr(raw.evaluation_epoch_utc) || null,
+    trades: raw.trades !== undefined ? asNum(raw.trades, 0) : undefined,
     wins: asNum(raw.wins, 0),
     losses: asNum(raw.losses, 0),
     net_pnl: asNum(raw.net_pnl, 0),
@@ -327,7 +479,8 @@ function adaptRiskDecision(raw: RawRecord): RiskDecision {
         ? formatBetMode(raw.bet_size_mode, raw.risk_scale)
         : asStr(raw.bet_mode, "PERCENTAGE"),
     reason: asStr(raw.reason),
-    can_demote: !demoted,
+    // Never offer Demote on PAPER shadow slots; Promote only for demoted slots.
+    can_demote: slotMode === "LIVE" && !demoted,
     can_promote: demoted,
   };
 }
@@ -350,16 +503,10 @@ function adaptRiskEvent(raw: RawRecord): RiskEvent {
   };
 }
 
-function adaptLatency(raw: RawRecord | null | undefined): LatencyResponse {
-  if (!raw) {
-    return {
-      timestamp_utc: new Date().toISOString(),
-      proxy_url: null,
-      clock_skew_ms: null,
-      clock_source: null,
-      endpoints: [],
-    };
-  }
+function adaptLatency(
+  raw: RawRecord | null | undefined
+): LatencyResponse | null {
+  if (!raw || typeof raw !== "object") return null;
   const endpointsRaw = Array.isArray(raw.endpoints)
     ? (raw.endpoints as RawRecord[])
     : [];
@@ -437,6 +584,10 @@ function adaptServer(raw: RawRecord): ServerInfo {
     disk_pct: asNum(raw.disk_used_pct ?? raw.disk_pct, 0),
     nofile_soft: asNum(raw.nofile_soft, 0),
     nofile_hard: asNum(raw.nofile_hard, 0),
+    open_checkpoints:
+      raw.open_checkpoints !== undefined
+        ? asNum(raw.open_checkpoints, 0)
+        : undefined,
     sqlite: {
       db_path: asStr(raw.db_path, "—"),
       file_size_bytes: Math.round(asNum(raw.db_size_mb, 0) * 1024 * 1024),
@@ -465,6 +616,24 @@ function adaptServer(raw: RawRecord): ServerInfo {
         memMb !== null
           ? `${memMb.toFixed(1)} MB`
           : asStr(rawSystemd.memory_human) || undefined,
+      started_at: asStr(rawSystemd.started_at) || undefined,
+      available:
+        rawSystemd.available !== undefined
+          ? Boolean(rawSystemd.available)
+          : undefined,
+      n_restarts:
+        rawSystemd.n_restarts !== undefined
+          ? asNum(rawSystemd.n_restarts, 0)
+          : undefined,
+      recent_error_count:
+        rawSystemd.recent_error_count !== undefined
+          ? asNum(rawSystemd.recent_error_count, 0)
+          : undefined,
+      memory_mb: memMb,
+      memory_high_mb: asOptNum(rawSystemd.memory_high_mb),
+      memory_max_mb: asOptNum(rawSystemd.memory_max_mb),
+      limit_nofile_soft: asOptNum(rawSystemd.limit_nofile_soft),
+      environment_file: asStr(rawSystemd.environment_file) || null,
     },
   };
 }
@@ -508,6 +677,15 @@ function adaptMaintenanceRun(raw: RawRecord): MaintenanceRun {
           : "FAIL",
     duration_sec: asNum(raw.duration_sec, 0),
     redeemed_usdc: asNum(raw.redeemed_usdc, 0),
+    redeemed_count:
+      raw.redeemed_count !== undefined
+        ? asNum(raw.redeemed_count, 0)
+        : undefined,
+    tape_pruned:
+      raw.tape_pruned !== undefined ? asNum(raw.tape_pruned, 0) : undefined,
+    wallet_before_usdc: asOptNum(raw.wallet_before_usdc),
+    wallet_after_usdc: asOptNum(raw.wallet_after_usdc),
+    backup_path: asStr(raw.backup_path) || null,
     env_grade: asStr(raw.env_grade) || undefined,
     env_score: asOptNum(raw.env_score) ?? undefined,
   };
@@ -526,130 +704,186 @@ function adaptReport(raw: RawRecord): TearsheetReport {
   };
 }
 
+function extractErrorDetail(
+  text: string,
+  fallback: string
+): { detail: string; unreachable: boolean } {
+  if (!text) return { detail: fallback, unreachable: false };
+  try {
+    const body = JSON.parse(text) as unknown;
+    if (body && typeof body === "object") {
+      const rec = body as RawRecord;
+      const unreachable = rec.error === "upstream_unreachable";
+      const d = rec.detail;
+      if (typeof d === "string" && d) return { detail: d, unreachable };
+      if (d !== undefined && d !== null) {
+        return { detail: JSON.stringify(d), unreachable };
+      }
+      if (typeof rec.error === "string" && rec.error) {
+        return { detail: rec.error, unreachable };
+      }
+    }
+  } catch {
+    // Non-JSON error body: fall through to the raw text.
+  }
+  return { detail: text.slice(0, 300), unreachable: false };
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    ...init,
-    cache: "no-store",
-    headers: {
-      Accept: "application/json",
-      ...(init?.body ? { "Content-Type": "application/json" } : {}),
-      ...(init?.headers ?? {}),
-    },
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...init,
+      cache: "no-store",
+      headers: {
+        Accept: "application/json",
+        ...(init?.body ? { "Content-Type": "application/json" } : {}),
+        ...(init?.headers ?? {}),
+      },
+    });
+  } catch (err) {
+    throw new ApiError(
+      0,
+      err instanceof Error ? err.message : "Failed to reach the API"
+    );
+  }
 
   if (!res.ok) {
     const text = await res.text().catch(() => "");
-    throw new Error(`HTTP ${res.status}: ${text || res.statusText}`);
+    const { detail, unreachable } = extractErrorDetail(
+      text,
+      res.statusText || "Request failed"
+    );
+    throw new ApiError(res.status, detail, unreachable);
   }
 
-  return (await res.json()) as T;
+  try {
+    return (await res.json()) as T;
+  } catch {
+    throw new ApiError(res.status, "Invalid JSON payload returned by the API");
+  }
 }
 
 export async function fetchHealth(): Promise<HealthResponse> {
-  try {
-    return await fetchJson<HealthResponse>("/api/health");
-  } catch {
-    return getFallbackHealth();
-  }
+  return readOrFallback<HealthResponse>(
+    () => fetchJson<HealthResponse>("/api/health"),
+    getFallbackHealth
+  );
 }
 
 export async function fetchOverview(
   mode: ModeFilter = "ALL"
 ): Promise<OverviewResponse> {
-  try {
-    const qs = new URLSearchParams({ mode });
-    const raw = await fetchJson<RawRecord>(`/api/overview?${qs.toString()}`);
-    const kpis = (raw.kpis ?? {}) as RawRecord;
-    return {
-      data_source: asStr(raw.data_source, "demo") as DataSource,
-      service_name: asStr(raw.service_name, "poly-mm"),
-      mode_filter: asStr(raw.mode_filter, mode) as ModeFilter,
-      generated_at_utc: asStr(raw.generated_at_utc),
-      kpis: {
-        net_pnl: asNum(kpis.net_pnl, 0),
-        live_net_pnl: asNum(kpis.live_net_pnl, 0),
-        paper_net_pnl: asNum(kpis.paper_net_pnl, 0),
-        roi_pct: asNum(kpis.roi_pct, 0),
-        win_rate_pct: asNum(kpis.win_rate_pct, 0),
-        profit_factor: asOptNum(kpis.profit_factor),
-        total_windows: asNum(kpis.total_windows, 0),
-        traded_windows: asNum(kpis.traded_windows, 0),
-        wins: asNum(kpis.wins, 0),
-        losses: asNum(kpis.losses, 0),
-        total_volume: asNum(kpis.total_volume, 0),
-        total_fees: asNum(kpis.total_fees, 0),
-        merged_shares: asNum(kpis.merged_shares, 0),
-        total_fills: asNum(kpis.total_fills, 0),
-        maker_fills: asNum(kpis.maker_fills, 0),
-        taker_fills: asNum(kpis.taker_fills, 0),
-        maker_ratio_pct: asNum(kpis.maker_ratio_pct, 0),
-        live_strategy_count: asNum(kpis.live_strategy_count, 0),
-        paper_strategy_count: asNum(kpis.paper_strategy_count, 0),
-        open_checkpoints: asNum(kpis.open_checkpoints, 0),
-        wallet_equity_usdc: asNum(kpis.wallet_equity_usdc, 0),
-        allocated_pct: asNum(kpis.allocated_pct, 0),
-        idle_cash_pct: asNum(kpis.idle_cash_pct, 0),
-      },
-      equity_curve: Array.isArray(raw.equity_curve)
-        ? (raw.equity_curve as OverviewResponse["equity_curve"])
-        : [],
-      strategies: Array.isArray(raw.strategies)
+  return readOrFallback<OverviewResponse>(
+    async () => {
+      const qs = new URLSearchParams({ mode });
+      const raw = await fetchJson<RawRecord>(`/api/overview?${qs.toString()}`);
+      const kpis = (raw.kpis ?? {}) as RawRecord;
+      const strategies = Array.isArray(raw.strategies)
         ? (raw.strategies as RawRecord[]).map(adaptStrategy)
-        : [],
-      recent_windows: Array.isArray(raw.recent_windows)
-        ? (raw.recent_windows as RawRecord[]).map(adaptWindow)
-        : [],
-      open_checkpoints: Array.isArray(raw.open_checkpoints)
-        ? (raw.open_checkpoints as RawRecord[]).map(adaptCheckpoint)
-        : [],
-    };
-  } catch {
-    return getFallbackOverview(mode);
-  }
+        : [];
+      rememberStrategies(strategies);
+      return {
+        data_source: asStr(raw.data_source, "demo") as DataSource,
+        service_name: asStr(raw.service_name, "poly-mm"),
+        mode_filter: asStr(raw.mode_filter, mode) as ModeFilter,
+        generated_at_utc: asStr(raw.generated_at_utc),
+        kpis: {
+          net_pnl: asNum(kpis.net_pnl, 0),
+          live_net_pnl: asNum(kpis.live_net_pnl, 0),
+          paper_net_pnl: asNum(kpis.paper_net_pnl, 0),
+          roi_pct: asNum(kpis.roi_pct, 0),
+          win_rate_pct: asNum(kpis.win_rate_pct, 0),
+          profit_factor: asOptNum(kpis.profit_factor),
+          total_windows: asNum(kpis.total_windows, 0),
+          traded_windows: asNum(kpis.traded_windows, 0),
+          wins: asNum(kpis.wins, 0),
+          losses: asNum(kpis.losses, 0),
+          total_volume: asNum(kpis.total_volume, 0),
+          total_fees: asNum(kpis.total_fees, 0),
+          merged_shares: asNum(kpis.merged_shares, 0),
+          total_fills: asNum(kpis.total_fills, 0),
+          maker_fills: asNum(kpis.maker_fills, 0),
+          taker_fills: asNum(kpis.taker_fills, 0),
+          maker_ratio_pct: asNum(kpis.maker_ratio_pct, 0),
+          live_strategy_count: asNum(kpis.live_strategy_count, 0),
+          paper_strategy_count: asNum(kpis.paper_strategy_count, 0),
+          open_checkpoints: asNum(kpis.open_checkpoints, 0),
+          wallet_equity_usdc: asNum(kpis.wallet_equity_usdc, 0),
+          allocated_pct: asNum(kpis.allocated_pct, 0),
+          idle_cash_pct: asNum(kpis.idle_cash_pct, 0),
+          participation_pct:
+            kpis.participation_pct !== undefined
+              ? asOptNum(kpis.participation_pct)
+              : asNum(kpis.total_windows, 0) > 0
+                ? Number(
+                    (
+                      (asNum(kpis.traded_windows, 0) /
+                        asNum(kpis.total_windows, 1)) *
+                      100
+                    ).toFixed(2)
+                  )
+                : null,
+        },
+        equity_curve: Array.isArray(raw.equity_curve)
+          ? (raw.equity_curve as OverviewResponse["equity_curve"])
+          : [],
+        strategies,
+        recent_windows: Array.isArray(raw.recent_windows)
+          ? (raw.recent_windows as RawRecord[]).map(adaptWindow)
+          : [],
+        open_checkpoints: Array.isArray(raw.open_checkpoints)
+          ? (raw.open_checkpoints as RawRecord[]).map(adaptCheckpoint)
+          : [],
+      };
+    },
+    () => getFallbackOverview(mode)
+  );
 }
 
 export async function fetchStrategies(): Promise<StrategiesResponse> {
-  try {
+  return readOrFallback<StrategiesResponse>(async () => {
     const raw = await fetchJson<RawRecord>("/api/strategies");
+    const strategies = Array.isArray(raw.strategies)
+      ? (raw.strategies as RawRecord[]).map(adaptStrategy)
+      : [];
+    rememberStrategies(strategies);
     return {
       data_source: asStr(raw.data_source, "demo") as DataSource,
       service_name: asStr(raw.service_name, "poly-mm"),
-      total: asNum(raw.total, 0),
+      total: asNum(raw.total, strategies.length),
       live_count: asNum(raw.live_count, 0),
       paper_count: asNum(raw.paper_count, 0),
-      strategies: Array.isArray(raw.strategies)
-        ? (raw.strategies as RawRecord[]).map(adaptStrategy)
-        : [],
+      strategies,
     };
-  } catch {
-    return getFallbackStrategies();
-  }
+  }, getFallbackStrategies);
 }
 
 export async function fetchStrategyDetail(
   strategyId: string
 ): Promise<StrategyDetailResponse> {
-  try {
-    const raw = await fetchJson<RawRecord>(
-      `/api/strategies/${encodeURIComponent(strategyId)}`
-    );
-    return {
-      data_source: asStr(raw.data_source, "demo") as DataSource,
-      strategy: adaptStrategy((raw.strategy ?? {}) as RawRecord),
-      params: (raw.params ?? {}) as Record<string, unknown>,
-      equity_curve: Array.isArray(raw.equity_curve)
-        ? (raw.equity_curve as StrategyDetailResponse["equity_curve"])
-        : [],
-      recent_windows: Array.isArray(raw.recent_windows)
-        ? (raw.recent_windows as RawRecord[]).map(adaptWindow)
-        : [],
-      recent_fills: Array.isArray(raw.recent_fills)
-        ? (raw.recent_fills as RawRecord[]).map(adaptFill)
-        : [],
-    };
-  } catch {
-    return getFallbackStrategyDetail(strategyId);
-  }
+  return readOrFallback<StrategyDetailResponse>(
+    async () => {
+      const raw = await fetchJson<RawRecord>(
+        `/api/strategies/${encodeURIComponent(strategyId)}`
+      );
+      return {
+        data_source: asStr(raw.data_source, "demo") as DataSource,
+        strategy: adaptStrategy((raw.strategy ?? {}) as RawRecord),
+        params: (raw.params ?? {}) as Record<string, unknown>,
+        equity_curve: Array.isArray(raw.equity_curve)
+          ? (raw.equity_curve as StrategyDetailResponse["equity_curve"])
+          : [],
+        recent_windows: Array.isArray(raw.recent_windows)
+          ? (raw.recent_windows as RawRecord[]).map(adaptWindow)
+          : [],
+        recent_fills: Array.isArray(raw.recent_fills)
+          ? (raw.recent_fills as RawRecord[]).map(adaptFill)
+          : [],
+      };
+    },
+    () => getFallbackStrategyDetail(strategyId)
+  );
 }
 
 export async function fetchTrades(params: {
@@ -661,42 +895,43 @@ export async function fetchTrades(params: {
   limit?: number;
   offset?: number;
 }): Promise<TradesResponse> {
-  try {
-    const qs = new URLSearchParams();
-    qs.set("tab", params.tab);
-    if (params.mode) qs.set("mode", params.mode);
-    if (params.strategy_id && params.strategy_id !== "ALL") {
-      qs.set("strategy_id", params.strategy_id);
-    }
-    if (params.symbol && params.symbol !== "ALL") {
-      qs.set("symbol", params.symbol);
-    }
-    if (params.q && params.q.trim() !== "") {
-      qs.set("q", params.q.trim());
-    }
-    qs.set("limit", String(params.limit ?? 50));
-    qs.set("offset", String(params.offset ?? 0));
-    const raw = await fetchJson<RawRecord>(`/api/trades?${qs.toString()}`);
-    return {
-      data_source: asStr(raw.data_source, "demo") as DataSource,
-      tab: (asStr(raw.tab, params.tab) as "windows" | "fills"),
-      total: asNum(raw.total, 0),
-      limit: asNum(raw.limit, params.limit ?? 50),
-      offset: asNum(raw.offset, params.offset ?? 0),
-      windows: Array.isArray(raw.windows)
-        ? (raw.windows as RawRecord[]).map(adaptWindow)
-        : [],
-      fills: Array.isArray(raw.fills)
-        ? (raw.fills as RawRecord[]).map(adaptFill)
-        : [],
-    };
-  } catch {
-    return getFallbackTrades(params);
-  }
+  return readOrFallback<TradesResponse>(
+    async () => {
+      const qs = new URLSearchParams();
+      qs.set("tab", params.tab);
+      if (params.mode) qs.set("mode", params.mode);
+      if (params.strategy_id && params.strategy_id !== "ALL") {
+        qs.set("strategy_id", params.strategy_id);
+      }
+      if (params.symbol && params.symbol !== "ALL") {
+        qs.set("symbol", params.symbol);
+      }
+      if (params.q && params.q.trim() !== "") {
+        qs.set("q", params.q.trim());
+      }
+      qs.set("limit", String(params.limit ?? 50));
+      qs.set("offset", String(params.offset ?? 0));
+      const raw = await fetchJson<RawRecord>(`/api/trades?${qs.toString()}`);
+      return {
+        data_source: asStr(raw.data_source, "demo") as DataSource,
+        tab: asStr(raw.tab, params.tab) as "windows" | "fills",
+        total: asNum(raw.total, 0),
+        limit: asNum(raw.limit, params.limit ?? 50),
+        offset: asNum(raw.offset, params.offset ?? 0),
+        windows: Array.isArray(raw.windows)
+          ? (raw.windows as RawRecord[]).map(adaptWindow)
+          : [],
+        fills: Array.isArray(raw.fills)
+          ? (raw.fills as RawRecord[]).map(adaptFill)
+          : [],
+      };
+    },
+    () => getFallbackTrades(params)
+  );
 }
 
 export async function fetchCheckpoints(): Promise<CheckpointsResponse> {
-  try {
+  return readOrFallback<CheckpointsResponse>(async () => {
     const raw = await fetchJson<RawRecord>("/api/checkpoints");
     const list = Array.isArray(raw.checkpoints)
       ? (raw.checkpoints as RawRecord[]).map(adaptCheckpoint)
@@ -706,13 +941,17 @@ export async function fetchCheckpoints(): Promise<CheckpointsResponse> {
       count: asNum(raw.count, list.length),
       checkpoints: list,
     };
-  } catch {
-    return getFallbackCheckpoints();
-  }
+  }, getFallbackCheckpoints);
+}
+
+/** Backend percentages arrive as fractions (0.30); normalize to percent (30). */
+function fractionToPct(value: number | null): number | null {
+  if (value === null) return null;
+  return value <= 1.0001 ? Number((value * 100).toFixed(2)) : value;
 }
 
 export async function fetchRisk(): Promise<RiskResponse> {
-  try {
+  return readOrFallback<RiskResponse>(async () => {
     const raw = await fetchJson<RawRecord>("/api/risk");
     const rawConfig = (raw.config ?? {}) as RawRecord;
     const intervalSec = asOptNum(rawConfig.rebalance_interval_sec);
@@ -726,17 +965,29 @@ export async function fetchRisk(): Promise<RiskResponse> {
     const totalAllocRaw = asNum(raw.total_allocated_pct, 0);
     const idleCashRaw = asNum(raw.idle_cash_pct, 0);
     const scaleTo100 = totalAllocRaw <= 1.0001 && idleCashRaw <= 1.0001;
+    const idleCashPct = scaleTo100
+      ? Number((idleCashRaw * 100).toFixed(2))
+      : idleCashRaw;
+    const walletEquity = asOptNum(raw.wallet_equity_usdc);
+    const upgradesRatchet =
+      typeof rawConfig.upgrades_only_at_daily_maintenance === "boolean"
+        ? rawConfig.upgrades_only_at_daily_maintenance
+        : null;
 
     return {
       data_source: asStr(raw.data_source, "demo") as DataSource,
       evaluated_at_utc: asStr(raw.evaluated_at_utc),
-      wallet_equity_usdc: asNum(raw.wallet_equity_usdc, 0),
+      wallet_equity_usdc: walletEquity,
       total_allocated_pct: scaleTo100
         ? Number((totalAllocRaw * 100).toFixed(2))
         : totalAllocRaw,
-      idle_cash_pct: scaleTo100
-        ? Number((idleCashRaw * 100).toFixed(2))
-        : idleCashRaw,
+      idle_cash_pct: idleCashPct,
+      idle_cash_usdc:
+        walletEquity !== null
+          ? Number(((walletEquity * idleCashPct) / 100).toFixed(2))
+          : null,
+      cash_reserve_pct: fractionToPct(asOptNum(rawConfig.cash_reserve_pct)),
+      upgrades_only_at_daily_maintenance: upgradesRatchet,
       config: {
         ...rawConfig,
         rebalance_schedule: rebalanceSchedule,
@@ -748,47 +999,121 @@ export async function fetchRisk(): Promise<RiskResponse> {
         ? (raw.events as RawRecord[]).map(adaptRiskEvent)
         : [],
     };
-  } catch {
-    return getFallbackRisk();
+  }, getFallbackRisk);
+}
+
+/**
+ * Risk mutations are never simulated: any HTTP or network failure is thrown as
+ * an `ApiError` so the operator sees a real error instead of a fake confirmation.
+ */
+async function postRiskAction(
+  strategyId: string,
+  action: "demote" | "promote",
+  reason?: string
+): Promise<RiskActionResponse> {
+  const raw = await fetchJson<RawRecord>(
+    `/api/risk/${encodeURIComponent(strategyId)}/${action}`,
+    {
+      method: "POST",
+      body: JSON.stringify(reason ? { reason } : {}),
+    }
+  );
+  if (!raw || typeof raw !== "object") {
+    throw new ApiError(200, `Empty ${action} response from the API`);
   }
+  return {
+    ok: raw.ok !== false,
+    strategy_id: asStr(raw.strategy_id, strategyId),
+    action: asStr(raw.action, action),
+    new_tier: asStr(raw.new_tier, "UNKNOWN"),
+    paused: raw.paused !== undefined ? Boolean(raw.paused) : undefined,
+    message: asStr(raw.message),
+    data_source: asStr(raw.data_source, "demo") as DataSource,
+  };
+}
+
+async function postStrategyControl(
+  strategyId: string,
+  action: "pause" | "resume"
+): Promise<RiskActionResponse> {
+  const raw = await fetchJson<RawRecord>(
+    `/api/strategies/${encodeURIComponent(strategyId)}/${action}`,
+    {
+      method: "POST",
+      body: JSON.stringify({}),
+    }
+  );
+  if (!raw || typeof raw !== "object") {
+    throw new ApiError(200, `Empty ${action} response from the API`);
+  }
+  return {
+    ok: raw.ok !== false,
+    strategy_id: asStr(raw.strategy_id, strategyId),
+    action: asStr(raw.action, action),
+    new_tier: asStr(raw.new_tier, "UNKNOWN"),
+    paused: raw.paused !== undefined ? Boolean(raw.paused) : undefined,
+    message: asStr(raw.message),
+    data_source: asStr(raw.data_source, "demo") as DataSource,
+  };
+}
+
+export async function pauseStrategy(
+  strategyId: string
+): Promise<RiskActionResponse> {
+  return postStrategyControl(strategyId, "pause");
+}
+
+export async function resumeStrategy(
+  strategyId: string
+): Promise<RiskActionResponse> {
+  return postStrategyControl(strategyId, "resume");
 }
 
 export async function demoteStrategy(
   strategyId: string,
   reason?: string
 ): Promise<RiskActionResponse> {
-  try {
-    return await fetchJson<RiskActionResponse>(
-      `/api/risk/${encodeURIComponent(strategyId)}/demote`,
-      {
-        method: "POST",
-        body: JSON.stringify(reason ? { reason } : {}),
-      }
-    );
-  } catch {
-    return applyFallbackRiskAction(strategyId, "demote", reason);
-  }
+  return postRiskAction(strategyId, "demote", reason);
 }
 
 export async function promoteStrategy(
   strategyId: string,
   reason?: string
 ): Promise<RiskActionResponse> {
-  try {
-    return await fetchJson<RiskActionResponse>(
-      `/api/risk/${encodeURIComponent(strategyId)}/promote`,
-      {
-        method: "POST",
-        body: JSON.stringify(reason ? { reason } : {}),
-      }
-    );
-  } catch {
-    return applyFallbackRiskAction(strategyId, "promote", reason);
+  return postRiskAction(strategyId, "promote", reason);
+}
+
+export async function setStrategyQuota(
+  strategyId: string,
+  quotaPercent: number | { clear: true }
+): Promise<RiskActionResponse> {
+  const body =
+    typeof quotaPercent === "number"
+      ? { quota_percent: quotaPercent }
+      : { clear: true };
+  const raw = await fetchJson<RawRecord>(
+    `/api/strategies/${encodeURIComponent(strategyId)}/quota`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    }
+  );
+  if (!raw || typeof raw !== "object") {
+    throw new ApiError(200, "Empty quota response from the API");
   }
+  return {
+    ok: raw.ok !== false,
+    strategy_id: asStr(raw.strategy_id, strategyId),
+    action: asStr(raw.action, "quota"),
+    new_tier: asStr(raw.new_tier, "UNKNOWN"),
+    paused: raw.paused !== undefined ? Boolean(raw.paused) : undefined,
+    message: asStr(raw.message),
+    data_source: asStr(raw.data_source, "demo") as DataSource,
+  };
 }
 
 export async function fetchOps(): Promise<OpsResponse> {
-  try {
+  return readOrFallback<OpsResponse>(async () => {
     const raw = await fetchJson<RawRecord>("/api/ops");
     return {
       data_source: asStr(raw.data_source, "demo") as DataSource,
@@ -804,11 +1129,14 @@ export async function fetchOps(): Promise<OpsResponse> {
         ? (raw.reports as RawRecord[]).map(adaptReport)
         : [],
     };
-  } catch {
-    return getFallbackOps();
-  }
+  }, getFallbackOps);
 }
 
+/**
+ * Runs a live network probe through FastAPI. A simulated preview is returned
+ * only when the console is already explicitly disconnected (last read fell back
+ * to offline data) and the API is unreachable; every other failure is thrown.
+ */
 export async function runLatencyProbe(): Promise<{
   data: LatencyResponse;
   offline: boolean;
@@ -817,8 +1145,18 @@ export async function runLatencyProbe(): Promise<{
     const raw = await fetchJson<RawRecord>("/api/ops/latency", {
       method: "POST",
     });
-    return { data: adaptLatency(raw), offline: false };
-  } catch {
+    const data = adaptLatency(raw);
+    if (!data) {
+      throw new ApiError(200, "Latency probe returned an empty payload");
+    }
+    return { data, offline: false };
+  } catch (err) {
+    const disconnected =
+      lastDataSource === "offline" &&
+      err instanceof ApiError &&
+      err.unreachable;
+    if (!disconnected) throw err;
+
     const base = getFallbackLatency();
     return {
       offline: true,

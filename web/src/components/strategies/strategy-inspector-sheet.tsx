@@ -1,8 +1,22 @@
 "use client";
 
 import * as React from "react";
-import { fetchStrategyDetail } from "@/lib/api";
-import type { StrategyDetailResponse, StrategySummary } from "@/lib/types";
+import { toast } from "sonner";
+import {
+  demoteStrategy,
+  describeApiError,
+  fetchStrategyDetail,
+  pauseStrategy,
+  promoteStrategy,
+  resumeStrategy,
+  setStrategyQuota,
+} from "@/lib/api";
+import type {
+  RiskActionResponse,
+  StrategyDetailResponse,
+  StrategySummary,
+} from "@/lib/types";
+import { useTerminal } from "@/components/providers";
 import {
   formatInt,
   formatPct,
@@ -13,6 +27,7 @@ import {
   pnlColorClass,
 } from "@/lib/format";
 import { EquityCurveChart } from "@/components/charts/equity-curve-chart";
+import { readParticipation } from "@/components/strategies/strategy-board";
 import {
   FeedBadge,
   LiquidityBadge,
@@ -21,6 +36,16 @@ import {
   RiskTierBadge,
 } from "@/components/shared/telemetry-badges";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   Sheet,
@@ -40,6 +65,38 @@ import {
 } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
+type ControlAction = "pause" | "resume" | "demote" | "promote";
+
+const CONTROL_COPY: Record<
+  ControlAction,
+  { title: string; description: string; confirm: string; variant: "secondary" | "success" | "destructive" }
+> = {
+  pause: {
+    title: "暂停策略",
+    description: "停止新的实盘建仓，已有持仓出场继续。",
+    confirm: "确认暂停",
+    variant: "secondary",
+  },
+  resume: {
+    title: "恢复策略",
+    description: "未降级时清除暂停，可以重新开仓。",
+    confirm: "确认恢复",
+    variant: "success",
+  },
+  demote: {
+    title: "降为纸盘",
+    description: "停止新的实盘建仓，已有持仓出场继续。",
+    confirm: "确认降级",
+    variant: "destructive",
+  },
+  promote: {
+    title: "升为观察",
+    description: "以观察仓试用额度重新允许实盘建仓。",
+    confirm: "确认升级",
+    variant: "success",
+  },
+};
+
 interface StrategyInspectorSheetProps {
   strategyId: string | null;
   fallbackSummary?: StrategySummary | null;
@@ -51,10 +108,21 @@ export function StrategyInspectorSheet({
   fallbackSummary,
   onClose,
 }: StrategyInspectorSheetProps) {
+  const { dataSource, refreshTick, triggerRefresh } = useTerminal();
   const [detail, setDetail] = React.useState<StrategyDetailResponse | null>(
     null
   );
   const [loading, setLoading] = React.useState(false);
+  const [pending, setPending] = React.useState<ControlAction | null>(null);
+  const [submitting, setSubmitting] = React.useState(false);
+  const [notice, setNotice] = React.useState<string | null>(null);
+  const [quotaInput, setQuotaInput] = React.useState("");
+
+  React.useEffect(() => {
+    setNotice(null);
+    setPending(null);
+    setDetail(null);
+  }, [strategyId]);
 
   React.useEffect(() => {
     if (!strategyId) {
@@ -75,12 +143,82 @@ export function StrategyInspectorSheet({
     return () => {
       active = false;
     };
-  }, [strategyId]);
+  }, [strategyId, refreshTick]);
+
+  React.useEffect(() => {
+    const weight = detail?.strategy?.dynamic_weight_pct;
+    if (weight == null || !Number.isFinite(weight)) return;
+    setQuotaInput(String(Math.round(weight * 10) / 10));
+  }, [detail?.strategy?.strategy_id, detail?.strategy?.dynamic_weight_pct]);
 
   const s = detail?.strategy ?? fallbackSummary ?? null;
+  const participation = s ? readParticipation(s) : null;
   const paramEntries = detail?.params ? Object.entries(detail.params) : [];
+  const liveMode = (s?.mode || "").toUpperCase() === "LIVE";
+  const demoted =
+    s?.risk_tier === "DEMOTED_PAPER" || s?.risk_tier === "ELIMINATED";
+  const controlsOffline =
+    dataSource === "offline" || detail?.data_source === "offline";
+  const showControls = Boolean(detail && s);
+
+  const applyControl = async (action: ControlAction) => {
+    if (!s) return;
+    setSubmitting(true);
+    try {
+      let res: RiskActionResponse;
+      if (action === "pause") res = await pauseStrategy(s.strategy_id);
+      else if (action === "resume") res = await resumeStrategy(s.strategy_id);
+      else if (action === "demote") res = await demoteStrategy(s.strategy_id);
+      else res = await promoteStrategy(s.strategy_id);
+      setNotice(res.message);
+      if (res.ok) {
+        toast.success(res.message);
+        setPending(null);
+        triggerRefresh();
+      } else {
+        toast.error(res.message || "操作被拒绝");
+      }
+    } catch (err) {
+      toast.error("操作失败，未应用任何变更", {
+        description: describeApiError(err),
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const submitQuota = async (clear: boolean) => {
+    if (!s) return;
+    if (!clear) {
+      const value = Number(quotaInput);
+      if (!Number.isFinite(value) || value <= 0) {
+        toast.error("请输入大于 0 的配额百分比");
+        return;
+      }
+    }
+    setSubmitting(true);
+    try {
+      const res = clear
+        ? await setStrategyQuota(s.strategy_id, { clear: true })
+        : await setStrategyQuota(s.strategy_id, Number(quotaInput));
+      setNotice(res.message);
+      if (res.ok) {
+        toast.success(res.message);
+        triggerRefresh();
+      } else {
+        toast.error(res.message || "配额未改");
+      }
+    } catch (err) {
+      toast.error("配额没有写入", {
+        description: describeApiError(err),
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   return (
+    <>
     <Sheet open={Boolean(strategyId)} onOpenChange={(open) => !open && onClose()}>
       <SheetContent side="right" className="p-0 flex flex-col">
         <SheetHeader>
@@ -93,17 +231,105 @@ export function StrategyInspectorSheet({
           <SheetDescription className="font-mono text-[11px]">
             {s
               ? `${s.strategy_id} · ${s.strategy_class} · ${s.market || `${s.symbol} ${s.timeframe}`}`
-              : "Loading strategy telemetry…"}
+              : "正在加载策略遥测…"}
           </SheetDescription>
         </SheetHeader>
 
         <ScrollArea className="flex-1">
           <div className="space-y-5 p-5">
+            {showControls && s && (
+              <div className="rounded-xl border border-border bg-secondary/25 p-3">
+                <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                  运行控制
+                </div>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {s.paused
+                    ? "当前已暂停，不再开新的实盘建仓。"
+                    : "当前未暂停。"}
+                </p>
+                {notice && (
+                  <p className="mt-1 text-xs text-foreground">{notice}</p>
+                )}
+                <div className="mt-3 flex flex-wrap gap-2">
+                  {s.paused ? (
+                    <Button
+                      size="sm"
+                      variant="success"
+                      disabled={submitting || controlsOffline}
+                      onClick={() => setPending("resume")}
+                    >
+                      恢复
+                    </Button>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={submitting || controlsOffline}
+                      onClick={() => setPending("pause")}
+                    >
+                      暂停
+                    </Button>
+                  )}
+                  {liveMode && !demoted && (
+                    <Button
+                      size="sm"
+                      variant="destructive"
+                      disabled={submitting || controlsOffline}
+                      onClick={() => setPending("demote")}
+                    >
+                      降为纸盘
+                    </Button>
+                  )}
+                  {liveMode && demoted && (
+                    <Button
+                      size="sm"
+                      variant="success"
+                      disabled={submitting || controlsOffline}
+                      onClick={() => setPending("promote")}
+                    >
+                      升为观察
+                    </Button>
+                  )}
+                </div>
+                {liveMode && !demoted && (
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    <Input
+                      type="number"
+                      inputMode="decimal"
+                      min={1}
+                      max={25}
+                      step={0.1}
+                      value={quotaInput}
+                      disabled={submitting || controlsOffline}
+                      aria-label="配额百分比"
+                      className="w-24"
+                      onChange={(event) => setQuotaInput(event.target.value)}
+                    />
+                    <Button
+                      size="sm"
+                      disabled={submitting || controlsOffline}
+                      onClick={() => void submitQuota(false)}
+                    >
+                      设定配额
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={submitting || controlsOffline}
+                      onClick={() => void submitQuota(true)}
+                    >
+                      恢复自动
+                    </Button>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Mini Equity Curve */}
             <div>
               <div className="mb-2 flex items-center justify-between">
                 <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                  Strategy Equity Curve
+                  策略权益曲线
                 </span>
                 {s && (
                   <span
@@ -130,18 +356,36 @@ export function StrategyInspectorSheet({
             <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
               {[
                 {
-                  label: "Win Rate",
-                  value: s ? formatPct(s.win_rate_pct) : "—",
-                  sub: s ? `${formatInt(s.wins)}W / ${formatInt(s.losses)}L` : "",
+                  label: "出手率",
+                  value:
+                    participation?.pct == null
+                      ? "—"
+                      : formatPct(participation.pct, { decimals: 1 }),
+                  sub:
+                    participation && participation.settled > 0
+                      ? `${formatInt(participation.traded)} / ${formatInt(participation.settled)} 窗`
+                      : "尚无结算",
                 },
                 {
-                  label: "Total ROI",
+                  label: "胜率",
+                  value: s ? formatPct(s.win_rate_pct) : "—",
+                  sub: s
+                    ? `${formatInt(s.wins)}W / ${formatInt(s.losses)}L${
+                        s.participation_trades !== undefined &&
+                        s.traded_windows !== s.participation_trades
+                          ? " · 近期"
+                          : ""
+                      }`
+                    : "",
+                },
+                {
+                  label: "总 ROI",
                   value: s ? formatPct(s.roi_pct, { signed: true }) : "—",
                   valueClass: s ? pnlColorClass(s.roi_pct) : "",
                   sub: s ? `Pool ${formatUsd(s.pool_usdc, { decimals: 0 })}` : "",
                 },
                 {
-                  label: "Rolling ROI",
+                  label: "近期 ROI",
                   value: s
                     ? formatPct(s.rolling_roi_pct ?? 0, { signed: true })
                     : "—",
@@ -151,29 +395,29 @@ export function StrategyInspectorSheet({
                     : "",
                 },
                 {
-                  label: "Drawdown",
+                  label: "回撤",
                   value: s ? formatUsd(s.drawdown ?? 0) : "—",
                   valueClass:
                     (s?.drawdown ?? 0) < 0
                       ? "text-rose-600 dark:text-rose-400"
                       : "",
                   sub: s?.max_drawdown
-                    ? `Max ${formatUsd(s.max_drawdown)}`
-                    : "Current",
+                    ? `最大 ${formatUsd(s.max_drawdown)}`
+                    : "当前",
                 },
                 {
-                  label: "Consec. Losses",
+                  label: "连续亏损",
                   value: s ? formatInt(s.consecutive_losses ?? 0) : "—",
-                  sub: s?.bet_mode || "Active sizing",
+                  sub: s?.bet_mode || "主动 sizing",
                 },
                 {
-                  label: "Merged Shares",
+                  label: "合并份额",
                   value: s ? formatShares(s.merged_shares ?? 0, 1) : "—",
                   valueClass: "text-cyan-700 dark:text-cyan-300",
                   sub:
                     s?.maker_ratio_pct !== undefined
                       ? `Maker ${formatPct(s.maker_ratio_pct)}`
-                      : "Relayer recycled",
+                      : "中继已回收",
                 },
               ].map((m) => (
                 <div
@@ -201,13 +445,13 @@ export function StrategyInspectorSheet({
             <Tabs defaultValue="windows">
               <TabsList className="w-full justify-start">
                 <TabsTrigger value="windows">
-                  Recent Windows ({detail?.recent_windows.length ?? 0})
+                  近期窗口（{detail?.recent_windows.length ?? 0}）
                 </TabsTrigger>
                 <TabsTrigger value="fills">
-                  Recent Fills ({detail?.recent_fills.length ?? 0})
+                  近期成交（{detail?.recent_fills.length ?? 0}）
                 </TabsTrigger>
                 <TabsTrigger value="params">
-                  Config Parameters ({paramEntries.length})
+                  配置参数（{paramEntries.length}）
                 </TabsTrigger>
               </TabsList>
 
@@ -216,17 +460,17 @@ export function StrategyInspectorSheet({
                   <Skeleton className="h-32 w-full" />
                 ) : !detail || detail.recent_windows.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-border py-8 text-center font-mono text-xs text-muted-foreground">
-                    No recent settled windows for this strategy
+                    该策略暂无近期已结算窗口
                   </div>
                 ) : (
                   <div className="rounded-xl border border-border overflow-hidden">
                     <Table>
                       <TableHeader>
                         <TableRow className="hover:bg-transparent">
-                          <TableHead>Time (BJ)</TableHead>
-                          <TableHead>Winner</TableHead>
-                          <TableHead className="text-right">Cost</TableHead>
-                          <TableHead className="text-right">Net PnL</TableHead>
+                          <TableHead>时间（北京）</TableHead>
+                          <TableHead>赢家</TableHead>
+                          <TableHead className="text-right">成本</TableHead>
+                          <TableHead className="text-right">净盈亏</TableHead>
                         </TableRow>
                       </TableHeader>
                       <TableBody>
@@ -259,19 +503,19 @@ export function StrategyInspectorSheet({
                   <Skeleton className="h-32 w-full" />
                 ) : !detail || detail.recent_fills.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-border py-8 text-center font-mono text-xs text-muted-foreground">
-                    No recent execution fills for this strategy
+                    该策略暂无近期成交
                   </div>
                 ) : (
                   <div className="rounded-xl border border-border overflow-hidden">
                     <Table>
                       <TableHeader>
                         <TableRow className="hover:bg-transparent">
-                          <TableHead>Time (BJ)</TableHead>
-                          <TableHead>Side / Out</TableHead>
-                          <TableHead>Liq</TableHead>
-                          <TableHead className="text-right">Price</TableHead>
-                          <TableHead className="text-right">Shares</TableHead>
-                          <TableHead className="text-right">Notional</TableHead>
+                          <TableHead>时间（北京）</TableHead>
+                          <TableHead>方向 / 结果</TableHead>
+                          <TableHead>流动性</TableHead>
+                          <TableHead className="text-right">价格</TableHead>
+                          <TableHead className="text-right">份额</TableHead>
+                          <TableHead className="text-right">名义金额</TableHead>
                         </TableRow>
                       </TableHeader>
                       <TableBody>
@@ -316,15 +560,15 @@ export function StrategyInspectorSheet({
                   <Skeleton className="h-32 w-full" />
                 ) : paramEntries.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-border py-8 text-center font-mono text-xs text-muted-foreground">
-                    No configuration parameters returned
+                    未返回任何配置参数
                   </div>
                 ) : (
                   <div className="rounded-xl border border-border overflow-hidden">
                     <Table>
                       <TableHeader>
                         <TableRow className="hover:bg-transparent">
-                          <TableHead>Parameter</TableHead>
-                          <TableHead className="text-right">Value</TableHead>
+                          <TableHead>参数</TableHead>
+                          <TableHead className="text-right">取值</TableHead>
                         </TableRow>
                       </TableHeader>
                       <TableBody>
@@ -350,5 +594,39 @@ export function StrategyInspectorSheet({
         </ScrollArea>
       </SheetContent>
     </Sheet>
+    <Dialog
+      open={Boolean(pending)}
+      onOpenChange={(open) => {
+        if (!open && !submitting) setPending(null);
+      }}
+    >
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{pending ? CONTROL_COPY[pending].title : "运行控制"}</DialogTitle>
+          <DialogDescription>
+            {pending
+              ? `${s?.label || s?.strategy_id || ""}：${CONTROL_COPY[pending].description}`
+              : ""}
+          </DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button
+            variant="outline"
+            onClick={() => setPending(null)}
+            disabled={submitting}
+          >
+            取消
+          </Button>
+          <Button
+            variant={pending ? CONTROL_COPY[pending].variant : "secondary"}
+            onClick={() => pending && applyControl(pending)}
+            disabled={submitting || controlsOffline || !pending}
+          >
+            {submitting ? "应用中…" : pending ? CONTROL_COPY[pending].confirm : "确认"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+    </>
   );
 }

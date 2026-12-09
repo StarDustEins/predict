@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from types import SimpleNamespace
+
 import poly_mm.telegram as tg
+from poly_mm.operator_control import run_strategy_control
+from poly_mm.storage import TradeStore
 from poly_mm.telegram import (
     TelegramCommandPoller,
     _fmt_signed_usdc,
     _render_alert_card,
     format_circuit_breaker_alert,
     format_fill_alert,
+    format_operator_control_card,
     format_paper_monitors_card,
     format_service_lifecycle_alert,
     format_service_status_card,
@@ -121,7 +127,12 @@ def test_format_fill_alert_backward_compat_and_strategy_identity() -> None:
         book_dn_ask=0.42,
     )
     assert legacy == (
-        "⚡ 实盘开仓\n\n🕐 10:45:00\n🎯 BTC 5m · 买Up\n💵 $2.90 (5股)\n📈 58¢ · 1.72x"
+        "⚡ 实盘开仓\n\n"
+        "🕐 10:45:00 BJ\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "🎯 BTC 5m · 买Up\n"
+        "💵 $2.90 (5股)\n"
+        "📈 58¢ · 1.72x"
     )
 
     # Strategy renders cleanly on its own dedicated line
@@ -140,7 +151,8 @@ def test_format_fill_alert_backward_compat_and_strategy_identity() -> None:
     )
     assert sniper_with_id == (
         "⚡ 实盘开仓\n\n"
-        "🕐 23:00:00\n"
+        "🕐 23:00:00 BJ\n"
+        "━━━━━━━━━━━━━━━━━━\n"
         "🧩 Sniper-1h\n"
         "🎯 BTC 60m · 买Up\n"
         "💵 $3.10 (5股)\n"
@@ -193,12 +205,13 @@ def test_format_window_alert_backward_compat_and_strategy_identity() -> None:
     )
     assert legacy == (
         "🟢 模拟结算\n\n"
-        "🕐 10:45:05\n"
+        "🕐 10:45:05 BJ\n"
+        "━━━━━━━━━━━━━━━━━━\n"
         "🎯 BTC 5m\n"
-        "💵 投入 $23.00\n"
+        "💵 投入 $23.00 · ROI +8.7%\n"
         "💰 盈亏 +$2.00\n"
         "📊 累计 +$15.20\n"
-        "🏆 胜率 66.7% (4/6)"
+        "🏆 胜率 66.7% (4/6) ▮▮▮▯▯"
     )
 
     # Loss with strategy_label on its own line
@@ -254,12 +267,14 @@ def test_format_circuit_breaker_alert_live_paper_and_identity() -> None:
     )
     assert live_cb == (
         "🛑 实盘风控熔断 · LIVE\n\n"
-        "🕐 23:30:12\n"
+        "🕐 23:30:12 BJ\n"
+        "━━━━━━━━━━━━━━━━━━\n"
         "🧩 v5-Chop\n"
         "🎯 BTC 5m\n"
         "🚫 原因：累计亏损触及硬上限\n"
         "📊 累计盈亏：-10.00 USDC (上限 -10.00)\n"
         "💵 可用余额：$36.40\n"
+        "━━━━━━━━━━━━━━━━━━\n"
         "🛡️ 已暂停新开仓(BUILD)，保留止盈/止损与撤单"
     )
 
@@ -334,8 +349,9 @@ def test_format_service_lifecycle_alert_events_and_multi_strategy_list() -> None
         strategies=strategies,
     )
     assert started == (
-        "🚀 实盘服务启动\n\n"
-        "🕐 23:00:00\n"
+        "🚀 实盘服务启动\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "🕐 23:00:00 BJ\n"
         "1️⃣ v5-Chop · BTC 5m ($25)\n"
         "2️⃣ Sniper-15m · BTC 15m ($25)\n"
         "3️⃣ Sniper-1h · BTC 1h ($25)"
@@ -349,7 +365,7 @@ def test_format_service_lifecycle_alert_events_and_multi_strategy_list() -> None
         strategies=[{"symbol": "BTC", "interval_mins": 5}],
         total_pnl=-4.50,
     )
-    assert stopped.startswith("⏹️ 模拟服务停止\n\n")
+    assert stopped.startswith("⏹️ 模拟服务停止\n━━━━━━━━━━━━━━━━━━\n")
     assert "💰 累计 -$4.50" in stopped
     assert "1️⃣ BTC 5m" in stopped
 
@@ -363,16 +379,19 @@ def test_format_service_lifecycle_alert_events_and_multi_strategy_list() -> None
         total_pnl=17.15,
     )
     assert summary == (
-        "📊 实盘周期汇总\n\n"
-        "🕐 00:00:00\n"
+        "📊 实盘周期汇总\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "🕐 00:00:00 BJ\n"
         "💵 余额 $75.00\n"
-        "💰 累计 +$17.15 · 14W/4L (78%)\n\n"
+        "💰 累计 +$17.15 · 14W/4L (78%) ▮▮▮▮▯\n\n"
         "1️⃣ 🟢 v5-Chop · BTC 5m ($25)\n"
-        "   +$18.40 · 12W/3L (80%)\n"
+        "   +$18.40 · 12W/3L (80%) ▮▮▮▮▯\n"
         "2️⃣ 🔴 Sniper-15m · BTC 15m ($25)\n"
-        "   -$1.25 · 2W/1L (67%)\n"
+        "   -$1.25 · 2W/1L (67%) ▮▮▮▯▯\n"
         "3️⃣ ⚪ Sniper-1h · BTC 1h ($25)\n"
-        "   待成交"
+        "   待成交\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "💡 /summary · /risk · /paper · /status"
     )
 
     empty = format_service_lifecycle_alert(
@@ -429,8 +448,9 @@ def test_format_service_lifecycle_alert_mixed_live_and_paper() -> None:
         strategies=mixed,
     )
     assert started == (
-        "🚀 服务启动\n\n"
-        "🕐 01:30:00\n\n"
+        "🚀 服务启动\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "🕐 01:30:00 BJ\n\n"
         "━━ ⚡ 实盘策略 ━━\n"
         "1️⃣ v5-Chop · BTC 5m ($25)\n"
         "2️⃣ Sniper-15m · BTC 15m ($25)\n\n"
@@ -448,19 +468,22 @@ def test_format_service_lifecycle_alert_mixed_live_and_paper() -> None:
         total_pnl=1.25,
     )
     assert summary == (
-        "📊 周期汇总\n\n"
-        "🕐 02:00:00\n"
+        "📊 周期汇总\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "🕐 02:00:00 BJ\n"
         "💵 实盘余额 $73.58\n"
-        "💰 实盘累计 +$1.25 · 1W/0L (100%)\n\n"
+        "💰 实盘累计 +$1.25 · 1W/0L (100%) ▮▮▮▮▮\n\n"
         "━━ ⚡ 实盘策略 ━━\n"
         "1️⃣ 🟢 v5-Chop · BTC 5m ($25)\n"
-        "   +$1.25 · 1W/0L (100%)\n"
+        "   +$1.25 · 1W/0L (100%) ▮▮▮▮▮\n"
         "2️⃣ ⚪ Sniper-15m · BTC 15m ($25)\n"
         "   待成交\n\n"
         "━━ 📝 模拟纸盘（仅周期）━━\n"
-        "💼 纸盘合计 -$44.59 · 47W/35L (57%)\n"
+        "💼 纸盘合计 -$44.59 · 47W/35L (57%) ▮▮▮▯▯\n"
         "1️⃣ 🔴 ETH-Paper · ETH 5m\n"
-        "   -$44.59 · 47W/35L (57%)"
+        "   -$44.59 · 47W/35L (57%) ▮▮▮▯▯\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "💡 /summary · /risk · /paper · /status"
     )
 
 
@@ -593,3 +616,206 @@ def test_telegram_notifier_retries_transient_connection_reset() -> None:
         assert notifier.error_count == 0
     finally:
         notifier.stop(wait_sec=1.0)
+
+
+def test_operator_commands_run_for_authorized_chat_only(tmp_path: Path) -> None:
+    help_card = format_tg_help_card()
+    assert "/pause" in help_card
+    assert "/resume" in help_card
+    assert "/demote" in help_card
+    assert "/promote" in help_card
+    assert "/quota" in help_card
+    assert "/配额" in help_card
+    assert "/暂停" in help_card
+    assert TelegramCommandPoller.normalize_command("/配额 POLY-HAR-BTC60M 16") == "quota"
+    assert TelegramCommandPoller.split_command("/quota POLY-HAR-BTC60M 16") == (
+        "quota",
+        "POLY-HAR-BTC60M 16",
+    )
+
+    sent: list[str] = []
+
+    class _FakeNotifier:
+        enabled = True
+        _chat_id = "12345"
+        _bot_token = "tok"
+        _opener = object()
+
+        def send(self, text: str) -> bool:
+            sent.append(text)
+            return True
+
+    calls: list[str] = []
+
+    def pause_handler(argument: str) -> str:
+        calls.append(argument)
+        return f"PAUSED:{argument}"
+
+    poller = TelegramCommandPoller(
+        _FakeNotifier(),  # type: ignore[arg-type]
+        {
+            "summary": lambda: "SUMMARY_OK",
+            "pause": pause_handler,
+        },
+    )
+    assert poller.dispatch_command("/summary") == "SUMMARY_OK"
+    assert poller.normalize_command("/pause@Bot POLY-HAR-BTC60M") == "pause"
+    assert poller.normalize_command("/暂停 POLY-HAR-BTC60M") == "pause"
+
+    replies = poller.handle_updates(
+        [
+            {
+                "update_id": 20,
+                "message": {"chat": {"id": 99999}, "text": "/pause POLY-HAR-BTC60M"},
+            },
+            {
+                "update_id": 21,
+                "message": {"chat": {"id": 12345}, "text": "/pause POLY-HAR-BTC60M"},
+            },
+            {
+                "update_id": 22,
+                "message": {
+                    "chat": {"id": 12345},
+                    "text": "/pause@Bot POLY-HAR-BTC60M",
+                },
+            },
+        ]
+    )
+    assert calls == ["POLY-HAR-BTC60M", "POLY-HAR-BTC60M"]
+    assert replies == ["PAUSED:POLY-HAR-BTC60M", "PAUSED:POLY-HAR-BTC60M"]
+    assert sent == replies
+    assert poller._offset == 23
+
+    class _Strategy:
+        def __init__(self) -> None:
+            self.drain_reasons: list[str] = []
+            self.promote_calls = 0
+            self.demote_calls = 0
+            self._drain_reason = ""
+            self._draining = False
+
+        def enter_drain_mode(self, *, reason: str = "upgrade_drain") -> None:
+            self.drain_reasons.append(reason)
+            self._drain_reason = reason
+            self._draining = True
+
+        def set_draining(self, enabled: bool) -> None:
+            self._draining = bool(enabled)
+
+        def promote_to_live(self, **_kwargs: object) -> None:
+            self.promote_calls += 1
+
+        def demote_to_paper(self, *, reason: str) -> None:
+            self.demote_calls += 1
+            self._demote_reason = reason
+
+    live = _Strategy()
+    paper = _Strategy()
+    slots = [
+        SimpleNamespace(
+            strategy_id="POLY-HAR-BTC60M",
+            mode="live",
+            spec=SimpleNamespace(mode="live"),
+            demoted_from_live=False,
+            strategy=live,
+        ),
+        SimpleNamespace(
+            strategy_id="POLY-PURE-BTC15M",
+            mode="paper",
+            spec=SimpleNamespace(mode="paper"),
+            demoted_from_live=False,
+            strategy=paper,
+        ),
+    ]
+    db_path = tmp_path / "controls.db"
+    memory: dict[str, bool] = {}
+    pause_card = run_strategy_control(
+        action="pause",
+        argument="POLY-HAR-BTC60M",
+        slots=slots,
+        db_path=db_path,
+        paused_memory=memory,
+    )
+    assert live.drain_reasons == ["operator_pause"]
+    assert memory["POLY-HAR-BTC60M"] is True
+    assert "已停止新的实盘建仓" in pause_card
+    assert "⏸️ 策略已暂停" in pause_card
+    stored = TradeStore.query_strategy_risk_states(db_path)["POLY-HAR-BTC60M"]
+    assert stored.paused is True
+
+    quota_card = run_strategy_control(
+        action="quota",
+        argument="POLY-HAR-BTC60M 16",
+        slots=slots,
+        db_path=db_path,
+        paused_memory=memory,
+    )
+    assert "16%" in quota_card
+    assert "📐 配额已更新" in quota_card
+    assert "本进程已立即按这个比例开仓" in quota_card
+    assert live._dynamic_budget_pct_override == 0.16
+    pinned = TradeStore.query_strategy_risk_states(db_path)["POLY-HAR-BTC60M"]
+    assert pinned.paused is True
+    assert pinned.control_only is True
+    assert pinned.operator_quota_pct is not None
+    assert abs(pinned.operator_quota_pct - 0.16) < 1e-6
+
+    cleared = run_strategy_control(
+        action="quota",
+        argument="POLY-HAR-BTC60M 自动",
+        slots=slots,
+        db_path=db_path,
+        paused_memory=memory,
+    )
+    assert "自动分配" in cleared
+    assert "本进程已取消固定比例" in cleared
+    assert live._dynamic_budget_pct_override is None
+    assert (
+        TradeStore.query_strategy_risk_states(db_path)["POLY-HAR-BTC60M"].operator_quota_pct
+        is None
+    )
+
+    paper_quota = run_strategy_control(
+        action="quota",
+        argument="POLY-PURE-BTC15M 10",
+        slots=slots,
+        db_path=db_path,
+        paused_memory=memory,
+    )
+    assert "纸盘" in paper_quota
+    assert not hasattr(paper, "_dynamic_budget_pct_override")
+
+    rejected = run_strategy_control(
+        action="promote",
+        argument="POLY-PURE-BTC15M",
+        slots=slots,
+        db_path=db_path,
+        paused_memory=memory,
+    )
+    assert paper.promote_calls == 0
+    assert "mode=paper" in rejected
+    assert "POLY-PURE-BTC15M" not in TradeStore.query_strategy_risk_states(db_path)
+
+    demote_card = run_strategy_control(
+        action="demote",
+        argument="POLY-HAR-BTC60M",
+        slots=slots,
+        db_path=db_path,
+        paused_memory=memory,
+    )
+    assert live.demote_calls == 1
+    assert "已停止新的实盘建仓" in demote_card
+    assert "🧊 策略已降为纸盘" in demote_card
+    demoted = TradeStore.query_strategy_risk_states(db_path)["POLY-HAR-BTC60M"]
+    assert demoted.tier.value == "DEMOTED_PAPER"
+    assert demoted.manual_override == "FORCE_PAPER"
+
+    sample = format_operator_control_card(
+        strategy_id="POLY-HAR-BTC60M",
+        action="resume",
+        new_tier="RUNNING",
+        paused=False,
+        message="已恢复 POLY-HAR-BTC60M。未降级，已清除暂停，可以重新开仓。",
+    )
+    assert "▶️ 策略已恢复" in sample
+    assert "POLY-HAR-BTC60M" in sample

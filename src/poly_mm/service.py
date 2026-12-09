@@ -17,9 +17,9 @@ import json
 import sqlite3
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -31,6 +31,7 @@ from rich.table import Table
 
 from poly_mm.chop_regime import ChopRegimeMonitor
 from poly_mm.config import BuyOnlyMMConfig, StrategyParams, load_params
+from poly_mm.intel import MarketIntelConfig, MarketIntelHub
 from poly_mm.ma_regime import ALL_TIMEFRAMES, MultiTimeframeMAEngine
 from poly_mm.ma_warmup import (
     WarmupReport,
@@ -54,6 +55,7 @@ from poly_mm.node import (
     build_polymarket_multi_interval_instrument_config,
     build_sandbox_exec_config,
 )
+from poly_mm.operator_control import apply_persisted_pause_state, run_strategy_control
 from poly_mm.ops.maintenance import (
     DailyMaintenanceConfig,
     DailyMaintenanceReport,
@@ -89,11 +91,99 @@ if TYPE_CHECKING:
 _VALID_BACKENDS: frozenset[str] = frozenset({"auto", "nautilus", "polymarket", "dry-run"})
 
 
+def _dedupe_market_tape_recorders(
+    params_list: Sequence[StrategyParams],
+    slot_binance_flags: Sequence[bool],
+) -> list[StrategyParams]:
+    """Ensure at most ONE strategy records ``market_tape`` per ``(symbol, interval_mins)``.
+
+    Prefers a slot with ``use_binance_feed=True`` so recorded rows always include live
+    ``btc_mid`` alongside Polymarket L1 bid/ask + depth, then prefers an already-enabled
+    recorder with the finest sampling interval. Preserves config fingerprints because
+    ``record_market_tape`` is non-structural telemetry excluded from strategy fingerprints.
+    """
+    by_market: dict[tuple[str, int], list[int]] = {}
+    for idx, p in enumerate(params_list):
+        key = (p.symbol.strip().upper().removesuffix("USDT"), int(p.interval_mins))
+        by_market.setdefault(key, []).append(idx)
+
+    out = list(params_list)
+    for indices in by_market.values():
+        enabled = [i for i in indices if params_list[i].record_market_tape]
+        if not enabled:
+            continue
+        finest_ms = min(params_list[i].record_market_tape_interval_ms for i in enabled)
+        winner = min(
+            indices,
+            key=lambda i: (
+                0 if slot_binance_flags[i] else 1,
+                0 if params_list[i].record_market_tape else 1,
+                params_list[i].record_market_tape_interval_ms,
+                i,
+            ),
+        )
+        for i in indices:
+            if i == winner:
+                if (
+                    not out[i].record_market_tape
+                    or out[i].record_market_tape_interval_ms != finest_ms
+                ):
+                    out[i] = out[i].model_copy(
+                        update={
+                            "record_market_tape": True,
+                            "record_market_tape_interval_ms": finest_ms,
+                        }
+                    )
+            elif out[i].record_market_tape:
+                out[i] = out[i].model_copy(update={"record_market_tape": False})
+    return out
+
+
 def spot_instrument_id(symbol: str) -> InstrumentId:
     """Resolve a short symbol (e.g. ``BTC``) to its Binance Spot ``InstrumentId``."""
     clean = symbol.strip().upper()
     pair = clean if clean.endswith("USDT") else f"{clean}USDT"
     return InstrumentId.from_str(f"{pair}.BINANCE")
+
+
+def _slot_min_operable_floor_usdc(params: StrategyParams) -> float:
+    """Return the minimum free USDC needed for 1 operable minimum clip (incl. SL hedge).
+
+    Mirrors ``poly_mm.sizing.compute_dynamic_sizing`` so SL-enabled strategies in
+    ``SMALL_LOSS`` or ``WARMUP`` do not get starved into ``PAUSE=insufficient_affordable_cash``.
+    Returns ``0.0`` when no SL hedge headroom above the default order floor is required.
+    """
+    if params.strategy_type in (
+        "twap_endgame",
+        "btc_5m_preopen_mr",
+        "convex_reversal",
+        "regime_mm",
+    ):
+        return 0.0
+    if params.strategy_type in ("pure_poly", "btc_1h_har_mr", "almach_btc5m"):
+        sub_cfg: dict[str, Any] = (
+            (params.pure_poly or {})
+            if params.strategy_type == "pure_poly"
+            else (
+                (params.almach_btc5m or {})
+                if params.strategy_type == "almach_btc5m"
+                else (params.har_mr_1h or {})
+            )
+        )
+        default_sl = params.strategy_type in ("pure_poly", "almach_btc5m")
+        if not bool(sub_cfg.get("sl_enabled", default_sl)):
+            return 0.0
+        soft_opp = float(sub_cfg.get("soft_sl_opp_price", params.soft_sl_opp_price))
+        hard_opp = float(sub_cfg.get("hard_sl_opp_price", params.hard_sl_opp_price))
+        slip_cap = float(sub_cfg.get("taker_slip_cap", params.taker_slip_cap))
+        worst_hedge_px = min(0.99, max(soft_opp, hard_opp) + slip_cap)
+    else:
+        sl_opp_px = max(params.soft_sl_opp_price, params.hard_sl_opp_price)
+        worst_hedge_px = min(0.99, sl_opp_px + params.taker_slip_cap)
+
+    min_clip = max(float(params.min_order_shares), float(params.dynamic_min_clip_shares))
+    ref_entry = float(params.dynamic_ref_entry_price)
+    return round(min_clip * (ref_entry + worst_hedge_px) + 0.35, 2)
 
 
 def select_relayer_backend(
@@ -166,6 +256,7 @@ class StrategySlotSpec(BaseModel):
 
     id: str | None = None
     label: str | None = None
+    risk_group: Literal["low_risk", "medium_risk", "high_risk"] = "low_risk"
     config: str
     mode: Literal["live", "paper"] | None = None
     enabled: bool = True
@@ -203,6 +294,67 @@ class PaperMonitorSpec(BaseModel):
         return v
 
 
+def seconds_until_next_summary_slot(
+    now_utc: datetime | None = None,
+    *,
+    interval_mins: int = 60,
+    align_clock: bool = True,
+    tz_offset_hours: float = 8.0,
+    grace_sec: float = 5.0,
+) -> tuple[float, str]:
+    """Compute ``(wait_sec, slot_label_local)`` until the next Telegram summary slot.
+
+    When ``align_clock=True``, aligns pushes to exact local wall-clock boundaries
+    measured from local midnight (e.g., ``interval_mins=60`` -> ``:00`` every hour;
+    ``interval_mins=30`` -> ``:00`` and ``:30``), plus ``grace_sec`` so top-of-hour
+    market settlements finish writing to SQLite before the summary card is built.
+    Always guarantees ``wait_sec >= 5.0`` to prevent tight-loop double-fires.
+    """
+    cur_utc = (
+        datetime.now(UTC)
+        if now_utc is None
+        else (
+            now_utc.replace(tzinfo=UTC)
+            if now_utc.tzinfo is None
+            else now_utc.astimezone(UTC)
+        )
+    )
+    tz = timezone(timedelta(hours=float(tz_offset_hours)))
+    cur_local = cur_utc.astimezone(tz)
+    step_mins = max(1, int(interval_mins))
+    grace = max(0.0, float(grace_sec))
+    min_sleep_sec = 5.0
+
+    if not align_clock:
+        wait_sec = max(60.0, float(step_mins) * 60.0)
+        target_local = cur_local + timedelta(seconds=wait_sec)
+        return (wait_sec, target_local.strftime("%H:%M"))
+
+    midnight_local = cur_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    elapsed_sec = (cur_local - midnight_local).total_seconds()
+    step_sec = float(step_mins) * 60.0
+
+    slot_idx = int(elapsed_sec // step_sec)
+    while True:
+        slot_offset_sec = slot_idx * step_sec
+        if slot_offset_sec >= 86400.0:
+            slot_local = midnight_local + timedelta(days=1)
+        else:
+            slot_local = midnight_local + timedelta(seconds=slot_offset_sec)
+        fire_local = slot_local + timedelta(seconds=grace)
+        delta_sec = (fire_local.astimezone(UTC) - cur_utc).total_seconds()
+        if delta_sec > 0.0:
+            return (max(min_sleep_sec, delta_sec), slot_local.strftime("%H:%M"))
+        if slot_offset_sec >= 86400.0:
+            next_slot = midnight_local + timedelta(days=1, seconds=step_sec)
+            next_fire = next_slot + timedelta(seconds=grace)
+            return (
+                max(min_sleep_sec, (next_fire.astimezone(UTC) - cur_utc).total_seconds()),
+                next_slot.strftime("%H:%M"),
+            )
+        slot_idx += 1
+
+
 class ServiceManifest(BaseModel):
     """Declarative multi-strategy service manifest (JSON-loadable)."""
 
@@ -215,6 +367,9 @@ class ServiceManifest(BaseModel):
     backend: str = "auto"
     log_level: str = "INFO"
     tg_summary_mins: int = Field(default=30, ge=5)
+    tg_summary_align_hourly: bool = True
+    tg_summary_timezone_offset_hours: float = Field(default=8.0, ge=-12.0, le=14.0)
+    tg_summary_clock_grace_sec: float = Field(default=5.0, ge=0.0, le=60.0)
     tg_notify_fills: bool | None = None
     tg_notify_settlements: bool | None = None
     tg_notify_circuit_breakers: bool | None = None
@@ -228,6 +383,9 @@ class ServiceManifest(BaseModel):
         default_factory=lambda: PortfolioRiskConfig(enabled=False)
     )
     daily_maintenance: DailyMaintenanceConfig = Field(default_factory=DailyMaintenanceConfig)
+    market_intel: MarketIntelConfig = Field(
+        default_factory=lambda: MarketIntelConfig(enabled=False)
+    )
     strategies: list[StrategySlotSpec]
 
     @field_validator("backend", mode="before")
@@ -476,10 +634,12 @@ class SharedWarmupCoordinator:
         ma_engines: Sequence[tuple[StrategyParams, MultiTimeframeMAEngine]] = (),
         chop_monitors: Sequence[tuple[StrategyParams, ChopRegimeMonitor]] = (),
         har_mr_trackers: Sequence[tuple[StrategyParams, Any]] = (),
+        vol_estimators: Sequence[tuple[StrategyParams, Any]] = (),
     ) -> None:
         self._ma_entries: list[tuple[StrategyParams, MultiTimeframeMAEngine]] = list(ma_engines)
         self._chop_entries: list[tuple[StrategyParams, ChopRegimeMonitor]] = list(chop_monitors)
         self._har_entries: list[tuple[StrategyParams, Any]] = list(har_mr_trackers)
+        self._vol_entries: list[tuple[StrategyParams, Any]] = list(vol_estimators)
 
     def register(
         self,
@@ -488,14 +648,46 @@ class SharedWarmupCoordinator:
         ma_engine: MultiTimeframeMAEngine | None = None,
         chop_monitor: ChopRegimeMonitor | None = None,
         har_mr_tracker: Any | None = None,
+        vol_estimator: Any | None = None,
     ) -> None:
-        """Register optional MA engine, ChopRegime monitor, and/or HAR-MR tracker."""
+        """Register optional MA engine, ChopRegime monitor, HAR-MR tracker, and/or vol estimator."""
         if ma_engine is not None:
             self._ma_entries.append((params, ma_engine))
         if chop_monitor is not None:
             self._chop_entries.append((params, chop_monitor))
         if har_mr_tracker is not None:
             self._har_entries.append((params, har_mr_tracker))
+        if vol_estimator is not None:
+            self._vol_entries.append((params, vol_estimator))
+
+    def _seed_vol_estimators(self, sym: str, bars: Sequence[Any]) -> int:
+        """Seed registered RollingSubsampledVolEstimator instances for ``sym`` from 1m bars."""
+        if not bars or not self._vol_entries:
+            return 0
+        norm_sym = sym.strip().upper().removesuffix("USDT")
+        targets = [
+            est
+            for p_vol, est in self._vol_entries
+            if p_vol.symbol.strip().upper().removesuffix("USDT") == norm_sym
+        ]
+        if not targets:
+            return 0
+        ordered = sorted(
+            bars,
+            key=lambda b: int(
+                getattr(b, "close_time_ms", 0) or (getattr(b, "open_ms", 0) + 60_000)
+            ),
+        )
+        seeded = 0
+        for b in ordered:
+            close_px = float(getattr(b, "close", 0.0) or 0.0)
+            ts_ms = int(getattr(b, "close_time_ms", 0) or (getattr(b, "open_ms", 0) + 60_000))
+            if close_px <= 0.0 or ts_ms <= 0:
+                continue
+            for est in targets:
+                est.update(close_px, ts_ms)
+            seeded += 1
+        return seeded
 
     @property
     def ma_count(self) -> int:
@@ -660,6 +852,7 @@ class SharedWarmupCoordinator:
                 seeded = 0
                 for _, trk in har_list:
                     seeded = trk.seed_closed_1m_bars(bars)
+                self._seed_vol_estimators(sym, bars)
                 elapsed_ms = (time.monotonic() - t0) * 1000.0
                 if sym not in reports:
                     reports[sym] = WarmupReport(
@@ -761,6 +954,7 @@ class SharedWarmupCoordinator:
                 seeded = 0
                 for _, trk in har_list:
                     seeded = trk.seed_closed_1m_bars(bars)
+                self._seed_vol_estimators(sym, bars)
                 elapsed_ms = (time.monotonic() - t0) * 1000.0
                 if sym not in reports:
                     reports[sym] = WarmupReport(
@@ -815,6 +1009,9 @@ class MultiStrategyRuntime:
     base_latency_ms: int = 120
     cancel_latency_ms: int = 120
     tg_summary_mins: int = 30
+    tg_summary_align_hourly: bool = True
+    tg_summary_timezone_offset_hours: float = 8.0
+    tg_summary_clock_grace_sec: float = 5.0
     tg_notify_lifecycle: bool = True
     tg_notify_summary: bool = True
     tg_include_paper_monitors: bool = True
@@ -825,9 +1022,16 @@ class MultiStrategyRuntime:
         default_factory=lambda: PortfolioRiskConfig(enabled=False)
     )
     daily_maintenance: DailyMaintenanceConfig = field(default_factory=DailyMaintenanceConfig)
+    intel_hub: MarketIntelHub | None = None
     last_risk_plan: PortfolioAllocationPlan | None = None
     last_maintenance_report: DailyMaintenanceReport | None = None
     started_monotonic: float = field(default_factory=time.monotonic)
+    _last_sent_summary_slot_key: str | None = field(default=None, init=False, repr=False)
+    _summary_delta_baseline: dict[str, Any] | None = field(default=None, init=False, repr=False)
+    _operator_paused: dict[str, bool] = field(default_factory=dict, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._summary_delta_baseline = self._snapshot_summary_totals()
 
     @property
     def multi_strategy(self) -> bool:
@@ -878,6 +1082,12 @@ class MultiStrategyRuntime:
             ),
         )
         table.add_row("Strategy Type", ", ".join(p.strategy_type for p in params_list))
+        risk_groups = [
+            f"{slot.strategy_id}:{slot.spec.risk_group}"
+            for slot in self.slots
+        ]
+        if risk_groups:
+            table.add_row("Risk Groups", " | ".join(risk_groups))
 
         has_budgets = any(
             slot.allocated_budget_usdc is not None or slot.allocated_budget_pct is not None
@@ -972,6 +1182,15 @@ class MultiStrategyRuntime:
             if tape_enabled
             else "Disabled",
         )
+        if self.intel_hub is not None and self.intel_hub.config.enabled:
+            ic = self.intel_hub.config
+            table.add_row(
+                "Market Intel Hub",
+                f"Enabled ({ic.symbol} | binance={ic.binance_poll_sec:.0f}s "
+                f"| dvol={ic.dvol_poll_sec:.0f}s | coinbase={ic.coinbase_poll_sec:.0f}s)",
+            )
+        else:
+            table.add_row("Market Intel Hub", "Disabled")
 
         if self.mode == "live" and self.worker is not None:
             table.add_row(
@@ -1146,6 +1365,7 @@ class MultiStrategyRuntime:
             slot for slot in self.slots if slot.mode == "live" or slot.demoted_from_live
         ]
         if not governed_slots:
+            self.apply_persisted_operator_controls()
             return None
 
         db_path = self._effective_db_path()
@@ -1171,6 +1391,7 @@ class MultiStrategyRuntime:
         for slot, base_w in zip(governed_slots, norm_bases, strict=True):
             sid = str(slot.strategy_id)
             prev = prev_states.get(sid)
+            min_floor_usdc = _slot_min_operable_floor_usdc(slot.params)
             if db_path is not None and db_path.exists():
                 m = TradeStore.build_strategy_performance_metrics(
                     db_path,
@@ -1181,6 +1402,8 @@ class MultiStrategyRuntime:
                     since_utc=prev.evaluation_epoch_utc if prev is not None else None,
                     demoted_at_utc=prev.demoted_at_utc if prev is not None else None,
                 )
+                if min_floor_usdc > 0.0:
+                    m = replace(m, min_operable_floor_usdc=min_floor_usdc)
             else:
                 from poly_mm.risk_allocator import StrategyPerformanceMetrics
 
@@ -1188,6 +1411,7 @@ class MultiStrategyRuntime:
                     strategy_id=sid,
                     label=slot.label or sid,
                     base_weight_pct=base_w,
+                    min_operable_floor_usdc=min_floor_usdc,
                 )
             metrics_list.append(m)
 
@@ -1230,6 +1454,7 @@ class MultiStrategyRuntime:
                         demoted_at_utc=dec.demoted_at_utc,
                         evaluation_epoch_utc=dec.evaluation_epoch_utc,
                         manual_override=dec.manual_override,
+                        operator_quota_pct=dec.operator_quota_pct,
                     ),
                 )
                 if dec.changed:
@@ -1258,6 +1483,7 @@ class MultiStrategyRuntime:
                         wallet_equity_usdc=wallet_eq,
                     )
                 )
+        self.apply_persisted_operator_controls()
         return plan
 
     def _on_strategy_circuit_breaker_demoted(self, strategy_id: str, reason: str) -> None:
@@ -1341,21 +1567,129 @@ class MultiStrategyRuntime:
         return rows
 
     def _h1_tp_lock_enabled(self) -> bool | None:
-        for slot in self.slots:
+        search_slots = (
+            [s for s in self.slots if s.mode == "live" and not s.demoted_from_live]
+            if self.mode == "live"
+            else list(self.slots)
+        )
+        if not search_slots:
+            search_slots = list(self.slots)
+        for slot in search_slots:
             if slot.params.interval_mins == 60:
                 if slot.params.strategy_type == "btc_1h_har_mr":
                     return bool(slot.params.har_mr_1h.get("tp_lock_enabled", False))
                 if slot.params.strategy_type == "pure_poly":
                     return bool(slot.params.pure_poly.get("tp_lock_enabled", False))
+                if slot.params.strategy_type == "almach_btc5m":
+                    return bool(slot.params.almach_btc5m.get("mode_a_tp_lock_enabled", False))
                 return slot.params.tp_max_opp_price > 0.0
         return None
+
+    def _snapshot_summary_totals(
+        self,
+        rows: Sequence[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Capture current aggregate live/paper PnL and trade counters for Δ1h tracking."""
+        items = self._lifecycle_strategy_rows() if rows is None else rows
+        live_rows = [r for r in items if str(r.get("mode") or self.mode).upper() == "LIVE"]
+        paper_rows = [r for r in items if str(r.get("mode") or self.mode).upper() != "LIVE"]
+        primary_rows = live_rows if (live_rows and paper_rows) else list(items)
+        prim_w = sum(int(r.get("wins") or 0) for r in primary_rows)
+        prim_l = sum(int(r.get("losses") or 0) for r in primary_rows)
+        prim_pnl = sum(float(r.get("pnl") or 0.0) for r in primary_rows)
+        pap_w = sum(int(r.get("wins") or 0) for r in paper_rows)
+        pap_l = sum(int(r.get("losses") or 0) for r in paper_rows)
+        pap_pnl = sum(float(r.get("pnl") or 0.0) for r in paper_rows)
+        return {
+            "pnl": prim_pnl,
+            "wins": prim_w,
+            "losses": prim_l,
+            "trades": prim_w + prim_l,
+            "paper_pnl": pap_pnl,
+            "paper_wins": pap_w,
+            "paper_losses": pap_l,
+            "paper_trades": pap_w + pap_l,
+        }
+
+    def _compute_hourly_delta(
+        self,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        commit: bool = False,
+    ) -> dict[str, Any]:
+        """Compute PnL & trade deltas since the previous committed summary baseline."""
+        current = self._snapshot_summary_totals(rows)
+        base = self._summary_delta_baseline
+        if base is None:
+            base = {
+                "pnl": 0.0,
+                "wins": 0,
+                "losses": 0,
+                "trades": 0,
+                "paper_pnl": 0.0,
+                "paper_wins": 0,
+                "paper_losses": 0,
+                "paper_trades": 0,
+            }
+        d_w = max(0, int(current["wins"]) - int(base["wins"]))
+        d_l = max(0, int(current["losses"]) - int(base["losses"]))
+        p_dw = max(0, int(current["paper_wins"]) - int(base["paper_wins"]))
+        p_dl = max(0, int(current["paper_losses"]) - int(base["paper_losses"]))
+        window_label = "本小时" if self.tg_summary_mins == 60 else f"近{self.tg_summary_mins}m"
+        delta: dict[str, Any] = {
+            "pnl": float(current["pnl"]) - float(base["pnl"]),
+            "wins": d_w,
+            "losses": d_l,
+            "trades": d_w + d_l,
+            "paper_pnl": float(current["paper_pnl"]) - float(base["paper_pnl"]),
+            "paper_wins": p_dw,
+            "paper_losses": p_dl,
+            "paper_trades": p_dw + p_dl,
+            "window_label": window_label,
+        }
+        if commit:
+            self._summary_delta_baseline = current
+        return delta
+
+    def _next_summary_slot_label(
+        self,
+        *,
+        now_utc: datetime | None = None,
+        exclude_slot: str | None = None,
+    ) -> str | None:
+        if not self.tg_notify_summary or self.tg_summary_mins <= 0:
+            return None
+        cur = datetime.now(UTC) if now_utc is None else now_utc
+        _, slot_label = seconds_until_next_summary_slot(
+            cur,
+            interval_mins=self.tg_summary_mins,
+            align_clock=self.tg_summary_align_hourly,
+            tz_offset_hours=self.tg_summary_timezone_offset_hours,
+            grace_sec=self.tg_summary_clock_grace_sec,
+        )
+        if exclude_slot is not None and slot_label == exclude_slot:
+            shift_sec = max(10.0, float(self.tg_summary_clock_grace_sec) + 10.0)
+            shifted = cur + timedelta(seconds=shift_sec)
+            _, slot_label = seconds_until_next_summary_slot(
+                shifted,
+                interval_mins=self.tg_summary_mins,
+                align_clock=self.tg_summary_align_hourly,
+                tz_offset_hours=self.tg_summary_timezone_offset_hours,
+                grace_sec=self.tg_summary_clock_grace_sec,
+            )
+        return slot_label
 
     def build_summary_card(
         self,
         event: Literal["STARTED", "STOPPED", "SUMMARY"] = "SUMMARY",
+        *,
+        slot_label: str | None = None,
+        commit_delta: bool = False,
     ) -> str:
-        """Render the beautified periodic/lifecycle Telegram card from live runtime state."""
-        bj_now = datetime.now(timezone(timedelta(hours=8))).strftime("%m-%d %H:%M:%S")
+        """Render the beautified hourly/periodic/lifecycle Telegram card from live runtime state."""
+        tz = timezone(timedelta(hours=float(self.tg_summary_timezone_offset_hours)))
+        now_utc = datetime.now(UTC)
+        bj_now = now_utc.astimezone(tz).strftime("%m-%d %H:%M:%S")
         rows = self._lifecycle_strategy_rows()
         primary_slots = (
             [slot for slot in self.slots if slot.mode == "live"]
@@ -1364,6 +1698,31 @@ class MultiStrategyRuntime:
         )
         total_pnl = sum(slot.strategy._live_cumulative_pnl for slot in primary_slots)
         free_usdc = None if event == "STARTED" else self._current_free_usdc()
+        hourly_delta = (
+            self._compute_hourly_delta(rows, commit=commit_delta)
+            if event == "SUMMARY"
+            else None
+        )
+        cash_reserve_pct: float | None = None
+        allocated_pct: float | None = None
+        if self.last_risk_plan is not None:
+            allocated_pct = self.last_risk_plan.total_allocated_pct
+            cash_reserve_pct = self.last_risk_plan.idle_cash_pct
+        elif self.portfolio_risk.enabled:
+            cash_reserve_pct = self.portfolio_risk.cash_reserve_pct
+            live_pct_sum = sum(
+                float(r["budget_pct"])
+                for r in rows
+                if str(r.get("mode") or "").upper() == "LIVE"
+                and r.get("budget_pct") is not None
+            )
+            if live_pct_sum > 0.0:
+                allocated_pct = min(1.0, live_pct_sum)
+        next_label = (
+            self._next_summary_slot_label(now_utc=now_utc, exclude_slot=slot_label)
+            if event == "SUMMARY"
+            else None
+        )
         return format_service_lifecycle_alert(
             mode=self.mode.upper(),
             event=event,
@@ -1372,6 +1731,11 @@ class MultiStrategyRuntime:
             strategies=rows,
             free_usdc=free_usdc,
             total_pnl=total_pnl if event != "STARTED" else None,
+            slot_label=slot_label,
+            hourly_delta=hourly_delta,
+            cash_reserve_pct=cash_reserve_pct,
+            allocated_pct=allocated_pct,
+            next_summary_label=next_label,
         )
 
     def build_paper_card(self) -> str:
@@ -1386,11 +1750,19 @@ class MultiStrategyRuntime:
 
     def build_status_card(self) -> str:
         """Render the ``/status`` Telegram card for runtime health and configuration switches."""
-        bj_now = datetime.now(timezone(timedelta(hours=8))).strftime("%m-%d %H:%M:%S")
+        tz = timezone(timedelta(hours=float(self.tg_summary_timezone_offset_hours)))
+        now_utc = datetime.now(UTC)
+        bj_now = now_utc.astimezone(tz).strftime("%m-%d %H:%M:%S")
         live_cnt = sum(1 for slot in self.slots if slot.mode == "live")
         paper_cnt = sum(1 for slot in self.slots if slot.mode == "paper") + (
             len(self.paper_monitors) if self.tg_include_paper_monitors else 0
         )
+        next_slot = self._next_summary_slot_label(now_utc=now_utc)
+        reserve_pct: float | None = None
+        if self.last_risk_plan is not None:
+            reserve_pct = self.last_risk_plan.idle_cash_pct
+        elif self.portfolio_risk.enabled:
+            reserve_pct = self.portfolio_risk.cash_reserve_pct
         return format_service_status_card(
             time_bj=bj_now,
             service_name=self.service_name,
@@ -1400,6 +1772,9 @@ class MultiStrategyRuntime:
             paper_count=paper_cnt,
             summary_mins=self.tg_summary_mins,
             h1_tp_lock_enabled=self._h1_tp_lock_enabled(),
+            align_hourly=self.tg_summary_align_hourly,
+            next_summary_slot=next_slot,
+            cash_reserve_pct=reserve_pct,
         )
 
     def build_command_poller(self, *, poll_timeout_sec: int = 15) -> TelegramCommandPoller:
@@ -1412,6 +1787,11 @@ class MultiStrategyRuntime:
                 "daily": self.build_daily_card,
                 "paper": self.build_paper_card,
                 "status": self.build_status_card,
+                "pause": lambda argument: self._run_operator_command("pause", argument),
+                "resume": lambda argument: self._run_operator_command("resume", argument),
+                "demote": lambda argument: self._run_operator_command("demote", argument),
+                "promote": lambda argument: self._run_operator_command("promote", argument),
+                "quota": lambda argument: self._run_operator_command("quota", argument),
                 "help": format_tg_help_card,
             },
             poll_timeout_sec=poll_timeout_sec,
@@ -1537,25 +1917,63 @@ class MultiStrategyRuntime:
             # Avoid double-triggering within the same wall-clock minute
             await asyncio.sleep(65.0)
 
-    def _emit_lifecycle_alert(self, event: Literal["STARTED", "STOPPED", "SUMMARY"]) -> bool:
+    def _emit_lifecycle_alert(
+        self,
+        event: Literal["STARTED", "STOPPED", "SUMMARY"],
+        *,
+        slot_label: str | None = None,
+        commit_delta: bool = False,
+    ) -> bool:
         if not self.notifier.enabled:
             return False
         if event in ("STARTED", "STOPPED") and not self.tg_notify_lifecycle:
             return False
         if event == "SUMMARY" and not self.tg_notify_summary:
             return False
-        msg = self.build_summary_card(event)
+        msg = self.build_summary_card(
+            event,
+            slot_label=slot_label,
+            commit_delta=commit_delta,
+        )
         if event == "STOPPED":
             return self.notifier.send_sync(msg)
         return self.notifier.send(msg)
 
     async def _summary_loop(self) -> None:
-        """Periodic TG summary emitter on the main asyncio loop (PyO3 Strategy is !Send)."""
-        interval_sec = max(60, int(self.tg_summary_mins) * 60)
+        """Clock-aligned (on-the-hour) TG summary emitter on the main asyncio loop."""
+        tz = timezone(timedelta(hours=float(self.tg_summary_timezone_offset_hours)))
         while True:
-            await asyncio.sleep(interval_sec)
+            now_utc = datetime.now(UTC)
+            wait_sec, slot_label = seconds_until_next_summary_slot(
+                now_utc,
+                interval_mins=self.tg_summary_mins,
+                align_clock=self.tg_summary_align_hourly,
+                tz_offset_hours=self.tg_summary_timezone_offset_hours,
+                grace_sec=self.tg_summary_clock_grace_sec,
+            )
+            target_local = (now_utc + timedelta(seconds=wait_sec)).astimezone(tz)
+            slot_key = f"{target_local.strftime('%Y-%m-%d')} {slot_label}"
+            if self.tg_summary_align_hourly and slot_key == self._last_sent_summary_slot_key:
+                await asyncio.sleep(max(5.0, float(self.tg_summary_clock_grace_sec) + 1.0))
+                continue
+            print(
+                f"[TG] Next summary scheduled for {slot_label} "
+                f"(in {wait_sec / 60.0:.1f}m, align_hourly={self.tg_summary_align_hourly})",
+                file=sys.stderr,
+                flush=True,
+            )
+            await asyncio.sleep(wait_sec)
+            if self.tg_summary_align_hourly and slot_key == self._last_sent_summary_slot_key:
+                continue
             try:
-                self._emit_lifecycle_alert("SUMMARY")
+                emitted_slot = slot_label if self.tg_summary_align_hourly else None
+                sent = self._emit_lifecycle_alert(
+                    "SUMMARY",
+                    slot_label=emitted_slot,
+                    commit_delta=True,
+                )
+                if sent or not self.notifier.enabled:
+                    self._last_sent_summary_slot_key = slot_key
             except Exception as exc:
                 print(
                     f"[TG] summary loop error: {exc}",
@@ -1599,13 +2017,60 @@ class MultiStrategyRuntime:
                 saved += slot.strategy.checkpoint_open_positions()
         return saved
 
+    def apply_persisted_operator_controls(self) -> None:
+        """Apply SQLite pause/resume flags onto in-memory strategies."""
+        db_path = self._effective_db_path()
+        if db_path is None or not db_path.exists():
+            return
+        sentinel = self.drain_sentinel_path()
+        apply_persisted_pause_state(
+            self.slots,
+            TradeStore.query_strategy_risk_states(db_path),
+            global_drain=bool(sentinel is not None and sentinel.exists()),
+            paused_memory=self._operator_paused,
+        )
+
+    def _run_operator_command(self, action: str, argument: str) -> str:
+        """Persist one Telegram control and apply it in this process immediately."""
+        sentinel = self.drain_sentinel_path()
+        return run_strategy_control(
+            action=action,
+            argument=argument,
+            slots=self.slots,
+            db_path=self._effective_db_path(),
+            global_drain=bool(sentinel is not None and sentinel.exists()),
+            paused_memory=self._operator_paused,
+            small_loss_min_pct=float(self.portfolio_risk.small_loss_min_pct),
+            wallet_equity_usdc=self._current_wallet_equity_usdc(),
+            max_strategy_pct=float(self.portfolio_risk.max_strategy_pct),
+            cash_reserve_pct=float(self.portfolio_risk.cash_reserve_pct),
+        )
+
     def _sync_drain_flag(self) -> bool:
         sentinel = self.drain_sentinel_path()
-        draining = bool(sentinel is not None and sentinel.exists())
+        global_drain = bool(sentinel is not None and sentinel.exists())
         for slot in self.slots:
-            if slot.mode == "live" and not slot.demoted_from_live:
-                slot.strategy.set_draining(draining)
-        return draining
+            paused = bool(self._operator_paused.get(str(slot.strategy_id), False))
+            strategy = slot.strategy
+            live_open = slot.mode == "live" and not slot.demoted_from_live
+            if live_open:
+                strategy.set_draining(global_drain or paused)
+                if hasattr(strategy, "_drain_reason"):
+                    reason = str(getattr(strategy, "_drain_reason", "") or "")
+                    if paused and not global_drain:
+                        strategy._drain_reason = "operator_pause"
+                    elif global_drain and reason == "operator_pause":
+                        strategy._drain_reason = "upgrade_drain"
+                    elif not global_drain and not paused and reason == "operator_pause":
+                        strategy._drain_reason = ""
+                continue
+            if paused:
+                enter = getattr(strategy, "enter_drain_mode", None)
+                if enter is not None:
+                    enter(reason="operator_pause")
+                else:
+                    strategy.set_draining(True)
+        return global_drain
 
     async def _drain_watch_loop(self) -> None:
         """Poll drain sentinel file every 2s so upgrades can enter zero-new-entry drain live."""
@@ -1667,6 +2132,8 @@ class MultiStrategyRuntime:
                 proxy_url=self.credentials.binance_proxy_url,
                 logger=logger,
             )
+        if self.intel_hub is not None and self.intel_hub.config.enabled and not self.dry_run:
+            await self.intel_hub.warmup_async(logger_out=logger)
         if self.worker is not None:
             await self.worker.start()
         if self.portfolio_risk.enabled and self.mode == "live":
@@ -1677,6 +2144,12 @@ class MultiStrategyRuntime:
         risk_task: asyncio.Task[None] | None = None
         drain_task: asyncio.Task[None] | None = None
         daily_task: asyncio.Task[None] | None = None
+        intel_task: asyncio.Task[None] | None = None
+        if self.intel_hub is not None and self.intel_hub.config.enabled and not self.dry_run:
+            intel_task = asyncio.create_task(
+                self.intel_hub.run_loop(),
+                name="poly-mm-market-intel",
+            )
         if self.notifier.enabled and self.tg_notify_summary and self.tg_summary_mins > 0:
             summary_task = asyncio.create_task(
                 self._summary_loop(),
@@ -1708,7 +2181,14 @@ class MultiStrategyRuntime:
         finally:
             if self.mode == "live":
                 self.checkpoint_all_live_strategies()
-            for bg_task in (daily_task, drain_task, risk_task, command_task, summary_task):
+            for bg_task in (
+                intel_task,
+                daily_task,
+                drain_task,
+                risk_task,
+                command_task,
+                summary_task,
+            ):
                 if bg_task is not None:
                     bg_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
@@ -1822,7 +2302,16 @@ def build_multi_strategy_runtime(
                 or (
                     manifest.mode == "live"
                     and smode == "paper"
-                    and p.strategy_type not in ("btc_5m_preopen_mr", "twap_endgame")
+                    and p.strategy_type
+                    not in (
+                        "btc_5m_preopen_mr",
+                        "twap_endgame",
+                        "almach_btc5m",
+                        "favorite_mm",
+                        "btc_1h_har_mr",
+                        "convex_reversal",
+                        "regime_mm",
+                    )
                 )
             )
             else (
@@ -1838,6 +2327,7 @@ def build_multi_strategy_runtime(
         for slot, p, smode in zip(enabled_slots, params_list, slot_modes, strict=True)
     ]
     eff_use_binance_feed = any(slot_binance_flags)
+    params_list = _dedupe_market_tape_recorders(params_list, slot_binance_flags)
 
     primary_params = params_list[0]
     primary_sym = primary_params.symbol.strip().upper().removesuffix("USDT")
@@ -1889,6 +2379,25 @@ def build_multi_strategy_runtime(
         )
         else {}
     )
+    eliminated_slot_flags = [
+        (
+            manifest.mode == "live"
+            and smode == "live"
+            and sid.value in persisted_risk_states
+            and persisted_risk_states[sid.value].tier == RiskTier.ELIMINATED
+        )
+        for sid, smode in zip(strategy_ids, slot_modes, strict=True)
+    ]
+    if any(eliminated_slot_flags):
+        keep = [i for i, elim in enumerate(eliminated_slot_flags) if not elim]
+        if keep:
+            enabled_slots = [enabled_slots[i] for i in keep]
+            config_paths = [config_paths[i] for i in keep]
+            params_list = [params_list[i] for i in keep]
+            strategy_ids = [strategy_ids[i] for i in keep]
+            slot_modes = [slot_modes[i] for i in keep]
+            slot_binance_flags = [slot_binance_flags[i] for i in keep]
+            eff_use_binance_feed = any(slot_binance_flags)
     demoted_slot_flags = [
         (
             manifest.mode == "live"
@@ -1909,20 +2418,36 @@ def build_multi_strategy_runtime(
         relayer_backend, backend_label = select_relayer_backend(
             eff_backend, creds, dry_run=dry_run
         )
+        live_worker_params = [
+            p
+            for p, sm, dem in zip(params_list, slot_modes, demoted_slot_flags, strict=True)
+            if sm == "live" and not dem
+        ] or params_list
         worker = BatchMergeRedeemWorker(
             backend=relayer_backend,
-            min_merge_shares=min(p.min_merge_shares for p in params_list),
-            merge_poll_sec=min(p.merge_poll_sec for p in params_list),
-            redeem_poll_sec=min(p.redeem_poll_sec for p in params_list),
-            min_redeem_usdc=min(p.min_redeem_usdc for p in params_list),
-            merge_settle_debounce_sec=min(p.merge_settle_debounce_sec for p in params_list),
-            redeem_grace_sec=min(p.redeem_grace_sec for p in params_list),
+            min_merge_shares=min(p.min_merge_shares for p in live_worker_params),
+            merge_poll_sec=min(p.merge_poll_sec for p in live_worker_params),
+            redeem_poll_sec=min(p.redeem_poll_sec for p in live_worker_params),
+            min_redeem_usdc=min(p.min_redeem_usdc for p in live_worker_params),
+            merge_settle_debounce_sec=min(
+                p.merge_settle_debounce_sec for p in live_worker_params
+            ),
+            redeem_grace_sec=min(p.redeem_grace_sec for p in live_worker_params),
         )
 
     strategies: list[BuyOnlyFavoriteMMStrategy] = []
     resolved_slots: list[ResolvedStrategySlot] = []
     extra_spot_syms: list[str] = []
     warmup = SharedWarmupCoordinator()
+    intel_hub: MarketIntelHub | None = (
+        MarketIntelHub(
+            manifest.market_intel,
+            binance_proxy_url=creds.binance_proxy_url,
+            store=store,
+        )
+        if manifest.market_intel.enabled
+        else None
+    )
 
     live_strategy_indices = [
         i
@@ -1995,10 +2520,31 @@ def build_multi_strategy_runtime(
                 if p.chop_regime_enabled
                 else None
             )
-            if p.strategy_type in ("btc_1h_har_mr", "btc_5m_preopen_mr"):
+            alm_use_har = p.strategy_type == "almach_btc5m" and (
+                p.interval_mins >= 60 or bool((p.almach_btc5m or {}).get("use_har_vol", False))
+            )
+            if (
+                p.strategy_type
+                in (
+                    "btc_1h_har_mr",
+                    "btc_5m_preopen_mr",
+                    "convex_reversal",
+                    "regime_mm",
+                )
+                or alm_use_har
+            ):
                 from poly_mm.har_mr_1h import HarMr1hTracker
 
                 har_tracker = HarMr1hTracker()
+                if intel_hub is not None:
+                    intel_hub.register_har_tracker(har_tracker, symbol=sym)
+                    po_cfg = p.preopen_mr_5m or {}
+                    if (
+                        p.strategy_type == "btc_5m_preopen_mr"
+                        and str(po_cfg.get("signal_version", "v1_mr4")).startswith("v2")
+                    ):
+                        for peer_sym in po_cfg.get("peer_symbols", ("BTC", "ETH", "SOL")):
+                            intel_hub.ensure_symbol(str(peer_sym))
             warmup.register(
                 p,
                 ma_engine=ma_eng,
@@ -2013,7 +2559,11 @@ def build_multi_strategy_runtime(
                 "Sniper"
                 if p.strategy_type == "mtf_sniper"
                 else (
-                    "HAR-MR-1h"
+                    (
+                        f"HAR-MR-{p.interval_mins // 60}h"
+                        if p.interval_mins >= 60 and p.interval_mins % 60 == 0
+                        else f"HAR-MR-{p.interval_mins}m"
+                    )
                     if p.strategy_type == "btc_1h_har_mr"
                     else (
                         (
@@ -2022,7 +2572,27 @@ def build_multi_strategy_runtime(
                             else f"TWAP-Endgame-{p.interval_mins}m"
                         )
                         if p.strategy_type == "twap_endgame"
-                        else None
+                        else (
+                            (
+                                f"Almach-{p.interval_mins // 1440}d"
+                                if p.interval_mins >= 1440 and p.interval_mins % 1440 == 0
+                                else (
+                                    f"Almach-{p.interval_mins // 60}h"
+                                    if p.interval_mins >= 60 and p.interval_mins % 60 == 0
+                                    else f"Almach-{p.interval_mins}m"
+                                )
+                            )
+                            if p.strategy_type == "almach_btc5m"
+                            else (
+                                f"ConvexRev-{p.interval_mins}m"
+                                if p.strategy_type == "convex_reversal"
+                                else (
+                                    f"Regime-MM-{p.interval_mins}m"
+                                    if p.strategy_type == "regime_mm"
+                                    else None
+                                )
+                            )
+                        )
                     )
                 )
             )
@@ -2113,6 +2683,7 @@ def build_multi_strategy_runtime(
             ma_engine=ma_eng,
             chop_monitor=chop_mon,
             har_mr_tracker=har_tracker,
+            intel_hub=intel_hub,
             sibling_locked_collateral_fn=sib_locked_fn,
             sibling_cumulative_pnl_fn=sib_pnl_fn,
             strategy_label=slot.label if slot.label else p.strategy_label,
@@ -2121,6 +2692,7 @@ def build_multi_strategy_runtime(
             tg_notify_fills=eff_slot_fills,
             tg_notify_settlements=eff_slot_settlements,
             tg_notify_circuit_breakers=eff_slot_cb,
+            live_realtime_mode=not dry_run,
             strategy_id=sid,
         )
 
@@ -2137,6 +2709,7 @@ def build_multi_strategy_runtime(
                 taker_latency_ms=max(base_latency_ms, 200),
                 cancel_latency_ms=cancel_latency_ms,
                 merge_delay_sec=p.merge_poll_sec,
+                virtual_bankroll_usdc=p.paper_initial_bankroll_usdc,
             )  # type: ignore[assignment]
         elif manifest.mode == "paper":
             slot_data_dir = Path(data_dir) / sid.value.lower() if multi_strategy else Path(data_dir)
@@ -2157,6 +2730,9 @@ def build_multi_strategy_runtime(
                 mode="live",
                 use_binance_feed=slot_use_binance,
             )  # type: ignore[assignment]
+
+        if slot_use_binance and getattr(strat, "_vol_estimator", None) is not None:
+            warmup.register(p, vol_estimator=strat._vol_estimator)
 
         strategies.append(strat)
         resolved_slots.append(
@@ -2287,6 +2863,9 @@ def build_multi_strategy_runtime(
         base_latency_ms=base_latency_ms,
         cancel_latency_ms=cancel_latency_ms,
         tg_summary_mins=eff_tg_summary_mins,
+        tg_summary_align_hourly=manifest.tg_summary_align_hourly,
+        tg_summary_timezone_offset_hours=manifest.tg_summary_timezone_offset_hours,
+        tg_summary_clock_grace_sec=manifest.tg_summary_clock_grace_sec,
         tg_notify_lifecycle=eff_tg_lifecycle,
         tg_notify_summary=eff_tg_summary,
         tg_include_paper_monitors=eff_tg_include_paper,
@@ -2294,6 +2873,7 @@ def build_multi_strategy_runtime(
         db_path=eff_db_path,
         portfolio_risk=manifest.portfolio_risk,
         daily_maintenance=manifest.daily_maintenance,
+        intel_hub=intel_hub,
     )
     if manifest.mode == "live" and manifest.portfolio_risk.enabled:
         import weakref
@@ -2322,6 +2902,7 @@ __all__ = [
     "StrategySlotSpec",
     "build_multi_strategy_runtime",
     "load_service_manifest",
+    "seconds_until_next_summary_slot",
     "select_relayer_backend",
     "spot_instrument_id",
 ]

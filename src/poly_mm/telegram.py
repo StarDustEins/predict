@@ -8,6 +8,7 @@ NautilusTrader event loop never block on HTTP I/O. Automatically disables itself
 from __future__ import annotations
 
 import http.client
+import inspect
 import json
 import logging
 import os
@@ -298,6 +299,11 @@ _BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("daily", "查看最近一次每日 06:00 运维与盈利兑换记录"),
     ("paper", "查看模拟纸盘明细（ETH / SOL 5m）"),
     ("status", "查看服务运行状态与余额"),
+    ("pause", "暂停策略：停止新的实盘建仓"),
+    ("resume", "恢复未降级策略的开仓"),
+    ("demote", "把策略降为纸盘"),
+    ("promote", "把策略升为观察仓"),
+    ("quota", "设定或清除策略实盘配额"),
     ("help", "显示全部可用指令"),
 )
 
@@ -310,7 +316,6 @@ _COMMAND_ALIASES: dict[str, str] = {
     "/risk": "risk",
     "/r": "risk",
     "/风控": "risk",
-    "/配额": "risk",
     "/daily": "daily",
     "/ops": "daily",
     "/运维": "daily",
@@ -321,6 +326,17 @@ _COMMAND_ALIASES: dict[str, str] = {
     "/模拟": "paper",
     "/status": "status",
     "/状态": "status",
+    "/pause": "pause",
+    "/暂停": "pause",
+    "/resume": "resume",
+    "/恢复": "resume",
+    "/demote": "demote",
+    "/降级": "demote",
+    "/promote": "promote",
+    "/升级": "promote",
+    "/quota": "quota",
+    "/配额": "quota",
+    "/设配额": "quota",
     "/help": "help",
     "/start": "help",
     "/帮助": "help",
@@ -337,7 +353,7 @@ class TelegramCommandPoller:
     def __init__(
         self,
         notifier: TelegramNotifier,
-        handlers: Mapping[str, Callable[[], str]],
+        handlers: Mapping[str, Callable[..., str]],
         *,
         poll_timeout_sec: int = 15,
     ) -> None:
@@ -352,24 +368,35 @@ class TelegramCommandPoller:
         return bool(self._notifier.enabled and self._notifier._opener is not None)
 
     @staticmethod
-    def normalize_command(text: str) -> str | None:
-        """Extract canonical command name from raw message text (e.g. '/summary@Bot')."""
+    def split_command(text: str) -> tuple[str, str] | None:
+        """Return ``(canonical_command, remainder)`` from raw message text."""
         stripped = (text or "").strip()
         if not stripped.startswith("/"):
             return None
-        first_token = stripped.split()[0]
-        base = first_token.split("@", 1)[0].lower()
-        return _COMMAND_ALIASES.get(base)
+        parts = stripped.split(maxsplit=1)
+        base = parts[0].split("@", 1)[0].lower()
+        cmd = _COMMAND_ALIASES.get(base)
+        if cmd is None:
+            return None
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        return cmd, arg
+
+    @staticmethod
+    def normalize_command(text: str) -> str | None:
+        """Extract canonical command name from raw message text (e.g. '/summary@Bot')."""
+        parsed = TelegramCommandPoller.split_command(text)
+        return parsed[0] if parsed is not None else None
 
     def dispatch_command(self, text: str) -> str | None:
         """Return reply card for a recognized command text, or ``None`` if unrecognized."""
-        cmd = self.normalize_command(text)
-        if cmd is None:
+        parsed = self.split_command(text)
+        if parsed is None:
             return None
+        cmd, arg = parsed
         handler = self._handlers.get(cmd)
         if handler is None:
             return None
-        return handler()
+        return _invoke_command_handler(handler, arg)
 
     def _api_post(self, method: str, payload: dict[str, Any], *, timeout: float) -> dict[str, Any]:
         opener = self._notifier._opener
@@ -477,6 +504,21 @@ class TelegramCommandPoller:
         return self.handle_updates(updates)
 
 
+def _invoke_command_handler(handler: Callable[..., str], argument: str) -> str:
+    """Call a zero-arg card handler or a one-arg control handler."""
+    try:
+        params = [
+            p
+            for p in inspect.signature(handler).parameters.values()
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        ]
+    except (TypeError, ValueError):
+        return handler()
+    if not params:
+        return handler()
+    return handler(argument)
+
+
 _INTENT_LABELS = {
     "BUILD": "开仓",
     "TP_LOCK": "锁利",
@@ -523,6 +565,35 @@ def _fmt_signed_usdc(val: float) -> str:
     return f"-${abs(val):.2f}"
 
 
+_CARD_DIVIDER = "━━━━━━━━━━━━━━━━━━"
+
+
+def _fmt_bar(ratio: float, *, width: int = 5) -> str:
+    """Render a compact mobile-safe Unicode progress / win-rate bar (e.g. ``▮▮▮▮▯``)."""
+    w = max(1, int(width))
+    clamped = max(0.0, min(1.0, float(ratio)))
+    filled = max(0, min(w, int(round(clamped * w))))
+    return ("▮" * filled) + ("▯" * (w - filled))
+
+
+def _fmt_risk_tier_tag(risk_tier: str | None) -> str:
+    """Render a compact status badge for a strategy's portfolio risk tier."""
+    if not risk_tier:
+        return ""
+    tier_s = str(risk_tier).strip().upper()
+    if tier_s == "PROFIT":
+        return " [🟢 PROFIT]"
+    if tier_s == "WARMUP":
+        return " [🟡 WARMUP]"
+    if tier_s == "SMALL_LOSS":
+        return " [🟠 最小池]"
+    if tier_s == "DEMOTED_PAPER":
+        return " [🧊 降级纸盘]"
+    if tier_s == "ELIMINATED":
+        return " [⛔ 已淘汰]"
+    return ""
+
+
 def _render_alert_card(header: str, rows: Sequence[str]) -> str:
     """Render a unified mobile-friendly Telegram card: header + blank line + rows."""
     clean_header = header.strip()
@@ -530,6 +601,14 @@ def _render_alert_card(header: str, rows: Sequence[str]) -> str:
     if not clean_rows:
         return clean_header
     return "\n".join([clean_header, "", *clean_rows])
+
+
+def _render_framed_card(header: str, lines: Sequence[str]) -> str:
+    """Render a structured Telegram card with a crisp horizontal divider under the title."""
+    clean_header = header.strip()
+    if not lines:
+        return clean_header
+    return "\n".join([clean_header, _CARD_DIVIDER, *lines])
 
 
 def resolve_strategy_label(
@@ -579,7 +658,9 @@ def _index_badge(index: int) -> str:
 
 
 def _fmt_interval(interval_mins: int) -> str:
-    """Format interval minutes compactly (e.g. 5 -> '5m', 60 -> '1h')."""
+    """Format interval minutes compactly (e.g. 5 -> '5m', 60 -> '1h', 1440 -> '1d')."""
+    if interval_mins >= 1440 and interval_mins % 1440 == 0:
+        return f"{interval_mins // 1440}d"
     if interval_mins >= 60 and interval_mins % 60 == 0:
         return f"{interval_mins // 60}h"
     return f"{interval_mins}m"
@@ -641,7 +722,7 @@ def format_fill_alert(
         amt = f"{amt} ({_fmt_num(qty, 1)}股)"
 
     target_str = format_target_header(symbol, interval_mins)
-    rows: list[str] = [f"🕐 {t_str}"]
+    rows: list[str] = [f"🕐 {t_str} BJ", _CARD_DIVIDER]
     strat_row = _strategy_row(strategy_label, strategy_id)
     if strat_row is not None:
         rows.append(strat_row)
@@ -680,14 +761,18 @@ def format_window_alert(
     else:
         dot, pnl_icon = "⚪", "➖"
 
-    rows: list[str] = [f"🕐 {t_str}"]
+    rows: list[str] = [f"🕐 {t_str} BJ", _CARD_DIVIDER]
     strat_row = _strategy_row(strategy_label, strategy_id)
     if strat_row is not None:
         rows.append(strat_row)
+    amt_line = f"💵 投入 ${amount_usdc:.2f}"
+    if amount_usdc > 1e-6:
+        roi_pct = net_pnl / amount_usdc * 100.0
+        amt_line = f"{amt_line} · ROI {roi_pct:+.1f}%"
     rows.extend(
         [
             f"🎯 {target}",
-            f"💵 投入 ${amount_usdc:.2f}",
+            amt_line,
             f"{pnl_icon} 盈亏 {_fmt_signed_usdc(net_pnl)}",
         ]
     )
@@ -697,7 +782,7 @@ def format_window_alert(
     if wins is not None and losses is not None and (wins + losses) > 0:
         total = wins + losses
         wr = wins / total * 100.0
-        rows.append(f"🏆 胜率 {wr:.1f}% ({wins}/{total})")
+        rows.append(f"🏆 胜率 {wr:.1f}% ({wins}/{total}) {_fmt_bar(wins / total, width=5)}")
     return _render_alert_card(f"{dot} {prefix}结算", rows)
 
 
@@ -719,7 +804,7 @@ def format_circuit_breaker_alert(
     t_str = _short_time(time_bj)
     target = format_target_header(symbol, interval_mins)
 
-    rows: list[str] = [f"🕐 {t_str}"]
+    rows: list[str] = [f"🕐 {t_str} BJ", _CARD_DIVIDER]
     strat_row = _strategy_row(strategy_label, strategy_id)
     if strat_row is not None:
         rows.append(strat_row)
@@ -731,6 +816,7 @@ def format_circuit_breaker_alert(
             rows.append(cleaned)
     clean_note = action_note.strip()
     if clean_note:
+        rows.append(_CARD_DIVIDER)
         rows.append(f"🛡️ {clean_note}")
     return _render_alert_card(f"🛑 {prefix}风控熔断 · {mode_tag}", rows)
 
@@ -809,12 +895,7 @@ def _format_strategy_summary_line(
     elif budget is not None:
         head = f"{head} (${_fmt_num(float(budget), 2)})"
     risk_tier = item.get("risk_tier")
-    if risk_tier:
-        tier_s = str(risk_tier).upper()
-        if tier_s == "SMALL_LOSS":
-            head = f"{head} [最小池]"
-        elif tier_s == "DEMOTED_PAPER":
-            head = f"{head} [风控降级纸盘]"
+    head = f"{head}{_fmt_risk_tier_tag(str(risk_tier) if risk_tier is not None else None)}"
 
     if compact_startup:
         return f"{badge} {mode_tag}{head}"
@@ -834,7 +915,8 @@ def _format_strategy_summary_line(
         if has_pnl and pnl is not None:
             metric_parts.append(_fmt_signed_usdc(float(pnl)))
         if has_trades:
-            metric_parts.append(_fmt_wl_badge(w_int, l_int))
+            wr_bar = _fmt_bar(w_int / (w_int + l_int), width=5)
+            metric_parts.append(f"{_fmt_wl_badge(w_int, l_int)} {wr_bar}")
         if vol is not None and float(vol) > 0.0 and pnl is not None:
             roi = float(pnl) / float(vol) * 100.0
             metric_parts.append(f"投入 ${float(vol):.2f} ({roi:+.1f}%)")
@@ -858,8 +940,13 @@ def format_service_lifecycle_alert(
     strategies: Sequence[Mapping[str, Any]],
     free_usdc: float | None = None,
     total_pnl: float | None = None,
+    slot_label: str | None = None,
+    hourly_delta: Mapping[str, Any] | None = None,
+    cash_reserve_pct: float | None = None,
+    allocated_pct: float | None = None,
+    next_summary_label: str | None = None,
 ) -> str:
-    """Format a clean, mobile-friendly service lifecycle or periodic summary card.
+    """Format a clean, mobile-friendly service lifecycle or hourly/periodic summary card.
 
     When both LIVE and PAPER strategies are present, cleanly separates them into
     ``━━ ⚡ 实盘策略 ━━`` and ``━━ 📝 模拟纸盘（仅周期）━━`` sections so paper
@@ -884,15 +971,70 @@ def format_service_lifecycle_alert(
 
     is_mixed = bool(live_items and paper_items)
 
-    lines: list[str] = [f"🕐 {t_str}"]
+    clean_slot = (slot_label or "").strip() if is_summary else ""
+    if is_summary and clean_slot:
+        header = (
+            f"⏰ 整点汇总 · {clean_slot} BJ"
+            if is_mixed
+            else f"⏰ {prefix}整点汇总 · {clean_slot} BJ"
+        )
+    else:
+        header = f"{icon} {title}" if is_mixed else f"{icon} {prefix}{title}"
+
+    time_line = f"🕐 {t_str} BJ"
+    clean_next = (next_summary_label or "").strip() if is_summary else ""
+    if clean_next:
+        time_line = f"{time_line} · 下次 {clean_next} BJ"
+    lines: list[str] = [time_line]
+
     if free_usdc is not None:
         bal_label = "实盘余额" if is_mixed else "余额"
-        lines.append(f"💵 {bal_label} ${free_usdc:.2f}")
+        if cash_reserve_pct is not None or allocated_pct is not None:
+            res_p = max(
+                0.0,
+                min(
+                    1.0,
+                    float(
+                        cash_reserve_pct
+                        if cash_reserve_pct is not None
+                        else 1.0 - float(allocated_pct or 0.0)
+                    ),
+                ),
+            )
+            dep_p = max(
+                0.0,
+                min(
+                    1.0,
+                    float(allocated_pct if allocated_pct is not None else 1.0 - res_p),
+                ),
+            )
+            lines.append(
+                f"💵 {bal_label} ${free_usdc:.2f} · "
+                f"预留 {res_p * 100.0:.0f}% {_fmt_bar(dep_p, width=8)}"
+            )
+        else:
+            lines.append(f"💵 {bal_label} ${free_usdc:.2f}")
+
+    if not is_startup and hourly_delta is not None:
+        d_pnl = float(hourly_delta.get("pnl") or 0.0)
+        d_w = int(hourly_delta.get("wins") or 0)
+        d_l = int(hourly_delta.get("losses") or 0)
+        raw_d_trades = hourly_delta.get("trades")
+        d_trades = int(raw_d_trades) if raw_d_trades is not None else (d_w + d_l)
+        w_lbl = str(hourly_delta.get("window_label") or "本小时").strip() or "本小时"
+        d_icon = "📈" if d_pnl > 1e-6 else ("📉" if d_pnl < -1e-6 else "⏱️")
+        trade_sfx = f" ({d_w}W/{d_l}L)" if d_trades > 0 else " (无新成交)"
+        cum_sfx = f" | 累计 {_fmt_signed_usdc(total_pnl)}" if total_pnl is not None else ""
+        lines.append(f"{d_icon} {w_lbl} {_fmt_signed_usdc(d_pnl)}{trade_sfx}{cum_sfx}")
+
     if not is_startup and total_pnl is not None:
         pnl_label = "实盘累计" if is_mixed else "累计"
         primary_group = live_items if is_mixed else list(strategies)
         gw, gl, _, _ = _aggregate_wl(primary_group)
-        wl_suffix = f" · {_fmt_wl_badge(gw, gl)}" if (gw + gl) > 0 else ""
+        if (gw + gl) > 0:
+            wl_suffix = f" · {_fmt_wl_badge(gw, gl)} {_fmt_bar(gw / (gw + gl), width=5)}"
+        else:
+            wl_suffix = ""
         lines.append(f"💰 {pnl_label} {_fmt_signed_usdc(total_pnl)}{wl_suffix}")
 
     if not strategies:
@@ -915,8 +1057,16 @@ def format_service_lifecycle_alert(
         lines.append("━━ 📝 模拟纸盘（仅周期）━━")
         if not is_startup:
             pw, pl, ppnl, _ = _aggregate_wl(paper_items)
+            p_bar = f" {_fmt_bar(pw / (pw + pl), width=5)}" if (pw + pl) > 0 else ""
+            p_delta_sfx = ""
+            if hourly_delta is not None:
+                p_dpnl = float(hourly_delta.get("paper_pnl") or 0.0)
+                p_dt = int(hourly_delta.get("paper_trades") or 0)
+                if p_dt > 0 or abs(p_dpnl) >= 0.005:
+                    p_delta_sfx = f" · Δ {_fmt_signed_usdc(p_dpnl)}"
             lines.append(
-                f"💼 纸盘合计 {_fmt_signed_usdc(ppnl)} · {_fmt_wl_badge(pw, pl)}"
+                f"💼 纸盘合计 {_fmt_signed_usdc(ppnl)} · "
+                f"{_fmt_wl_badge(pw, pl)}{p_bar}{p_delta_sfx}"
             )
         for idx, item in enumerate(paper_items, start=1):
             lines.append(
@@ -944,8 +1094,11 @@ def format_service_lifecycle_alert(
                 )
             )
 
-    header = f"{icon} {title}" if is_mixed else f"{icon} {prefix}{title}"
-    return "\n".join([header, "", *lines])
+    if is_summary:
+        lines.append(_CARD_DIVIDER)
+        lines.append("💡 /summary · /risk · /paper · /status")
+
+    return _render_framed_card(header, lines)
 
 
 def format_paper_monitors_card(
@@ -955,15 +1108,17 @@ def format_paper_monitors_card(
 ) -> str:
     """Format a dedicated Telegram card for ``/paper`` showing all paper strategies."""
     t_str = _short_time(time_bj)
-    lines: list[str] = [f"🕐 {t_str}"]
+    lines: list[str] = [f"🕐 {t_str} BJ"]
     if not paper_strategies:
         lines.append("• 当前未启用模拟纸盘策略")
-        return "\n".join(["📝 模拟纸盘明细", "", *lines])
+        return _render_framed_card("📝 模拟纸盘明细", lines)
 
     pw, pl, ppnl, pvol = _aggregate_wl(paper_strategies)
     tot_line = f"💼 纸盘合计 {_fmt_signed_usdc(ppnl)} · {_fmt_wl_badge(pw, pl)}"
     if pvol > 0.0:
         tot_line += f" · 投入 ${pvol:.2f} ({ppnl / pvol * 100.0:+.1f}%)"
+    if (pw + pl) > 0:
+        tot_line += f" {_fmt_bar(pw / (pw + pl), width=5)}"
     lines.append(tot_line)
     lines.append("")
     for idx, item in enumerate(paper_strategies, start=1):
@@ -977,7 +1132,9 @@ def format_paper_monitors_card(
                 multiline=True,
             )
         )
-    return "\n".join(["📝 模拟纸盘明细（仅周期）", "", *lines])
+    lines.append(_CARD_DIVIDER)
+    lines.append("💡 /summary · /risk · /status · /help")
+    return _render_framed_card("📝 模拟纸盘明细（仅周期）", lines)
 
 
 def format_service_status_card(
@@ -990,6 +1147,9 @@ def format_service_status_card(
     paper_count: int,
     summary_mins: int,
     h1_tp_lock_enabled: bool | None = None,
+    align_hourly: bool = False,
+    next_summary_slot: str | None = None,
+    cash_reserve_pct: float | None = None,
 ) -> str:
     """Format a concise operational status card for the ``/status`` TG command."""
     t_str = _short_time(time_bj)
@@ -998,17 +1158,33 @@ def format_service_status_card(
     up_str = f"{hrs}h {mins}m" if hrs > 0 else f"{mins}m"
 
     lines: list[str] = [
-        f"🕐 {t_str}",
+        f"🕐 {t_str} BJ",
         f"🖥️ 服务 {service_name} · 已运行 {up_str}",
     ]
     if free_usdc is not None:
-        lines.append(f"💵 实盘余额 ${free_usdc:.2f}")
+        if cash_reserve_pct is not None:
+            lines.append(
+                f"💵 实盘余额 ${free_usdc:.2f} · 现金预留 {cash_reserve_pct * 100.0:.0f}%"
+            )
+        else:
+            lines.append(f"💵 实盘余额 ${free_usdc:.2f}")
     lines.append(f"🧩 策略 {live_count} 实盘 + {paper_count} 模拟纸盘（同进程）")
-    lines.append(f"⏱️ 周期汇总 每 {summary_mins} 分钟 · 纸盘实时推送：关闭")
+
+    clean_slot = (next_summary_slot or "").strip()
+    if align_hourly and clean_slot:
+        lines.append(f"⏰ 整点汇总 每 {summary_mins} 分钟 · 下次整点推送：{clean_slot} BJ")
+        lines.append("🔕 纸盘实时推送：关闭")
+    elif clean_slot:
+        lines.append(f"⏱️ 周期汇总 每 {summary_mins} 分钟 · 下次推送：{clean_slot} BJ")
+        lines.append("🔕 纸盘实时推送：关闭")
+    else:
+        lines.append(f"⏱️ 周期汇总 每 {summary_mins} 分钟 · 纸盘实时推送：关闭")
+
     if h1_tp_lock_enabled is not None:
         lines.append(f"🔒 1h 锁利：{'开启' if h1_tp_lock_enabled else '关闭'}")
+    lines.append(_CARD_DIVIDER)
     lines.append("💡 指令：/summary · /risk · /paper · /help")
-    return "\n".join(["🩺 服务运行状态", "", *lines])
+    return _render_framed_card("🩺 服务运行状态", lines)
 
 
 def format_risk_allocation_card(
@@ -1023,24 +1199,29 @@ def format_risk_allocation_card(
     from poly_mm.risk_allocator import BetSizeMode, format_tier_badge
 
     t_str = _short_time(time_bj)
-    lines: list[str] = [f"🕐 {t_str}"]
+    alloc_bar = _fmt_bar(total_allocated_pct, width=10)
+    lines: list[str] = [f"🕐 {t_str} BJ"]
     if wallet_equity_usdc is not None:
+        alloc_usdc = wallet_equity_usdc * total_allocated_pct
         reserve_usdc = wallet_equity_usdc * idle_cash_pct
+        lines.append(f"💼 实盘净值 ${wallet_equity_usdc:.2f}")
+        lines.append(f"📊 资金分布 {alloc_bar}")
         lines.append(
-            f"💼 实盘净值 ${wallet_equity_usdc:.2f} · "
-            f"实盘分配 {total_allocated_pct * 100.0:.0f}% · "
+            f"   实盘分配 {total_allocated_pct * 100.0:.0f}% (${alloc_usdc:.2f}) · "
             f"现金预留 {idle_cash_pct * 100.0:.0f}% (${reserve_usdc:.2f})"
         )
     else:
+        lines.append(f"📊 资金分布 {alloc_bar}")
         lines.append(
-            f"💼 实盘分配 {total_allocated_pct * 100.0:.0f}% · "
+            f"   实盘分配 {total_allocated_pct * 100.0:.0f}% · "
             f"现金预留 {idle_cash_pct * 100.0:.0f}%"
         )
     lines.append("")
     if not decisions:
         lines.append("• 当前未启用动态风控分池")
-        return "\n".join(["🛡️ 实盘动态风控分池", "", *lines])
+        return _render_framed_card("🛡️ 实盘动态风控分池", lines)
 
+    lines.append("━━ 🎯 策略分池明细 ━━")
     for idx, d in enumerate(decisions, start=1):
         badge = _index_badge(idx)
         t_badge = format_tier_badge(d.tier)
@@ -1057,14 +1238,19 @@ def format_risk_allocation_card(
         else:
             bet_s = f"比例下注 {d.risk_scale:.2f}x"
         m = d.metrics
-        stat_s = (
-            f"{_fmt_signed_usdc(m.net_pnl)} · {m.wins}W/{m.losses}L ({m.roi * 100.0:+.1f}%)"
-            if m.trades > 0
-            else "观察期(0笔)"
-        )
+        if m.trades > 0:
+            wr_bar = _fmt_bar(m.wins / max(1, m.wins + m.losses), width=5)
+            stat_s = (
+                f"{_fmt_signed_usdc(m.net_pnl)} · {m.wins}W/{m.losses}L "
+                f"{wr_bar} ({m.roi * 100.0:+.1f}%)"
+            )
+        else:
+            stat_s = "观察期(0笔)"
         lines.append(f"{badge} {t_badge} {d.label} · {pct_s}{usdc_s} · {bet_s}")
         lines.append(f"   {stat_s} · {d.reason}")
-    return "\n".join(["🛡️ 实盘动态风控分池", "", *lines])
+    lines.append(_CARD_DIVIDER)
+    lines.append("💡 /summary · /daily · /status · /help")
+    return _render_framed_card("🛡️ 实盘动态风控分池", lines)
 
 
 def format_risk_tier_change_alert(
@@ -1100,17 +1286,18 @@ def format_risk_tier_change_alert(
 
     m = decision.metrics
     lines: list[str] = [
-        f"🕐 {t_str}",
+        f"🕐 {t_str} BJ",
         f"🎯 策略：{decision.label} ({decision.strategy_id})",
         f"🔄 档位：{prev_s} → {new_s}",
         f"⚡ 动作：{action}",
+        _CARD_DIVIDER,
         f"📊 实盘：{_fmt_signed_usdc(m.net_pnl)} · {m.wins}W/{m.losses}L · "
         f"ROI {m.roi * 100.0:+.1f}% · 近{m.rolling_trades}笔 {_fmt_signed_usdc(m.rolling_pnl)}",
         f"📝 原因：{decision.reason}",
     ]
     if wallet_equity_usdc is not None:
         lines.append(f"💵 当前实盘净值：${wallet_equity_usdc:.2f}")
-    return "\n".join([header, "", *lines])
+    return _render_framed_card(header, lines)
 
 
 def format_daily_maintenance_card(
@@ -1125,7 +1312,7 @@ def format_daily_maintenance_card(
     status_icon = "✅" if report.ok else "⚠️"
     mode_tag = " [演练]" if report.dry_run else ""
     lines: list[str] = [
-        f"🕐 {t_str} · 耗时 {report.duration_sec:.1f}s{mode_tag}",
+        f"🕐 {t_str} BJ · 耗时 {report.duration_sec:.1f}s{mode_tag}",
     ]
 
     # 1. Treasury redeem sweep
@@ -1153,9 +1340,11 @@ def format_daily_maintenance_card(
 
     rb = report.rebalance_summary
     if rb is not None:
+        alloc_p = float(rb.get("total_allocated_pct", 0.0))
+        idle_p = float(rb.get("idle_cash_pct", 0.0))
         lines.append(
-            f"🛡️ 配额重算：已分配 {float(rb.get('total_allocated_pct', 0.0)) * 100.0:.0f}% · "
-            f"闲置 {float(rb.get('idle_cash_pct', 0.0)) * 100.0:.0f}%"
+            f"🛡️ 配额重算：已分配 {alloc_p * 100.0:.0f}% · "
+            f"闲置 {idle_p * 100.0:.0f}% {_fmt_bar(alloc_p, width=8)}"
         )
         for item in rb.get("strategies", []):
             try:
@@ -1211,19 +1400,75 @@ def format_daily_maintenance_card(
     if report.errors:
         lines.append(f"⚠️ 异常 ({len(report.errors)})：{report.errors[0][:80]}")
 
-    return "\n".join([f"{status_icon} 🌅 每日例行运维简报", "", *lines])
+    return _render_framed_card(f"{status_icon} 🌅 每日例行运维简报", lines)
 
 
 def format_tg_help_card() -> str:
     """Format the Telegram command help menu for ``/help`` and ``/start``."""
     lines = [
-        "📊 /summary — 立即查看美化周期汇总（实盘 + 纸盘）",
+        "⏰ /summary — 立即查看整点/周期汇总（实盘 + 纸盘）",
         "🛡️ /risk — 查看实盘动态风控分池、下注档位与降级状态",
         "🌅 /daily — 查看最近一次每日 06:00 盈利兑换与运维简报",
-        "📝 /paper — 查看 ETH / SOL 模拟纸盘明细",
-        "🩺 /status — 查看服务运行状态、余额与配置开关",
+        "📝 /paper — 查看模拟纸盘明细与胜率统计",
+        "🩺 /status — 查看服务状态、余额与下次整点推送时间",
+        "⏸️ /pause <strategy_id> — 暂停策略，停止新的实盘建仓",
+        "▶️ /resume <strategy_id> — 恢复未降级策略的开仓",
+        "🧊 /demote <strategy_id> — 把策略降为纸盘",
+        "🟠 /promote <strategy_id> — 把策略升为观察仓",
+        "📐 /quota <strategy_id> <percent> — 固定实盘配额；auto 恢复自动分配",
         "❓ /help — 显示本指令菜单",
-        "",
-        "支持中文别名：/周期 · /风控 · /运维 · /纸盘 · /状态 · /帮助",
+        _CARD_DIVIDER,
+        "🇨🇳 中文别名：/周期 · /汇总 · /风控 · /运维 · /纸盘 · /状态 · "
+        "/暂停 · /恢复 · /降级 · /升级 · /配额 · /帮助",
     ]
-    return "\n".join(["🤖 poly-mm TG 指令菜单", "", *lines])
+    return _render_framed_card("🤖 poly-mm TG 指令菜单", lines)
+
+
+def format_operator_control_card(
+    *,
+    strategy_id: str,
+    action: str,
+    new_tier: str,
+    paused: bool,
+    message: str,
+    rejected: bool = False,
+) -> str:
+    """Chinese confirmation for /pause, /resume, /demote, /promote, and /quota."""
+    action_zh = {
+        "pause": "暂停",
+        "resume": "恢复",
+        "demote": "降级",
+        "promote": "升级",
+        "quota": "配额",
+    }.get(action, action)
+    if rejected and action == "promote":
+        header = "⛔ 拒绝升级"
+        state = "纸盘"
+    elif action == "pause":
+        header = "⏸️ 策略已暂停"
+        state = "已暂停"
+    elif action == "resume":
+        header = "▶️ 策略已恢复"
+        state = "降级纸盘" if new_tier == "DEMOTED_PAPER" else "已恢复开仓"
+    elif action == "demote":
+        header = "🧊 策略已降为纸盘"
+        state = new_tier or "DEMOTED_PAPER"
+    elif action == "promote":
+        header = "🟠 策略已升为观察"
+        state = new_tier or "SMALL_LOSS"
+    elif action == "quota":
+        header = "⛔ 配额未改" if rejected else "📐 配额已更新"
+        state = new_tier or "—"
+    else:
+        header = "ℹ️ 策略操作"
+        state = new_tier or ("已暂停" if paused else "—")
+    lines = [
+        f"🧩 {strategy_id}",
+        f"动作：{action_zh}",
+        f"状态：{state}",
+    ]
+    if new_tier and new_tier not in {"PAUSED", "RUNNING", "PAPER", ""}:
+        lines.append(f"档位：{new_tier}")
+    if message:
+        lines.append(message)
+    return _render_framed_card(header, lines)

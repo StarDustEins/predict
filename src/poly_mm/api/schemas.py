@@ -46,6 +46,8 @@ class OverviewKpis(BaseModel):
     wallet_equity_usdc: float | None = None
     allocated_pct: float
     idle_cash_pct: float
+    # Traded windows / settled windows. None when no window has been recorded.
+    participation_pct: float | None = None
 
 
 class EquityPoint(BaseModel):
@@ -90,6 +92,15 @@ class StrategySummary(BaseModel):
     merged_shares: float
     reason: str
     demoted_to_paper: bool
+    paused: bool = False
+    # Lifetime settled windows for this slot's current mode, including flats.
+    settled_windows: int = 0
+    # Subset of settled_windows with cost or non-zero PnL. Independent of `trades`,
+    # which can be scoped to the risk-evaluation epoch.
+    participation_trades: int = 0
+    participation_pct: float | None = None
+    in_position: bool = False
+    last_settled_at_bj: str = ""
 
 
 class WindowResultRow(BaseModel):
@@ -143,6 +154,8 @@ class FillRow(BaseModel):
 
 class CheckpointRow(BaseModel):
     strategy_id: str
+    mode: str = "LIVE"
+    strategy_label: str | None = None
     condition_id: str
     symbol: str
     interval_mins: int
@@ -213,6 +226,7 @@ class CheckpointsResponse(BaseModel):
 class RiskDecisionRow(BaseModel):
     strategy_id: str
     label: str
+    mode: str = "LIVE"
     previous_tier: str | None = None
     tier: str
     base_weight_pct: float
@@ -228,6 +242,7 @@ class RiskDecisionRow(BaseModel):
     demoted_at_utc: str | None = None
     evaluation_epoch_utc: str | None = None
     manual_override: str | None = None
+    operator_quota_pct: float | None = None
     trades: int
     wins: int
     losses: int
@@ -269,11 +284,20 @@ class RiskActionRequest(BaseModel):
     reason: str | None = Field(default=None, max_length=240)
 
 
+class QuotaActionRequest(BaseModel):
+    """Human percent points (``16`` means 16%). ``clear`` restores the allocator."""
+
+    quota_percent: float | str | None = None
+    clear: bool = False
+    reason: str | None = Field(default=None, max_length=240)
+
+
 class RiskActionResponse(BaseModel):
     ok: bool = True
     strategy_id: str
-    action: Literal["demote", "promote"]
+    action: Literal["demote", "promote", "pause", "resume", "quota"]
     new_tier: str
+    paused: bool = False
     message: str
     data_source: DataSource
 

@@ -38,7 +38,7 @@ deterministic 4-tier institutional risk framework:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
@@ -53,9 +53,11 @@ class RiskTier(StrEnum):
     WARMUP = "WARMUP"
     SMALL_LOSS = "SMALL_LOSS"
     DEMOTED_PAPER = "DEMOTED_PAPER"
+    ELIMINATED = "ELIMINATED"
 
 
 _TIER_RANK: dict[RiskTier, int] = {
+    RiskTier.ELIMINATED: -1,
     RiskTier.DEMOTED_PAPER: 0,
     RiskTier.SMALL_LOSS: 1,
     RiskTier.WARMUP: 2,
@@ -69,6 +71,7 @@ class BetSizeMode(StrEnum):
     PERCENTAGE = "PERCENTAGE"
     MIN_FLOOR = "MIN_FLOOR"
     PAPER_ONLY = "PAPER_ONLY"
+    ELIMINATED = "ELIMINATED"
 
 
 class PortfolioRiskConfig(BaseModel):
@@ -83,6 +86,9 @@ class PortfolioRiskConfig(BaseModel):
     # Asymmetric ratchet: downgrades & pool cuts apply immediately intraday, while tier
     # upgrades and pool expansions occur only during daily maintenance (06:00 UTC+8).
     upgrades_only_at_daily_maintenance: bool = True
+    # Optional self-healing: allow SMALL_LOSS / WARMUP to recover back to PROFIT intraday
+    # once net+rolling PnL turn positive (DEMOTED_PAPER remains strictly locked until 06:00).
+    allow_intraday_small_loss_recovery: bool = False
 
     # Sample-size & rolling evaluation guards
     min_trades_for_eval: int = Field(default=3, ge=1, le=50)
@@ -117,6 +123,11 @@ class PortfolioRiskConfig(BaseModel):
     major_loss_rolling_usdc: float = Field(default=6.0, ge=0.5, le=500.0)
     major_loss_dd_pct: float = Field(default=0.30, ge=0.08, le=0.90)
     max_consecutive_losses: int = Field(default=4, ge=2, le=20)
+
+    # Tier 4: ELIMINATED -> permanent removal with NO paper retention (ROI <= -100%)
+    eliminate_pool_roi_pct: float = Field(default=-1.0, ge=-5.0, le=-0.10)
+    eliminate_trade_roi_pct: float = Field(default=-1.0, ge=-5.0, le=-0.10)
+    eliminate_min_trades: int = Field(default=3, ge=1, le=50)
 
     # Recovery / promotion policy (evaluated during daily maintenance when upgrades unlock)
     auto_promote_from_paper: bool = True
@@ -156,6 +167,8 @@ class StrategyPerformanceMetrics:
     paper_losses_since_demotion: int = 0
     paper_pnl_since_demotion: float = 0.0
     paper_cost_since_demotion: float = 0.0
+    # Optional per-strategy minimum operable USDC floor (e.g. SL-enabled 5sh + hedge headroom)
+    min_operable_floor_usdc: float = 0.0
 
     @property
     def win_rate(self) -> float:
@@ -196,6 +209,13 @@ class PersistedRiskState:
     demoted_at_utc: str | None = None
     evaluation_epoch_utc: str | None = None
     manual_override: str | None = None  # "FORCE_PAPER" | "PROBATION" | None
+    paused: bool = False
+    # Placeholder row written so a pause exists before the first risk evaluation.
+    # ``evaluate_portfolio_risk`` ignores these rows when classifying tiers.
+    control_only: bool = False
+    # Operator pin in (0, max_strategy_pct]. None lets the allocator decide.
+    # Rebalance upserts pass None and SQL keeps the stored pin.
+    operator_quota_pct: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,6 +240,8 @@ class StrategyRiskDecision:
     evaluation_epoch_utc: str | None
     manual_override: str | None
     metrics: StrategyPerformanceMetrics
+    # Operator pin. None means the allocator owns the share.
+    operator_quota_pct: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -244,6 +266,11 @@ class StrategyRiskDecision:
             "demoted_at_utc": self.demoted_at_utc,
             "evaluation_epoch_utc": self.evaluation_epoch_utc,
             "manual_override": self.manual_override,
+            "operator_quota_pct": (
+                None
+                if self.operator_quota_pct is None
+                else round(self.operator_quota_pct, 6)
+            ),
             "trades": self.metrics.trades,
             "wins": self.metrics.wins,
             "losses": self.metrics.losses,
@@ -279,16 +306,21 @@ def _effective_small_loss_pct(
     base_weight_pct: float,
     wallet_equity_usdc: float | None,
     cfg: PortfolioRiskConfig,
+    *,
+    min_operable_floor_usdc: float = 0.0,
 ) -> float:
     """Compute minimum operable allocation share for a SMALL_LOSS strategy."""
     pct = cfg.small_loss_min_pct
-    if (
-        wallet_equity_usdc is not None
-        and wallet_equity_usdc > 1e-6
-        and cfg.min_order_floor_usdc > 0
-    ):
-        needed = cfg.min_order_floor_usdc / wallet_equity_usdc
-        pct = max(pct, min(cfg.small_loss_max_pct, needed))
+    eff_floor = max(cfg.min_order_floor_usdc, max(0.0, float(min_operable_floor_usdc)))
+    if wallet_equity_usdc is not None and wallet_equity_usdc > 1e-6 and eff_floor > 0:
+        needed = eff_floor / wallet_equity_usdc
+        # SL-enabled strategies need entry + hedge headroom so SMALL_LOSS stays tradeable
+        eff_max = (
+            max(cfg.small_loss_max_pct, min(base_weight_pct, needed))
+            if min_operable_floor_usdc > cfg.min_order_floor_usdc + 1e-9
+            else cfg.small_loss_max_pct
+        )
+        pct = max(pct, min(eff_max, needed))
     return min(max(0.01, base_weight_pct), pct)
 
 
@@ -302,6 +334,38 @@ def _reference_pool_usdc(
         return max(cfg.min_order_floor_usdc, wallet_equity_usdc * max(base_weight_pct, 0.05))
     # Safe fallback when live wallet balance is not yet synced
     return max(10.0, 100.0 * max(base_weight_pct, 0.05))
+
+
+def _check_eliminated(
+    m: StrategyPerformanceMetrics,
+    ref_pool: float,
+    cfg: PortfolioRiskConfig,
+) -> str | None:
+    """Return a breach reason if strategy hit permanent elimination (<= -100% ROI, no paper).
+
+    Note: on binary options every single losing trade has ``payout = 0`` (trade ROI = -100%),
+    so trade-level ROI alone would falsely kill a strategy after 3 small losses (-35% of pool).
+    We therefore enforce ``pool_roi <= eliminate_pool_roi_pct`` (default -100% of allocated
+    capital pool) as the true capital wipeout rule, and only apply ``eliminate_trade_roi_pct``
+    once cumulative deployed cost is at least ``ref_pool`` (so total loss >= 100% of pool).
+    """
+    if ref_pool > 1e-6 and (m.net_pnl / ref_pool) <= cfg.eliminate_pool_roi_pct + 1e-9:
+        pool_roi_pct = (m.net_pnl / ref_pool) * 100.0
+        elim_pct = cfg.eliminate_pool_roi_pct * 100.0
+        return (
+            f"eliminated_pool_wipeout(pnl=${m.net_pnl:.2f}, "
+            f"pool_roi={pool_roi_pct:.1f}% <= {elim_pct:.0f}%)"
+        )
+    if (
+        m.trades >= cfg.eliminate_min_trades
+        and m.total_cost >= max(ref_pool, 1e-6)
+        and m.roi <= cfg.eliminate_trade_roi_pct + 1e-9
+    ):
+        return (
+            f"eliminated_roi_breach(trades={m.trades}, "
+            f"roi={m.roi * 100:.1f}% <= {cfg.eliminate_trade_roi_pct * 100:.0f}%)"
+        )
+    return None
 
 
 def _check_major_loss(
@@ -462,6 +526,80 @@ def _distribute_capped_weights(
     return alloc
 
 
+def _operator_quota_pin(
+    prev: PersistedRiskState | None,
+    placeholder: float | None,
+) -> float | None:
+    """Return a positive operator pin from a real row, or from a pause placeholder."""
+    raw = getattr(prev, "operator_quota_pct", None) if prev is not None else None
+    if raw is None:
+        raw = placeholder
+    if raw is None:
+        return None
+    value = float(raw)
+    if value <= 0.0:
+        return None
+    return value
+
+
+def _fit_operator_quotas(
+    decisions: dict[str, StrategyRiskDecision],
+    max_deployable_pct: float,
+    wallet_equity_usdc: float | None,
+) -> dict[str, StrategyRiskDecision]:
+    """Keep operator pins inside the cash reserve.
+
+    Unpinned positive books shrink first. Pins are scaled only when they alone
+    exceed the deployable cap. The stored pin on the decision is left unchanged.
+    """
+    if not decisions or max_deployable_pct <= 0.0:
+        return decisions
+    positive = {
+        sid: dec.allocated_budget_pct
+        for sid, dec in decisions.items()
+        if dec.allocated_budget_pct > 0.0
+    }
+    if sum(positive.values()) <= max_deployable_pct + 1e-9:
+        return decisions
+    pinned = {
+        sid: pct
+        for sid, pct in positive.items()
+        if decisions[sid].operator_quota_pct is not None
+    }
+    unpinned = {sid: pct for sid, pct in positive.items() if sid not in pinned}
+    pin_sum = sum(pinned.values())
+    unpin_sum = sum(unpinned.values())
+    scaled = dict(positive)
+    if pin_sum > max_deployable_pct + 1e-9 and pin_sum > 1e-12:
+        scale = max_deployable_pct / pin_sum
+        for sid, pct in pinned.items():
+            scaled[sid] = pct * scale
+        for sid in unpinned:
+            scaled[sid] = 0.0
+    elif unpin_sum > 1e-12:
+        remain = max(0.0, max_deployable_pct - pin_sum)
+        scale = remain / unpin_sum
+        for sid, pct in unpinned.items():
+            scaled[sid] = pct * scale
+    out = dict(decisions)
+    for sid, raw in scaled.items():
+        new_pct = round(max(0.0, raw), 6)
+        old = out[sid]
+        if abs(new_pct - old.allocated_budget_pct) <= 1e-9:
+            continue
+        usdc = (
+            wallet_equity_usdc * new_pct
+            if wallet_equity_usdc is not None and wallet_equity_usdc > 0.0
+            else None
+        )
+        out[sid] = replace(
+            old,
+            allocated_budget_pct=new_pct,
+            allocated_budget_usdc=usdc,
+        )
+    return out
+
+
 def evaluate_portfolio_risk(
     metrics_list: list[StrategyPerformanceMetrics],
     *,
@@ -483,7 +621,19 @@ def evaluate_portfolio_risk(
       or warmup strategies.
     """
     cfg = config or PortfolioRiskConfig()
-    prev_map = previous_states or {}
+    raw_prev = previous_states or {}
+    # A pause recorded before any real tier must not pin WARMUP across the ratchet.
+    # Its operator quota is still honored, otherwise a pin written before the first
+    # evaluation would be ignored or would freeze the tier at WARMUP.
+    prev_map: dict[str, PersistedRiskState] = {}
+    placeholder_pins: dict[str, float] = {}
+    for sid, st in raw_prev.items():
+        pin = getattr(st, "operator_quota_pct", None)
+        if getattr(st, "control_only", False):
+            if pin is not None and float(pin) > 0.0:
+                placeholder_pins[sid] = float(pin)
+            continue
+        prev_map[sid] = st
     ts_now = now_utc or datetime.now(UTC).isoformat()
     upgrades_allowed = bool(allow_upgrades or not cfg.upgrades_only_at_daily_maintenance)
     max_deployable_pct = max(0.0, min(1.0, 1.0 - float(cfg.cash_reserve_pct)))
@@ -502,6 +652,19 @@ def evaluate_portfolio_risk(
         demoted_at = prev.demoted_at_utc if prev is not None else None
         ref_pool = _reference_pool_usdc(m.base_weight_pct, wallet_equity_usdc, cfg)
 
+        # Permanently eliminated: never auto-promoted and never retained in paper
+        if prev_tier == RiskTier.ELIMINATED:
+            classified[m.strategy_id] = (
+                RiskTier.ELIMINATED,
+                prev.reason if prev is not None else "eliminated_permanent",
+                0.0,
+                0.0,
+                demoted_at or ts_now,
+                eval_epoch,
+                manual_override,
+            )
+            continue
+
         # Manual hard paper lock
         if manual_override == "FORCE_PAPER":
             classified[m.strategy_id] = (
@@ -512,6 +675,20 @@ def evaluate_portfolio_risk(
                 demoted_at or ts_now,
                 eval_epoch,
                 manual_override,
+            )
+            continue
+
+        # Check permanent elimination (<= -100% pool/trade ROI) before paper demotion
+        elim_reason = _check_eliminated(m, ref_pool, cfg)
+        if elim_reason is not None:
+            classified[m.strategy_id] = (
+                RiskTier.ELIMINATED,
+                elim_reason,
+                0.0,
+                0.0,
+                ts_now,
+                eval_epoch,
+                None,
             )
             continue
 
@@ -626,6 +803,7 @@ def evaluate_portfolio_risk(
         )
 
     # Pass 1b: Asymmetric intraday ratchet — block tier upgrades outside daily maintenance
+    intraday_recovered_sids: set[str] = set()
     if not upgrades_allowed:
         for m in metrics_list:
             prev = prev_map.get(m.strategy_id)
@@ -635,6 +813,17 @@ def evaluate_portfolio_risk(
                 m.strategy_id
             ]
             if _TIER_RANK[tier] > _TIER_RANK[prev.tier]:
+                can_self_heal = (
+                    cfg.allow_intraday_small_loss_recovery
+                    and prev.tier in (RiskTier.SMALL_LOSS, RiskTier.WARMUP)
+                    and tier == RiskTier.PROFIT
+                    and m.trades >= cfg.min_trades_for_eval
+                    and m.net_pnl > 0.0
+                    and m.rolling_pnl > 0.0
+                )
+                if can_self_heal:
+                    intraday_recovered_sids.add(m.strategy_id)
+                    continue
                 held_reason = prev.reason or f"held_{prev.tier.value.lower()}"
                 if "[upgrade_at_06:00]" not in held_reason:
                     held_reason = f"{held_reason} [upgrade_at_06:00]"
@@ -660,14 +849,24 @@ def evaluate_portfolio_risk(
 
     for m in metrics_list:
         tier, _, perf_score, _, _, _, _ = classified[m.strategy_id]
-        if tier == RiskTier.DEMOTED_PAPER:
+        if tier in (RiskTier.DEMOTED_PAPER, RiskTier.ELIMINATED):
             fixed_allocs[m.strategy_id] = 0.0
         elif tier == RiskTier.SMALL_LOSS:
             fixed_allocs[m.strategy_id] = _effective_small_loss_pct(
-                m.base_weight_pct, wallet_equity_usdc, cfg
+                m.base_weight_pct,
+                wallet_equity_usdc,
+                cfg,
+                min_operable_floor_usdc=m.min_operable_floor_usdc,
             )
         elif tier == RiskTier.WARMUP:
-            fixed_allocs[m.strategy_id] = min(m.base_weight_pct, cfg.warmup_max_pct)
+            warmup_pct = cfg.warmup_max_pct
+            if (
+                wallet_equity_usdc is not None
+                and wallet_equity_usdc > 1e-6
+                and m.min_operable_floor_usdc > 0.0
+            ):
+                warmup_pct = max(warmup_pct, m.min_operable_floor_usdc / wallet_equity_usdc)
+            fixed_allocs[m.strategy_id] = min(m.base_weight_pct, warmup_pct)
         else:
             profit_raw_weights[m.strategy_id] = max(0.01, m.base_weight_pct) * perf_score
 
@@ -689,7 +888,6 @@ def evaluate_portfolio_risk(
 
     # Pass 4: Assemble final decisions (intraday ratchet caps pool expansions until 06:00)
     decisions: dict[str, StrategyRiskDecision] = {}
-    total_pct = 0.0
     for m in metrics_list:
         tier, reason, perf_score, risk_scale, demoted_at, eval_epoch, manual_ov = classified[
             m.strategy_id
@@ -705,13 +903,36 @@ def evaluate_portfolio_risk(
             not upgrades_allowed
             and prev is not None
             and prev.allocated_budget_pct > 0.0
-            and tier != RiskTier.DEMOTED_PAPER
+            and tier not in (RiskTier.DEMOTED_PAPER, RiskTier.ELIMINATED)
+            and m.strategy_id not in intraday_recovered_sids
         ):
-            pct = min(pct, prev.allocated_budget_pct)
+            floor_pct = (
+                min(m.base_weight_pct, m.min_operable_floor_usdc / wallet_equity_usdc)
+                if (
+                    m.min_operable_floor_usdc > 0.0
+                    and wallet_equity_usdc is not None
+                    and wallet_equity_usdc > 1e-6
+                )
+                else 0.0
+            )
+            pct = min(pct, max(prev.allocated_budget_pct, floor_pct))
         pct = round(max(0.0, min(max_deployable_pct, pct)), 6)
-        total_pct += pct
+        pin: float | None = None
+        if tier not in (RiskTier.DEMOTED_PAPER, RiskTier.ELIMINATED):
+            raw_pin = _operator_quota_pin(prev, placeholder_pins.get(m.strategy_id))
+            if raw_pin is not None:
+                cap = min(float(cfg.max_strategy_pct), max_deployable_pct)
+                pin = round(min(raw_pin, cap), 6)
+                if pin > 0.0:
+                    pct = pin
+                else:
+                    pin = None
 
-        if tier == RiskTier.DEMOTED_PAPER:
+        if tier == RiskTier.ELIMINATED:
+            bet_mode = BetSizeMode.ELIMINATED
+            force_min = True
+            demoted = False
+        elif tier == RiskTier.DEMOTED_PAPER:
             bet_mode = BetSizeMode.PAPER_ONLY
             force_min = True
             demoted = True
@@ -750,9 +971,14 @@ def evaluate_portfolio_risk(
             evaluation_epoch_utc=eval_epoch,
             manual_override=manual_ov,
             metrics=m,
+            operator_quota_pct=pin,
         )
 
-    total_pct = min(max_deployable_pct, round(total_pct, 6))
+    decisions = _fit_operator_quotas(decisions, max_deployable_pct, wallet_equity_usdc)
+    total_pct = min(
+        max_deployable_pct,
+        round(sum(dec.allocated_budget_pct for dec in decisions.values()), 6),
+    )
     return PortfolioAllocationPlan(
         evaluated_at_utc=ts_now,
         wallet_equity_usdc=wallet_equity_usdc,

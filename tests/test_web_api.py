@@ -13,7 +13,15 @@ from typer.testing import CliRunner
 from poly_mm.api.server import create_app
 from poly_mm.cli import app as cli_app
 from poly_mm.ops.diagnostics import EndpointLatency, NetworkLatencyReport
-from poly_mm.risk_allocator import StrategyRiskDecision
+from poly_mm.risk_allocator import (
+    BetSizeMode,
+    PersistedRiskState,
+    PortfolioRiskConfig,
+    RiskTier,
+    StrategyPerformanceMetrics,
+    StrategyRiskDecision,
+    evaluate_portfolio_risk,
+)
 from poly_mm.storage import TradeStore
 
 DEFAULT_MANIFEST = Path("config/research/live_service_btc_hybrid_1h_har.json")
@@ -21,6 +29,7 @@ DEFAULT_MANIFEST = Path("config/research/live_service_btc_hybrid_1h_har.json")
 EXPECTED_RISK_DECISION_KEYS = {
     "strategy_id",
     "label",
+    "mode",
     "previous_tier",
     "tier",
     "base_weight_pct",
@@ -36,6 +45,7 @@ EXPECTED_RISK_DECISION_KEYS = {
     "demoted_at_utc",
     "evaluation_epoch_utc",
     "manual_override",
+    "operator_quota_pct",
     "trades",
     "wins",
     "losses",
@@ -216,7 +226,7 @@ def _populate_test_db(db_path: Path) -> None:
     now_ns = time.time_ns()
     TradeStore.upsert_open_position_checkpoint(
         db_path,
-        strategy_id="POLY-PURE-BTC15M",
+        strategy_id="POLY-HAR-BTC60M",
         condition_id="0xckpt_active_1",
         symbol="BTC",
         interval_mins=15,
@@ -287,11 +297,11 @@ def test_demo_fallback_all_endpoints_and_risk_controls(tmp_path: Path) -> None:
     assert ov_all["mode_filter"] == "ALL"
     kpis = ov_all["kpis"]
     assert kpis["live_strategy_count"] == 6
-    assert kpis["paper_strategy_count"] == 3
+    assert kpis["paper_strategy_count"] == 9
     assert kpis["open_checkpoints"] == 2
     assert abs(kpis["net_pnl"] - (kpis["live_net_pnl"] + kpis["paper_net_pnl"])) < 1e-3
-    assert len(ov_all["equity_curve"]) >= 30
-    assert len(ov_all["strategies"]) == 9
+    assert len(ov_all["equity_curve"]) >= 20
+    assert len(ov_all["strategies"]) == 15
     assert len(ov_all["open_checkpoints"]) == 2
     assert len(ov_all["recent_windows"]) > 0
 
@@ -304,7 +314,7 @@ def test_demo_fallback_all_endpoints_and_risk_controls(tmp_path: Path) -> None:
 
     r_paper = client.get("/api/overview?mode=PAPER")
     assert r_paper.status_code == 200
-    assert len(r_paper.json()["strategies"]) == 3
+    assert len(r_paper.json()["strategies"]) == 9
 
     # Invalid mode returns 400
     assert client.get("/api/overview?mode=INVALID").status_code == 400
@@ -314,13 +324,18 @@ def test_demo_fallback_all_endpoints_and_risk_controls(tmp_path: Path) -> None:
     assert r_strats.status_code == 200
     strats = r_strats.json()
     assert strats["data_source"] == "demo"
-    assert strats["total"] == 9
+    assert strats["total"] == 15
     assert strats["live_count"] == 6
-    assert strats["paper_count"] == 3
+    assert strats["paper_count"] == 9
     ids = [s["strategy_id"] for s in strats["strategies"]]
     assert "POLY-PURE-BTC15M" in ids
     assert "POLY-HAR-BTC60M" in ids
-    assert "POLY-PAPER-SOL5M" in ids
+    assert "POLY-HAR-BTC4H" in ids
+    assert "POLY-ALMACH-BTC5M" in ids
+    assert "POLY-PAPER-V2BTC5M" in ids
+    assert "POLY-PAPER-V2ETH5M" in ids
+    assert "POLY-PAPER-V2BTC15M" in ids
+    assert "POLY-PAPER-V2ETH15M" in ids
 
     r_detail = client.get("/api/strategies/POLY-PURE-BTC15M")
     assert r_detail.status_code == 200
@@ -358,6 +373,9 @@ def test_demo_fallback_all_endpoints_and_risk_controls(tmp_path: Path) -> None:
     assert ckpt["data_source"] == "demo"
     assert ckpt["count"] == 2
     assert len(ckpt["checkpoints"]) == 2
+    for c in ckpt["checkpoints"]:
+        assert c["mode"] in {"LIVE", "PAPER"}
+        assert c["strategy_label"]
 
     # 6. Risk + demo demote/promote overlay
     r_risk = client.get("/api/risk")
@@ -366,11 +384,12 @@ def test_demo_fallback_all_endpoints_and_risk_controls(tmp_path: Path) -> None:
     assert risk["data_source"] == "demo"
     assert len(risk["decisions"]) == 6
     assert set(risk["decisions"][0].keys()) == EXPECTED_RISK_DECISION_KEYS
+    assert all(d["mode"] == "LIVE" for d in risk["decisions"])
     assert len(risk["events"]) == 5
 
     # Demote in demo mode -> in-memory overlay, does not create missing_db
     r_dem = client.post(
-        "/api/risk/POLY-PURE-BTC15M/demote",
+        "/api/risk/POLY-HAR-BTC60M/demote",
         json={"reason": "demo_manual_test"},
     )
     assert r_dem.status_code == 200
@@ -383,14 +402,14 @@ def test_demo_fallback_all_endpoints_and_risk_controls(tmp_path: Path) -> None:
 
     risk_after_dem = client.get("/api/risk").json()
     dec_map = {d["strategy_id"]: d for d in risk_after_dem["decisions"]}
-    assert dec_map["POLY-PURE-BTC15M"]["tier"] == "DEMOTED_PAPER"
-    assert dec_map["POLY-PURE-BTC15M"]["demoted_to_paper"] is True
-    assert dec_map["POLY-PURE-BTC15M"]["allocated_budget_pct"] == 0.0
+    assert dec_map["POLY-HAR-BTC60M"]["tier"] == "DEMOTED_PAPER"
+    assert dec_map["POLY-HAR-BTC60M"]["demoted_to_paper"] is True
+    assert dec_map["POLY-HAR-BTC60M"]["allocated_budget_pct"] == 0.0
     assert risk_after_dem["events"][0]["new_tier"] == "DEMOTED_PAPER"
 
     # Promote back to probation in demo mode
     r_pro = client.post(
-        "/api/risk/POLY-PURE-BTC15M/promote",
+        "/api/risk/POLY-HAR-BTC60M/promote",
         json={"reason": "demo_promote_test"},
     )
     assert r_pro.status_code == 200
@@ -402,8 +421,8 @@ def test_demo_fallback_all_endpoints_and_risk_controls(tmp_path: Path) -> None:
 
     risk_after_pro = client.get("/api/risk").json()
     dec_map_pro = {d["strategy_id"]: d for d in risk_after_pro["decisions"]}
-    assert dec_map_pro["POLY-PURE-BTC15M"]["tier"] == "SMALL_LOSS"
-    assert dec_map_pro["POLY-PURE-BTC15M"]["manual_override"] == "PROBATION"
+    assert dec_map_pro["POLY-HAR-BTC60M"]["tier"] == "SMALL_LOSS"
+    assert dec_map_pro["POLY-HAR-BTC60M"]["manual_override"] == "PROBATION"
 
     assert client.post("/api/risk/UNKNOWN-STRAT/demote").status_code == 404
     assert client.post("/api/risk/UNKNOWN-STRAT/promote").status_code == 404
@@ -478,6 +497,7 @@ def test_real_sqlite_mode_kpis_filtering_and_risk_persistence(tmp_path: Path) ->
     assert k["taker_fills"] == 2
     assert abs(k["maker_ratio_pct"] - 50.0) < 1e-4
     assert abs(k["win_rate_pct"] - 75.0) < 1e-4
+    assert abs(k["participation_pct"] - 100.0) < 1e-6
     # gross profit = 16 + 10 + 5.6 = 31.6, gross loss = 4.0 -> PF = 7.9
     assert abs(k["profit_factor"] - 7.9) < 1e-2
     assert k["open_checkpoints"] == 1
@@ -504,15 +524,25 @@ def test_real_sqlite_mode_kpis_filtering_and_risk_persistence(tmp_path: Path) ->
     assert tf_search["fills"][0]["order_id"] == "ord-paper-1"
     assert tf_search["fills"][0]["mode"] == "PAPER"
 
-    # Strategy detail
-    detail = client.get("/api/strategies/POLY-PURE-BTC15M").json()
+    # Strategy detail (HAR-1h is active LIVE in manifest; PURE-15M is in defensive PAPER)
+    detail = client.get("/api/strategies/POLY-HAR-BTC60M").json()
     assert detail["data_source"] == "sqlite"
-    assert detail["strategy"]["trades"] == 2
+    assert detail["strategy"]["trades"] == 1
     assert detail["strategy"]["wins"] == 1
-    assert detail["strategy"]["losses"] == 1
-    assert abs(detail["strategy"]["net_pnl"] - 12.0) < 1e-4
-    assert len(detail["recent_windows"]) == 2
-    assert len(detail["recent_fills"]) == 2
+    assert detail["strategy"]["losses"] == 0
+    assert abs(detail["strategy"]["net_pnl"] - 10.0) < 1e-4
+    assert detail["strategy"]["settled_windows"] == 1
+    assert detail["strategy"]["participation_trades"] == 1
+    assert abs(detail["strategy"]["participation_pct"] - 100.0) < 1e-6
+    assert detail["strategy"]["in_position"] is True
+    by_id = {row["strategy_id"]: row for row in ov["strategies"]}
+    # Slot is paper now; the LIVE rows above stay on the LIVE book.
+    assert by_id["POLY-PURE-BTC15M"]["mode"] == "paper"
+    assert by_id["POLY-PURE-BTC15M"]["settled_windows"] == 0
+    assert by_id["POLY-PURE-BTC15M"]["participation_pct"] is None
+    assert by_id["POLY-PAPER-V2BTC5M"]["participation_pct"] is None
+    assert len(detail["recent_windows"]) == 1
+    assert len(detail["recent_fills"]) == 1
     assert client.get("/api/strategies/NONEXISTENT").status_code == 404
 
     # Checkpoints
@@ -520,6 +550,9 @@ def test_real_sqlite_mode_kpis_filtering_and_risk_persistence(tmp_path: Path) ->
     assert ckpt["data_source"] == "sqlite"
     assert ckpt["count"] == 1
     assert ckpt["checkpoints"][0]["condition_id"] == "0xckpt_active_1"
+    assert ckpt["checkpoints"][0]["mode"] == "LIVE"
+    assert ckpt["checkpoints"][0]["strategy_label"]
+    assert ov["open_checkpoints"][0]["mode"] == "LIVE"
 
     # Ops real maintenance runs
     ops = client.get("/api/ops").json()
@@ -563,6 +596,7 @@ def test_real_sqlite_mode_kpis_filtering_and_risk_persistence(tmp_path: Path) ->
             "rolling_roi",
             "drawdown_usdc",
             "consecutive_losses",
+            "mode",
         }
     ) - {"metrics"}
     assert set(har_dec.keys()) == expected_keys
@@ -583,6 +617,130 @@ def test_real_sqlite_mode_kpis_filtering_and_risk_persistence(tmp_path: Path) ->
     assert len(events) == 2
     assert events[0]["new_tier"] == "SMALL_LOSS"
     assert events[1]["new_tier"] == "DEMOTED_PAPER"
+
+
+def _record_window(
+    store: TradeStore,
+    *,
+    mode: str,
+    strategy_id: str,
+    condition_id: str,
+    total_cost: float,
+    net_pnl: float,
+    symbol: str = "BTC",
+    interval_mins: int = 5,
+) -> None:
+    store.record_window_result(
+        mode=mode,
+        strategy_id=strategy_id,
+        symbol=symbol,
+        interval_mins=interval_mins,
+        condition_id=condition_id,
+        winner="UP",
+        resolution_source="polymarket_clob",
+        side_traded="UP" if total_cost > 0 else "",
+        spot_open=100.0,
+        spot_close=101.0,
+        up_shares=1.0 if total_cost > 0 else 0.0,
+        dn_shares=0.0,
+        merged_shares=0.0,
+        total_cost=total_cost,
+        total_fees=0.0,
+        payout=total_cost + net_pnl,
+        net_pnl=net_pnl,
+        cumulative_pnl=net_pnl,
+        maker_fills=0,
+        taker_fills=1 if total_cost > 0 else 0,
+        flips=0,
+    )
+
+
+def test_participation_uses_flat_windows_as_the_denominator(tmp_path: Path) -> None:
+    db_path = tmp_path / "participation.db"
+    store = TradeStore(db_path)
+    try:
+        _record_window(
+            store,
+            mode="LIVE",
+            strategy_id="POLY-HAR-BTC60M",
+            condition_id="0xhar_trade",
+            total_cost=10.0,
+            net_pnl=2.0,
+            interval_mins=60,
+        )
+        _record_window(
+            store,
+            mode="LIVE",
+            strategy_id="POLY-HAR-BTC60M",
+            condition_id="0xhar_flat_1",
+            total_cost=0.0,
+            net_pnl=0.0,
+            interval_mins=60,
+        )
+        _record_window(
+            store,
+            mode="LIVE",
+            strategy_id="POLY-HAR-BTC60M",
+            condition_id="0xhar_flat_2",
+            total_cost=0.0,
+            net_pnl=0.0,
+            interval_mins=60,
+        )
+        _record_window(
+            store,
+            mode="PAPER",
+            strategy_id="POLY-PAPER-V2BTC5M",
+            condition_id="0xv2_trade",
+            total_cost=5.0,
+            net_pnl=1.0,
+        )
+        _record_window(
+            store,
+            mode="PAPER",
+            strategy_id="POLY-PAPER-V2BTC5M",
+            condition_id="0xv2_flat",
+            total_cost=0.0,
+            net_pnl=0.0,
+        )
+        store.flush(timeout_sec=5.0)
+    finally:
+        store.close()
+
+    client = TestClient(
+        create_app(
+            manifest_path=DEFAULT_MANIFEST,
+            db_path=db_path,
+            wallet_equity_usdc=1000.0,
+            demo_fallback=False,
+        )
+    )
+    overview = client.get("/api/overview?mode=ALL").json()
+    kpis = overview["kpis"]
+    assert kpis["total_windows"] == 5
+    assert kpis["traded_windows"] == 2
+    assert abs(kpis["participation_pct"] - 40.0) < 1e-6
+
+    by_id = {
+        row["strategy_id"]: row
+        for row in client.get("/api/strategies").json()["strategies"]
+    }
+    har = by_id["POLY-HAR-BTC60M"]
+    assert har["trades"] == 1
+    assert har["settled_windows"] == 3
+    assert har["participation_trades"] == 1
+    assert abs(har["participation_pct"] - 33.33) < 1e-6
+    assert har["last_settled_at_bj"]
+
+    v2 = by_id["POLY-PAPER-V2BTC5M"]
+    assert v2["mode"] == "paper"
+    assert v2["settled_windows"] == 2
+    assert v2["participation_trades"] == 1
+    assert abs(v2["participation_pct"] - 50.0) < 1e-6
+
+    untouched = by_id["POLY-PAPER-V2ETH5M"]
+    assert untouched["settled_windows"] == 0
+    assert untouched["participation_trades"] == 0
+    assert untouched["participation_pct"] is None
 
 
 def test_ops_latency_endpoint_caches_result(tmp_path: Path, monkeypatch) -> None:
@@ -707,6 +865,118 @@ def test_cors_and_static_dir_fallback(tmp_path: Path) -> None:
     assert client.get("/api/health").status_code == 200
 
 
+def test_static_next_export_routes_alongside_api(tmp_path: Path) -> None:
+    static_dir = tmp_path / "web_out"
+    static_dir.mkdir()
+    (static_dir / "index.html").write_text(
+        "<html><body>Overview Page</body></html>", encoding="utf-8"
+    )
+    (static_dir / "strategies").mkdir()
+    (static_dir / "strategies" / "index.html").write_text(
+        "<html><body>Strategies Page</body></html>", encoding="utf-8"
+    )
+    # Default (non-trailingSlash) Next.js export layout: risk.html
+    (static_dir / "risk.html").write_text(
+        "<html><body>Risk Page</body></html>", encoding="utf-8"
+    )
+
+    client = TestClient(
+        create_app(
+            manifest_path=DEFAULT_MANIFEST,
+            db_path=tmp_path / "missing.db",
+            static_dir=static_dir,
+        )
+    )
+
+    r_root = client.get("/")
+    assert r_root.status_code == 200
+    assert "Overview Page" in r_root.text
+
+    r_strats = client.get("/strategies/")
+    assert r_strats.status_code == 200
+    assert "Strategies Page" in r_strats.text
+
+    # No trailing slash -> redirected to directory index, then served
+    r_strats_noslash = client.get("/strategies")
+    assert r_strats_noslash.status_code == 200
+    assert "Strategies Page" in r_strats_noslash.text
+
+    r_risk = client.get("/risk")
+    assert r_risk.status_code == 200
+    assert "Risk Page" in r_risk.text
+
+    r_health = client.get("/api/health")
+    assert r_health.status_code == 200
+    assert r_health.json()["status"] == "ok"
+    assert client.get("/api/strategies").status_code == 200
+    assert client.get("/docs").status_code == 200
+    assert client.get("/openapi.json").status_code == 200
+
+    # Unknown pages and unknown API paths 404 instead of leaking the UI shell
+    assert client.get("/does-not-exist/").status_code == 404
+    r_api_missing = client.get("/api/does-not-exist")
+    assert r_api_missing.status_code == 404
+    assert r_api_missing.json() == {"detail": "Not Found"}
+
+
+def test_wallet_equity_auto_resolves_from_sqlite(tmp_path: Path) -> None:
+    db_path = tmp_path / "trades.db"
+    _populate_test_db(db_path)
+
+    # No explicit wallet -> falls back to latest maintenance_runs.wallet_after_usdc
+    client = TestClient(
+        create_app(manifest_path=DEFAULT_MANIFEST, db_path=db_path, demo_fallback=True)
+    )
+    ov = client.get("/api/overview").json()
+    assert ov["data_source"] == "sqlite"
+    assert ov["kpis"]["wallet_equity_usdc"] == 1018.5
+    risk = client.get("/api/risk").json()
+    assert risk["wallet_equity_usdc"] == 1018.5
+    assert all(d["mode"] == "LIVE" for d in risk["decisions"])
+    assert any(d["allocated_budget_usdc"] is not None for d in risk["decisions"])
+    live_strats = [s for s in ov["strategies"] if s["mode"] == "live"]
+    assert any(s["allocated_budget_usdc"] is not None for s in live_strats)
+
+    # risk_tier_events.wallet_equity_usdc takes priority over maintenance_runs
+    TradeStore.record_risk_tier_event(
+        db_path,
+        strategy_id="POLY-PURE-BTC15M",
+        prev_tier=None,
+        new_tier="WARMUP",
+        allocated_budget_pct=0.1,
+        bet_size_mode="PERCENTAGE",
+        reason="test_event",
+        wallet_equity_usdc=1234.56,
+    )
+    assert client.get("/api/overview").json()["kpis"]["wallet_equity_usdc"] == 1234.56
+
+    # Explicit wallet always wins
+    explicit = TestClient(
+        create_app(
+            manifest_path=DEFAULT_MANIFEST,
+            db_path=db_path,
+            wallet_equity_usdc=500.0,
+        )
+    )
+    assert explicit.get("/api/overview").json()["kpis"]["wallet_equity_usdc"] == 500.0
+
+    # Empty DB with no recorded equity -> None
+    empty_db = tmp_path / "empty.db"
+    TradeStore.ensure_risk_tables(empty_db)
+    empty_client = TestClient(
+        create_app(manifest_path=DEFAULT_MANIFEST, db_path=empty_db, demo_fallback=False)
+    )
+    assert empty_client.get("/api/overview").json()["kpis"]["wallet_equity_usdc"] is None
+
+    # Missing DB -> helper returns None without creating the file
+    missing_db = tmp_path / "missing.db"
+    backend = create_app(
+        manifest_path=DEFAULT_MANIFEST, db_path=missing_db, demo_fallback=False
+    ).state.backend
+    assert backend._query_latest_wallet_equity_sqlite() is None
+    assert not missing_db.exists()
+
+
 def test_top_level_poly_mm_import_does_not_eagerly_import_fastapi() -> None:
     code = (
         "import sys; import poly_mm; "
@@ -736,3 +1006,276 @@ def test_cli_web_and_console_help() -> None:
         assert "--demo" in res.output
         assert "--static-dir" in res.output
         assert "--reload" in res.output
+
+
+def test_pause_resume_is_idempotent_and_unknown_strategy_is_404(tmp_path: Path) -> None:
+    db_path = tmp_path / "controls.db"
+    client = TestClient(
+        create_app(
+            manifest_path=DEFAULT_MANIFEST,
+            db_path=db_path,
+            demo_fallback=False,
+        )
+    )
+    sid = "POLY-HAR-BTC60M"
+    paper_id = "POLY-PURE-BTC15M"
+
+    assert client.post("/api/strategies/NO-SUCH/pause").status_code == 404
+    assert client.post("/api/strategies/NO-SUCH/resume").status_code == 404
+
+    first = client.post(f"/api/strategies/{sid}/pause").json()
+    assert first["ok"] is True
+    assert first["action"] == "pause"
+    assert first["paused"] is True
+    assert first["new_tier"] == "PAUSED"
+    assert "已停止新的实盘建仓" in first["message"]
+    stored = TradeStore.query_strategy_risk_states(db_path)[sid]
+    assert stored.paused is True
+    assert stored.control_only is True
+
+    again = client.post(f"/api/strategies/{sid}/pause").json()
+    assert again["ok"] is True
+    assert again["paused"] is True
+    assert "没有重复变更" in again["message"]
+
+    listed = {
+        row["strategy_id"]: row
+        for row in client.get("/api/strategies").json()["strategies"]
+    }
+    assert listed[sid]["paused"] is True
+    detail = client.get(f"/api/strategies/{sid}").json()
+    assert detail["strategy"]["paused"] is True
+
+    resumed = client.post(f"/api/strategies/{sid}/resume").json()
+    assert resumed["ok"] is True
+    assert resumed["action"] == "resume"
+    assert resumed["paused"] is False
+    assert resumed["new_tier"] == "RUNNING"
+    assert "已恢复" in resumed["message"]
+    assert sid not in TradeStore.query_strategy_risk_states(db_path)
+
+    noop = client.post(f"/api/strategies/{sid}/resume").json()
+    assert noop["ok"] is True
+    assert noop["paused"] is False
+    assert "无需恢复" in noop["message"]
+
+    client.post(f"/api/strategies/{sid}/pause")
+    TradeStore.upsert_strategy_risk_state(
+        db_path,
+        PersistedRiskState(
+            strategy_id=sid,
+            tier=RiskTier.PROFIT,
+            allocated_budget_pct=0.1,
+            bet_size_mode=BetSizeMode.PERCENTAGE,
+            risk_scale=1.0,
+            reason="rebalance",
+            updated_at_utc="2026-12-09T00:00:00+00:00",
+            paused=False,
+            control_only=False,
+        ),
+    )
+    kept = TradeStore.query_strategy_risk_states(db_path)[sid]
+    assert kept.tier.value == "PROFIT"
+    assert kept.paused is True
+    assert kept.control_only is False
+
+    after_profit = client.post(f"/api/strategies/{sid}/resume").json()
+    assert after_profit["new_tier"] == "PROFIT"
+    assert after_profit["paused"] is False
+    kept = TradeStore.query_strategy_risk_states(db_path)[sid]
+    assert kept.paused is False
+    assert kept.tier.value == "PROFIT"
+
+    demoted = client.post(
+        f"/api/risk/{sid}/demote",
+        json={"reason": "pause_over_demote"},
+    ).json()
+    assert demoted["new_tier"] == "DEMOTED_PAPER"
+    paused_demoted = client.post(f"/api/strategies/{sid}/pause").json()
+    assert paused_demoted["new_tier"] == "DEMOTED_PAPER"
+    state = TradeStore.query_strategy_risk_states(db_path)[sid]
+    assert state.tier.value == "DEMOTED_PAPER"
+    assert state.manual_override == "FORCE_PAPER"
+    assert state.paused is True
+
+    cleared = client.post(f"/api/strategies/{sid}/resume").json()
+    assert cleared["paused"] is False
+    assert "不会恢复实盘建仓" in cleared["message"]
+    state = TradeStore.query_strategy_risk_states(db_path)[sid]
+    assert state.tier.value == "DEMOTED_PAPER"
+    assert state.manual_override == "FORCE_PAPER"
+    assert state.paused is False
+
+    promoted = client.post(
+        f"/api/risk/{sid}/promote",
+        json={"reason": "still_promotes"},
+    ).json()
+    assert promoted["ok"] is True
+    assert promoted["new_tier"] == "SMALL_LOSS"
+    assert TradeStore.query_strategy_risk_states(db_path)[sid].manual_override == "PROBATION"
+
+    rejected = client.post(f"/api/risk/{paper_id}/promote").json()
+    assert rejected["ok"] is False
+    assert rejected["action"] == "promote"
+    assert "mode=paper" in rejected["message"]
+    assert paper_id not in TradeStore.query_strategy_risk_states(db_path)
+
+
+def test_quota_pin_rejects_over_cap_and_survives_rebalance(tmp_path: Path) -> None:
+    db_path = tmp_path / "quota.db"
+    client = TestClient(
+        create_app(
+            manifest_path=DEFAULT_MANIFEST,
+            db_path=db_path,
+            demo_fallback=False,
+        )
+    )
+    sid = "POLY-HAR-BTC60M"
+    paper_id = "POLY-PURE-BTC15M"
+
+    assert (
+        client.post("/api/strategies/NO-SUCH/quota", json={"quota_percent": 16}).status_code
+        == 404
+    )
+    assert client.post(f"/api/strategies/{sid}/quota", json={}).status_code == 400
+    assert (
+        client.post(
+            f"/api/strategies/{sid}/quota",
+            json={"quota_percent": "nope"},
+        ).status_code
+        == 400
+    )
+
+    paper = client.post(f"/api/strategies/{paper_id}/quota", json={"quota_percent": 10}).json()
+    assert paper["ok"] is False
+    assert paper["action"] == "quota"
+    assert "纸盘" in paper["message"]
+    assert paper_id not in TradeStore.query_strategy_risk_states(db_path)
+
+    too_wide = client.post(f"/api/strategies/{sid}/quota", json={"quota_percent": 40}).json()
+    assert too_wide["ok"] is False
+    assert "上限" in too_wide["message"]
+
+    over_sum = client.post(f"/api/strategies/{sid}/quota", json={"quota_percent": 25}).json()
+    assert over_sum["ok"] is False
+    assert "可部署" in over_sum["message"]
+    assert sid not in TradeStore.query_strategy_risk_states(db_path)
+
+    first = client.post(f"/api/strategies/{sid}/quota", json={"quota_percent": 16}).json()
+    assert first["ok"] is True
+    assert first["action"] == "quota"
+    assert "16%" in first["message"]
+    assert "下一次配额重算" in first["message"]
+    stored = TradeStore.query_strategy_risk_states(db_path)[sid]
+    assert stored.operator_quota_pct is not None
+    assert abs(stored.operator_quota_pct - 0.16) < 1e-6
+    assert stored.control_only is True
+
+    again = client.post(f"/api/strategies/{sid}/quota", json={"quota_percent": 16}).json()
+    assert again["ok"] is True
+    assert "没有重复变更" in again["message"]
+
+    TradeStore.upsert_strategy_risk_state(
+        db_path,
+        PersistedRiskState(
+            strategy_id=sid,
+            tier=RiskTier.PROFIT,
+            allocated_budget_pct=0.18,
+            bet_size_mode=BetSizeMode.PERCENTAGE,
+            risk_scale=1.0,
+            reason="rebalance",
+            updated_at_utc="2026-12-09T00:00:00+00:00",
+        ),
+    )
+    kept = TradeStore.query_strategy_risk_states(db_path)[sid]
+    assert kept.tier.value == "PROFIT"
+    assert kept.control_only is False
+    assert kept.operator_quota_pct is not None
+    assert abs(kept.operator_quota_pct - 0.16) < 1e-6
+
+    cleared = client.post(f"/api/strategies/{sid}/quota", json={"clear": True}).json()
+    assert cleared["ok"] is True
+    assert "自动分配" in cleared["message"]
+    assert TradeStore.query_strategy_risk_states(db_path)[sid].operator_quota_pct is None
+
+    client.post(f"/api/strategies/{sid}/quota", json={"quota_percent": 16})
+    promoted = client.post(f"/api/risk/{sid}/promote", json={"reason": "quota_promote"}).json()
+    assert promoted["ok"] is True
+    assert promoted["new_tier"] == "SMALL_LOSS"
+    after_promote = TradeStore.query_strategy_risk_states(db_path)[sid]
+    assert after_promote.operator_quota_pct is None
+    assert after_promote.manual_override == "PROBATION"
+
+    reset = client.post(f"/api/strategies/{sid}/quota", json={"quota_percent": 16}).json()
+    assert reset["ok"] is True
+    pinned = TradeStore.query_strategy_risk_states(db_path)[sid]
+    assert pinned.tier.value == "SMALL_LOSS"
+    assert pinned.manual_override == "PROBATION"
+    assert pinned.operator_quota_pct is not None
+    assert abs(pinned.operator_quota_pct - 0.16) < 1e-6
+
+    demoted = client.post(f"/api/risk/{sid}/demote", json={"reason": "quota_demote"}).json()
+    assert demoted["new_tier"] == "DEMOTED_PAPER"
+    assert TradeStore.query_strategy_risk_states(db_path)[sid].operator_quota_pct is None
+
+    refused = client.post(f"/api/strategies/{sid}/quota", json={"quota_percent": 16}).json()
+    assert refused["ok"] is False
+    assert "0%" in refused["message"]
+
+
+def test_pause_placeholder_does_not_pin_warmup_tier() -> None:
+    metrics = StrategyPerformanceMetrics(
+        strategy_id="POLY-HAR-BTC60M",
+        label="HAR",
+        base_weight_pct=0.2,
+        trades=30,
+        wins=20,
+        losses=10,
+        net_pnl=20.0,
+        total_cost=40.0,
+        peak_pnl=20.0,
+        rolling_trades=10,
+        rolling_wins=7,
+        rolling_pnl=8.0,
+        rolling_cost=16.0,
+    )
+    placeholder = PersistedRiskState(
+        strategy_id="POLY-HAR-BTC60M",
+        tier=RiskTier.WARMUP,
+        allocated_budget_pct=0.0,
+        bet_size_mode=BetSizeMode.PERCENTAGE,
+        risk_scale=1.0,
+        reason="operator_pause_hold:operator_pause",
+        updated_at_utc="2026-12-09T00:00:00+00:00",
+        paused=True,
+        control_only=True,
+    )
+    cfg = PortfolioRiskConfig(upgrades_only_at_daily_maintenance=True)
+    plan = evaluate_portfolio_risk(
+        [metrics],
+        previous_states={"POLY-HAR-BTC60M": placeholder},
+        wallet_equity_usdc=1000.0,
+        config=cfg,
+        allow_upgrades=False,
+    )
+    assert plan.decisions["POLY-HAR-BTC60M"].tier == RiskTier.PROFIT
+
+    pinned = PersistedRiskState(
+        strategy_id="POLY-HAR-BTC60M",
+        tier=RiskTier.WARMUP,
+        allocated_budget_pct=0.2,
+        bet_size_mode=BetSizeMode.PERCENTAGE,
+        risk_scale=1.0,
+        reason="warmup_sample",
+        updated_at_utc="2026-12-09T00:00:00+00:00",
+        paused=True,
+        control_only=False,
+    )
+    held = evaluate_portfolio_risk(
+        [metrics],
+        previous_states={"POLY-HAR-BTC60M": pinned},
+        wallet_equity_usdc=1000.0,
+        config=cfg,
+        allow_upgrades=False,
+    )
+    assert held.decisions["POLY-HAR-BTC60M"].tier == RiskTier.WARMUP

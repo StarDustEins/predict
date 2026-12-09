@@ -54,6 +54,8 @@ _WINDOW_RESULTS_TABLE_BODY_SQL = """
     maker_fills INTEGER NOT NULL,
     taker_fills INTEGER NOT NULL,
     flips INTEGER NOT NULL,
+    config_fingerprint TEXT NOT NULL DEFAULT '',
+    sub_mode TEXT NOT NULL DEFAULT '',
     UNIQUE(mode, strategy_id, condition_id)
 """
 
@@ -81,7 +83,9 @@ CREATE TABLE IF NOT EXISTS fills (
     notional REAL NOT NULL,
     fee REAL NOT NULL,
     adverse_inflight INTEGER NOT NULL DEFAULT 0,
-    spot_mid REAL
+    spot_mid REAL,
+    config_fingerprint TEXT NOT NULL DEFAULT '',
+    sub_mode TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS window_results ({_WINDOW_RESULTS_TABLE_BODY_SQL});
@@ -117,6 +121,10 @@ CREATE TABLE IF NOT EXISTS market_tape (
     up_ask REAL,
     dn_bid REAL,
     dn_ask REAL,
+    up_bid_sz REAL,
+    up_ask_sz REAL,
+    dn_bid_sz REAL,
+    dn_ask_sz REAL,
     sigma_1m_bps REAL,
     p_fair_up REAL,
     session TEXT,
@@ -168,7 +176,10 @@ CREATE TABLE IF NOT EXISTS strategy_risk_state (
     updated_at_utc TEXT NOT NULL,
     demoted_at_utc TEXT,
     evaluation_epoch_utc TEXT,
-    manual_override TEXT
+    manual_override TEXT,
+    paused INTEGER NOT NULL DEFAULT 0,
+    control_only INTEGER NOT NULL DEFAULT 0,
+    operator_quota_pct REAL
 );
 
 CREATE TABLE IF NOT EXISTS risk_tier_events (
@@ -227,6 +238,44 @@ CREATE TABLE IF NOT EXISTS maintenance_runs (
     env_score INTEGER,
     summary_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS intel_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms INTEGER NOT NULL,
+    ts_bj TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    spot_close REAL,
+    perp_close REAL,
+    coinbase_close REAL,
+    spot_rv_60m_bps REAL,
+    btc_ret_5m_bps REAL,
+    spot_ofi_5m REAL,
+    spot_ofi_15m REAL,
+    spot_ofi_1h REAL,
+    perp_ofi_5m REAL,
+    perp_ofi_15m REAL,
+    perp_spot_basis_bps REAL,
+    dbasis_5m_bps REAL,
+    dvol_pct REAL,
+    dvol_1m_bps REAL,
+    iv_rv60_ratio REAL,
+    coinbase_prem_bps REAL,
+    cb_prem_z_4h REAL
+);
+
+CREATE TABLE IF NOT EXISTS strategy_config_deployments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    deployed_at_utc TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    config_fingerprint TEXT NOT NULL,
+    params_json TEXT NOT NULL,
+    change_kind TEXT NOT NULL,
+    paper_trades INTEGER NOT NULL DEFAULT 0,
+    paper_roi REAL NOT NULL DEFAULT 0.0,
+    forced INTEGER NOT NULL DEFAULT 0,
+    notes TEXT NOT NULL DEFAULT ''
+);
 """
 
 _INDEX_SQL = """
@@ -238,6 +287,8 @@ CREATE INDEX IF NOT EXISTS idx_fills_mode_strategy_id ON fills(mode, strategy_id
 CREATE INDEX IF NOT EXISTS idx_windows_mode_ts ON window_results(mode, settled_at_utc);
 CREATE INDEX IF NOT EXISTS idx_windows_target ON window_results(mode, symbol, interval_mins);
 CREATE INDEX IF NOT EXISTS idx_windows_mode_strategy_id ON window_results(mode, strategy_id, id);
+CREATE INDEX IF NOT EXISTS idx_windows_mode_fp ON window_results(mode, config_fingerprint, id);
+CREATE INDEX IF NOT EXISTS idx_deploy_sid_id ON strategy_config_deployments(strategy_id, id);
 
 CREATE INDEX IF NOT EXISTS idx_capital_mode_ts ON capital_events(mode, ts_utc);
 
@@ -248,14 +299,15 @@ CREATE INDEX IF NOT EXISTS idx_oe_cond_ts ON order_events(condition_id, ts_ms);
 CREATE INDEX IF NOT EXISTS idx_oe_order ON order_events(order_id);
 CREATE INDEX IF NOT EXISTS idx_risk_events_sid_ts ON risk_tier_events(strategy_id, id);
 CREATE INDEX IF NOT EXISTS idx_checkpoint_sid ON open_positions_checkpoint(strategy_id);
+CREATE INDEX IF NOT EXISTS idx_intel_sym_ts ON intel_snapshots(symbol, ts_ms);
 """
 
 _INSERT_FILL_SQL = """
 INSERT INTO fills (
     ts_utc, ts_bj, mode, strategy_id, symbol, interval_mins, condition_id, order_id,
     outcome, side, intent, liquidity, qty, price, notional, fee,
-    adverse_inflight, spot_mid
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    adverse_inflight, spot_mid, config_fingerprint, sub_mode
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 _INSERT_WINDOW_SQL = """
@@ -263,8 +315,9 @@ INSERT OR REPLACE INTO window_results (
     settled_at_utc, settled_at_bj, mode, strategy_id, symbol, interval_mins, condition_id,
     winner, resolution_source, side_traded, spot_open, spot_close,
     up_shares, dn_shares, merged_shares, total_cost, total_fees,
-    payout, net_pnl, cumulative_pnl, maker_fills, taker_fills, flips
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    payout, net_pnl, cumulative_pnl, maker_fills, taker_fills, flips,
+    config_fingerprint, sub_mode
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 _INSERT_CAPITAL_SQL = """
@@ -277,9 +330,10 @@ _INSERT_TAPE_SQL = """
 INSERT INTO market_tape (
     ts_ms, ts_bj, strategy_id, symbol, interval_mins, condition_id, window_start_sec,
     window_end_sec, t_rel, btc_mid, eth_mid, spot_open, up_bid, up_ask, dn_bid, dn_ask,
+    up_bid_sz, up_ask_sz, dn_bid_sz, dn_ask_sz,
     sigma_1m_bps, p_fair_up, session, eth_ready, btc_ret_60s_bps, eth_ret_60s_bps,
     eth_rel_up_bps, phase, up_shares, dn_shares
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 _INSERT_ORDER_EVENT_SQL = """
@@ -289,6 +343,15 @@ INSERT INTO order_events (
     btc_mid, eth_mid, up_bid, up_ask, dn_bid, dn_ask, p_fair_up,
     sigma_1m_bps, session, eth_rel_bps
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
+
+_INSERT_INTEL_SNAPSHOT_SQL = """
+INSERT INTO intel_snapshots (
+    ts_ms, ts_bj, symbol, spot_close, perp_close, coinbase_close,
+    spot_rv_60m_bps, btc_ret_5m_bps, spot_ofi_5m, spot_ofi_15m, spot_ofi_1h,
+    perp_ofi_5m, perp_ofi_15m, perp_spot_basis_bps, dbasis_5m_bps,
+    dvol_pct, dvol_1m_bps, iv_rv60_ratio, coinbase_prem_bps, cb_prem_z_4h
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 
@@ -338,6 +401,8 @@ class TradeStore:
         try:
             conn.executescript(_SCHEMA_SQL)
             self._ensure_strategy_id_columns(conn)
+            self._ensure_guardrail_columns(conn)
+            self._ensure_risk_control_columns(conn)
             conn.executescript(_INDEX_SQL)
             conn.commit()
         finally:
@@ -423,6 +488,48 @@ class TradeStore:
         finally:
             conn.isolation_level = prev_isolation
 
+    @staticmethod
+    def _ensure_guardrail_columns(conn: sqlite3.Connection) -> None:
+        """Idempotently add ``config_fingerprint`` and ``sub_mode`` columns to legacy DBs."""
+        alters: list[str] = []
+        for table in ("fills", "window_results"):
+            cols = {
+                str(row[1])
+                for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            if not cols:
+                continue
+            if "config_fingerprint" not in cols:
+                alters.append(
+                    f"ALTER TABLE {table} ADD COLUMN config_fingerprint TEXT NOT NULL DEFAULT ''"
+                )
+            if "sub_mode" not in cols:
+                alters.append(f"ALTER TABLE {table} ADD COLUMN sub_mode TEXT NOT NULL DEFAULT ''")
+        tape_cols = {
+            str(row[1]) for row in conn.execute("PRAGMA table_info(market_tape)").fetchall()
+        }
+        if tape_cols:
+            for sz_col in ("up_bid_sz", "up_ask_sz", "dn_bid_sz", "dn_ask_sz"):
+                if sz_col not in tape_cols:
+                    alters.append(f"ALTER TABLE market_tape ADD COLUMN {sz_col} REAL")
+        if not alters:
+            return
+        if conn.in_transaction:
+            conn.commit()
+        prev_isolation = conn.isolation_level
+        conn.isolation_level = None
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for stmt in alters:
+                conn.execute(stmt)
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.isolation_level = prev_isolation
+
     @property
     def db_path(self) -> Path:
         return self._db_path
@@ -474,6 +581,8 @@ class TradeStore:
         adverse_inflight: bool = False,
         spot_mid: float | None = None,
         strategy_id: str = "",
+        config_fingerprint: str = "",
+        sub_mode: str = "",
     ) -> bool:
         """Non-blockingly enqueue a single order fill record."""
         ts_utc, ts_bj = _now_timestamps()
@@ -499,6 +608,8 @@ class TradeStore:
                 round(fee, 6),
                 1 if adverse_inflight else 0,
                 round(spot_mid, 4) if spot_mid is not None else None,
+                str(config_fingerprint or "").strip(),
+                str(sub_mode or "").strip(),
             ),
         )
 
@@ -526,6 +637,8 @@ class TradeStore:
         taker_fills: int,
         flips: int,
         strategy_id: str = "",
+        config_fingerprint: str = "",
+        sub_mode: str = "",
     ) -> bool:
         """Non-blockingly enqueue a settled window PnL record."""
         ts_utc, ts_bj = _now_timestamps()
@@ -555,8 +668,109 @@ class TradeStore:
                 int(maker_fills),
                 int(taker_fills),
                 int(flips),
+                str(config_fingerprint or "").strip(),
+                str(sub_mode or "").strip(),
             ),
         )
+
+    @staticmethod
+    def reconcile_live_window_settlement(
+        db_path: str | Path,
+        *,
+        strategy_id: str,
+        condition_id: str,
+        winner: str,
+        resolution_source: str = "onchain_position_closed",
+        mode: str = "LIVE",
+    ) -> dict[str, Any] | None:
+        """Reconcile a persisted window result against official on-chain resolution.
+
+        Recomputes ``payout``, ``net_pnl``, and all subsequent ``cumulative_pnl``
+        values for the strategy when preliminary spot/TWAP resolution disagreed
+        with Polymarket's official contract-expiration settlement.
+        """
+        path = Path(db_path)
+        if not path.exists():
+            return None
+        sid = str(strategy_id or "").strip()
+        cid = str(condition_id or "").strip()
+        mode_u = str(mode or "LIVE").upper()
+        if winner not in ("Up", "Down"):
+            return None
+        conn = sqlite3.connect(path, timeout=5.0)
+        try:
+            row = conn.execute(
+                """
+                SELECT id, winner, resolution_source, up_shares, dn_shares,
+                       merged_shares, total_cost, payout, net_pnl
+                FROM window_results
+                WHERE mode = ? AND strategy_id = ? AND condition_id = ?
+                """,
+                (mode_u, sid, cid),
+            ).fetchone()
+            if row is None:
+                return None
+            (
+                row_id,
+                old_winner,
+                old_source,
+                up_shares,
+                dn_shares,
+                merged_shares,
+                total_cost,
+                old_payout,
+                old_net_pnl,
+            ) = row
+            unmerged_payout = float(up_shares) if winner == "Up" else float(dn_shares)
+            new_payout = round(float(merged_shares) + unmerged_payout, 6)
+            new_net_pnl = round(new_payout - float(total_cost), 6)
+            changed = (
+                str(old_winner) != winner
+                or abs(new_net_pnl - float(old_net_pnl)) > 1e-5
+                or abs(new_payout - float(old_payout)) > 1e-5
+            )
+            if changed or str(old_source) != resolution_source:
+                conn.execute(
+                    """
+                    UPDATE window_results
+                    SET winner = ?, resolution_source = ?, payout = ?, net_pnl = ?
+                    WHERE id = ?
+                    """,
+                    (winner, resolution_source, new_payout, new_net_pnl, int(row_id)),
+                )
+            if changed:
+                all_rows = conn.execute(
+                    """
+                    SELECT id, net_pnl
+                    FROM window_results
+                    WHERE mode = ? AND strategy_id = ?
+                    ORDER BY id ASC
+                    """,
+                    (mode_u, sid),
+                ).fetchall()
+                running = 0.0
+                updates: list[tuple[float, int]] = []
+                for rid, npnl in all_rows:
+                    running += float(npnl)
+                    updates.append((round(running, 6), int(rid)))
+                conn.executemany(
+                    "UPDATE window_results SET cumulative_pnl = ? WHERE id = ?",
+                    updates,
+                )
+            conn.commit()
+            return {
+                "changed": changed,
+                "row_id": int(row_id),
+                "old_winner": str(old_winner),
+                "new_winner": winner,
+                "old_payout": float(old_payout),
+                "new_payout": new_payout,
+                "old_net_pnl": float(old_net_pnl),
+                "new_net_pnl": new_net_pnl,
+                "delta_pnl": new_net_pnl - float(old_net_pnl),
+            }
+        finally:
+            conn.close()
 
     def record_capital_event(
         self,
@@ -603,6 +817,10 @@ class TradeStore:
         up_ask: float | None = None,
         dn_bid: float | None = None,
         dn_ask: float | None = None,
+        up_bid_sz: float | None = None,
+        up_ask_sz: float | None = None,
+        dn_bid_sz: float | None = None,
+        dn_ask_sz: float | None = None,
         sigma_1m_bps: float | None = None,
         p_fair_up: float | None = None,
         session: str | None = None,
@@ -636,6 +854,10 @@ class TradeStore:
                 _opt_round(up_ask, 4),
                 _opt_round(dn_bid, 4),
                 _opt_round(dn_ask, 4),
+                _opt_round(up_bid_sz, 2),
+                _opt_round(up_ask_sz, 2),
+                _opt_round(dn_bid_sz, 2),
+                _opt_round(dn_ask_sz, 2),
                 _opt_round(sigma_1m_bps, 3),
                 _opt_round(p_fair_up, 5),
                 session,
@@ -710,6 +932,58 @@ class TradeStore:
                 _opt_round(eth_rel_bps, 3),
             ),
             droppable=False,
+        )
+
+    def record_intel_snapshot(
+        self,
+        *,
+        ts_ms: int,
+        symbol: str,
+        spot_close: float | None = None,
+        perp_close: float | None = None,
+        coinbase_close: float | None = None,
+        spot_rv_60m_bps: float | None = None,
+        btc_ret_5m_bps: float | None = None,
+        spot_ofi_5m: float | None = None,
+        spot_ofi_15m: float | None = None,
+        spot_ofi_1h: float | None = None,
+        perp_ofi_5m: float | None = None,
+        perp_ofi_15m: float | None = None,
+        perp_spot_basis_bps: float | None = None,
+        dbasis_5m_bps: float | None = None,
+        dvol_pct: float | None = None,
+        dvol_1m_bps: float | None = None,
+        iv_rv60_ratio: float | None = None,
+        coinbase_prem_bps: float | None = None,
+        cb_prem_z_4h: float | None = None,
+    ) -> bool:
+        """Non-blockingly persist one multi-exchange intelligence snapshot."""
+        ts_i = int(ts_ms)
+        return self._enqueue(
+            _INSERT_INTEL_SNAPSHOT_SQL,
+            (
+                ts_i,
+                _bj_ts_from_ms(ts_i),
+                symbol.upper(),
+                _opt_round(spot_close, 4),
+                _opt_round(perp_close, 4),
+                _opt_round(coinbase_close, 4),
+                _opt_round(spot_rv_60m_bps, 3),
+                _opt_round(btc_ret_5m_bps, 3),
+                _opt_round(spot_ofi_5m, 5),
+                _opt_round(spot_ofi_15m, 5),
+                _opt_round(spot_ofi_1h, 5),
+                _opt_round(perp_ofi_5m, 5),
+                _opt_round(perp_ofi_15m, 5),
+                _opt_round(perp_spot_basis_bps, 3),
+                _opt_round(dbasis_5m_bps, 3),
+                _opt_round(dvol_pct, 3),
+                _opt_round(dvol_1m_bps, 3),
+                _opt_round(iv_rv60_ratio, 4),
+                _opt_round(coinbase_prem_bps, 3),
+                _opt_round(cb_prem_z_4h, 4),
+            ),
+            droppable=True,
         )
 
     def flush(self, *, timeout_sec: float = 3.0) -> None:
@@ -824,6 +1098,7 @@ class TradeStore:
         interval_mins: int,
         strategy_id: str | None = None,
         fallback_legacy_unlabeled: bool = False,
+        since_utc: str | None = None,
     ) -> tuple[int, int, float]:
         """Return ``(wins, losses, cumulative_pnl)`` for one target or strategy.
 
@@ -872,8 +1147,14 @@ class TradeStore:
                         return (0, 0, 0.0)
                     return (int(row[0]), int(row[1]), float(row[2]))
 
+                since_clause = " AND settled_at_utc >= ?" if since_utc else ""
+                params_q: tuple[Any, ...] = (
+                    (mode_u, sym_u, int_m, sid, since_utc)
+                    if since_utc
+                    else (mode_u, sym_u, int_m, sid)
+                )
                 row = conn.execute(
-                    """
+                    f"""
                     SELECT
                         COUNT(*),
                         COALESCE(SUM(CASE WHEN total_cost > 0 AND net_pnl > 1e-6
@@ -883,8 +1164,9 @@ class TradeStore:
                         COALESCE(SUM(net_pnl), 0.0)
                     FROM window_results
                     WHERE mode = ? AND symbol = ? AND interval_mins = ? AND strategy_id = ?
+                    {since_clause}
                     """,
-                    (mode_u, sym_u, int_m, sid),
+                    params_q,
                 ).fetchone()
                 if row and int(row[0]) > 0:
                     return (int(row[1]), int(row[2]), float(row[3]))
@@ -923,6 +1205,59 @@ class TradeStore:
             if not row:
                 return (0, 0, 0.0)
             return (int(row[0]), int(row[1]), float(row[2]))
+        finally:
+            conn.close()
+
+    @staticmethod
+    def query_target_volume(
+        db_path: str | Path,
+        *,
+        mode: str = "PAPER",
+        symbol: str,
+        interval_mins: int,
+        strategy_id: str | None = None,
+        since_utc: str | None = None,
+    ) -> float:
+        """Return cumulative ``SUM(total_cost)`` matching :meth:`query_target_stats` scope."""
+        path = Path(db_path)
+        if not path.exists():
+            return 0.0
+        mode_u = mode.upper()
+        sym_u = symbol.strip().upper().removesuffix("USDT")
+        int_m = int(interval_mins)
+        sid = strategy_id.strip() if strategy_id is not None else ""
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+        try:
+            cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(window_results)").fetchall()
+            }
+            if sid and "strategy_id" in cols:
+                since_clause = " AND settled_at_utc >= ?" if since_utc else ""
+                params_q: tuple[Any, ...] = (
+                    (mode_u, sym_u, int_m, sid, since_utc)
+                    if since_utc
+                    else (mode_u, sym_u, int_m, sid)
+                )
+                row = conn.execute(
+                    f"""
+                    SELECT COALESCE(SUM(total_cost), 0.0)
+                    FROM window_results
+                    WHERE mode = ? AND symbol = ? AND interval_mins = ? AND strategy_id = ?
+                    {since_clause}
+                    """,
+                    params_q,
+                ).fetchone()
+                return float(row[0]) if row and row[0] is not None else 0.0
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(total_cost), 0.0)
+                FROM window_results
+                WHERE mode = ? AND symbol = ? AND interval_mins = ?
+                """,
+                (mode_u, sym_u, int_m),
+            ).fetchone()
+            return float(row[0]) if row and row[0] is not None else 0.0
         finally:
             conn.close()
 
@@ -1164,9 +1499,34 @@ class TradeStore:
         try:
             conn.executescript(_SCHEMA_SQL)
             conn.executescript(_INDEX_SQL)
+            TradeStore._ensure_risk_control_columns(conn)
             conn.commit()
         finally:
             conn.close()
+
+    @staticmethod
+    def _ensure_risk_control_columns(conn: sqlite3.Connection) -> None:
+        """Add pause/resume columns onto legacy ``strategy_risk_state`` rows."""
+        cols = {
+            str(row[1])
+            for row in conn.execute("PRAGMA table_info(strategy_risk_state)").fetchall()
+        }
+        if not cols:
+            return
+        if "paused" not in cols:
+            conn.execute(
+                "ALTER TABLE strategy_risk_state "
+                "ADD COLUMN paused INTEGER NOT NULL DEFAULT 0"
+            )
+        if "control_only" not in cols:
+            conn.execute(
+                "ALTER TABLE strategy_risk_state "
+                "ADD COLUMN control_only INTEGER NOT NULL DEFAULT 0"
+            )
+        if "operator_quota_pct" not in cols:
+            conn.execute(
+                "ALTER TABLE strategy_risk_state ADD COLUMN operator_quota_pct REAL"
+            )
 
     @staticmethod
     def query_strategy_risk_states(db_path: str | Path) -> dict[str, Any]:
@@ -1214,6 +1574,18 @@ class TradeStore:
                     manual_override=(
                         str(r["manual_override"]) if r["manual_override"] is not None else None
                     ),
+                    paused=bool(r["paused"]) if "paused" in r.keys() and r["paused"] else False,
+                    control_only=(
+                        bool(r["control_only"])
+                        if "control_only" in r.keys() and r["control_only"]
+                        else False
+                    ),
+                    operator_quota_pct=(
+                        float(r["operator_quota_pct"])
+                        if "operator_quota_pct" in r.keys()
+                        and r["operator_quota_pct"] is not None
+                        else None
+                    ),
                 )
             return out
         finally:
@@ -1229,8 +1601,9 @@ class TradeStore:
                 """
                 INSERT INTO strategy_risk_state (
                     strategy_id, tier, allocated_budget_pct, bet_size_mode, risk_scale,
-                    reason, updated_at_utc, demoted_at_utc, evaluation_epoch_utc, manual_override
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    reason, updated_at_utc, demoted_at_utc, evaluation_epoch_utc,
+                    manual_override, paused, control_only, operator_quota_pct
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(strategy_id) DO UPDATE SET
                     tier = excluded.tier,
                     allocated_budget_pct = excluded.allocated_budget_pct,
@@ -1240,7 +1613,18 @@ class TradeStore:
                     updated_at_utc = excluded.updated_at_utc,
                     demoted_at_utc = excluded.demoted_at_utc,
                     evaluation_epoch_utc = excluded.evaluation_epoch_utc,
-                    manual_override = excluded.manual_override
+                    manual_override = excluded.manual_override,
+                    control_only = 0,
+                    paused = strategy_risk_state.paused,
+                    operator_quota_pct = CASE
+                        WHEN excluded.tier IN ('DEMOTED_PAPER', 'ELIMINATED')
+                          OR excluded.manual_override = 'FORCE_PAPER'
+                        THEN NULL
+                        ELSE COALESCE(
+                            excluded.operator_quota_pct,
+                            strategy_risk_state.operator_quota_pct
+                        )
+                    END
                 """,
                 (
                     str(state.strategy_id),
@@ -1257,6 +1641,9 @@ class TradeStore:
                     state.demoted_at_utc,
                     state.evaluation_epoch_utc,
                     state.manual_override,
+                    1 if getattr(state, "paused", False) else 0,
+                    1 if getattr(state, "control_only", False) else 0,
+                    getattr(state, "operator_quota_pct", None),
                 ),
             )
             conn.commit()
@@ -1762,6 +2149,10 @@ class TradeStore:
                     up_ask REAL,
                     dn_bid REAL,
                     dn_ask REAL,
+                    up_bid_sz REAL,
+                    up_ask_sz REAL,
+                    dn_bid_sz REAL,
+                    dn_ask_sz REAL,
                     sigma_1m_bps REAL,
                     p_fair_up REAL,
                     session TEXT,

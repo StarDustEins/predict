@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import os
+import stat
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated
 
+import anyio
 from fastapi import Body, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.responses import Response
+from starlette.types import Scope
 
 from poly_mm.api.queries import (
     DEFAULT_MANIFEST_PATH,
@@ -26,6 +31,7 @@ from poly_mm.api.schemas import (
     NetworkLatencySnapshot,
     OpsResponse,
     OverviewResponse,
+    QuotaActionRequest,
     ReportsListResponse,
     RiskActionRequest,
     RiskActionResponse,
@@ -35,11 +41,51 @@ from poly_mm.api.schemas import (
     TradesResponse,
     TradesTab,
 )
+from poly_mm.operator_control import parse_quota_spec, quota_fraction_from_human_percent
 
 DEFAULT_CORS_ORIGINS: tuple[str, ...] = (
     "http://localhost:3000",
     "http://127.0.0.1:3000",
 )
+
+
+class NextExportStaticFiles(StaticFiles):
+    """Serve a static Next.js export (``next build`` with ``output: "export"``).
+
+    Handles both export layouts: ``trailingSlash: true`` (``strategies/index.html``,
+    served natively by ``html=True``) and the default (``strategies.html``), which
+    is resolved here as a fallback for extension-less paths such as ``/strategies``.
+    Unmatched ``/api/*`` paths always yield a plain 404 rather than the UI shell.
+    """
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        clean = path.replace("\\", "/").strip("/")
+        if clean == "api" or clean.startswith("api/"):
+            raise StarletteHTTPException(status_code=404)
+
+        response: Response | None
+        try:
+            response = await super().get_response(path, scope)
+        except StarletteHTTPException as exc:
+            if exc.status_code != 404:
+                raise
+            response = None
+        if response is not None and response.status_code != 404:
+            return response
+
+        if clean and clean != "." and not os.path.splitext(clean)[1]:
+            try:
+                full_path, stat_result = await anyio.to_thread.run_sync(
+                    self.lookup_path, f"{clean}.html"
+                )
+            except (OSError, ValueError):
+                stat_result = None
+            if stat_result is not None and stat.S_ISREG(stat_result.st_mode):
+                return self.file_response(full_path, stat_result, scope)
+
+        if response is not None:
+            return response
+        raise StarletteHTTPException(status_code=404)
 
 
 def _normalize_mode(raw: str) -> ModeFilter:
@@ -121,6 +167,89 @@ def create_app(
     def api_strategy_detail(strategy_id: str) -> StrategyDetailResponse:
         try:
             return backend.get_strategy_detail(strategy_id)
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Unknown strategy_id: {strategy_id}",
+            ) from exc
+
+    @app.post(
+        "/api/strategies/{strategy_id}/pause",
+        response_model=RiskActionResponse,
+        tags=["strategies"],
+    )
+    def api_strategy_pause(
+        strategy_id: str,
+        payload: Annotated[RiskActionRequest | None, Body()] = None,
+    ) -> RiskActionResponse:
+        try:
+            return backend.pause_strategy(
+                strategy_id,
+                reason=payload.reason if payload is not None else None,
+            )
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Unknown strategy_id: {strategy_id}",
+            ) from exc
+
+    @app.post(
+        "/api/strategies/{strategy_id}/resume",
+        response_model=RiskActionResponse,
+        tags=["strategies"],
+    )
+    def api_strategy_resume(
+        strategy_id: str,
+        payload: Annotated[RiskActionRequest | None, Body()] = None,
+    ) -> RiskActionResponse:
+        try:
+            return backend.resume_strategy(
+                strategy_id,
+                reason=payload.reason if payload is not None else None,
+            )
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Unknown strategy_id: {strategy_id}",
+            ) from exc
+
+    @app.post(
+        "/api/strategies/{strategy_id}/quota",
+        response_model=RiskActionResponse,
+        tags=["strategies"],
+    )
+    def api_strategy_quota(
+        strategy_id: str,
+        payload: Annotated[QuotaActionRequest | None, Body()] = None,
+    ) -> RiskActionResponse:
+        body = payload or QuotaActionRequest()
+        clear = bool(body.clear)
+        fraction: float | None = None
+        if not clear:
+            if body.quota_percent is None or (
+                isinstance(body.quota_percent, str) and not body.quota_percent.strip()
+            ):
+                raise HTTPException(status_code=400, detail="缺少配额百分比")
+            if isinstance(body.quota_percent, str):
+                kind, parsed = parse_quota_spec(body.quota_percent.strip())
+                if kind == "clear":
+                    clear = True
+                elif kind != "set":
+                    raise HTTPException(status_code=400, detail="配额百分比无法识别")
+                else:
+                    # String tokens follow Telegram: 16 and 0.16 both mean 16%.
+                    fraction = parsed
+            else:
+                fraction = quota_fraction_from_human_percent(float(body.quota_percent))
+                if fraction is None:
+                    raise HTTPException(status_code=400, detail="配额百分比无法识别")
+        try:
+            return backend.set_quota(
+                strategy_id,
+                quota_fraction=fraction,
+                clear=clear,
+                reason=body.reason,
+            )
         except KeyError as exc:
             raise HTTPException(
                 status_code=404,
@@ -226,7 +355,11 @@ def create_app(
     if static_dir is not None:
         static_path = Path(static_dir)
         if static_path.is_dir():
-            app.mount("/", StaticFiles(directory=static_path, html=True), name="console-ui")
+            app.mount(
+                "/",
+                NextExportStaticFiles(directory=static_path, html=True),
+                name="console-ui",
+            )
 
     return app
 
