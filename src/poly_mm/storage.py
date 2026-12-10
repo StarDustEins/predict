@@ -270,7 +270,9 @@ def _opt_round(val: float | None, digits: int) -> float | None:
     return round(float(val), digits) if val is not None else None
 
 
-def _redacted_dsn(dsn: str) -> str:
+def _redacted_dsn(dsn: str | None) -> str:
+    if not dsn:
+        return "<default>"
     if "://" not in dsn:
         return dsn
     scheme, rest = dsn.split("://", 1)
@@ -281,7 +283,7 @@ def _redacted_dsn(dsn: str) -> str:
     return f"{scheme}://{user}:***@{host}"
 
 
-def _try_connect(dsn: str) -> psycopg.Connection | None:
+def _try_connect(dsn: str | None) -> psycopg.Connection | None:
     """Open a read connection, returning None (logged) when PG is unreachable.
 
     Phase-1 defect fix: the schema is ensured on the read connection so a
@@ -291,12 +293,12 @@ def _try_connect(dsn: str) -> psycopg.Connection | None:
     try:
         conn = db.connect(dsn)
     except psycopg.Error as exc:
-        logger.warning("PG connect failed (%s): %s", _redacted_dsn(dsn), exc)
+        logger.warning("PG connect failed (%s): %s", _redacted_dsn(db.resolve_dsn(dsn)), exc)
         return None
     try:
         db.ensure_schema(conn)
     except psycopg.Error as exc:
-        logger.warning("PG ensure_schema failed (%s): %s", _redacted_dsn(dsn), exc)
+        logger.warning("PG ensure_schema failed (%s): %s", _redacted_dsn(db.resolve_dsn(dsn)), exc)
         conn.close()
         return None
     return conn

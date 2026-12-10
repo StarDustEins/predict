@@ -1276,12 +1276,32 @@ def stats(
         typer.Option("--symbol", help="Optional symbol filter (e.g. BTC, ETH)."),
     ] = None,
 ) -> None:
-    """Query PG trade history and window PnL summary (safe while bot is running)."""
+    """Query PG trade history and window PnL summary (safe while bot is running).
+
+    Without ``--mode``, LIVE and PAPER are rendered as separate tables so
+    paper PnL never blends into live statistics.
+    """
+    if mode is None:
+        for m in ("LIVE", "PAPER"):
+            _stats_table(db=db, mode=m, symbol=symbol)
+        return
+    _stats_table(db=db, mode=mode.upper(), symbol=symbol)
+
+
+def _stats_table(*, db: str | None, mode: str, symbol: str | None) -> None:
+    """Render one stats table for a single mode (never mixes modes)."""
+    from poly_mm.db import resolve_dsn
+
+    dsn = db or resolve_dsn()
+    dsn_display = dsn
+    if "://" in dsn_display and "@" in dsn_display:
+        scheme, rest = dsn_display.split("://", 1)
+        creds, host = rest.split("@", 1)
+        dsn_display = f"{scheme}://{creds.split(':', 1)[0]}:***@{host}"
+
     res = TradeStore.query_summary(db, mode=mode, symbol=symbol)
     if not res.get("exists"):
-        from poly_mm.db import resolve_dsn
-
-        console.print(f"[red]PostgreSQL ledger unreachable or empty:[/red] {db or resolve_dsn()}")
+        console.print(f"[red]PostgreSQL ledger unreachable or empty:[/red] {dsn_display}")
         raise typer.Exit(code=1)
 
     w = res["windows"]
@@ -1299,12 +1319,12 @@ def stats(
 
     filter_parts = [
         p
-        for p in (mode.upper() if mode else None, symbol.upper() if symbol else None)
+        for p in (mode, symbol.upper() if symbol else None)
         if p
     ]
     title_suffix = f" [{' '.join(filter_parts)}]" if filter_parts else ""
     table = Table(
-        title=f"PG Trade Ledger ({db or resolve_dsn()}){title_suffix}",
+        title=f"PG Trade Ledger ({dsn_display}){title_suffix}",
         show_header=True,
         header_style="bold cyan",
     )

@@ -90,7 +90,8 @@ export default function OverviewPage() {
     markUpdated,
   } = useTerminal();
 
-  const [mode, setMode] = React.useState<ModeFilter>("ALL");
+  // 默认展示实盘统计：纸盘盈亏不得混入实盘口径，「全部」需用户显式切换。
+  const [mode, setMode] = React.useState<ModeFilter>("LIVE");
   const [data, setData] = React.useState<OverviewResponse | null>(null);
   const [loading, setLoading] = React.useState<boolean>(true);
 
