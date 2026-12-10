@@ -388,7 +388,12 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
               activeDot={false}
               isAnimationActive={false}
             />
-            <Scatter data={points} isAnimationActive={false} shape={circleShape} />
+            {/* Recharts Scatter falls back to the chart-level (kline) data
+                when its own data is empty, rendering one default-gray dot
+                per candle. Never render it with zero actions. */}
+            {points.length > 0 && (
+              <Scatter data={points} isAnimationActive={false} shape={circleShape} />
+            )}
             <Customized component={MetricsCapture} onOffset={handlePlotOffset} />
           </ComposedChart>
         </ResponsiveContainer>
