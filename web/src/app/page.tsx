@@ -4,10 +4,8 @@ import * as React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
-  Activity,
   ArrowUpRight,
   Check,
-  Cpu,
   Layers,
   PiggyBank,
   RotateCcw,
@@ -86,18 +84,6 @@ function dayKeyOf(tsBj: string | undefined): string {
   if (!tsBj) return "";
   const m = tsBj.match(/^(?:\d{4}-)?(\d{2}-\d{2})/);
   return m ? m[1] : "";
-}
-
-/** 服务启动时间（ISO UTC）→ 北京时间 "HH:MM"。 */
-function sessionStartLabel(isoUtc: string): string {
-  const d = new Date(isoUtc);
-  if (Number.isNaN(d.getTime())) return "—";
-  return d.toLocaleTimeString("zh-CN", {
-    hour12: false,
-    hour: "2-digit",
-    minute: "2-digit",
-    timeZone: "Asia/Shanghai",
-  });
 }
 
 /** 取不晚于 ts 的最后一根 K 线收盘价（成交点纵轴回退值）。 */
@@ -355,17 +341,18 @@ export default function OverviewPage() {
   }, [curve]);
 
   const maxDrawdown = React.useMemo(
-    () => curve.reduce((m, p) => Math.min(m, p.drawdown), 0),
+    () => curve.reduce((m, p) => Math.max(m, Math.abs(p.drawdown)), 0),
     [curve]
   );
-  const currentDrawdown = curve.length > 0 ? curve[curve.length - 1].drawdown : 0;
+  const currentDrawdown =
+    curve.length > 0 ? Math.abs(curve[curve.length - 1].drawdown) : 0;
 
   return (
     <div className="space-y-5">
       {/* 顶部 KPI 统计卡片行 */}
       <section
         aria-label="关键绩效指标"
-        className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-7"
+        className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5"
       >
         <StatTile
           label="总权益"
@@ -399,42 +386,6 @@ export default function OverviewPage() {
           {kpis ? (
             <span className={pnlColorClass(kpis.net_pnl)}>
               {formatUsd(kpis.net_pnl, { signed: true })}
-            </span>
-          ) : (
-            "—"
-          )}
-        </StatTile>
-
-        <StatTile
-          label="本轮盈亏"
-          icon={Activity}
-          loading={loading || !kpis}
-          sub={
-            kpis && kpis.session_started_at_utc
-              ? `自启动 ${sessionStartLabel(kpis.session_started_at_utc)} · 纸盘 ${formatUsd(kpis.session_paper_net_pnl, { signed: true })}`
-              : kpis
-                ? "本轮统计不可用"
-                : undefined
-          }
-        >
-          {kpis ? (
-            <span
-              className={pnlColorClass(
-                mode === "PAPER"
-                  ? kpis.session_paper_net_pnl
-                  : mode === "ALL"
-                    ? kpis.session_live_net_pnl + kpis.session_paper_net_pnl
-                    : kpis.session_live_net_pnl
-              )}
-            >
-              {formatUsd(
-                mode === "PAPER"
-                  ? kpis.session_paper_net_pnl
-                  : mode === "ALL"
-                    ? kpis.session_live_net_pnl + kpis.session_paper_net_pnl
-                    : kpis.session_live_net_pnl,
-                { signed: true }
-              )}
             </span>
           ) : (
             "—"
@@ -484,24 +435,6 @@ export default function OverviewPage() {
           <span className="text-rose-600 dark:text-rose-400">
             {curve.length > 0 ? formatUsd(maxDrawdown) : "—"}
           </span>
-        </StatTile>
-
-        <StatTile
-          label="运行策略"
-          icon={Cpu}
-          loading={loading || !kpis}
-          sub={kpis ? `${formatInt(kpis.open_checkpoints)} 个开放检查点` : undefined}
-        >
-          {kpis ? (
-            <>
-              {formatInt(kpis.live_strategy_count)}
-              <span className="ml-1 text-xs font-normal text-muted-foreground">
-                实盘 / {formatInt(kpis.paper_strategy_count)} 纸盘
-              </span>
-            </>
-          ) : (
-            "—"
-          )}
         </StatTile>
       </section>
 
