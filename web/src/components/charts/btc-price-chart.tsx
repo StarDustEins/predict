@@ -96,21 +96,83 @@ function MetricsCapture(
   return null;
 }
 
-function circleShape(props: {
+type PredictionResult = "win" | "loss" | "pending";
+
+function predictionResult(action: {
+  outcome: string;
+  windowWinner?: string;
+}): PredictionResult {
+  if (!action.windowWinner) return "pending";
+  return action.outcome.toUpperCase() === action.windowWinner.toUpperCase()
+    ? "win"
+    : "loss";
+}
+
+function actionShape(props: {
   cx?: number;
   cy?: number;
   payload?: ChartActionDatum;
 }) {
   const { cx = 0, cy = 0, payload } = props;
+  const color = payload?.color ?? "#94a3b8";
+  const res = payload ? predictionResult(payload) : "pending";
+  if (res === "win") {
+    return (
+      <g>
+        <circle
+          cx={cx}
+          cy={cy}
+          r={6}
+          fill="rgba(34, 197, 94, 0.16)"
+          stroke="#22c55e"
+          strokeWidth={1.75}
+        />
+        <circle cx={cx} cy={cy} r={3.3} fill={color} />
+      </g>
+    );
+  }
+  if (res === "loss") {
+    const d = 2.6;
+    return (
+      <g>
+        <circle
+          cx={cx}
+          cy={cy}
+          r={6}
+          fill="rgba(244, 63, 94, 0.16)"
+          stroke="#f43f5e"
+          strokeWidth={1.75}
+        />
+        <circle cx={cx} cy={cy} r={3} fill={color} fillOpacity={0.65} />
+        <line
+          x1={cx - d}
+          y1={cy - d}
+          x2={cx + d}
+          y2={cy + d}
+          stroke="#f43f5e"
+          strokeWidth={1.8}
+          strokeLinecap="round"
+        />
+        <line
+          x1={cx + d}
+          y1={cy - d}
+          x2={cx - d}
+          y2={cy + d}
+          stroke="#f43f5e"
+          strokeWidth={1.8}
+          strokeLinecap="round"
+        />
+      </g>
+    );
+  }
   return (
     <circle
       cx={cx}
       cy={cy}
-      r={4}
-      fill={payload?.color ?? "#94a3b8"}
-      fillOpacity={0.92}
-      stroke="var(--card)"
-      strokeWidth={1.2}
+      r={4.5}
+      fill="var(--card)"
+      stroke={color}
+      strokeWidth={1.75}
     />
   );
 }
@@ -234,6 +296,9 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
     yDomain,
     hoverWindowMs,
     showDateAxis,
+    winCount,
+    lossCount,
+    pendingCount,
   } = React.useMemo(() => {
     const linesMinor: number[] = [];
     const linesMajor: number[] = [];
@@ -302,6 +367,15 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
     }));
     const hoverWindowMs = Math.max(120_000, stepMs * 1.5);
     const showDateAxis = spanMs > 26 * 3_600_000;
+    let winCount = 0;
+    let lossCount = 0;
+    let pendingCount = 0;
+    for (const a of actions) {
+      const r = predictionResult(a);
+      if (r === "win") winCount += 1;
+      else if (r === "loss") lossCount += 1;
+      else pendingCount += 1;
+    }
     return {
       points,
       linesMinor,
@@ -311,6 +385,9 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
       yDomain,
       hoverWindowMs,
       showDateAxis,
+      winCount,
+      lossCount,
+      pendingCount,
     };
   }, [actions, klines]);
 
@@ -444,7 +521,7 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
                 when its own data is empty, rendering one default-gray dot
                 per candle. Never render it with zero actions. */}
             {points.length > 0 && (
-              <Scatter data={points} isAnimationActive={false} shape={circleShape} />
+              <Scatter data={points} isAnimationActive={false} shape={actionShape} />
             )}
             <Customized component={MetricsCapture} onOffset={handlePlotOffset} />
           </ComposedChart>
@@ -464,18 +541,30 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
                 (1 - (a.price - yDomain[0]) / (yDomain[1] - yDomain[0])) *
                   plotOffset.height;
               const yAxis = plotOffset.top + plotOffset.height;
+              const res = predictionResult(a);
+              const topColor =
+                res === "win" ? "#22c55e" : res === "loss" ? "#f43f5e" : a.color;
               return (
-                <line
-                  key={`${a.strategyId}-${a.ts}`}
-                  x1={x}
-                  y1={yPrice}
-                  x2={x}
-                  y2={yAxis}
-                  stroke={a.color}
-                  strokeOpacity={0.45}
-                  strokeWidth={1}
-                  strokeDasharray="3 3"
-                />
+                <g key={`${a.strategyId}-${a.ts}`}>
+                  <line
+                    x1={x}
+                    y1={yPrice}
+                    x2={x}
+                    y2={yAxis}
+                    stroke={a.color}
+                    strokeOpacity={res === "loss" ? 0.35 : 0.55}
+                    strokeWidth={1}
+                    strokeDasharray="3 3"
+                  />
+                  <circle
+                    cx={x}
+                    cy={yPrice}
+                    r={res === "pending" ? 2.4 : 3}
+                    fill={res === "pending" ? "var(--card)" : topColor}
+                    stroke={res === "pending" ? a.color : "var(--card)"}
+                    strokeWidth={res === "pending" ? 1.4 : 1}
+                  />
+                </g>
               );
             })}
           </svg>
@@ -494,8 +583,19 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
         )}
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
-        <span>
-          <span className="text-foreground">●</span> 下单（策略色，轴上圆点 + 虚线到当时价格）· 悬停看结果
+        <span className="inline-flex items-center gap-1.5">
+          <span className="inline-block h-2.5 w-2.5 rounded-full border-2 border-emerald-500 bg-emerald-500/20" />
+          买对 ({winCount})
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="inline-flex h-2.5 w-2.5 items-center justify-center rounded-full border-2 border-rose-500 bg-rose-500/20 text-[8px] font-bold leading-none text-rose-500">
+            ×
+          </span>
+          买错 ({lossCount})
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="inline-block h-2.5 w-2.5 rounded-full border-2 border-muted-foreground/70" />
+          未结算 ({pendingCount})
         </span>
         <span className="inline-flex items-center gap-1">
           <span className="inline-block h-0 w-4 border-t border-dashed border-muted-foreground/50" />
@@ -506,6 +606,9 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
           {majorLabel}
         </span>
         <span className="ml-auto font-mono tabular-nums">
+          {winCount + lossCount > 0
+            ? `胜率 ${((winCount / (winCount + lossCount)) * 100).toFixed(1)}% · `
+            : ""}
           {actions.length} 笔标注
         </span>
       </div>
