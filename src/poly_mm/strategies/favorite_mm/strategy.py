@@ -11,6 +11,7 @@ from poly_mm.strategies.base import BasePolymarketStrategy
 class FavoriteMMStrategy(BasePolymarketStrategy):
     """Buy-only favorite-side market maker using Binance spot fair-value pricing."""
 
+    STRATEGY_VERSION: ClassVar[str] = "1.0.0"
     STRATEGY_TYPE: ClassVar[str] = "favorite_mm"
     DEFAULT_LABEL: ClassVar[str] = "Favorite-MM"
     REQUIRES_BINANCE_FEED: ClassVar[bool] = True

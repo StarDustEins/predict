@@ -32,7 +32,6 @@ import math
 import os
 import platform
 import socket
-import sqlite3
 import ssl
 import statistics
 import sys
@@ -44,6 +43,11 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+import psycopg
+
+from poly_mm.db import connect as pg_connect
+from poly_mm.db import resolve_dsn
 
 # Optional extras (auto-detected when running inside poly-mm venv)
 try:
@@ -932,22 +936,22 @@ def _run_safe_order_probe(
 
 
 # ---------------------------------------------------------------------------
-# Layer 5: Live SQLite order_events Comparison
+# Layer 5: Live PG order_events Comparison
 # ---------------------------------------------------------------------------
 
 
-def analyze_live_db(db_path: str | None) -> dict[str, Any]:
-    if not db_path:
+def analyze_live_db(dsn: str | None) -> dict[str, Any]:
+    if not dsn:
         return {"available": False}
-    p = Path(db_path)
-    if not p.is_file():
-        return {"available": False, "reason": f"DB not found: {p}"}
 
-    conn: sqlite3.Connection | None = None
+    conn: psycopg.Connection | None = None
     try:
-        conn = sqlite3.connect(f"file:{p.resolve()}?mode=ro", uri=True, timeout=2.0)
+        conn = pg_connect(dsn)
         tables = {
-            r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            r[0]
+            for r in conn.execute(
+                "SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = current_schema()"
+            )
         }
         if "order_events" not in tables:
             return {"available": False, "reason": "No order_events table"}
@@ -955,7 +959,7 @@ def analyze_live_db(db_path: str | None) -> dict[str, Any]:
         for ev in ("ACCEPTED", "CANCELED", "FILLED", "REJECTED"):
             rows = conn.execute(
                 "SELECT latency_ms FROM order_events "
-                "WHERE event_type = ? AND latency_ms IS NOT NULL",
+                "WHERE event_type = %s AND latency_ms IS NOT NULL",
                 (ev,),
             ).fetchall()
             vals = [float(r[0]) for r in rows]
@@ -965,12 +969,12 @@ def analyze_live_db(db_path: str | None) -> dict[str, Any]:
         for ev in ("ACCEPTED", "CANCELED"):
             rows = conn.execute(
                 "SELECT latency_ms FROM order_events "
-                "WHERE event_type = ? AND intent = 'BUILD' AND latency_ms IS NOT NULL",
+                "WHERE event_type = %s AND intent = 'BUILD' AND latency_ms IS NOT NULL",
                 (ev,),
             ).fetchall()
             by_type[f"{ev}_BUILD"] = asdict(Stats.from_samples([float(r[0]) for r in rows]))
-        return {"available": True, "db_path": str(p), "events": by_type}
-    except sqlite3.Error as exc:
+        return {"available": True, "db_path": dsn, "events": by_type}
+    except psycopg.Error as exc:
         return {"available": False, "reason": str(exc)}
     finally:
         if conn is not None:
@@ -1309,7 +1313,7 @@ def main() -> int:
         "--db-path",
         type=str,
         default=None,
-        help="Optional SQLite trades.db path to compare live Nautilus order_events latency.",
+        help="Optional ledger DSN to compare live Nautilus order_events latency.",
     )
     parser.add_argument("--json-out", type=str, default=None, help="Save full JSON report to path.")
     parser.add_argument(
@@ -1352,7 +1356,7 @@ def main() -> int:
         if probe_slug:
             auth_res["order_probe_market"] = probe_slug
 
-    db_res = analyze_live_db(args.db_path)
+    db_res = analyze_live_db(resolve_dsn(args.db_path))
 
     report: dict[str, Any] = {
         "timestamp_utc": datetime.now(UTC).isoformat(),

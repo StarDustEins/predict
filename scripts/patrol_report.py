@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Read-only overnight patrol & execution telemetry CLI for poly-mm SQLite WAL databases.
+"""Read-only overnight patrol & execution telemetry CLI for the poly-mm PG ledger.
 
-Works locally against snapshot DBs and remotely on gcp-eu6 against live WAL writers
-using strictly read-only SQLite URI mode (``?mode=ro`` — zero write locks).
+Reads the PostgreSQL/TimescaleDB ledger via ``poly_mm.db.connect`` (DSN via
+``--live-db``/``--paper-db`` or the ``POLY_MM_PG_DSN`` env var). Concurrent
+readers never block writers — MVCC gives each patrol run a consistent
+snapshot with zero locks.
 """
 
 from __future__ import annotations
@@ -10,16 +12,20 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import sqlite3
 import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
-DEFAULT_LIVE_DB = Path("/var/lib/poly-mm/trades.db")
+import psycopg
+from psycopg.rows import dict_row
+
+from poly_mm.db import connect as pg_connect
+from poly_mm.db import resolve_dsn
+
+DEFAULT_LIVE_DSN = resolve_dsn(None)
 DEFAULT_SINCE_HOURS = 24.0
 DEFAULT_MAX_SESSION_LOSS = 15.0
 DEFAULT_STALE_TAPE_SEC = 300.0
@@ -80,19 +86,26 @@ def _parse_utc(ts_raw: str | None) -> datetime | None:
     return dt.astimezone(UTC)
 
 
-def _open_readonly(db_path: Path) -> sqlite3.Connection:
-    """Open SQLite DB strictly read-only with URI mode so WAL writers are never blocked."""
-    if not db_path.exists():
-        msg = f"SQLite DB not found: {db_path}"
-        raise FileNotFoundError(msg)
-    encoded = quote(str(db_path.resolve()), safe="/:")
-    conn = sqlite3.connect(f"file:{encoded}?mode=ro", uri=True, timeout=5.0)
-    conn.row_factory = sqlite3.Row
+def _open_readonly(dsn: str) -> psycopg.Connection:
+    """Open the PG ledger read connection; raise FileNotFoundError when unreachable."""
+    try:
+        conn = pg_connect(dsn)
+    except psycopg.Error as exc:
+        msg = f"PostgreSQL ledger not reachable: {dsn} ({exc})"
+        raise FileNotFoundError(msg) from exc
+    conn.row_factory = dict_row
     return conn
 
 
-def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
-    return {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+def _table_columns(conn: psycopg.Connection, table: str) -> set[str]:
+    return {
+        str(r["column_name"])
+        for r in conn.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = %s",
+            (table,),
+        ).fetchall()
+    }
 
 
 def _strategy_display(strategy_id: str, mode: str, symbol: str, interval_mins: int) -> str:
@@ -268,20 +281,21 @@ def _compute_tp_lock_impact(
 
 
 def _analyze_db(
-    db_path: Path,
+    dsn: str,
     *,
     role: str,
     since_dt: datetime,
     now_utc: datetime,
 ) -> dict[str, Any]:
-    """Extract strategy performance, execution quality, and tape telemetry from one SQLite DB."""
+    """Extract strategy performance, execution quality, and tape telemetry from the PG ledger."""
     since_ms = int(since_dt.timestamp() * 1000)
-    conn = _open_readonly(db_path)
+    conn = _open_readonly(dsn)
     try:
         tables = {
-            str(r[0])
+            str(r["tablename"])
             for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
+                "SELECT tablename FROM pg_catalog.pg_tables "
+                "WHERE schemaname = current_schema()"
             ).fetchall()
         }
 
@@ -434,11 +448,11 @@ def _analyze_db(
             oe_rows = conn.execute(
                 f"SELECT ts_ms, {sid_expr}, symbol, interval_mins, event_type, intent, "
                 f"reason, latency_ms, {adv_expr} "
-                "FROM order_events WHERE ts_ms >= ? ORDER BY id",
+                "FROM order_events WHERE ts_ms >= %s ORDER BY id",
                 (since_ms,),
             ).fetchall()
 
-            oe_grouped: dict[str, list[sqlite3.Row]] = defaultdict(list)
+            oe_grouped: dict[str, list[dict_row]] = defaultdict(list)
             for r in oe_rows:
                 disp = _strategy_display(
                     str(r["strategy_id"] or ""),
@@ -558,7 +572,7 @@ def _analyze_db(
                 "    THEN dn_ask - dn_bid END) AS avg_dn_spd, "
                 "AVG(sigma_1m_bps) AS avg_sigma, "
                 f"100.0 * AVG({eth_expr}) AS eth_ready_pct "
-                "FROM market_tape WHERE ts_ms >= ? "
+                "FROM market_tape WHERE ts_ms >= %s "
                 "GROUP BY strategy_id, symbol, interval_mins "
                 "ORDER BY strategy_id, symbol, interval_mins",
                 (since_ms,),
@@ -639,7 +653,7 @@ def _analyze_db(
 
         return {
             "role": role,
-            "db_path": str(db_path),
+            "dsn": dsn,
             "tables": sorted(tables),
             "strategies": strategies,
             "execution": exec_by_strategy,
@@ -872,14 +886,14 @@ def _evaluate_health_flags(
 
 
 def build_patrol_report(
-    live_db: Path,
+    live_dsn: str,
     *,
-    paper_db: Path | None = None,
+    paper_dsn: str | None = None,
     since_hours: float = DEFAULT_SINCE_HOURS,
     thresholds: Thresholds | None = None,
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
-    """Build complete structured patrol telemetry report from read-only SQLite DBs."""
+    """Build complete structured patrol telemetry report from the PG ledger."""
     if since_hours <= 0.0:
         msg = f"since_hours must be > 0, got {since_hours}"
         raise ValueError(msg)
@@ -888,10 +902,10 @@ def build_patrol_report(
     since_dt = ref_now - timedelta(hours=since_hours)
     th = thresholds if thresholds is not None else Thresholds()
 
-    live_data = _analyze_db(live_db, role="LIVE", since_dt=since_dt, now_utc=ref_now)
+    live_data = _analyze_db(live_dsn, role="LIVE", since_dt=since_dt, now_utc=ref_now)
     paper_data = (
-        _analyze_db(paper_db, role="PAPER", since_dt=since_dt, now_utc=ref_now)
-        if paper_db is not None
+        _analyze_db(paper_dsn, role="PAPER", since_dt=since_dt, now_utc=ref_now)
+        if paper_dsn is not None
         else None
     )
 
@@ -940,9 +954,9 @@ def render_text(report: dict[str, Any]) -> str:
         f"=== POLY-MM OVERNIGHT PATROL REPORT [{status}] "
         f"(since={since_h:g}h | generated={report['generated_at_utc'][:19]}Z) ==="
     )
-    lines.append(f"Live DB : {report['live']['db_path']}")
+    lines.append(f"Live DSN: {report['live']['dsn']}")
     if report["paper"] is not None:
-        lines.append(f"Paper DB: {report['paper']['db_path']}")
+        lines.append(f"Paper DSN: {report['paper']['dsn']}")
 
     # 1. Health flags upfront so operators see alerts immediately
     lines.append("\n--- 1. Automated Health Flags ---")
@@ -1083,10 +1097,10 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append(
         f"- **Generated (UTC)**: `{report['generated_at_utc']}`\n"
         f"- **Lookback Window**: last `{since_h:g}h` (since `{report['since_utc']}`)\n"
-        f"- **Live DB**: `{report['live']['db_path']}`"
+        f"- **Live DSN**: `{report['live']['dsn']}`"
     )
     if report["paper"] is not None:
-        lines.append(f"- **Paper DB**: `{report['paper']['db_path']}`")
+        lines.append(f"- **Paper DSN**: `{report['paper']['dsn']}`")
     lines.append("")
 
     lines.append("## 1. Automated Health Flags")
@@ -1206,20 +1220,20 @@ def render_markdown(report: dict[str, Any]) -> str:
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Read-only overnight patrol & execution telemetry report for poly-mm SQLite DBs."
+            "Read-only overnight patrol & execution telemetry report for the poly-mm PG ledger."
         )
     )
     parser.add_argument(
         "--live-db",
-        type=Path,
-        default=DEFAULT_LIVE_DB,
-        help=f"Path to live SQLite WAL DB (default: {DEFAULT_LIVE_DB})",
+        type=str,
+        default=DEFAULT_LIVE_DSN,
+        help="PostgreSQL DSN of the live ledger (default: POLY_MM_PG_DSN env or local TimescaleDB)",
     )
     parser.add_argument(
         "--paper-db",
-        type=Path,
+        type=str,
         default=None,
-        help="Optional path to paper SQLite WAL DB",
+        help="Optional PostgreSQL DSN of the paper ledger",
     )
     parser.add_argument(
         "--since-hours",
@@ -1282,7 +1296,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         report = build_patrol_report(
             args.live_db,
-            paper_db=args.paper_db,
+            paper_dsn=args.paper_db,
             since_hours=float(args.since_hours),
             thresholds=thresholds,
             now_utc=now_dt,

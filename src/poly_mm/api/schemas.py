@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-DataSource = Literal["sqlite", "demo"]
+DataSource = Literal["pg", "demo"]
 ModeFilter = Literal["ALL", "LIVE", "PAPER"]
 TradesTab = Literal["windows", "fills"]
 
@@ -16,7 +16,7 @@ class HealthResponse(BaseModel):
     version: str
     service_name: str
     data_source: DataSource
-    db_path: str
+    db_path: str | None = None
     db_exists: bool
     manifest_path: str
     timestamp_utc: str

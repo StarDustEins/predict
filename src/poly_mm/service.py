@@ -14,7 +14,7 @@ import asyncio
 import contextlib
 import gc
 import json
-import sqlite3
+import logging
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -23,6 +23,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+import psycopg
 from nautilus_trader.common import Environment
 from nautilus_trader.model import InstrumentId, StrategyId
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -31,6 +32,7 @@ from rich.table import Table
 
 from poly_mm.chop_regime import ChopRegimeMonitor
 from poly_mm.config import BuyOnlyMMConfig, StrategyParams, load_params
+from poly_mm.db import resolve_dsn
 from poly_mm.intel import MarketIntelConfig, MarketIntelHub
 from poly_mm.ma_regime import ALL_TIMEFRAMES, MultiTimeframeMAEngine
 from poly_mm.ma_warmup import (
@@ -153,7 +155,7 @@ def _slot_min_operable_floor_usdc(params: StrategyParams) -> float:
     ``SMALL_LOSS`` or ``WARMUP`` do not get starved into ``PAUSE=insufficient_affordable_cash``.
     Returns ``0.0`` when no SL hedge headroom above the default order floor is required.
     """
-    if params.strategy_type in (
+    if params.execution_family in (
         "twap_endgame",
         "btc_5m_preopen_mr",
         "convex_reversal",
@@ -277,10 +279,24 @@ class PaperMonitorSpec(BaseModel):
     label: str
     symbol: str
     interval_mins: int = Field(ge=1)
-    db_path: str | None = None
+    pg_dsn: str | None = None
     status_path: str | None = None
     strategy_id: str | None = None
     enabled: bool = True
+    # Deprecated SQLite-era field: accepted for backwards compatibility, logged,
+    # and ignored (the SQLite ledger file is never opened anymore).
+    db_path: str | None = None
+
+    @model_validator(mode="after")
+    def _deprecate_db_path_monitor(self) -> PaperMonitorSpec:
+        if self.db_path:
+            logging.getLogger(__name__).warning(
+                "PaperMonitorSpec.db_path (%s) is deprecated (SQLite ledger removed); "
+                "use pg_dsn instead. The SQLite file will NOT be opened.",
+                self.db_path,
+            )
+            self.db_path = None
+        return self
 
     @field_validator("symbol", mode="before")
     @classmethod
@@ -363,7 +379,7 @@ class ServiceManifest(BaseModel):
     service_name: str = "poly-mm-service"
     mode: Literal["live", "paper"] = "live"
     use_binance_feed: bool = False
-    db_path: str = "/var/lib/poly-mm/trades.db"
+    pg_dsn: str | None = None
     backend: str = "auto"
     log_level: str = "INFO"
     tg_summary_mins: int = Field(default=30, ge=5)
@@ -377,6 +393,9 @@ class ServiceManifest(BaseModel):
     tg_notify_summary: bool = True
     tg_include_paper_monitors: bool = True
     paper_monitors: list[PaperMonitorSpec] = Field(default_factory=list)
+    # Deprecated SQLite-era field: accepted for backwards compatibility, logged,
+    # and ignored (the SQLite ledger file is never opened anymore).
+    db_path: str | None = None
     database: dict[str, Any] | None = None
     streaming: dict[str, Any] | None = None
     portfolio_risk: PortfolioRiskConfig = Field(
@@ -399,6 +418,17 @@ class ServiceManifest(BaseModel):
             msg = f"Invalid backend {v!r}; expected one of {sorted(_VALID_BACKENDS)}"
             raise ValueError(msg)
         return cleaned
+
+    @model_validator(mode="after")
+    def _deprecate_db_path(self) -> ServiceManifest:
+        if self.db_path:
+            logging.getLogger(__name__).warning(
+                "ServiceManifest.db_path (%s) is deprecated (SQLite ledger removed); "
+                "use pg_dsn instead. Falling back to POLY_MM_PG_DSN / local default.",
+                self.db_path,
+            )
+            self.db_path = None
+        return self
 
     @model_validator(mode="after")
     def _validate_non_empty(self) -> ServiceManifest:
@@ -459,11 +489,6 @@ def load_service_manifest(path: str | Path) -> ServiceManifest:
     resolved_monitors = [
         mon.model_copy(
             update={
-                "db_path": (
-                    _resolve_manifest_config_path(mon.db_path, manifest_dir)
-                    if mon.db_path
-                    else None
-                ),
                 "status_path": (
                     _resolve_manifest_config_path(mon.status_path, manifest_dir)
                     if mon.status_path
@@ -480,43 +505,35 @@ def load_service_manifest(path: str | Path) -> ServiceManifest:
 
 def _read_paper_monitor_stats(mon: PaperMonitorSpec) -> tuple[int, int, float]:
     """Read cumulative ``(wins, losses, pnl)`` for a paper monitor fail-open and read-only."""
-    if mon.db_path:
-        db_file = Path(mon.db_path)
-        if db_file.is_file():
-            conn: sqlite3.Connection | None = None
-            try:
-                conn = sqlite3.connect(
-                    f"file:{db_file.resolve()}?mode=ro",
-                    uri=True,
-                    timeout=2.0,
-                )
-                cols = {
-                    row[1]
-                    for row in conn.execute("PRAGMA table_info(window_results)").fetchall()
-                }
-                where = ["UPPER(mode) = 'PAPER'", "UPPER(symbol) = ?", "interval_mins = ?"]
-                params: list[Any] = [mon.symbol.upper(), int(mon.interval_mins)]
-                if mon.strategy_id and "strategy_id" in cols:
-                    where.append("strategy_id = ?")
-                    params.append(mon.strategy_id)
-                row = conn.execute(
-                    f"""
-                    SELECT
-                        COALESCE(SUM(CASE WHEN net_pnl > 1e-6 THEN 1 ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN net_pnl < -1e-6 THEN 1 ELSE 0 END), 0),
-                        COALESCE(SUM(net_pnl), 0.0)
-                    FROM window_results
-                    WHERE {' AND '.join(where)}
-                    """,
-                    params,
-                ).fetchone()
-                if row is not None:
-                    return int(row[0] or 0), int(row[1] or 0), float(row[2] or 0.0)
-            except sqlite3.Error:
-                pass
-            finally:
-                if conn is not None:
-                    conn.close()
+    if mon.pg_dsn:
+        conn: Any | None = None
+        try:
+            from poly_mm.db import connect as pg_connect
+
+            conn = pg_connect(mon.pg_dsn)
+            where = ["UPPER(mode) = 'PAPER'", "UPPER(symbol) = %s", "interval_mins = %s"]
+            params: list[Any] = [mon.symbol.upper(), int(mon.interval_mins)]
+            if mon.strategy_id:
+                where.append("strategy_id = %s")
+                params.append(mon.strategy_id)
+            row = conn.execute(
+                f"""
+                SELECT
+                    COALESCE(SUM(CASE WHEN net_pnl > 1e-6 THEN 1 ELSE 0 END), 0) AS wins,
+                    COALESCE(SUM(CASE WHEN net_pnl < -1e-6 THEN 1 ELSE 0 END), 0) AS losses,
+                    COALESCE(SUM(net_pnl), 0.0) AS pnl
+                FROM window_results
+                WHERE {' AND '.join(where)}
+                """,
+                params,
+            ).fetchone()
+            if row is not None:
+                return int(row[0] or 0), int(row[1] or 0), float(row[2] or 0.0)
+        except psycopg.Error:
+            pass
+        finally:
+            if conn is not None:
+                conn.close()
 
     if mon.status_path:
         status_file = Path(mon.status_path)
@@ -1016,7 +1033,7 @@ class MultiStrategyRuntime:
     tg_notify_summary: bool = True
     tg_include_paper_monitors: bool = True
     paper_monitors: list[PaperMonitorSpec] = field(default_factory=list)
-    db_path: Path | None = None
+    pg_dsn: str | None = None
     manifest_path: Path | None = None
     portfolio_risk: PortfolioRiskConfig = field(
         default_factory=lambda: PortfolioRiskConfig(enabled=False)
@@ -1178,7 +1195,7 @@ class MultiStrategyRuntime:
         tape_enabled = [p for p in params_list if p.record_market_tape]
         table.add_row(
             "Market Tape",
-            f"Enabled ({tape_enabled[0].record_market_tape_interval_ms}ms SQLite WAL)"
+            f"Enabled ({tape_enabled[0].record_market_tape_interval_ms}ms PG ledger)"
             if tape_enabled
             else "Disabled",
         )
@@ -1345,10 +1362,10 @@ class MultiStrategyRuntime:
                     return eq
         return self._current_free_usdc()
 
-    def _effective_db_path(self) -> Path | None:
+    def _effective_dsn(self) -> str | None:
         if self.store is not None:
-            return self.store.db_path
-        return self.db_path
+            return self.store.dsn
+        return self.pg_dsn
 
     def rebalance_portfolio_risk(
         self,
@@ -1368,12 +1385,8 @@ class MultiStrategyRuntime:
             self.apply_persisted_operator_controls()
             return None
 
-        db_path = self._effective_db_path()
-        prev_states = (
-            TradeStore.query_strategy_risk_states(db_path)
-            if db_path is not None and db_path.exists()
-            else {}
-        )
+        dsn = self._effective_dsn()
+        prev_states = TradeStore.query_strategy_risk_states(dsn) if dsn is not None else {}
 
         # Normalize base weights if manifest omits allocated_budget_pct on any live slot
         raw_bases = [
@@ -1392,9 +1405,9 @@ class MultiStrategyRuntime:
             sid = str(slot.strategy_id)
             prev = prev_states.get(sid)
             min_floor_usdc = _slot_min_operable_floor_usdc(slot.params)
-            if db_path is not None and db_path.exists():
+            if dsn is not None:
                 m = TradeStore.build_strategy_performance_metrics(
-                    db_path,
+                    dsn,
                     strategy_id=sid,
                     label=slot.label or sid,
                     base_weight_pct=base_w,
@@ -1440,9 +1453,9 @@ class MultiStrategyRuntime:
                     demoted_to_paper=dec.demoted_to_paper,
                     reason=dec.reason,
                 )
-            if persist and db_path is not None:
+            if persist and dsn is not None:
                 TradeStore.upsert_strategy_risk_state(
-                    db_path,
+                    dsn,
                     PersistedRiskState(
                         strategy_id=sid,
                         tier=dec.tier,
@@ -1459,7 +1472,7 @@ class MultiStrategyRuntime:
                 )
                 if dec.changed:
                     TradeStore.record_risk_tier_event(
-                        db_path,
+                        dsn,
                         strategy_id=sid,
                         prev_tier=dec.previous_tier.value if dec.previous_tier else None,
                         new_tier=dec.tier.value,
@@ -1811,13 +1824,13 @@ class MultiStrategyRuntime:
             minute_local=dm.run_minute_local,
             timezone_offset_hours=dm.timezone_offset_hours,
         )
-        db = self._effective_db_path()
-        runs = TradeStore.query_recent_maintenance_runs(db, limit=1) if db is not None else []
+        dsn = self._effective_dsn()
+        runs = TradeStore.query_recent_maintenance_runs(dsn, limit=1) if dsn is not None else []
         lines = [
             f"🕐 {bj_now}",
             f"⏰ 下次自动执行：{next_local.strftime('%m-%d %H:%M')} (每日例行)",
             "📋 例行任务：全量兑换未领盈利 → 净值重算配额 → "
-            "冷热库归档(零删除) → SQLite 热备 → 环境巡检",
+            "冷热库归档(零删除) → PG 备份(pg_dump) → 环境巡检",
         ]
         if runs:
             r = runs[0]
@@ -1850,7 +1863,7 @@ class MultiStrategyRuntime:
 
         report = await run_daily_maintenance(
             config=self.daily_maintenance,
-            db_path=self._effective_db_path(),
+            dsn=self._effective_dsn(),
             manifest_path=self.manifest_path,
             wallet_address=resolve_wallet_address(self.credentials),
             relayer_backend=self.worker.backend if self.worker is not None else None,
@@ -2006,8 +2019,11 @@ class MultiStrategyRuntime:
                 await asyncio.sleep(3.0)
 
     def drain_sentinel_path(self) -> Path | None:
-        db = self._effective_db_path()
-        return (db.parent / "drain.flag") if db is not None else None
+        if self.manifest_path is not None:
+            return Path(self.manifest_path).parent / "drain.flag"
+        if self._effective_dsn() is not None:
+            return Path.cwd() / "drain.flag"
+        return None
 
     def checkpoint_all_live_strategies(self) -> int:
         """Flush open-position checkpoints across all live strategies immediately."""
@@ -2018,14 +2034,14 @@ class MultiStrategyRuntime:
         return saved
 
     def apply_persisted_operator_controls(self) -> None:
-        """Apply SQLite pause/resume flags onto in-memory strategies."""
-        db_path = self._effective_db_path()
-        if db_path is None or not db_path.exists():
+        """Apply PG pause/resume flags onto in-memory strategies."""
+        dsn = self._effective_dsn()
+        if dsn is None:
             return
         sentinel = self.drain_sentinel_path()
         apply_persisted_pause_state(
             self.slots,
-            TradeStore.query_strategy_risk_states(db_path),
+            TradeStore.query_strategy_risk_states(dsn),
             global_drain=bool(sentinel is not None and sentinel.exists()),
             paused_memory=self._operator_paused,
         )
@@ -2037,7 +2053,7 @@ class MultiStrategyRuntime:
             action=action,
             argument=argument,
             slots=self.slots,
-            db_path=self._effective_db_path(),
+            dsn=self._effective_dsn(),
             global_drain=bool(sentinel is not None and sentinel.exists()),
             paused_memory=self._operator_paused,
             small_loss_min_pct=float(self.portfolio_risk.small_loss_min_pct),
@@ -2082,16 +2098,16 @@ class MultiStrategyRuntime:
                 print(f"[OPS] drain watch error: {exc}", file=sys.stderr, flush=True)
 
     async def _telemetry_prune_loop(self) -> None:
-        """Periodically prune old market_tape/order_events and truncate WAL (every 12h)."""
+        """Periodically prune old market_tape/order_events rows (every 12h)."""
         while True:
             await asyncio.sleep(12 * 3600.0)
-            db = self._effective_db_path()
-            if db is None or not db.exists():
+            dsn = self._effective_dsn()
+            if dsn is None:
                 continue
             try:
                 res = await asyncio.to_thread(
                     TradeStore.prune_old_telemetry,
-                    db,
+                    dsn,
                     market_tape_days=7,
                     order_events_days=14,
                     wal_truncate=True,
@@ -2260,7 +2276,7 @@ def build_multi_strategy_runtime(
     dry_run: bool = False,
     use_binance_feed: bool | None = None,
     backend: str | None = None,
-    db_path: str | Path | None = None,
+    pg_dsn: str | None = None,
     log_level: str | None = None,
     tg_enabled: bool = True,
     tg_summary_mins: int | None = None,
@@ -2302,7 +2318,7 @@ def build_multi_strategy_runtime(
                 or (
                     manifest.mode == "live"
                     and smode == "paper"
-                    and p.strategy_type
+                    and p.execution_family
                     not in (
                         "btc_5m_preopen_mr",
                         "twap_endgame",
@@ -2360,22 +2376,22 @@ def build_multi_strategy_runtime(
         else manifest.tg_include_paper_monitors
     )
     eff_log_level = log_level if log_level is not None else manifest.log_level
-    eff_db_path = Path(db_path) if db_path is not None else Path(manifest.db_path)
+    eff_dsn = pg_dsn if pg_dsn is not None else manifest.pg_dsn
 
     notifier = TelegramNotifier.from_env(
         proxy_url=creds.polymarket_proxy_url,
         enabled=(tg_enabled and not dry_run),
     )
-    store = None if (dry_run or manifest.mode == "paper") else TradeStore(eff_db_path)
+    store = None if (dry_run or manifest.mode == "paper") else TradeStore(eff_dsn)
 
     # Load persisted risk states so previously DEMOTED_PAPER live slots boot directly
     # into isolated ShadowPaper mode on restart (zero chance of accidental live orders).
     persisted_risk_states: dict[str, PersistedRiskState] = (
-        TradeStore.query_strategy_risk_states(eff_db_path)
+        TradeStore.query_strategy_risk_states(eff_dsn)
         if (
             manifest.mode == "live"
             and manifest.portfolio_risk.enabled
-            and eff_db_path.exists()
+            and eff_dsn is not None
         )
         else {}
     )
@@ -2524,7 +2540,7 @@ def build_multi_strategy_runtime(
                 p.interval_mins >= 60 or bool((p.almach_btc5m or {}).get("use_har_vol", False))
             )
             if (
-                p.strategy_type
+                p.execution_family
                 in (
                     "btc_1h_har_mr",
                     "btc_5m_preopen_mr",
@@ -2555,6 +2571,7 @@ def build_multi_strategy_runtime(
         eff_label = (
             (slot.label or "").strip()
             or (p.strategy_label or "").strip()
+            or ("Convex-15m-Ask495" if p.strategy_type == "convex_ask495" else None)
             or (
                 "Sniper"
                 if p.strategy_type == "mtf_sniper"
@@ -2870,7 +2887,7 @@ def build_multi_strategy_runtime(
         tg_notify_summary=eff_tg_summary,
         tg_include_paper_monitors=eff_tg_include_paper,
         paper_monitors=list(manifest.enabled_paper_monitors),
-        db_path=eff_db_path,
+        pg_dsn=resolve_dsn(eff_dsn),
         portfolio_risk=manifest.portfolio_risk,
         daily_maintenance=manifest.daily_maintenance,
         intel_hub=intel_hub,

@@ -82,6 +82,7 @@ flowchart LR
 | :--- | :--- | :---: | :--- |
 | `pure_poly` | `PurePolyStrategy` | **Zero-Binance** | 15m/1h 粘性 Maker / 5m 两段式 `L1+L0` Capped-FAK + 尾端 `TP_LOCK @ 0.04` |
 | `twap_endgame` | `TwapEndgameStrategy` | Binance BTC | 15m/1h/4h 大周期尾盘 60s TWAP 方差坍缩收割 + 6bp 基差双防线 + 毫秒撤单 |
+| `convex_ask495` | `ConvexAsk495Strategy` | Binance BTC | BTC 15m 反转纸盘，触发卖价最高 0.495，10 秒反弹至少 3.5 bp，最低扣费预期优势 0.06。[配置](config/research/btc_15m_convex_ask495_paper.json) · [纸盘清单](config/research/paper_service_convex495.json) |
 | `btc_1h_har_mr` | `HarMr1hStrategy` | Binance BTC | 1h HAR-Parkinson 波动率 + Merton 厚尾 + 盘前均值回归（无锁利纯持有） |
 | `btc_5m_preopen_mr` | `PreOpenMr5mStrategy` | Binance BTC | 场前 `-70s..-65s` 4 因子均值回归影盘 + 模块 B `-45s..0s` TWAP 半锁定探针 |
 | `mtf_sniper` | `MtfSniperStrategy` | Binance | 多周期趋势 + 结算倒计时双轨狙击（归档对照） |

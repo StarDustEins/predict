@@ -1,8 +1,19 @@
-"""Native NautilusTrader 2.0 portfolio analytics, visualization, and backtest runner."""
+"""Native NautilusTrader 2.0 portfolio analytics, visualization, parity, and backtest runner."""
 
 from poly_mm.analytics.catalog_backtest import (
+    DEFAULT_BASE_LATENCY_MS,
+    DEFAULT_CANCEL_LATENCY_MS,
+    DEFAULT_INSERT_LATENCY_MS,
+    DEFAULT_MAKER_FILL_PROB,
+    DEFAULT_SLIPPAGE_PROB,
+    DEFAULT_UPDATE_LATENCY_MS,
     FrameworkBacktestResult,
+    build_polymarket_fill_model,
+    ingest_pg_tape_to_catalog,
     load_catalog_windows,
+    load_causal_spot_warmup_from_pg,
+    load_windows_from_catalog,
+    load_windows_from_pg_tape,
     run_framework_backtest,
     write_windows_to_catalog,
 )
@@ -11,6 +22,13 @@ from poly_mm.analytics.metrics import (
     analyze_backtest_engine,
     build_default_polymarket_statistics,
     register_default_polymarket_statistics,
+)
+from poly_mm.analytics.parity import (
+    ParityAuditReport,
+    ParityMetricsBlock,
+    WindowParityMismatch,
+    compute_backtest_live_parity,
+    load_deployed_params_from_pg,
 )
 from poly_mm.analytics.visualization import (
     DEFAULT_TEARSHEET_THEME,
@@ -22,17 +40,33 @@ from poly_mm.analytics.visualization import (
 )
 
 __all__ = [
+    "DEFAULT_BASE_LATENCY_MS",
+    "DEFAULT_CANCEL_LATENCY_MS",
+    "DEFAULT_INSERT_LATENCY_MS",
+    "DEFAULT_MAKER_FILL_PROB",
+    "DEFAULT_SLIPPAGE_PROB",
     "DEFAULT_TEARSHEET_THEME",
+    "DEFAULT_UPDATE_LATENCY_MS",
     "FrameworkBacktestResult",
     "NautilusMetricsReport",
     "PLOTLY_AVAILABLE",
+    "ParityAuditReport",
+    "ParityMetricsBlock",
+    "WindowParityMismatch",
     "analyze_backtest_engine",
     "available_charts",
     "available_themes",
     "build_default_polymarket_statistics",
+    "build_polymarket_fill_model",
+    "compute_backtest_live_parity",
     "default_tearsheet_config",
     "generate_backtest_tearsheet",
+    "ingest_pg_tape_to_catalog",
     "load_catalog_windows",
+    "load_causal_spot_warmup_from_pg",
+    "load_deployed_params_from_pg",
+    "load_windows_from_catalog",
+    "load_windows_from_pg_tape",
     "register_default_polymarket_statistics",
     "run_framework_backtest",
     "write_windows_to_catalog",

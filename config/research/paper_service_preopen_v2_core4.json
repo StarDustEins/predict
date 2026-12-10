@@ -1,0 +1,65 @@
+{
+  "service_name": "poly-mm-preopen-v2-core4-paper",
+  "mode": "paper",
+  "pg_dsn": null,
+  "backend": "dry-run",
+  "log_level": "INFO",
+  "use_binance_feed": true,
+  "tg_summary_mins": 60,
+  "tg_notify_fills": false,
+  "tg_notify_settlements": false,
+  "tg_notify_circuit_breakers": false,
+  "tg_notify_lifecycle": false,
+  "tg_notify_summary": false,
+  "tg_include_paper_monitors": false,
+  "market_intel": {
+    "enabled": true,
+    "symbol": "BTC",
+    "extra_symbols": ["ETH", "SOL"],
+    "binance_poll_sec": 15.0,
+    "dvol_poll_sec": 60.0,
+    "coinbase_poll_sec": 60.0,
+    "record_interval_sec": 30.0,
+    "http_timeout_sec": 8.0,
+    "stale_ttl_sec": 180.0
+  },
+  "paper_monitors": [],
+  "strategies": [
+    {
+      "id": "PREOPEN-V2-BTC5M",
+      "label": "PreOpen-V2-BTC5m",
+      "config": "config/research/btc_5m_preopen_v2_paper.json",
+      "mode": "paper",
+      "risk_group": "medium_risk",
+      "enabled": true,
+      "use_binance_feed": true
+    },
+    {
+      "id": "PREOPEN-V2-ETH5M",
+      "label": "PreOpen-V2-ETH5m",
+      "config": "config/research/eth_5m_preopen_v2_paper.json",
+      "mode": "paper",
+      "risk_group": "medium_risk",
+      "enabled": true,
+      "use_binance_feed": true
+    },
+    {
+      "id": "PREOPEN-V2-BTC15M",
+      "label": "PreOpen-V2-BTC15m",
+      "config": "config/research/btc_15m_preopen_v2_paper.json",
+      "mode": "paper",
+      "risk_group": "medium_risk",
+      "enabled": true,
+      "use_binance_feed": true
+    },
+    {
+      "id": "PREOPEN-V2-ETH15M",
+      "label": "PreOpen-V2-ETH15m",
+      "config": "config/research/eth_15m_preopen_v2_paper.json",
+      "mode": "paper",
+      "risk_group": "medium_risk",
+      "enabled": true,
+      "use_binance_feed": true
+    }
+  ]
+}

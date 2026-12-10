@@ -2196,6 +2196,7 @@ def test_live_circuit_breaker_max_session_loss_blocks_build_only(
 
         # Just above loss limit (-9.99 > -10.00): BUILD allowed
         strat._live_cumulative_pnl = -9.99
+        strat._live_epoch_pnl = -9.99
         strat._execute_actions(
             ctx,
             [PlaceMakerBid("Up", 0.65, 5.0, OrderIntent.BUILD)],
@@ -2206,6 +2207,7 @@ def test_live_circuit_breaker_max_session_loss_blocks_build_only(
 
         # At loss limit (-10.00 <= -10.00): BUILD blocked + throttled urgent TG alert
         strat._live_cumulative_pnl = -10.00
+        strat._live_epoch_pnl = -10.00
         strat._execute_actions(
             ctx,
             [PlaceMakerBid("Up", 0.65, 5.0, OrderIntent.BUILD)],
@@ -2223,6 +2225,7 @@ def test_live_circuit_breaker_max_session_loss_blocks_build_only(
 
         # Risk-reducing TP_LOCK, SOFT_SL, HARD_SL & CancelOrder MUST still pass through
         strat._live_cumulative_pnl = -12.50
+        strat._live_epoch_pnl = -12.50
         strat._execute_actions(
             ctx,
             [

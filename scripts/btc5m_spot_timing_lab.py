@@ -32,7 +32,7 @@ import argparse
 import bisect
 import json
 import math
-import sqlite3
+import os
 import statistics
 import time
 from dataclasses import dataclass
@@ -45,6 +45,9 @@ import pandas as pd
 from scipy.optimize import minimize
 from scipy.stats import norm
 
+from poly_mm.db import connect as pg_connect
+from poly_mm.db import resolve_dsn
+
 Outcome = Literal["Up", "Down"]
 FillMode = Literal["strict", "bid_clear"]
 ExecMode = Literal["taker_fak", "sticky_maker", "saf_maker", "pure_fak"]
@@ -54,24 +57,22 @@ DATA_DIR = Path("/Users/elysioneins/orca/workspaces/predict/predict/data")
 BTC_1M_PARQUET = DATA_DIR / "btc_1m.parquet"
 BTC_PERP_1M_PARQUET = DATA_DIR / "btc_perp_1m.parquet"
 
-GCP_LIVE_LATEST_DB = Path(
-    "/Users/elysioneins/.gemini/antigravity-cli/brain/"
-    "7ff9596d-40d0-4f7a-b2a0-6f9e5de7e87a/scratch/gcp_live_latest.db"
-)
+# Recorded live-series datasets are PG schemas now. Provide them via
+# POLY_MM_LIVE_SERIES_DSNS as comma-separated ``label=dsn`` pairs; Dec-7 snapshot
+# via POLY_MM_DEC7_DSN. Missing env vars -> the corresponding datasets are skipped.
+def _live_series_dsns() -> tuple[tuple[str, str], ...]:
+    out: list[tuple[str, str]] = []
+    for item in os.environ.get("POLY_MM_LIVE_SERIES_DSNS", "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        label, _, dsn = item.partition("=")
+        out.append((label.strip() or f"series{len(out)}", dsn.strip()))
+    return tuple(out)
 
-NOV_DB_PATHS: tuple[tuple[str, Path], ...] = (
-    ("look-20261128", DATA_DIR / "live_series/look-20261128T111220Z.sqlite3"),
-    ("pareto-20261128", DATA_DIR / "live_series/pareto-20261128T094354Z.sqlite3"),
-    ("tape-20261129T1218Z", DATA_DIR / "live_series/macmini-20261129T1218Z-tape.sqlite3"),
-    ("v41-inc-20261129T1424Z", DATA_DIR / "live_series/macmini-v41-inc-20261129T1424Z.sqlite3"),
-    ("tonight-20261129T1710Z", DATA_DIR / "live_series/macmini-tonight-20261129T1710Z.sqlite3"),
-    ("overnight-20261130T0037Z", DATA_DIR / "live_series/macmini-overnight-20261130T0037Z.sqlite3"),
-    (
-        "reactive_paper_slim",
-        DATA_DIR / "research/macmini-20261130-non-almach/reactive_paper_slim.sqlite3",
-    ),
-    ("fresh_audit", DATA_DIR / "research/macmini-20261130-v316/fresh_audit.sqlite3"),
-)
+
+DEC7_DSN: str | None = os.environ.get("POLY_MM_DEC7_DSN") or None
+NOV_DSNS: tuple[tuple[str, str], ...] = _live_series_dsns()
 
 OOS_SPLIT_UTC = pd.Timestamp("2025-12-01 00:00:00+00:00")
 CHECKPOINTS_MIN: tuple[int, ...] = (1, 2, 3, 4)  # t_rel = 60, 120, 180, 240s
@@ -932,13 +933,17 @@ def _build_nov_minute_engine(
     max_pq_ep = int(df_pq["min_ep"].max())
 
     # Collect all BTC 1s spot ticks from fresh_audit (spans Nov 28 09:02 .. Nov 30 10:50Z)
-    fa_path = DATA_DIR / "research/macmini-20261130-v316/fresh_audit.sqlite3"
-    conn = sqlite3.connect(f"file:{fa_path}?mode=ro", uri=True)
-    sp = pd.read_sql_query(
-        "SELECT ts, spot_now FROM decision_tape WHERE symbol='BTC' AND spot_now > 0 ORDER BY ts",
-        conn,
-    )
-    conn.close()
+    fa_dsn = dict(NOV_DSNS).get("fresh_audit")
+    if fa_dsn:
+        conn = pg_connect(resolve_dsn(fa_dsn))
+        sp = pd.read_sql_query(
+            "SELECT ts, spot_now FROM decision_tape "
+            "WHERE symbol='BTC' AND spot_now > 0 ORDER BY ts",
+            conn,
+        )
+        conn.close()
+    else:
+        sp = pd.DataFrame(columns=["ts", "spot_now"])
     sp["min_ep"] = (sp["ts"].astype(np.int64) // 60) * 60
     bars_dt = (
         sp.groupby("min_ep")["spot_now"]
@@ -987,7 +992,20 @@ def _build_nov_minute_engine(
 
 def _build_dec7_minute_engine(model: Fitted5mModel, pk_ratio: float) -> CausalMinuteBarEngine:
     """Resample all BTC 1s ticks in gcp_live_latest.db into strictly causal 1m OHLC."""
-    conn = sqlite3.connect(f"file:{GCP_LIVE_LATEST_DB}?mode=ro", uri=True)
+    if not DEC7_DSN:
+        return (
+            CausalMinuteBarEngine(
+                np.array([], dtype=np.int64),
+                np.array([], dtype=np.float64),
+                np.array([], dtype=np.float64),
+                np.array([], dtype=np.float64),
+                np.array([], dtype=np.float64),
+                model=model,
+                pk_scale_adj=1.0,
+            ),
+            1.0,
+        )
+    conn = pg_connect(resolve_dsn(DEC7_DSN))
     sp = pd.read_sql_query(
         "SELECT ts_ms, btc_mid FROM market_tape WHERE symbol='BTC' AND btc_mid > 0 ORDER BY ts_ms",
         conn,
@@ -1147,10 +1165,8 @@ def load_all_live_5m_windows(
             list[tuple[float, float, float, float, float, float, float]],
         ],
     ] = {}
-    for db_name, db_path in NOV_DB_PATHS:
-        if not db_path.exists():
-            continue
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    for db_name, dsn in NOV_DSNS:
+        conn = pg_connect(resolve_dsn(dsn))
         w_rows = conn.execute(
             "SELECT slug, start_epoch, spot_open, up_won FROM windows "
             "WHERE symbol='BTC' AND horizon_min=5 AND up_won IS NOT NULL"
@@ -1158,7 +1174,7 @@ def load_all_live_5m_windows(
         for slug, start_ep, w_so, up_won in w_rows:
             t_rows = conn.execute(
                 "SELECT ts, yes_bid, yes_ask, no_bid, no_ask, spot_now, spot_open "
-                "FROM decision_tape WHERE slug=? ORDER BY ts",
+                "FROM decision_tape WHERE slug=%s ORDER BY ts",
                 (slug,),
             ).fetchall()
             if len(t_rows) < 20:
@@ -1206,117 +1222,119 @@ def load_all_live_5m_windows(
             )
         )
 
-    # 2. Dec 7 gcp_live_latest.db (POLY-MM-BTC5M exact 1s spot + POLY-PURE-BTC5M book-only)
-    conn = sqlite3.connect(f"file:{GCP_LIVE_LATEST_DB}?mode=ro", uri=True)
-    wr_rows = conn.execute(
-        "SELECT condition_id, MAX(winner), MAX(spot_open) FROM window_results "
-        "WHERE symbol='BTC' AND interval_mins=5 AND winner IN ('Up','Down') "
-        "GROUP BY condition_id"
-    ).fetchall()
-    wr_map = {str(cid): (str(w), float(so or 0.0)) for cid, w, so in wr_rows}
-
-    # POLY-MM-BTC5M (1s direct spot)
-    mm_cids = [
-        r[0]
-        for r in conn.execute(
-            "SELECT condition_id FROM market_tape "
-            "WHERE strategy_id='POLY-MM-BTC5M' "
-            "GROUP BY condition_id ORDER BY MIN(window_start_sec)"
-        ).fetchall()
-    ]
+    # 2. Dec 7 snapshot (POLY-MM-BTC5M exact 1s spot + POLY-PURE-BTC5M book-only)
     dec7_spot_cnt = 0
-    for cid in mm_cids:
-        if cid not in wr_map:
-            continue
-        winner_s, wr_so = wr_map[cid]
-        rows = conn.execute(
-            "SELECT window_start_sec, t_rel, up_bid, up_ask, dn_bid, dn_ask, btc_mid, spot_open "
-            "FROM market_tape WHERE strategy_id='POLY-MM-BTC5M' AND condition_id=? ORDER BY ts_ms",
-            (cid,),
-        ).fetchall()
-        if len(rows) < 20:
-            continue
-        ws = int(rows[0][0])
-        first_so = 0.0
-        cleaned = []
-        for _, tr, ub, ua, db, da, bm, mso in rows:
-            t_so = float(mso) if (mso is not None and float(mso) > 0.0) else 0.0
-            if first_so <= 0.0 and t_so > 0.0:
-                first_so = t_so
-            bk = _clean_book(ub, ua, db, da)
-            if bk is None or bm is None or float(bm) <= 0.0:
-                continue
-            tr_f = float(tr)
-            if 0.0 <= tr_f <= 302.0:
-                cleaned.append((tr_f, bk[0], bk[1], bk[2], bk[3], float(bm), t_so))
-        so = first_so if first_so > 0.0 else wr_so
-        if len(cleaned) < 20 or so <= 0.0:
-            continue
-        mr_c = dec7_eng.lookup_pre_open_mr(ws)
-        ticks = _build_live_ticks(ws, so, cleaned, dec7_eng, model, mr_c)
-        spot_windows.append(
-            LiveWindow(
-                window_id=str(cid),
-                start_epoch=ws,
-                session="S4_Dec7",
-                source_db="gcp_live_latest:POLY-MM-BTC5M",
-                winner="Up" if winner_s == "Up" else "Down",
-                spot_open=so,
-                has_1s_spot=True,
-                mr_comp=mr_c,
-                ticks=ticks,
-            )
-        )
-        dec7_spot_cnt += 1
-
-    # POLY-PURE-BTC5M (book-only; check HAR-60M 5s spot overlap separately)
-    pure_cids = [
-        r[0]
-        for r in conn.execute(
-            "SELECT condition_id FROM market_tape "
-            "WHERE strategy_id='POLY-PURE-BTC5M' "
-            "GROUP BY condition_id ORDER BY MIN(window_start_sec)"
-        ).fetchall()
-    ]
     book_only_windows: list[LiveWindow] = []
-    for cid in pure_cids:
-        if cid not in wr_map:
-            continue
-        winner_s, _ = wr_map[cid]
-        rows = conn.execute(
-            "SELECT window_start_sec, t_rel, up_bid, up_ask, dn_bid, dn_ask "
-            "FROM market_tape WHERE strategy_id='POLY-PURE-BTC5M' "
-            "AND condition_id=? ORDER BY ts_ms",
-            (cid,),
+    if DEC7_DSN:
+        conn = pg_connect(resolve_dsn(DEC7_DSN))
+        wr_rows = conn.execute(
+            "SELECT condition_id, MAX(winner), MAX(spot_open) FROM window_results "
+            "WHERE symbol='BTC' AND interval_mins=5 AND winner IN ('Up','Down') "
+            "GROUP BY condition_id"
         ).fetchall()
-        if len(rows) < 20:
-            continue
-        ws = int(rows[0][0])
-        cleaned = []
-        for _, tr, ub, ua, db, da in rows:
-            bk = _clean_book(ub, ua, db, da)
-            if bk is None:
+        wr_map = {str(cid): (str(w), float(so or 0.0)) for cid, w, so in wr_rows}
+
+        # POLY-MM-BTC5M (1s direct spot)
+        mm_cids = [
+            r[0]
+            for r in conn.execute(
+                "SELECT condition_id FROM market_tape "
+                "WHERE strategy_id='POLY-MM-BTC5M' "
+                "GROUP BY condition_id ORDER BY MIN(window_start_sec)"
+            ).fetchall()
+        ]
+        for cid in mm_cids:
+            if cid not in wr_map:
                 continue
-            tr_f = float(tr)
-            if 0.0 <= tr_f <= 302.0:
-                cleaned.append((tr_f, bk[0], bk[1], bk[2], bk[3], 0.0, 0.0))
-        if len(cleaned) < 20:
-            continue
-        ticks = _build_live_ticks(ws, 0.0, cleaned, dec7_eng, model, 0.0)
-        book_only_windows.append(
-            LiveWindow(
-                window_id=str(cid),
-                start_epoch=ws,
-                session="S4_Dec7",
-                source_db="gcp_live_latest:POLY-PURE-BTC5M",
-                winner="Up" if winner_s == "Up" else "Down",
-                spot_open=0.0,
-                has_1s_spot=False,
-                mr_comp=0.0,
-                ticks=ticks,
+            winner_s, wr_so = wr_map[cid]
+            rows = conn.execute(
+                "SELECT window_start_sec, t_rel, up_bid, up_ask, dn_bid, dn_ask, "
+                "btc_mid, spot_open FROM market_tape "
+                "WHERE strategy_id='POLY-MM-BTC5M' AND condition_id=%s ORDER BY ts_ms",
+                (cid,),
+            ).fetchall()
+            if len(rows) < 20:
+                continue
+            ws = int(rows[0][0])
+            first_so = 0.0
+            cleaned = []
+            for _, tr, ub, ua, db, da, bm, mso in rows:
+                t_so = float(mso) if (mso is not None and float(mso) > 0.0) else 0.0
+                if first_so <= 0.0 and t_so > 0.0:
+                    first_so = t_so
+                bk = _clean_book(ub, ua, db, da)
+                if bk is None or bm is None or float(bm) <= 0.0:
+                    continue
+                tr_f = float(tr)
+                if 0.0 <= tr_f <= 302.0:
+                    cleaned.append((tr_f, bk[0], bk[1], bk[2], bk[3], float(bm), t_so))
+            so = first_so if first_so > 0.0 else wr_so
+            if len(cleaned) < 20 or so <= 0.0:
+                continue
+            mr_c = dec7_eng.lookup_pre_open_mr(ws)
+            ticks = _build_live_ticks(ws, so, cleaned, dec7_eng, model, mr_c)
+            spot_windows.append(
+                LiveWindow(
+                    window_id=str(cid),
+                    start_epoch=ws,
+                    session="S4_Dec7",
+                    source_db="dec7:POLY-MM-BTC5M",
+                    winner="Up" if winner_s == "Up" else "Down",
+                    spot_open=so,
+                    has_1s_spot=True,
+                    mr_comp=mr_c,
+                    ticks=ticks,
+                )
             )
-        )
-    conn.close()
+            dec7_spot_cnt += 1
+
+        # POLY-PURE-BTC5M (book-only; check HAR-60M 5s spot overlap separately)
+        pure_cids = [
+            r[0]
+            for r in conn.execute(
+                "SELECT condition_id FROM market_tape "
+                "WHERE strategy_id='POLY-PURE-BTC5M' "
+                "GROUP BY condition_id ORDER BY MIN(window_start_sec)"
+            ).fetchall()
+        ]
+        for cid in pure_cids:
+            if cid not in wr_map:
+                continue
+            winner_s, _ = wr_map[cid]
+            rows = conn.execute(
+                "SELECT window_start_sec, t_rel, up_bid, up_ask, dn_bid, dn_ask "
+                "FROM market_tape WHERE strategy_id='POLY-PURE-BTC5M' "
+                "AND condition_id=%s ORDER BY ts_ms",
+                (cid,),
+            ).fetchall()
+            if len(rows) < 20:
+                continue
+            ws = int(rows[0][0])
+            cleaned = []
+            for _, tr, ub, ua, db, da in rows:
+                bk = _clean_book(ub, ua, db, da)
+                if bk is None:
+                    continue
+                tr_f = float(tr)
+                if 0.0 <= tr_f <= 302.0:
+                    cleaned.append((tr_f, bk[0], bk[1], bk[2], bk[3], 0.0, 0.0))
+            if len(cleaned) < 20:
+                continue
+            ticks = _build_live_ticks(ws, 0.0, cleaned, dec7_eng, model, 0.0)
+            book_only_windows.append(
+                LiveWindow(
+                    window_id=str(cid),
+                    start_epoch=ws,
+                    session="S4_Dec7",
+                    source_db="dec7:POLY-PURE-BTC5M",
+                    winner="Up" if winner_s == "Up" else "Down",
+                    spot_open=0.0,
+                    has_1s_spot=False,
+                    mr_comp=0.0,
+                    ticks=ticks,
+                )
+            )
+        conn.close()
 
     spot_windows.sort(key=lambda w: w.start_epoch)
     sess_counts = {s: sum(1 for w in spot_windows if w.session == s) for s in SESSIONS}

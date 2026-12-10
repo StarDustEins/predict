@@ -574,7 +574,9 @@ def test_ev_gate_theta_001_taker_buy_and_zero_sell_invariant() -> None:
     assert isinstance(act, PlaceTakerBuy)
     assert act.outcome == "Up"
     assert act.shares == pytest.approx(5.0)
-    assert act.max_price == pytest.approx(min(0.99, round(ask_good + 0.02, 4)))
+    assert act.max_price >= ask_good - 1e-9
+    assert act.max_price <= min(0.99, round(ask_good + 0.02, 4)) + 1e-9
+    assert effective_taker_ask(act.max_price, 0.01) <= fv.p_up - params.min_taker_ev + 1e-9
     assert act.intent == OrderIntent.BUILD
     assert sm.phase == WindowPhase.BUILDING
 
@@ -800,7 +802,7 @@ def test_live_window_replay_embedded_and_gcp_db() -> None:
     acts = sm.on_book_update(t_entry, BookTop(0.84, 0.85), BookTop(0.15, 0.16))
     assert len(acts) == 1 and isinstance(acts[0], PlaceTakerBuy)
     assert acts[0].outcome == "Up"
-    assert acts[0].max_price == pytest.approx(0.87)
+    assert acts[0].max_price == pytest.approx(0.86)
     snap = sm.pricing_snapshot()
     assert snap["p_model_up"] is not None
     assert snap["p_model_up"] - effective_taker_ask(0.85, 0.01) >= 0.020
@@ -932,13 +934,17 @@ def test_config_json_and_params_validation() -> None:
     assert "har_mr_1h" in raw
 
     har_params = Btc1hHarMrParams.model_validate(raw["har_mr_1h"])
-    assert har_params.entry_start_sec == pytest.approx(1440.0)
+    assert har_params.entry_start_sec == pytest.approx(1800.0)
     assert har_params.entry_cutoff_sec == pytest.approx(120.0)
-    assert har_params.early_p_min == pytest.approx(0.65)
-    assert har_params.late_p_min == pytest.approx(0.65)
-    assert har_params.entry_max_price == pytest.approx(0.95)
+    assert har_params.early_p_min == pytest.approx(0.72)
+    assert har_params.late_p_min == pytest.approx(0.66)
+    assert har_params.entry_max_price == pytest.approx(0.94)
     assert har_params.min_taker_ev == pytest.approx(0.020)
     assert har_params.skip_utc_hours == (0, 8, 16)
+    assert har_params.skip_settlement_utc_hours == (0, 8, 16)
+    assert har_params.use_rv60_vol_floor is True
+    assert har_params.use_student_t_cdf is True
+    assert har_params.fail_open_pure_poly is False
     assert har_params.sl_enabled is False
     assert har_params.tp_lock_enabled is False
     assert har_params.min_merge_shares == pytest.approx(1.0)
@@ -971,38 +977,43 @@ def test_service_hybrid_manifest_per_slot_binance_isolation() -> None:
     rt = build_multi_strategy_runtime(hybrid_manifest, dry_run=True, tg_enabled=False)
     try:
         assert rt.use_binance_feed is True
-        assert rt.warmup.har_mr_count == 2
-        assert rt.warmup.symbols == ("BTC",)
+        assert rt.warmup.har_mr_count == 12
+        assert set(rt.warmup.symbols) == {"BTC", "ETH"}
         assert rt.worker is not None
         assert rt.worker.min_merge_shares == pytest.approx(1.0)
 
         by_id = {str(slot.strategy_id): slot for slot in rt.slots}
-        assert by_id["POLY-PURE-BTC15M"].strategy.use_binance_feed is False
-        assert by_id["POLY-PURE-BTC5M-L1"].strategy.use_binance_feed is False
-        assert by_id["POLY-HAR-BTC60M"].strategy.use_binance_feed is True
-        assert by_id["POLY-TWAP-END-15M"].strategy.use_binance_feed is True
-        assert by_id["POLY-TWAP-END-1H"].strategy.use_binance_feed is True
-        assert by_id["POLY-TWAP-END-4H"].strategy.use_binance_feed is True
-        assert by_id["POLY-PAPER-BTC5M-PREOPEN"].strategy.use_binance_feed is True
-        assert by_id["POLY-PAPER-ETH5M"].strategy.use_binance_feed is False
-        assert by_id["POLY-PAPER-SOL5M"].strategy.use_binance_feed is False
-
-        from poly_mm.twap_endgame import TwapEndgameStateMachine
-
-        for sid, iv_sec, exp_last in (
-            ("POLY-TWAP-END-15M", 900, 180.0),
-            ("POLY-TWAP-END-1H", 3600, 600.0),
-            ("POLY-TWAP-END-4H", 14400, 1800.0),
+        assert set(by_id) == {
+            "POLY-HAR-BTC60M",
+            "POLY-HAR-BTC4H",
+            "POLY-LIVE-CREV5M",
+            "POLY-LIVE-RGMM5M",
+            "POLY-LIVE-CREV15M",
+            "POLY-LIVE-CLASSIC5M",
+            "POLY-PURE-BTC15M",
+            "POLY-ALMACH-BTC5M",
+            "POLY-PAPER-RGMM15M",
+            "POLY-PAPER-PO2BTC5M",
+            "POLY-PAPER-PO3ETH5M",
+            "POLY-PAPER-V2BTC5M",
+            "POLY-PAPER-V2ETH5M",
+            "POLY-PAPER-V2BTC15M",
+            "POLY-PAPER-V2ETH15M",
+            "POLY-PAPER-C1FLB15M",
+        }
+        for v2_id, version in (
+            ("POLY-PAPER-V2BTC5M", "v2_5m"),
+            ("POLY-PAPER-V2ETH5M", "v2_5m"),
+            ("POLY-PAPER-V2BTC15M", "v2_15m"),
+            ("POLY-PAPER-V2ETH15M", "v2_15m"),
         ):
-            te_strat = by_id[sid].strategy
-            te_sm = te_strat._create_state_machine(
-                condition_id=f"0xtest_{sid.lower()}",
-                window_start_ns=1_765_094_400_000_000_000,
-                window_end_ns=(1_765_094_400 + iv_sec) * 1_000_000_000,
-            )
-            assert isinstance(te_sm, TwapEndgameStateMachine)
-            assert te_sm.params.entry_last_sec == pytest.approx(exp_last)
-            assert te_sm.twap_tracker is te_strat._spot_twap
+            v2_slot = by_id[v2_id]
+            assert v2_slot.mode == "paper"
+            assert v2_slot.strategy.params.preopen_mr_5m["signal_version"] == version
+        assert by_id["POLY-PURE-BTC15M"].strategy.use_binance_feed is False
+        assert by_id["POLY-HAR-BTC60M"].strategy.use_binance_feed is True
+        assert by_id["POLY-HAR-BTC4H"].strategy.use_binance_feed is True
+        assert by_id["POLY-ALMACH-BTC5M"].strategy.use_binance_feed is True
 
         har_strat = by_id["POLY-HAR-BTC60M"].strategy
         sm = har_strat._create_state_machine(
@@ -1106,4 +1117,53 @@ def test_preopen_mr_5m_spot_tick_and_probe_bounds() -> None:
     sm.on_spot_tick(95_050.0, w_start_ns - 45 * NS_PER_SEC, book_up, book_dn)
     twap_tags = [p["tag"] for p in sm.drain_probes()]
     assert "twap_m45s" in twap_tags
+
+
+def test_har_mr_1h_taker_cap_preserves_ev_and_respects_entry_max() -> None:
+    """HAR-MR-1h FAK cap_px must never exceed entry_max_price or slip into negative EV."""
+    w_start_ms = UTC_09_START_SEC * 1000
+    w_start_ns = w_start_ms * NS_PER_MS
+    w_end_ns = w_start_ns + 3600 * NS_PER_SEC
+    t_eval_ns = w_start_ns + 2400 * NS_PER_SEC
+
+    tracker = HarMr1hTracker()
+    bars = _make_synthetic_bars(
+        w_start_ms - MS_PER_MIN, count=300, base_price=95_000.0, osc_bps=4.0, hl_bps=6.0
+    )
+    open_px = bars[-1].close
+    bars.append(
+        Closed1mBar(w_start_ms, open_px, open_px * 1.001, open_px * 0.999, open_px * 1.0005)
+    )
+    tracker.seed_closed_1m_bars(bars, now_ns=t_eval_ns)
+
+    params = Btc1hHarMrParams(
+        entry_start_sec=1440.0,
+        entry_cutoff_sec=120.0,
+        early_p_min=0.65,
+        late_p_min=0.65,
+        entry_max_price=0.95,
+        min_taker_ev=0.020,
+        taker_slip_cap=0.04,
+        taker_fee_theta=0.01,
+    )
+    sm = Btc1hHarMrStateMachine("0xhar_ev_cap", w_start_ns, w_end_ns, params, tracker=tracker)
+    spot_now = open_px * 1.0016
+    sm.on_spot_tick(spot_now, t_eval_ns)
+    fv = tracker.fair_value(
+        spot_price=spot_now,
+        spot_open=open_px,
+        ts_ns=t_eval_ns,
+        window_start_ns=w_start_ns,
+        window_end_ns=w_end_ns,
+    )
+    # Pick ask with ~2.1c raw EV: +4c slip would push effective_taker_ask above fv.p_up
+    ask_tight = round(fv.p_up - 0.023, 2)
+    assert fv.p_up - effective_taker_ask(ask_tight, 0.01) >= 0.020
+    acts = sm.on_book_update(t_eval_ns, *_book_pair(ask_tight - 0.01))
+    assert len(acts) == 1
+    assert isinstance(acts[0], PlaceTakerBuy)
+    assert acts[0].max_price <= params.entry_max_price + 1e-9
+    assert effective_taker_ask(acts[0].max_price, 0.01) <= fv.p_up + 1e-9
+    assert acts[0].max_price < round(ask_tight + 0.04, 4)
+
 

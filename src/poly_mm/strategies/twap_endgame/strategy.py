@@ -11,6 +11,7 @@ from poly_mm.twap_endgame import TwapEndgameParams, TwapEndgameStateMachine
 class TwapEndgameStrategy(BasePolymarketStrategy):
     """Final-60s TWAP variance-collapse endgame harvester strategy."""
 
+    STRATEGY_VERSION: ClassVar[str] = "2.0.0"
     STRATEGY_TYPE: ClassVar[str] = "twap_endgame"
     DEFAULT_LABEL: ClassVar[str] = "TWAP-Endgame"
     REQUIRES_BINANCE_FEED: ClassVar[bool] = True

@@ -1,145 +1,160 @@
-"""Non-blocking SQLite (WAL) persistence for poly-mm trade fills and window results.
+"""Non-blocking PostgreSQL/TimescaleDB persistence for poly-mm trade ledgers.
 
-NautilusTrader 2.0 provides in-memory/Redis cache and Feather/Parquet stream replay,
-not a queryable relational ledger of binary-option window PnL and Relayer capital
-recycling. ``TradeStore`` fills that gap with zero hot-path blocking: strategy
-callbacks enqueue lightweight tuples onto a bounded queue drained by a single
-background writer thread using SQLite WAL mode (concurrent reads without locks).
+NautilusTrader 2.0 provides in-memory/Redis cache and Feather/Parquet stream
+replay, not a queryable relational ledger of binary-option window PnL and
+Relayer capital recycling. ``TradeStore`` fills that gap with zero hot-path
+blocking: strategy callbacks enqueue lightweight tuples onto a bounded queue
+drained by a single background writer thread that batches consecutive
+same-statement rows into ``executemany`` calls, one transaction per batch.
+
+The schema lives in :mod:`poly_mm.db` (single source of truth, idempotent
+``ensure_schema``). ``market_tape`` is a TimescaleDB hypertable partitioned
+on a ``ts TIMESTAMPTZ`` column derived from ``ts_ms``; every other table is
+plain PostgreSQL. All failure modes degrade to counted drops — writer-thread
+errors are recorded in ``write_errors``/``tape_dropped`` and never propagate
+into calling (trading) threads.
 """
 
 from __future__ import annotations
 
 import logging
 import queue
-import sqlite3
 import threading
 import time
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import psycopg
+from psycopg.rows import dict_row
+
+from poly_mm import db
+
 logger = logging.getLogger(__name__)
 _BJ_TZ = timezone(timedelta(hours=8))
 
-_STRATEGY_TABLES: tuple[str, ...] = (
-    "fills",
-    "window_results",
-    "capital_events",
-    "market_tape",
-    "order_events",
-)
-
-_WINDOW_RESULTS_TABLE_BODY_SQL = """
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    settled_at_utc TEXT NOT NULL,
-    settled_at_bj TEXT NOT NULL,
-    mode TEXT NOT NULL,
-    strategy_id TEXT NOT NULL DEFAULT '',
-    symbol TEXT NOT NULL,
-    interval_mins INTEGER NOT NULL,
-    condition_id TEXT NOT NULL,
-    winner TEXT NOT NULL,
-    resolution_source TEXT NOT NULL,
-    side_traded TEXT NOT NULL,
-    spot_open REAL,
-    spot_close REAL,
-    up_shares REAL NOT NULL,
-    dn_shares REAL NOT NULL,
-    merged_shares REAL NOT NULL,
-    total_cost REAL NOT NULL,
-    total_fees REAL NOT NULL,
-    payout REAL NOT NULL,
-    net_pnl REAL NOT NULL,
-    cumulative_pnl REAL NOT NULL,
-    maker_fills INTEGER NOT NULL,
-    taker_fills INTEGER NOT NULL,
-    flips INTEGER NOT NULL,
-    config_fingerprint TEXT NOT NULL DEFAULT '',
-    sub_mode TEXT NOT NULL DEFAULT '',
-    UNIQUE(mode, strategy_id, condition_id)
+_INSERT_FILL_SQL = """
+INSERT INTO fills (
+    ts_utc, ts_bj, mode, strategy_id, symbol, interval_mins, condition_id, order_id,
+    outcome, side, intent, liquidity, qty, price, notional, fee,
+    adverse_inflight, spot_mid, config_fingerprint, sub_mode
+) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 """
 
-_SCHEMA_SQL = f"""
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
-PRAGMA busy_timeout = 5000;
+_INSERT_WINDOW_SQL = """
+INSERT INTO window_results (
+    settled_at_utc, settled_at_bj, mode, strategy_id, symbol, interval_mins, condition_id,
+    winner, resolution_source, side_traded, spot_open, spot_close,
+    up_shares, dn_shares, merged_shares, total_cost, total_fees,
+    payout, net_pnl, cumulative_pnl, maker_fills, taker_fills, flips,
+    config_fingerprint, sub_mode
+) VALUES (
+    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+)
+ON CONFLICT (mode, strategy_id, condition_id) DO UPDATE SET
+    settled_at_utc = EXCLUDED.settled_at_utc,
+    settled_at_bj = EXCLUDED.settled_at_bj,
+    symbol = EXCLUDED.symbol,
+    interval_mins = EXCLUDED.interval_mins,
+    winner = EXCLUDED.winner,
+    resolution_source = EXCLUDED.resolution_source,
+    side_traded = EXCLUDED.side_traded,
+    spot_open = EXCLUDED.spot_open,
+    spot_close = EXCLUDED.spot_close,
+    up_shares = EXCLUDED.up_shares,
+    dn_shares = EXCLUDED.dn_shares,
+    merged_shares = EXCLUDED.merged_shares,
+    total_cost = EXCLUDED.total_cost,
+    total_fees = EXCLUDED.total_fees,
+    payout = EXCLUDED.payout,
+    net_pnl = EXCLUDED.net_pnl,
+    cumulative_pnl = EXCLUDED.cumulative_pnl,
+    maker_fills = EXCLUDED.maker_fills,
+    taker_fills = EXCLUDED.taker_fills,
+    flips = EXCLUDED.flips,
+    config_fingerprint = EXCLUDED.config_fingerprint,
+    sub_mode = EXCLUDED.sub_mode
+"""
 
-CREATE TABLE IF NOT EXISTS fills (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts_utc TEXT NOT NULL,
+_INSERT_CAPITAL_SQL = """
+INSERT INTO capital_events (
+    ts_utc, ts_bj, mode, strategy_id, symbol, interval_mins, condition_id, event_type, amount_usdc
+) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+"""
+
+# ``ts`` (TIMESTAMPTZ hypertable partition column) is derived from ts_ms and
+# passed as the first parameter.
+_INSERT_TAPE_SQL = """
+INSERT INTO market_tape (
+    ts, ts_ms, ts_bj, strategy_id, symbol, interval_mins, condition_id, window_start_sec,
+    window_end_sec, t_rel, btc_mid, eth_mid, spot_open, up_bid, up_ask, dn_bid, dn_ask,
+    up_bid_sz, up_ask_sz, dn_bid_sz, dn_ask_sz,
+    sigma_1m_bps, p_fair_up, session, eth_ready, btc_ret_60s_bps, eth_ret_60s_bps,
+    eth_rel_up_bps, phase, up_shares, dn_shares
+) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+          %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+"""
+
+_INSERT_ORDER_EVENT_SQL = """
+INSERT INTO order_events (
+    ts_ms, ts_bj, strategy_id, symbol, interval_mins, condition_id, order_id, event_type,
+    outcome, intent, price, qty, reason, latency_ms, adverse_inflight,
+    btc_mid, eth_mid, up_bid, up_ask, dn_bid, dn_ask, p_fair_up,
+    sigma_1m_bps, session, eth_rel_bps
+) VALUES (
+    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+)
+"""
+
+_INSERT_INTEL_SNAPSHOT_SQL = """
+INSERT INTO intel_snapshots (
+    ts_ms, ts_bj, symbol, spot_close, perp_close, coinbase_close,
+    spot_rv_60m_bps, btc_ret_5m_bps, spot_ofi_5m, spot_ofi_15m, spot_ofi_1h,
+    perp_ofi_5m, perp_ofi_15m, perp_spot_basis_bps, dbasis_5m_bps,
+    dvol_pct, dvol_1m_bps, iv_rv60_ratio, coinbase_prem_bps, cb_prem_z_4h
+) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+"""
+
+_COLD_TAPE_TABLE_BODY_SQL = """
+    source_id BIGINT PRIMARY KEY,
+    ts TIMESTAMPTZ NOT NULL,
+    ts_ms BIGINT NOT NULL,
     ts_bj TEXT NOT NULL,
-    mode TEXT NOT NULL,
     strategy_id TEXT NOT NULL DEFAULT '',
     symbol TEXT NOT NULL,
     interval_mins INTEGER NOT NULL,
     condition_id TEXT NOT NULL,
-    order_id TEXT NOT NULL,
-    outcome TEXT NOT NULL,
-    side TEXT NOT NULL,
-    intent TEXT NOT NULL,
-    liquidity TEXT NOT NULL,
-    qty REAL NOT NULL,
-    price REAL NOT NULL,
-    notional REAL NOT NULL,
-    fee REAL NOT NULL,
-    adverse_inflight INTEGER NOT NULL DEFAULT 0,
-    spot_mid REAL,
-    config_fingerprint TEXT NOT NULL DEFAULT '',
-    sub_mode TEXT NOT NULL DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS window_results ({_WINDOW_RESULTS_TABLE_BODY_SQL});
-
-CREATE TABLE IF NOT EXISTS capital_events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts_utc TEXT NOT NULL,
-    ts_bj TEXT NOT NULL,
-    mode TEXT NOT NULL,
-    strategy_id TEXT NOT NULL DEFAULT '',
-    symbol TEXT NOT NULL,
-    interval_mins INTEGER NOT NULL,
-    condition_id TEXT NOT NULL,
-    event_type TEXT NOT NULL,
-    amount_usdc REAL NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS market_tape (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts_ms INTEGER NOT NULL,
-    ts_bj TEXT NOT NULL,
-    strategy_id TEXT NOT NULL DEFAULT '',
-    symbol TEXT NOT NULL,
-    interval_mins INTEGER NOT NULL,
-    condition_id TEXT NOT NULL,
-    window_start_sec INTEGER NOT NULL,
-    window_end_sec INTEGER NOT NULL,
-    t_rel REAL NOT NULL,
-    btc_mid REAL,
-    eth_mid REAL,
-    spot_open REAL,
-    up_bid REAL,
-    up_ask REAL,
-    dn_bid REAL,
-    dn_ask REAL,
-    up_bid_sz REAL,
-    up_ask_sz REAL,
-    dn_bid_sz REAL,
-    dn_ask_sz REAL,
-    sigma_1m_bps REAL,
-    p_fair_up REAL,
+    window_start_sec BIGINT NOT NULL,
+    window_end_sec BIGINT NOT NULL,
+    t_rel DOUBLE PRECISION NOT NULL,
+    btc_mid DOUBLE PRECISION,
+    eth_mid DOUBLE PRECISION,
+    spot_open DOUBLE PRECISION,
+    up_bid DOUBLE PRECISION,
+    up_ask DOUBLE PRECISION,
+    dn_bid DOUBLE PRECISION,
+    dn_ask DOUBLE PRECISION,
+    up_bid_sz DOUBLE PRECISION,
+    up_ask_sz DOUBLE PRECISION,
+    dn_bid_sz DOUBLE PRECISION,
+    dn_ask_sz DOUBLE PRECISION,
+    sigma_1m_bps DOUBLE PRECISION,
+    p_fair_up DOUBLE PRECISION,
     session TEXT,
     eth_ready INTEGER NOT NULL DEFAULT 0,
-    btc_ret_60s_bps REAL,
-    eth_ret_60s_bps REAL,
-    eth_rel_up_bps REAL,
+    btc_ret_60s_bps DOUBLE PRECISION,
+    eth_ret_60s_bps DOUBLE PRECISION,
+    eth_rel_up_bps DOUBLE PRECISION,
     phase TEXT,
-    up_shares REAL NOT NULL DEFAULT 0.0,
-    dn_shares REAL NOT NULL DEFAULT 0.0
-);
+    up_shares DOUBLE PRECISION NOT NULL DEFAULT 0,
+    dn_shares DOUBLE PRECISION NOT NULL DEFAULT 0
+"""
 
-CREATE TABLE IF NOT EXISTS order_events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts_ms INTEGER NOT NULL,
+_COLD_ORDER_EVENTS_TABLE_BODY_SQL = """
+    source_id BIGINT PRIMARY KEY,
+    ts_ms BIGINT NOT NULL,
     ts_bj TEXT NOT NULL,
     strategy_id TEXT NOT NULL DEFAULT '',
     symbol TEXT NOT NULL,
@@ -149,210 +164,91 @@ CREATE TABLE IF NOT EXISTS order_events (
     event_type TEXT NOT NULL,
     outcome TEXT,
     intent TEXT,
-    price REAL,
-    qty REAL,
+    price DOUBLE PRECISION,
+    qty DOUBLE PRECISION,
     reason TEXT,
-    latency_ms REAL,
+    latency_ms DOUBLE PRECISION,
     adverse_inflight INTEGER NOT NULL DEFAULT 0,
-    btc_mid REAL,
-    eth_mid REAL,
-    up_bid REAL,
-    up_ask REAL,
-    dn_bid REAL,
-    dn_ask REAL,
-    p_fair_up REAL,
-    sigma_1m_bps REAL,
+    btc_mid DOUBLE PRECISION,
+    eth_mid DOUBLE PRECISION,
+    up_bid DOUBLE PRECISION,
+    up_ask DOUBLE PRECISION,
+    dn_bid DOUBLE PRECISION,
+    dn_ask DOUBLE PRECISION,
+    p_fair_up DOUBLE PRECISION,
+    sigma_1m_bps DOUBLE PRECISION,
     session TEXT,
-    eth_rel_bps REAL
-);
-
-CREATE TABLE IF NOT EXISTS strategy_risk_state (
-    strategy_id TEXT PRIMARY KEY,
-    tier TEXT NOT NULL,
-    allocated_budget_pct REAL NOT NULL,
-    bet_size_mode TEXT NOT NULL,
-    risk_scale REAL NOT NULL DEFAULT 1.0,
-    reason TEXT NOT NULL DEFAULT '',
-    updated_at_utc TEXT NOT NULL,
-    demoted_at_utc TEXT,
-    evaluation_epoch_utc TEXT,
-    manual_override TEXT,
-    paused INTEGER NOT NULL DEFAULT 0,
-    control_only INTEGER NOT NULL DEFAULT 0,
-    operator_quota_pct REAL
-);
-
-CREATE TABLE IF NOT EXISTS risk_tier_events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts_utc TEXT NOT NULL,
-    ts_bj TEXT NOT NULL,
-    strategy_id TEXT NOT NULL,
-    prev_tier TEXT,
-    new_tier TEXT NOT NULL,
-    allocated_budget_pct REAL NOT NULL,
-    bet_size_mode TEXT NOT NULL,
-    reason TEXT NOT NULL,
-    wallet_equity_usdc REAL,
-    net_pnl REAL,
-    trades INTEGER
-);
-
-CREATE TABLE IF NOT EXISTS open_positions_checkpoint (
-    strategy_id TEXT NOT NULL,
-    condition_id TEXT NOT NULL,
-    symbol TEXT NOT NULL,
-    interval_mins INTEGER NOT NULL,
-    window_start_ns INTEGER NOT NULL,
-    window_end_ns INTEGER NOT NULL,
-    up_shares REAL NOT NULL DEFAULT 0.0,
-    dn_shares REAL NOT NULL DEFAULT 0.0,
-    merged_shares REAL NOT NULL DEFAULT 0.0,
-    total_cost REAL NOT NULL DEFAULT 0.0,
-    total_fees REAL NOT NULL DEFAULT 0.0,
-    side_traded TEXT NOT NULL DEFAULT '',
-    spot_open REAL,
-    maker_fills INTEGER NOT NULL DEFAULT 0,
-    taker_fills INTEGER NOT NULL DEFAULT 0,
-    flips INTEGER NOT NULL DEFAULT 0,
-    dominant_vwap REAL,
-    tp_cycles INTEGER NOT NULL DEFAULT 0,
-    pending_redeem_usdc REAL NOT NULL DEFAULT 0.0,
-    updated_at_utc TEXT NOT NULL,
-    PRIMARY KEY (strategy_id, condition_id)
-);
-
-CREATE TABLE IF NOT EXISTS maintenance_runs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts_utc TEXT NOT NULL,
-    ts_bj TEXT NOT NULL,
-    trigger TEXT NOT NULL,
-    ok INTEGER NOT NULL,
-    duration_sec REAL NOT NULL,
-    wallet_before_usdc REAL,
-    wallet_after_usdc REAL,
-    redeemed_count INTEGER NOT NULL DEFAULT 0,
-    redeemed_usdc REAL NOT NULL DEFAULT 0.0,
-    tape_pruned INTEGER NOT NULL DEFAULT 0,
-    backup_path TEXT,
-    env_grade TEXT,
-    env_score INTEGER,
-    summary_json TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS intel_snapshots (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts_ms INTEGER NOT NULL,
-    ts_bj TEXT NOT NULL,
-    symbol TEXT NOT NULL,
-    spot_close REAL,
-    perp_close REAL,
-    coinbase_close REAL,
-    spot_rv_60m_bps REAL,
-    btc_ret_5m_bps REAL,
-    spot_ofi_5m REAL,
-    spot_ofi_15m REAL,
-    spot_ofi_1h REAL,
-    perp_ofi_5m REAL,
-    perp_ofi_15m REAL,
-    perp_spot_basis_bps REAL,
-    dbasis_5m_bps REAL,
-    dvol_pct REAL,
-    dvol_1m_bps REAL,
-    iv_rv60_ratio REAL,
-    coinbase_prem_bps REAL,
-    cb_prem_z_4h REAL
-);
-
-CREATE TABLE IF NOT EXISTS strategy_config_deployments (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    deployed_at_utc TEXT NOT NULL,
-    strategy_id TEXT NOT NULL,
-    mode TEXT NOT NULL,
-    config_fingerprint TEXT NOT NULL,
-    params_json TEXT NOT NULL,
-    change_kind TEXT NOT NULL,
-    paper_trades INTEGER NOT NULL DEFAULT 0,
-    paper_roi REAL NOT NULL DEFAULT 0.0,
-    forced INTEGER NOT NULL DEFAULT 0,
-    notes TEXT NOT NULL DEFAULT ''
-);
+    eth_rel_bps DOUBLE PRECISION
 """
 
-_INDEX_SQL = """
-CREATE INDEX IF NOT EXISTS idx_fills_mode_ts ON fills(mode, ts_utc);
-CREATE INDEX IF NOT EXISTS idx_fills_cond ON fills(condition_id);
-CREATE INDEX IF NOT EXISTS idx_fills_target ON fills(mode, symbol, interval_mins);
-CREATE INDEX IF NOT EXISTS idx_fills_mode_strategy_id ON fills(mode, strategy_id, id);
-
-CREATE INDEX IF NOT EXISTS idx_windows_mode_ts ON window_results(mode, settled_at_utc);
-CREATE INDEX IF NOT EXISTS idx_windows_target ON window_results(mode, symbol, interval_mins);
-CREATE INDEX IF NOT EXISTS idx_windows_mode_strategy_id ON window_results(mode, strategy_id, id);
-CREATE INDEX IF NOT EXISTS idx_windows_mode_fp ON window_results(mode, config_fingerprint, id);
-CREATE INDEX IF NOT EXISTS idx_deploy_sid_id ON strategy_config_deployments(strategy_id, id);
-
-CREATE INDEX IF NOT EXISTS idx_capital_mode_ts ON capital_events(mode, ts_utc);
-
-CREATE INDEX IF NOT EXISTS idx_tape_cond_ts ON market_tape(condition_id, ts_ms);
-CREATE INDEX IF NOT EXISTS idx_tape_ts ON market_tape(ts_ms);
-
-CREATE INDEX IF NOT EXISTS idx_oe_cond_ts ON order_events(condition_id, ts_ms);
-CREATE INDEX IF NOT EXISTS idx_oe_order ON order_events(order_id);
-CREATE INDEX IF NOT EXISTS idx_risk_events_sid_ts ON risk_tier_events(strategy_id, id);
-CREATE INDEX IF NOT EXISTS idx_checkpoint_sid ON open_positions_checkpoint(strategy_id);
-CREATE INDEX IF NOT EXISTS idx_intel_sym_ts ON intel_snapshots(symbol, ts_ms);
+_COLD_SCHEMA_SQL = f"""
+CREATE TABLE IF NOT EXISTS market_tape_cold ({_COLD_TAPE_TABLE_BODY_SQL});
+CREATE TABLE IF NOT EXISTS order_events_cold ({_COLD_ORDER_EVENTS_TABLE_BODY_SQL});
 """
 
-_INSERT_FILL_SQL = """
-INSERT INTO fills (
-    ts_utc, ts_bj, mode, strategy_id, symbol, interval_mins, condition_id, order_id,
-    outcome, side, intent, liquidity, qty, price, notional, fee,
-    adverse_inflight, spot_mid, config_fingerprint, sub_mode
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-"""
+_TAPE_COLUMNS: tuple[str, ...] = (
+    "ts_ms",
+    "ts_bj",
+    "strategy_id",
+    "symbol",
+    "interval_mins",
+    "condition_id",
+    "window_start_sec",
+    "window_end_sec",
+    "t_rel",
+    "btc_mid",
+    "eth_mid",
+    "spot_open",
+    "up_bid",
+    "up_ask",
+    "dn_bid",
+    "dn_ask",
+    "up_bid_sz",
+    "up_ask_sz",
+    "dn_bid_sz",
+    "dn_ask_sz",
+    "sigma_1m_bps",
+    "p_fair_up",
+    "session",
+    "eth_ready",
+    "btc_ret_60s_bps",
+    "eth_ret_60s_bps",
+    "eth_rel_up_bps",
+    "phase",
+    "up_shares",
+    "dn_shares",
+)
 
-_INSERT_WINDOW_SQL = """
-INSERT OR REPLACE INTO window_results (
-    settled_at_utc, settled_at_bj, mode, strategy_id, symbol, interval_mins, condition_id,
-    winner, resolution_source, side_traded, spot_open, spot_close,
-    up_shares, dn_shares, merged_shares, total_cost, total_fees,
-    payout, net_pnl, cumulative_pnl, maker_fills, taker_fills, flips,
-    config_fingerprint, sub_mode
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-"""
+_ORDER_EVENT_COLUMNS: tuple[str, ...] = (
+    "ts_ms",
+    "ts_bj",
+    "strategy_id",
+    "symbol",
+    "interval_mins",
+    "condition_id",
+    "order_id",
+    "event_type",
+    "outcome",
+    "intent",
+    "price",
+    "qty",
+    "reason",
+    "latency_ms",
+    "adverse_inflight",
+    "btc_mid",
+    "eth_mid",
+    "up_bid",
+    "up_ask",
+    "dn_bid",
+    "dn_ask",
+    "p_fair_up",
+    "sigma_1m_bps",
+    "session",
+    "eth_rel_bps",
+)
 
-_INSERT_CAPITAL_SQL = """
-INSERT INTO capital_events (
-    ts_utc, ts_bj, mode, strategy_id, symbol, interval_mins, condition_id, event_type, amount_usdc
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-"""
-
-_INSERT_TAPE_SQL = """
-INSERT INTO market_tape (
-    ts_ms, ts_bj, strategy_id, symbol, interval_mins, condition_id, window_start_sec,
-    window_end_sec, t_rel, btc_mid, eth_mid, spot_open, up_bid, up_ask, dn_bid, dn_ask,
-    up_bid_sz, up_ask_sz, dn_bid_sz, dn_ask_sz,
-    sigma_1m_bps, p_fair_up, session, eth_ready, btc_ret_60s_bps, eth_ret_60s_bps,
-    eth_rel_up_bps, phase, up_shares, dn_shares
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-"""
-
-_INSERT_ORDER_EVENT_SQL = """
-INSERT INTO order_events (
-    ts_ms, ts_bj, strategy_id, symbol, interval_mins, condition_id, order_id, event_type,
-    outcome, intent, price, qty, reason, latency_ms, adverse_inflight,
-    btc_mid, eth_mid, up_bid, up_ask, dn_bid, dn_ask, p_fair_up,
-    sigma_1m_bps, session, eth_rel_bps
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-"""
-
-_INSERT_INTEL_SNAPSHOT_SQL = """
-INSERT INTO intel_snapshots (
-    ts_ms, ts_bj, symbol, spot_close, perp_close, coinbase_close,
-    spot_rv_60m_bps, btc_ret_5m_bps, spot_ofi_5m, spot_ofi_15m, spot_ofi_1h,
-    perp_ofi_5m, perp_ofi_15m, perp_spot_basis_bps, dbasis_5m_bps,
-    dvol_pct, dvol_1m_bps, iv_rv60_ratio, coinbase_prem_bps, cb_prem_z_4h
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-"""
+_MAX_DRAIN_BATCH = 64
+_CONNECT_BACKOFF_SEC = 1.0
 
 
 def _now_timestamps() -> tuple[str, str]:
@@ -366,16 +262,51 @@ def _bj_ts_from_ms(ts_ms: int) -> str:
     return datetime.fromtimestamp(safe_ms / 1000.0, _BJ_TZ).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
 
+def _dt_from_ms(ts_ms: int) -> datetime:
+    return datetime.fromtimestamp(max(0, int(ts_ms)) / 1000.0, UTC)
+
+
 def _opt_round(val: float | None, digits: int) -> float | None:
     return round(float(val), digits) if val is not None else None
 
 
-class TradeStore:
-    """Thread-safe, non-blocking SQLite store for trade fills and window PnL results."""
+def _redacted_dsn(dsn: str) -> str:
+    if "://" not in dsn:
+        return dsn
+    scheme, rest = dsn.split("://", 1)
+    if "@" not in rest:
+        return f"{scheme}://{rest}"
+    creds, host = rest.split("@", 1)
+    user = creds.split(":", 1)[0]
+    return f"{scheme}://{user}:***@{host}"
 
-    def __init__(self, db_path: str | Path, *, max_queue: int = 4096) -> None:
-        self._db_path = Path(db_path)
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+
+def _try_connect(dsn: str) -> psycopg.Connection | None:
+    """Open a read connection, returning None (logged) when PG is unreachable.
+
+    Phase-1 defect fix: the schema is ensured on the read connection so a
+    fresh/empty database behaves like a missing SQLite file did (reads
+    return empty results instead of raising ``UndefinedTable``).
+    """
+    try:
+        conn = db.connect(dsn)
+    except psycopg.Error as exc:
+        logger.warning("PG connect failed (%s): %s", _redacted_dsn(dsn), exc)
+        return None
+    try:
+        db.ensure_schema(conn)
+    except psycopg.Error as exc:
+        logger.warning("PG ensure_schema failed (%s): %s", _redacted_dsn(dsn), exc)
+        conn.close()
+        return None
+    return conn
+
+
+class TradeStore:
+    """Thread-safe, non-blocking PostgreSQL store for trade fills and window PnL results."""
+
+    def __init__(self, dsn: str | None = None, *, max_queue: int = 4096) -> None:
+        self._dsn = db.resolve_dsn(dsn)
         self._queue: queue.Queue[tuple[str, tuple[Any, ...]] | None] = queue.Queue(
             maxsize=max(16, max_queue)
         )
@@ -385,154 +316,27 @@ class TradeStore:
         self._write_errors = 0
         self._tape_dropped = 0
 
-        # Initialize schema synchronously so readers can query immediately
-        self._init_db()
+        # Ensure schema synchronously (best effort) so readers can query immediately.
+        try:
+            with db.connect(self._dsn) as conn:
+                db.ensure_schema(conn)
+        except psycopg.Error as exc:
+            logger.warning(
+                "TradeStore schema init deferred (%s): %s",
+                _redacted_dsn(self._dsn),
+                exc,
+            )
 
         self._thread = threading.Thread(
             target=self._writer_loop,
-            name=f"poly-mm-sqlite-{self._db_path.stem}",
+            name="poly-mm-pg-writer",
             daemon=True,
         )
         self._thread.start()
 
-    def _init_db(self) -> None:
-        """Create schema, run idempotent migrations, and ensure indexes."""
-        conn = sqlite3.connect(self._db_path, timeout=5.0)
-        try:
-            conn.executescript(_SCHEMA_SQL)
-            self._ensure_strategy_id_columns(conn)
-            self._ensure_guardrail_columns(conn)
-            self._ensure_risk_control_columns(conn)
-            conn.executescript(_INDEX_SQL)
-            conn.commit()
-        finally:
-            conn.close()
-
-    @staticmethod
-    def _window_results_needs_unique_migration(conn: sqlite3.Connection) -> bool:
-        """Return True if ``window_results`` still has legacy ``UNIQUE(mode, condition_id)``."""
-        has_legacy_unique = False
-        has_strategy_unique = False
-        for row in conn.execute("PRAGMA index_list('window_results')").fetchall():
-            idx_name = str(row[1])
-            is_unique = int(row[2]) == 1
-            if not is_unique:
-                continue
-            cols = [
-                str(col[2])
-                for col in conn.execute(f'PRAGMA index_info("{idx_name}")').fetchall()
-            ]
-            if cols == ["mode", "strategy_id", "condition_id"]:
-                has_strategy_unique = True
-            elif cols == ["mode", "condition_id"]:
-                has_legacy_unique = True
-        return has_legacy_unique and not has_strategy_unique
-
-    @staticmethod
-    def _ensure_strategy_id_columns(conn: sqlite3.Connection) -> None:
-        """Idempotently add ``strategy_id`` to legacy tables without losing any rows."""
-        missing_tables: list[str] = []
-        for table in _STRATEGY_TABLES:
-            cols = {
-                str(row[1])
-                for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
-            }
-            if cols and "strategy_id" not in cols:
-                missing_tables.append(table)
-
-        needs_unique_upgrade = TradeStore._window_results_needs_unique_migration(conn)
-        if not missing_tables and not needs_unique_upgrade:
-            return
-
-        if conn.in_transaction:
-            conn.commit()
-        prev_isolation = conn.isolation_level
-        conn.isolation_level = None
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            for table in missing_tables:
-                conn.execute(
-                    f"ALTER TABLE {table} ADD COLUMN strategy_id TEXT NOT NULL DEFAULT ''"
-                )
-
-            if needs_unique_upgrade:
-                conn.execute("DROP TABLE IF EXISTS window_results__migration")
-                conn.execute(
-                    f"CREATE TABLE window_results__migration ({_WINDOW_RESULTS_TABLE_BODY_SQL})"
-                )
-                existing_cols = [
-                    str(r[1])
-                    for r in conn.execute("PRAGMA table_info(window_results)").fetchall()
-                ]
-                new_cols = {
-                    str(r[1])
-                    for r in conn.execute(
-                        "PRAGMA table_info(window_results__migration)"
-                    ).fetchall()
-                }
-                copy_cols = [c for c in existing_cols if c in new_cols]
-                cols_csv = ", ".join(copy_cols)
-                conn.execute(
-                    f"INSERT INTO window_results__migration ({cols_csv}) "
-                    f"SELECT {cols_csv} FROM window_results"
-                )
-                conn.execute("DROP TABLE window_results")
-                conn.execute(
-                    "ALTER TABLE window_results__migration RENAME TO window_results"
-                )
-            conn.execute("COMMIT")
-        except Exception:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.isolation_level = prev_isolation
-
-    @staticmethod
-    def _ensure_guardrail_columns(conn: sqlite3.Connection) -> None:
-        """Idempotently add ``config_fingerprint`` and ``sub_mode`` columns to legacy DBs."""
-        alters: list[str] = []
-        for table in ("fills", "window_results"):
-            cols = {
-                str(row[1])
-                for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
-            }
-            if not cols:
-                continue
-            if "config_fingerprint" not in cols:
-                alters.append(
-                    f"ALTER TABLE {table} ADD COLUMN config_fingerprint TEXT NOT NULL DEFAULT ''"
-                )
-            if "sub_mode" not in cols:
-                alters.append(f"ALTER TABLE {table} ADD COLUMN sub_mode TEXT NOT NULL DEFAULT ''")
-        tape_cols = {
-            str(row[1]) for row in conn.execute("PRAGMA table_info(market_tape)").fetchall()
-        }
-        if tape_cols:
-            for sz_col in ("up_bid_sz", "up_ask_sz", "dn_bid_sz", "dn_ask_sz"):
-                if sz_col not in tape_cols:
-                    alters.append(f"ALTER TABLE market_tape ADD COLUMN {sz_col} REAL")
-        if not alters:
-            return
-        if conn.in_transaction:
-            conn.commit()
-        prev_isolation = conn.isolation_level
-        conn.isolation_level = None
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            for stmt in alters:
-                conn.execute(stmt)
-            conn.execute("COMMIT")
-        except Exception:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.isolation_level = prev_isolation
-
     @property
-    def db_path(self) -> Path:
-        return self._db_path
+    def dsn(self) -> str:
+        return self._dsn
 
     @property
     def writes_committed(self) -> int:
@@ -560,7 +364,7 @@ class TradeStore:
                 self._tape_dropped += 1
                 return False
             self._write_errors += 1
-            logger.warning("TradeStore queue full; dropping write to %s", self._db_path)
+            logger.warning("TradeStore queue full; dropping write to %s", self._dsn)
             return False
 
     def record_fill(
@@ -675,7 +479,7 @@ class TradeStore:
 
     @staticmethod
     def reconcile_live_window_settlement(
-        db_path: str | Path,
+        dsn: str | None = None,
         *,
         strategy_id: str,
         condition_id: str,
@@ -689,75 +493,76 @@ class TradeStore:
         values for the strategy when preliminary spot/TWAP resolution disagreed
         with Polymarket's official contract-expiration settlement.
         """
-        path = Path(db_path)
-        if not path.exists():
+        conn = _try_connect(dsn)
+        if conn is None:
             return None
         sid = str(strategy_id or "").strip()
         cid = str(condition_id or "").strip()
         mode_u = str(mode or "LIVE").upper()
         if winner not in ("Up", "Down"):
+            conn.close()
             return None
-        conn = sqlite3.connect(path, timeout=5.0)
         try:
-            row = conn.execute(
-                """
-                SELECT id, winner, resolution_source, up_shares, dn_shares,
-                       merged_shares, total_cost, payout, net_pnl
-                FROM window_results
-                WHERE mode = ? AND strategy_id = ? AND condition_id = ?
-                """,
-                (mode_u, sid, cid),
-            ).fetchone()
-            if row is None:
-                return None
-            (
-                row_id,
-                old_winner,
-                old_source,
-                up_shares,
-                dn_shares,
-                merged_shares,
-                total_cost,
-                old_payout,
-                old_net_pnl,
-            ) = row
-            unmerged_payout = float(up_shares) if winner == "Up" else float(dn_shares)
-            new_payout = round(float(merged_shares) + unmerged_payout, 6)
-            new_net_pnl = round(new_payout - float(total_cost), 6)
-            changed = (
-                str(old_winner) != winner
-                or abs(new_net_pnl - float(old_net_pnl)) > 1e-5
-                or abs(new_payout - float(old_payout)) > 1e-5
-            )
-            if changed or str(old_source) != resolution_source:
-                conn.execute(
+            with conn.transaction():
+                row = conn.execute(
                     """
-                    UPDATE window_results
-                    SET winner = ?, resolution_source = ?, payout = ?, net_pnl = ?
-                    WHERE id = ?
-                    """,
-                    (winner, resolution_source, new_payout, new_net_pnl, int(row_id)),
-                )
-            if changed:
-                all_rows = conn.execute(
-                    """
-                    SELECT id, net_pnl
+                    SELECT id, winner, resolution_source, up_shares, dn_shares,
+                           merged_shares, total_cost, payout, net_pnl
                     FROM window_results
-                    WHERE mode = ? AND strategy_id = ?
-                    ORDER BY id ASC
+                    WHERE mode = %s AND strategy_id = %s AND condition_id = %s
                     """,
-                    (mode_u, sid),
-                ).fetchall()
-                running = 0.0
-                updates: list[tuple[float, int]] = []
-                for rid, npnl in all_rows:
-                    running += float(npnl)
-                    updates.append((round(running, 6), int(rid)))
-                conn.executemany(
-                    "UPDATE window_results SET cumulative_pnl = ? WHERE id = ?",
-                    updates,
+                    (mode_u, sid, cid),
+                ).fetchone()
+                if row is None:
+                    return None
+                (
+                    row_id,
+                    old_winner,
+                    old_source,
+                    up_shares,
+                    dn_shares,
+                    merged_shares,
+                    total_cost,
+                    old_payout,
+                    old_net_pnl,
+                ) = row
+                unmerged_payout = float(up_shares) if winner == "Up" else float(dn_shares)
+                new_payout = round(float(merged_shares) + unmerged_payout, 6)
+                new_net_pnl = round(new_payout - float(total_cost), 6)
+                changed = (
+                    str(old_winner) != winner
+                    or abs(new_net_pnl - float(old_net_pnl)) > 1e-5
+                    or abs(new_payout - float(old_payout)) > 1e-5
                 )
-            conn.commit()
+                if changed or str(old_source) != resolution_source:
+                    conn.execute(
+                        """
+                        UPDATE window_results
+                        SET winner = %s, resolution_source = %s, payout = %s, net_pnl = %s
+                        WHERE id = %s
+                        """,
+                        (winner, resolution_source, new_payout, new_net_pnl, int(row_id)),
+                    )
+                if changed:
+                    all_rows = conn.execute(
+                        """
+                        SELECT id, net_pnl
+                        FROM window_results
+                        WHERE mode = %s AND strategy_id = %s
+                        ORDER BY id ASC
+                        """,
+                        (mode_u, sid),
+                    ).fetchall()
+                    running = 0.0
+                    updates: list[tuple[float, int]] = []
+                    for rid, npnl in all_rows:
+                        running += float(npnl)
+                        updates.append((round(running, 6), int(rid)))
+                    with conn.cursor() as cur:
+                        cur.executemany(
+                            "UPDATE window_results SET cumulative_pnl = %s WHERE id = %s",
+                            updates,
+                        )
             return {
                 "changed": changed,
                 "row_id": int(row_id),
@@ -838,6 +643,7 @@ class TradeStore:
         return self._enqueue(
             _INSERT_TAPE_SQL,
             (
+                _dt_from_ms(ts_i),
                 ts_i,
                 _bj_ts_from_ms(ts_i),
                 str(strategy_id or "").strip(),
@@ -987,7 +793,7 @@ class TradeStore:
         )
 
     def flush(self, *, timeout_sec: float = 3.0) -> None:
-        """Wait until all currently enqueued writes are committed to SQLite."""
+        """Wait until all currently enqueued writes are committed to PostgreSQL."""
         if self._closed:
             return
         done = threading.Event()
@@ -998,7 +804,7 @@ class TradeStore:
         done.wait(timeout=max(0.2, timeout_sec))
 
     def close(self, *, wait_sec: float = 3.0) -> None:
-        """Drain queued writes and stop the background SQLite writer cleanly."""
+        """Drain queued writes and stop the background PostgreSQL writer cleanly."""
         if self._closed:
             return
         self._closed = True
@@ -1009,89 +815,129 @@ class TradeStore:
             pass
         self._thread.join(timeout=max(0.2, wait_sec))
 
+    # -- background writer ----------------------------------------------------
+
+    def _open_writer_conn(self) -> psycopg.Connection:
+        conn = psycopg.connect(
+            self._dsn,
+            autocommit=False,
+            keepalives=1,
+            connect_timeout=5,
+        )
+        db.ensure_schema(conn)
+        conn.commit()
+        return conn
+
+    @staticmethod
+    def _write_batch(
+        conn: psycopg.Connection, groups: list[tuple[str, list[tuple[Any, ...]]]]
+    ) -> int:
+        """Write one drain-batch: one transaction, grouped executemany per statement."""
+        committed = 0
+        with conn.cursor() as cur:
+            for sql, rows in groups:
+                cur.executemany(sql, rows)
+                committed += len(rows)
+        conn.commit()
+        return committed
+
     def _writer_loop(self) -> None:
-        conn = sqlite3.connect(self._db_path, timeout=5.0)
-        try:
-            conn.execute("PRAGMA journal_mode = WAL;")
-            conn.execute("PRAGMA synchronous = NORMAL;")
-            conn.execute("PRAGMA busy_timeout = 5000;")
-            while True:
-                try:
-                    item = self._queue.get(timeout=0.5)
-                except queue.Empty:
-                    if self._stop_event.is_set():
+        conn: psycopg.Connection | None = None
+        while True:
+            try:
+                item = self._queue.get(timeout=0.5)
+            except queue.Empty:
+                if self._stop_event.is_set():
+                    break
+                continue
+            if item is None:
+                break
+
+            batch: list[tuple[str, tuple[Any, ...]]] = [item]
+            stop_after_batch = False
+            if item[0] != "__FLUSH__":
+                while len(batch) < _MAX_DRAIN_BATCH:
+                    try:
+                        nxt = self._queue.get_nowait()
+                    except queue.Empty:
                         break
+                    if nxt is None:
+                        stop_after_batch = True
+                        break
+                    batch.append(nxt)
+                    if nxt[0] == "__FLUSH__":
+                        break
+
+            flush_events: list[threading.Event] = []
+            groups: list[tuple[str, list[tuple[Any, ...]]]] = []
+            for sql, params in batch:
+                if sql == "__FLUSH__":
+                    flush_events.append(params[0])
                     continue
-                if item is None:
-                    break
-                batch: list[tuple[str, tuple[Any, ...]]] = [item]
-                stop_after_batch = False
-                if item[0] != "__FLUSH__":
-                    while len(batch) < 64:
-                        try:
-                            nxt = self._queue.get_nowait()
-                        except queue.Empty:
-                            break
-                        if nxt is None:
-                            stop_after_batch = True
-                            break
-                        batch.append(nxt)
-                        if nxt[0] == "__FLUSH__":
-                            break
+                if groups and groups[-1][0] == sql:
+                    groups[-1][1].append(params)
+                else:
+                    groups.append((sql, [params]))
 
-                flush_events: list[threading.Event] = []
-                batch_committed = 0
-                for sql, params in batch:
-                    if sql == "__FLUSH__":
-                        flush_events.append(params[0])
-                        continue
-                    for attempt in range(2):
+            if groups:
+                if conn is None or conn.closed:
+                    conn = None
+                    try:
+                        conn = self._open_writer_conn()
+                    except psycopg.Error as exc:
+                        logger.warning(
+                            "PG writer connect failed (%s): %s",
+                            _redacted_dsn(self._dsn),
+                            exc,
+                        )
+                        self._write_errors += sum(len(rows) for _, rows in groups)
+                        time.sleep(_CONNECT_BACKOFF_SEC)
+                if conn is not None:
+                    committed = 0
+                    try:
+                        committed = self._write_batch(conn, groups)
+                    except psycopg.Error as exc:
+                        logger.warning("PG batch write error: %s", exc)
                         try:
-                            conn.execute(sql, params)
-                            batch_committed += 1
-                            break
-                        except sqlite3.OperationalError as exc:
-                            err_msg = str(exc).lower()
-                            if attempt == 0 and ("locked" in err_msg or "busy" in err_msg):
-                                time.sleep(0.1)
-                                continue
-                            self._write_errors += 1
-                            logger.warning("SQLite write error (%s): %s", self._db_path, exc)
-                            break
-                        except sqlite3.Error as exc:
-                            self._write_errors += 1
-                            logger.warning("SQLite write error (%s): %s", self._db_path, exc)
-                            break
+                            conn.close()
+                        except psycopg.Error:  # noqa: BLE001, S110 - best effort
+                            pass
+                        conn = None
+                        try:
+                            conn = self._open_writer_conn()
+                            committed = self._write_batch(conn, groups)
+                        except psycopg.Error as retry_exc:
+                            logger.warning(
+                                "PG batch retry failed; dropping %d rows: %s",
+                                sum(len(rows) for _, rows in groups),
+                                retry_exc,
+                            )
+                            self._write_errors += sum(len(rows) for _, rows in groups)
+                            try:
+                                if conn is not None:
+                                    conn.close()
+                            except psycopg.Error:  # noqa: BLE001, S110
+                                pass
+                            conn = None
+                    self._writes_committed += committed
+            for evt in flush_events:
+                evt.set()
+            if stop_after_batch:
+                break
 
-                if batch_committed > 0 or flush_events:
-                    for attempt in range(2):
-                        try:
-                            conn.commit()
-                            self._writes_committed += batch_committed
-                            break
-                        except sqlite3.OperationalError as exc:
-                            err_msg = str(exc).lower()
-                            if attempt == 0 and ("locked" in err_msg or "busy" in err_msg):
-                                time.sleep(0.1)
-                                continue
-                            self._write_errors += 1
-                            logger.warning("SQLite commit error (%s): %s", self._db_path, exc)
-                            break
-                        except sqlite3.Error as exc:
-                            self._write_errors += 1
-                            logger.warning("SQLite commit error (%s): %s", self._db_path, exc)
-                            break
-                for evt in flush_events:
-                    evt.set()
-                if stop_after_batch:
-                    break
-        finally:
-            conn.commit()
-            conn.close()
+        if conn is not None:
+            try:
+                conn.close()
+            except psycopg.Error:  # noqa: BLE001, S110 - best effort cleanup
+                pass
+
+    # ------------------------------------------------------------------
+    # Read-only static queries
+    # ------------------------------------------------------------------
 
     @staticmethod
     def query_target_stats(
-        db_path: str | Path,
+        dsn: str | None = None,
         *,
         mode: str = "LIVE",
         symbol: str,
@@ -1112,42 +958,17 @@ class TradeStore:
         When ``strategy_id`` is ``None`` (or empty), legacy behavior aggregates
         all rows matching ``(mode, symbol, interval_mins)``.
         """
-        path = Path(db_path)
-        if not path.exists():
-            return (0, 0, 0.0)
         mode_u = mode.upper()
         sym_u = symbol.strip().upper().removesuffix("USDT")
         int_m = int(interval_mins)
         sid = strategy_id.strip() if strategy_id is not None else ""
 
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+        conn = _try_connect(dsn)
+        if conn is None:
+            return (0, 0, 0.0)
         try:
             if sid:
-                cols = {
-                    str(r[1])
-                    for r in conn.execute("PRAGMA table_info(window_results)").fetchall()
-                }
-                if "strategy_id" not in cols:
-                    if not fallback_legacy_unlabeled:
-                        return (0, 0, 0.0)
-                    row = conn.execute(
-                        """
-                        SELECT
-                            COALESCE(SUM(CASE WHEN total_cost > 0 AND net_pnl > 1e-6
-                                              THEN 1 ELSE 0 END), 0),
-                            COALESCE(SUM(CASE WHEN total_cost > 0 AND net_pnl < -1e-6
-                                              THEN 1 ELSE 0 END), 0),
-                            COALESCE(SUM(net_pnl), 0.0)
-                        FROM window_results
-                        WHERE mode = ? AND symbol = ? AND interval_mins = ?
-                        """,
-                        (mode_u, sym_u, int_m),
-                    ).fetchone()
-                    if not row:
-                        return (0, 0, 0.0)
-                    return (int(row[0]), int(row[1]), float(row[2]))
-
-                since_clause = " AND settled_at_utc >= ?" if since_utc else ""
+                since_clause = " AND settled_at_utc >= %s" if since_utc else ""
                 params_q: tuple[Any, ...] = (
                     (mode_u, sym_u, int_m, sid, since_utc)
                     if since_utc
@@ -1163,7 +984,7 @@ class TradeStore:
                                           THEN 1 ELSE 0 END), 0),
                         COALESCE(SUM(net_pnl), 0.0)
                     FROM window_results
-                    WHERE mode = ? AND symbol = ? AND interval_mins = ? AND strategy_id = ?
+                    WHERE mode = %s AND symbol = %s AND interval_mins = %s AND strategy_id = %s
                     {since_clause}
                     """,
                     params_q,
@@ -1181,7 +1002,7 @@ class TradeStore:
                                           THEN 1 ELSE 0 END), 0),
                         COALESCE(SUM(net_pnl), 0.0)
                     FROM window_results
-                    WHERE mode = ? AND symbol = ? AND interval_mins = ? AND strategy_id = ''
+                    WHERE mode = %s AND symbol = %s AND interval_mins = %s AND strategy_id = ''
                     """,
                     (mode_u, sym_u, int_m),
                 ).fetchone()
@@ -1198,7 +1019,7 @@ class TradeStore:
                                       THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(net_pnl), 0.0)
                 FROM window_results
-                WHERE mode = ? AND symbol = ? AND interval_mins = ?
+                WHERE mode = %s AND symbol = %s AND interval_mins = %s
                 """,
                 (mode_u, sym_u, int_m),
             ).fetchone()
@@ -1210,7 +1031,7 @@ class TradeStore:
 
     @staticmethod
     def query_target_volume(
-        db_path: str | Path,
+        dsn: str | None = None,
         *,
         mode: str = "PAPER",
         symbol: str,
@@ -1219,21 +1040,16 @@ class TradeStore:
         since_utc: str | None = None,
     ) -> float:
         """Return cumulative ``SUM(total_cost)`` matching :meth:`query_target_stats` scope."""
-        path = Path(db_path)
-        if not path.exists():
-            return 0.0
         mode_u = mode.upper()
         sym_u = symbol.strip().upper().removesuffix("USDT")
         int_m = int(interval_mins)
         sid = strategy_id.strip() if strategy_id is not None else ""
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+        conn = _try_connect(dsn)
+        if conn is None:
+            return 0.0
         try:
-            cols = {
-                str(r[1])
-                for r in conn.execute("PRAGMA table_info(window_results)").fetchall()
-            }
-            if sid and "strategy_id" in cols:
-                since_clause = " AND settled_at_utc >= ?" if since_utc else ""
+            if sid:
+                since_clause = " AND settled_at_utc >= %s" if since_utc else ""
                 params_q: tuple[Any, ...] = (
                     (mode_u, sym_u, int_m, sid, since_utc)
                     if since_utc
@@ -1243,7 +1059,7 @@ class TradeStore:
                     f"""
                     SELECT COALESCE(SUM(total_cost), 0.0)
                     FROM window_results
-                    WHERE mode = ? AND symbol = ? AND interval_mins = ? AND strategy_id = ?
+                    WHERE mode = %s AND symbol = %s AND interval_mins = %s AND strategy_id = %s
                     {since_clause}
                     """,
                     params_q,
@@ -1253,7 +1069,7 @@ class TradeStore:
                 """
                 SELECT COALESCE(SUM(total_cost), 0.0)
                 FROM window_results
-                WHERE mode = ? AND symbol = ? AND interval_mins = ?
+                WHERE mode = %s AND symbol = %s AND interval_mins = %s
                 """,
                 (mode_u, sym_u, int_m),
             ).fetchone()
@@ -1263,31 +1079,19 @@ class TradeStore:
 
     @staticmethod
     def query_all_strategy_stats(
-        db_path: str | Path,
+        dsn: str | None = None,
         *,
         mode: str = "LIVE",
     ) -> list[dict[str, Any]]:
         """Aggregate ``window_results`` grouped by ``(strategy_id, symbol, interval_mins)``."""
-        path = Path(db_path)
-        if not path.exists():
+        conn = _try_connect(dsn)
+        if conn is None:
             return []
-
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
-        conn.row_factory = sqlite3.Row
         try:
-            cols = {
-                str(r[1])
-                for r in conn.execute("PRAGMA table_info(window_results)").fetchall()
-            }
-            if not cols:
-                return []
-            has_strategy_col = "strategy_id" in cols
             mode_u = mode.upper() if mode else ""
-            where = "WHERE mode = ?" if mode_u else ""
+            where = "WHERE mode = %s" if mode_u else ""
             args: tuple[Any, ...] = (mode_u,) if mode_u else ()
-
-            if has_strategy_col:
-                sql = f"""
+            sql = f"""
                 SELECT
                     strategy_id,
                     symbol,
@@ -1304,35 +1108,17 @@ class TradeStore:
                 GROUP BY strategy_id, symbol, interval_mins
                 ORDER BY strategy_id, symbol, interval_mins
                 """
-            else:
-                sql = f"""
-                SELECT
-                    '' AS strategy_id,
-                    symbol,
-                    interval_mins,
-                    COALESCE(SUM(CASE WHEN total_cost > 0 AND net_pnl > 1e-6
-                                      THEN 1 ELSE 0 END), 0) AS wins,
-                    COALESCE(SUM(CASE WHEN total_cost > 0 AND net_pnl < -1e-6
-                                      THEN 1 ELSE 0 END), 0) AS losses,
-                    COUNT(*) AS windows,
-                    COALESCE(SUM(net_pnl), 0.0) AS net_pnl,
-                    COALESCE(SUM(total_cost), 0.0) AS total_cost,
-                    COALESCE(SUM(merged_shares), 0.0) AS merged_shares
-                FROM window_results {where}
-                GROUP BY symbol, interval_mins
-                ORDER BY symbol, interval_mins
-                """
             return [
                 {
-                    "strategy_id": str(r["strategy_id"]),
-                    "symbol": str(r["symbol"]),
-                    "interval_mins": int(r["interval_mins"]),
-                    "wins": int(r["wins"]),
-                    "losses": int(r["losses"]),
-                    "windows": int(r["windows"]),
-                    "net_pnl": float(r["net_pnl"]),
-                    "total_cost": float(r["total_cost"]),
-                    "merged_shares": float(r["merged_shares"]),
+                    "strategy_id": str(r[0]),
+                    "symbol": str(r[1]),
+                    "interval_mins": int(r[2]),
+                    "wins": int(r[3]),
+                    "losses": int(r[4]),
+                    "windows": int(r[5]),
+                    "net_pnl": float(r[6]),
+                    "total_cost": float(r[7]),
+                    "merged_shares": float(r[8]),
                 }
                 for r in conn.execute(sql, args).fetchall()
             ]
@@ -1341,26 +1127,24 @@ class TradeStore:
 
     @staticmethod
     def query_summary(
-        db_path: str | Path,
+        dsn: str | None = None,
         *,
         mode: str | None = None,
         symbol: str | None = None,
     ) -> dict[str, Any]:
         """Read-only summary query safe to call while a live/paper writer is active."""
-        path = Path(db_path)
-        if not path.exists():
+        conn = _try_connect(dsn)
+        if conn is None:
             return {"exists": False}
-
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
-        conn.row_factory = sqlite3.Row
         try:
+            conn.row_factory = dict_row
             clauses: list[str] = []
             args_list: list[Any] = []
             if mode:
-                clauses.append("mode = ?")
+                clauses.append("mode = %s")
                 args_list.append(mode.upper())
             if symbol:
-                clauses.append("symbol = ?")
+                clauses.append("symbol = %s")
                 args_list.append(symbol.strip().upper().removesuffix("USDT"))
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             args: tuple[Any, ...] = tuple(args_list)
@@ -1416,7 +1200,7 @@ class TradeStore:
             ).fetchall():
                 key = (str(wr["mode"]), str(wr["symbol"]), int(wr["interval_mins"]))
                 grouped[key] = {
-                    **dict(wr),
+                    **wr,
                     "total_fills": 0,
                     "maker_fills": 0,
                     "taker_fills": 0,
@@ -1491,61 +1275,32 @@ class TradeStore:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def ensure_risk_tables(db_path: str | Path) -> None:
-        """Idempotently ensure risk state and event tables exist on ``db_path``."""
-        path = Path(db_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(path, timeout=5.0)
+    def ensure_risk_tables(dsn: str | None = None) -> None:
+        """Idempotently ensure risk state and event tables exist for ``dsn``."""
+        conn = db.connect(dsn)
         try:
-            conn.executescript(_SCHEMA_SQL)
-            conn.executescript(_INDEX_SQL)
-            TradeStore._ensure_risk_control_columns(conn)
-            conn.commit()
+            db.ensure_schema(conn)
         finally:
             conn.close()
 
     @staticmethod
-    def _ensure_risk_control_columns(conn: sqlite3.Connection) -> None:
-        """Add pause/resume columns onto legacy ``strategy_risk_state`` rows."""
-        cols = {
-            str(row[1])
-            for row in conn.execute("PRAGMA table_info(strategy_risk_state)").fetchall()
-        }
-        if not cols:
-            return
-        if "paused" not in cols:
-            conn.execute(
-                "ALTER TABLE strategy_risk_state "
-                "ADD COLUMN paused INTEGER NOT NULL DEFAULT 0"
-            )
-        if "control_only" not in cols:
-            conn.execute(
-                "ALTER TABLE strategy_risk_state "
-                "ADD COLUMN control_only INTEGER NOT NULL DEFAULT 0"
-            )
-        if "operator_quota_pct" not in cols:
-            conn.execute(
-                "ALTER TABLE strategy_risk_state ADD COLUMN operator_quota_pct REAL"
-            )
-
-    @staticmethod
-    def query_strategy_risk_states(db_path: str | Path) -> dict[str, Any]:
+    def query_strategy_risk_states(dsn: str | None = None) -> dict[str, Any]:
         """Load persisted ``PersistedRiskState`` rows keyed by ``strategy_id``."""
         from poly_mm.risk_allocator import BetSizeMode, PersistedRiskState, RiskTier
 
-        path = Path(db_path)
-        if not path.exists():
+        conn = _try_connect(dsn)
+        if conn is None:
             return {}
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
-        conn.row_factory = sqlite3.Row
         try:
-            tbl = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='strategy_risk_state'"
-            ).fetchone()
-            if tbl is None:
-                return {}
+            conn.row_factory = dict_row
             out: dict[str, PersistedRiskState] = {}
-            for r in conn.execute("SELECT * FROM strategy_risk_state").fetchall():
+            rows = conn.execute("SELECT * FROM strategy_risk_state").fetchall()
+        except psycopg.Error:
+            # Phase-1 defect fix: fresh schemas (no tables yet) must behave like
+            # a missing SQLite file did — return empty rather than raising.
+            return {}
+        try:
+            for r in rows:
                 try:
                     tier = RiskTier(str(r["tier"]))
                 except ValueError:
@@ -1574,16 +1329,11 @@ class TradeStore:
                     manual_override=(
                         str(r["manual_override"]) if r["manual_override"] is not None else None
                     ),
-                    paused=bool(r["paused"]) if "paused" in r.keys() and r["paused"] else False,
-                    control_only=(
-                        bool(r["control_only"])
-                        if "control_only" in r.keys() and r["control_only"]
-                        else False
-                    ),
+                    paused=bool(r["paused"]) if r["paused"] else False,
+                    control_only=bool(r["control_only"]) if r["control_only"] else False,
                     operator_quota_pct=(
                         float(r["operator_quota_pct"])
-                        if "operator_quota_pct" in r.keys()
-                        and r["operator_quota_pct"] is not None
+                        if r["operator_quota_pct"] is not None
                         else None
                     ),
                 )
@@ -1592,36 +1342,40 @@ class TradeStore:
             conn.close()
 
     @staticmethod
-    def upsert_strategy_risk_state(db_path: str | Path, state: Any) -> None:
-        """Atomically persist one ``PersistedRiskState`` row into SQLite."""
-        TradeStore.ensure_risk_tables(db_path)
-        conn = sqlite3.connect(Path(db_path), timeout=5.0)
+    def upsert_strategy_risk_state(
+        dsn: str | None = None, state: Any = None
+    ) -> None:
+        """Atomically persist one ``PersistedRiskState`` row into PostgreSQL."""
+        if state is None:
+            raise TypeError("upsert_strategy_risk_state() missing required argument: 'state'")
+        conn = db.connect(dsn)
         try:
+            db.ensure_schema(conn)
             conn.execute(
                 """
                 INSERT INTO strategy_risk_state (
                     strategy_id, tier, allocated_budget_pct, bet_size_mode, risk_scale,
                     reason, updated_at_utc, demoted_at_utc, evaluation_epoch_utc,
                     manual_override, paused, control_only, operator_quota_pct
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(strategy_id) DO UPDATE SET
-                    tier = excluded.tier,
-                    allocated_budget_pct = excluded.allocated_budget_pct,
-                    bet_size_mode = excluded.bet_size_mode,
-                    risk_scale = excluded.risk_scale,
-                    reason = excluded.reason,
-                    updated_at_utc = excluded.updated_at_utc,
-                    demoted_at_utc = excluded.demoted_at_utc,
-                    evaluation_epoch_utc = excluded.evaluation_epoch_utc,
-                    manual_override = excluded.manual_override,
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (strategy_id) DO UPDATE SET
+                    tier = EXCLUDED.tier,
+                    allocated_budget_pct = EXCLUDED.allocated_budget_pct,
+                    bet_size_mode = EXCLUDED.bet_size_mode,
+                    risk_scale = EXCLUDED.risk_scale,
+                    reason = EXCLUDED.reason,
+                    updated_at_utc = EXCLUDED.updated_at_utc,
+                    demoted_at_utc = EXCLUDED.demoted_at_utc,
+                    evaluation_epoch_utc = EXCLUDED.evaluation_epoch_utc,
+                    manual_override = EXCLUDED.manual_override,
                     control_only = 0,
                     paused = strategy_risk_state.paused,
                     operator_quota_pct = CASE
-                        WHEN excluded.tier IN ('DEMOTED_PAPER', 'ELIMINATED')
-                          OR excluded.manual_override = 'FORCE_PAPER'
+                        WHEN EXCLUDED.tier IN ('DEMOTED_PAPER', 'ELIMINATED')
+                          OR EXCLUDED.manual_override = 'FORCE_PAPER'
                         THEN NULL
                         ELSE COALESCE(
-                            excluded.operator_quota_pct,
+                            EXCLUDED.operator_quota_pct,
                             strategy_risk_state.operator_quota_pct
                         )
                     END
@@ -1646,13 +1400,12 @@ class TradeStore:
                     getattr(state, "operator_quota_pct", None),
                 ),
             )
-            conn.commit()
         finally:
             conn.close()
 
     @staticmethod
     def record_risk_tier_event(
-        db_path: str | Path,
+        dsn: str | None = None,
         *,
         strategy_id: str,
         prev_tier: str | None,
@@ -1665,19 +1418,19 @@ class TradeStore:
         trades: int | None = None,
     ) -> None:
         """Append an immutable audit record to ``risk_tier_events``."""
-        TradeStore.ensure_risk_tables(db_path)
-        now = datetime.now(UTC)
-        ts_utc = now.isoformat()
-        ts_bj = now.astimezone(_BJ_TZ).strftime("%Y-%m-%d %H:%M:%S")
-        conn = sqlite3.connect(Path(db_path), timeout=5.0)
+        conn = db.connect(dsn)
         try:
+            db.ensure_schema(conn)
+            now = datetime.now(UTC)
+            ts_utc = now.isoformat()
+            ts_bj = now.astimezone(_BJ_TZ).strftime("%Y-%m-%d %H:%M:%S")
             conn.execute(
                 """
                 INSERT INTO risk_tier_events (
                     ts_utc, ts_bj, strategy_id, prev_tier, new_tier,
                     allocated_budget_pct, bet_size_mode, reason,
                     wallet_equity_usdc, net_pnl, trades
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     ts_utc,
@@ -1693,28 +1446,21 @@ class TradeStore:
                     int(trades) if trades is not None else None,
                 ),
             )
-            conn.commit()
         finally:
             conn.close()
 
     @staticmethod
     def query_recent_risk_events(
-        db_path: str | Path,
+        dsn: str | None = None,
         *,
         limit: int = 20,
     ) -> list[dict[str, Any]]:
         """Read the latest ``limit`` risk-tier transition audit events."""
-        path = Path(db_path)
-        if not path.exists():
+        conn = _try_connect(dsn)
+        if conn is None:
             return []
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
-        conn.row_factory = sqlite3.Row
         try:
-            tbl = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='risk_tier_events'"
-            ).fetchone()
-            if tbl is None:
-                return []
+            conn.row_factory = dict_row
             rows = conn.execute(
                 """
                 SELECT ts_utc, ts_bj, strategy_id, prev_tier, new_tier,
@@ -1722,7 +1468,7 @@ class TradeStore:
                        wallet_equity_usdc, net_pnl, trades
                 FROM risk_tier_events
                 ORDER BY id DESC
-                LIMIT ?
+                LIMIT %s
                 """,
                 (max(1, int(limit)),),
             ).fetchall()
@@ -1732,32 +1478,25 @@ class TradeStore:
 
     @staticmethod
     def query_strategy_window_history(
-        db_path: str | Path,
+        dsn: str | None = None,
         *,
         strategy_id: str,
         mode: str = "LIVE",
         since_utc: str | None = None,
     ) -> list[tuple[str, float, float]]:
         """Return chronological ``(settled_at_utc, total_cost, net_pnl)`` for traded windows."""
-        path = Path(db_path)
-        if not path.exists():
+        conn = _try_connect(dsn)
+        if conn is None:
             return []
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
         try:
-            cols = {
-                str(r[1])
-                for r in conn.execute("PRAGMA table_info(window_results)").fetchall()
-            }
-            if not cols or "strategy_id" not in cols:
-                return []
             clauses = [
-                "mode = ?",
-                "strategy_id = ?",
+                "mode = %s",
+                "strategy_id = %s",
                 "(total_cost > 1e-9 OR ABS(net_pnl) > 1e-9)",
             ]
             args: list[Any] = [mode.upper(), strategy_id.strip()]
             if since_utc:
-                clauses.append("settled_at_utc >= ?")
+                clauses.append("settled_at_utc >= %s")
                 args.append(since_utc)
             sql = (
                 "SELECT settled_at_utc, total_cost, net_pnl FROM window_results "
@@ -1772,7 +1511,7 @@ class TradeStore:
 
     @staticmethod
     def build_strategy_performance_metrics(
-        db_path: str | Path,
+        dsn: str | None = None,
         *,
         strategy_id: str,
         label: str,
@@ -1785,7 +1524,7 @@ class TradeStore:
         from poly_mm.risk_allocator import StrategyPerformanceMetrics
 
         live_rows = TradeStore.query_strategy_window_history(
-            db_path,
+            dsn,
             strategy_id=strategy_id,
             mode="LIVE",
             since_utc=since_utc,
@@ -1826,7 +1565,7 @@ class TradeStore:
         p_pnl = p_cost = 0.0
         if demoted_at_utc:
             paper_rows = TradeStore.query_strategy_window_history(
-                db_path,
+                dsn,
                 strategy_id=strategy_id,
                 mode="PAPER",
                 since_utc=demoted_at_utc,
@@ -1867,7 +1606,7 @@ class TradeStore:
 
     @staticmethod
     def upsert_open_position_checkpoint(
-        db_path: str | Path,
+        dsn: str | None = None,
         *,
         strategy_id: str,
         condition_id: str,
@@ -1890,10 +1629,10 @@ class TradeStore:
         pending_redeem_usdc: float = 0.0,
     ) -> None:
         """Atomically persist an active live window position for zero-loss restarts."""
-        TradeStore.ensure_risk_tables(db_path)
-        now_utc = datetime.now(UTC).isoformat()
-        conn = sqlite3.connect(Path(db_path), timeout=5.0)
+        conn = db.connect(dsn)
         try:
+            db.ensure_schema(conn)
+            now_utc = datetime.now(UTC).isoformat()
             conn.execute(
                 """
                 INSERT INTO open_positions_checkpoint (
@@ -1903,26 +1642,29 @@ class TradeStore:
                     total_cost, total_fees, side_traded, spot_open,
                     maker_fills, taker_fills, flips, dominant_vwap,
                     tp_cycles, pending_redeem_usdc, updated_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(strategy_id, condition_id) DO UPDATE SET
-                    symbol = excluded.symbol,
-                    interval_mins = excluded.interval_mins,
-                    window_start_ns = excluded.window_start_ns,
-                    window_end_ns = excluded.window_end_ns,
-                    up_shares = excluded.up_shares,
-                    dn_shares = excluded.dn_shares,
-                    merged_shares = excluded.merged_shares,
-                    total_cost = excluded.total_cost,
-                    total_fees = excluded.total_fees,
-                    side_traded = excluded.side_traded,
-                    spot_open = excluded.spot_open,
-                    maker_fills = excluded.maker_fills,
-                    taker_fills = excluded.taker_fills,
-                    flips = excluded.flips,
-                    dominant_vwap = excluded.dominant_vwap,
-                    tp_cycles = excluded.tp_cycles,
-                    pending_redeem_usdc = excluded.pending_redeem_usdc,
-                    updated_at_utc = excluded.updated_at_utc
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s
+                )
+                ON CONFLICT (strategy_id, condition_id) DO UPDATE SET
+                    symbol = EXCLUDED.symbol,
+                    interval_mins = EXCLUDED.interval_mins,
+                    window_start_ns = EXCLUDED.window_start_ns,
+                    window_end_ns = EXCLUDED.window_end_ns,
+                    up_shares = EXCLUDED.up_shares,
+                    dn_shares = EXCLUDED.dn_shares,
+                    merged_shares = EXCLUDED.merged_shares,
+                    total_cost = EXCLUDED.total_cost,
+                    total_fees = EXCLUDED.total_fees,
+                    side_traded = EXCLUDED.side_traded,
+                    spot_open = EXCLUDED.spot_open,
+                    maker_fills = EXCLUDED.maker_fills,
+                    taker_fills = EXCLUDED.taker_fills,
+                    flips = EXCLUDED.flips,
+                    dominant_vwap = EXCLUDED.dominant_vwap,
+                    tp_cycles = EXCLUDED.tp_cycles,
+                    pending_redeem_usdc = EXCLUDED.pending_redeem_usdc,
+                    updated_at_utc = EXCLUDED.updated_at_utc
                 """,
                 (
                     strategy_id.strip(),
@@ -1947,60 +1689,43 @@ class TradeStore:
                     now_utc,
                 ),
             )
-            conn.commit()
         finally:
             conn.close()
 
     @staticmethod
     def delete_open_position_checkpoint(
-        db_path: str | Path,
+        dsn: str | None = None,
         *,
         strategy_id: str,
         condition_id: str,
     ) -> None:
         """Remove a settled/redeemed checkpoint row once safely finalized."""
-        path = Path(db_path)
-        if not path.exists():
-            return
-        conn = sqlite3.connect(path, timeout=5.0)
+        conn = db.connect(dsn)
         try:
-            tbl = conn.execute(
-                "SELECT name FROM sqlite_master "
-                "WHERE type='table' AND name='open_positions_checkpoint'"
-            ).fetchone()
-            if tbl is None:
-                return
             conn.execute(
-                "DELETE FROM open_positions_checkpoint WHERE strategy_id = ? AND condition_id = ?",
+                "DELETE FROM open_positions_checkpoint"
+                " WHERE strategy_id = %s AND condition_id = %s",
                 (strategy_id.strip(), condition_id.strip()),
             )
-            conn.commit()
         finally:
             conn.close()
 
     @staticmethod
     def query_open_position_checkpoints(
-        db_path: str | Path,
+        dsn: str | None = None,
         *,
         strategy_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Read all persisted open-position checkpoints (optionally scoped to one strategy)."""
-        path = Path(db_path)
-        if not path.exists():
+        conn = _try_connect(dsn)
+        if conn is None:
             return []
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
-        conn.row_factory = sqlite3.Row
         try:
-            tbl = conn.execute(
-                "SELECT name FROM sqlite_master "
-                "WHERE type='table' AND name='open_positions_checkpoint'"
-            ).fetchone()
-            if tbl is None:
-                return []
+            conn.row_factory = dict_row
             if strategy_id is not None and strategy_id.strip():
                 rows = conn.execute(
                     "SELECT * FROM open_positions_checkpoint "
-                    "WHERE strategy_id = ? ORDER BY window_end_ns ASC",
+                    "WHERE strategy_id = %s ORDER BY window_end_ns ASC",
                     (strategy_id.strip(),),
                 ).fetchall()
             else:
@@ -2014,319 +1739,174 @@ class TradeStore:
 
     @staticmethod
     def prune_old_telemetry(
-        db_path: str | Path,
+        dsn: str | None = None,
         *,
         market_tape_days: int = 7,
         order_events_days: int = 14,
         wal_truncate: bool = True,
         vacuum: bool = False,
     ) -> dict[str, Any]:
-        """Prune old high-volume telemetry rows without touching fills/windows/risk ledgers."""
-        path = Path(db_path)
-        if not path.exists():
+        """Prune old high-volume telemetry rows without touching fills/windows/risk ledgers.
+
+        PostgreSQL has no SQLite-style WAL-truncate/VACUUM-by-file; the
+        ``wal_truncate``/``vacuum`` parameters are accepted for signature
+        compatibility and are no-ops here (autovacuum handles space reuse).
+        """
+        conn = db.connect(dsn)
+        try:
+            db.ensure_schema(conn)
+            now_ms = int(time.time() * 1000)
+            tape_cutoff_ms = now_ms - max(1, int(market_tape_days)) * 86_400_000
+            oe_cutoff_ms = now_ms - max(1, int(order_events_days)) * 86_400_000
+
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM market_tape WHERE ts_ms < %s", (tape_cutoff_ms,))
+                tape_del = max(0, int(cur.rowcount or 0))
+                cur.execute("DELETE FROM order_events WHERE ts_ms < %s", (oe_cutoff_ms,))
+                oe_del = max(0, int(cur.rowcount or 0))
             return {
-                "exists": False,
-                "tape_deleted": 0,
-                "order_events_deleted": 0,
+                "exists": True,
+                "tape_deleted": tape_del,
+                "order_events_deleted": oe_del,
                 "size_before_mb": 0.0,
                 "size_after_mb": 0.0,
             }
-        before_bytes = path.stat().st_size
-        wal_p = Path(f"{path}-wal")
-        if wal_p.exists():
-            before_bytes += wal_p.stat().st_size
-
-        now_ms = int(time.time() * 1000)
-        tape_cutoff_ms = now_ms - max(1, int(market_tape_days)) * 86_400_000
-        oe_cutoff_ms = now_ms - max(1, int(order_events_days)) * 86_400_000
-
-        tape_del = 0
-        oe_del = 0
-        conn = sqlite3.connect(path, timeout=10.0)
-        try:
-            tables = {
-                str(r[0])
-                for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
-            if "market_tape" in tables:
-                cur = conn.execute(
-                    "DELETE FROM market_tape WHERE ts_ms < ?",
-                    (tape_cutoff_ms,),
-                )
-                tape_del = max(0, int(cur.rowcount or 0))
-            if "order_events" in tables:
-                cur = conn.execute(
-                    "DELETE FROM order_events WHERE ts_ms < ?",
-                    (oe_cutoff_ms,),
-                )
-                oe_del = max(0, int(cur.rowcount or 0))
-            conn.commit()
-            if wal_truncate:
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            if vacuum:
-                conn.execute("VACUUM")
         finally:
             conn.close()
 
-        after_bytes = path.stat().st_size
-        if wal_p.exists():
-            after_bytes += wal_p.stat().st_size
-        return {
-            "exists": True,
-            "tape_deleted": tape_del,
-            "order_events_deleted": oe_del,
-            "size_before_mb": round(before_bytes / (1024.0 * 1024.0), 2),
-            "size_after_mb": round(after_bytes / (1024.0 * 1024.0), 2),
-        }
-
     @staticmethod
     def archive_cold_telemetry(
-        db_path: str | Path,
+        dsn: str | None = None,
         *,
         cold_dir: str | Path | None = None,
         market_tape_hot_days: int = 7,
         order_events_hot_days: int = 14,
         wal_truncate: bool = True,
     ) -> dict[str, Any]:
-        """Zero-loss hot/cold separation: move aged telemetry rows into monthly cold SQLite DBs.
+        """Zero-loss hot/cold separation: move aged telemetry rows into cold PG tables.
 
-        Guarantees zero data loss:
-        - Copies aged ``market_tape`` and ``order_events`` rows into
-          ``<cold_dir>/telemetry-YYYY-MM.db`` first, commits the cold DB, verifies
-          exact row counts, and ONLY THEN removes those archived rows from the hot DB.
-        - Never touches ``fills``, ``window_results``, ``capital_events``,
-          ``strategy_risk_state``, ``risk_tier_events``, or ``open_positions_checkpoint``.
+        PostgreSQL replaces the SQLite monthly cold files with ``*_cold``
+        tables inside the same database (``source_id`` keeps the original hot
+        ``id``). Guarantees zero data loss: aged ``market_tape`` and
+        ``order_events`` rows are copied into the cold table first, the insert
+        is committed, exact row counts are verified, and ONLY THEN are those
+        rows removed from the hot table. Never touches ``fills``,
+        ``window_results``, ``capital_events``, ``strategy_risk_state``,
+        ``risk_tier_events``, or ``open_positions_checkpoint``.
+
+        ``cold_dir``/``wal_truncate`` are accepted for signature compatibility
+        and ignored (no filesystem cold store under PostgreSQL); the returned
+        ``cold_files`` list carries the cold *table* names instead.
         """
-        path = Path(db_path)
-        if not path.exists():
-            return {
-                "exists": False,
-                "tape_archived": 0,
-                "order_events_archived": 0,
-                "cold_files": [],
-                "size_before_mb": 0.0,
-                "size_after_mb": 0.0,
-            }
-
-        before_bytes = path.stat().st_size
-        wal_p = Path(f"{path}-wal")
-        if wal_p.exists():
-            before_bytes += wal_p.stat().st_size
-
-        dst_dir = Path(cold_dir) if cold_dir is not None else (path.parent / "archive")
-        dst_dir.mkdir(parents=True, exist_ok=True)
-
-        now_ms = int(time.time() * 1000)
-        tape_cutoff_ms = now_ms - max(1, int(market_tape_hot_days)) * 86_400_000
-        oe_cutoff_ms = now_ms - max(1, int(order_events_hot_days)) * 86_400_000
-
-        tape_archived = 0
-        oe_archived = 0
-        cold_files_touched: set[str] = set()
-
-        def _ensure_cold_schema(cold_conn: sqlite3.Connection) -> None:
-            cold_conn.executescript(
-                """
-                PRAGMA journal_mode = WAL;
-                PRAGMA synchronous = NORMAL;
-                CREATE TABLE IF NOT EXISTS market_tape (
-                    source_id INTEGER PRIMARY KEY,
-                    ts_ms INTEGER NOT NULL,
-                    ts_bj TEXT NOT NULL,
-                    strategy_id TEXT NOT NULL DEFAULT '',
-                    symbol TEXT NOT NULL,
-                    interval_mins INTEGER NOT NULL,
-                    condition_id TEXT NOT NULL,
-                    window_start_sec INTEGER NOT NULL,
-                    window_end_sec INTEGER NOT NULL,
-                    t_rel REAL NOT NULL,
-                    btc_mid REAL,
-                    eth_mid REAL,
-                    spot_open REAL,
-                    up_bid REAL,
-                    up_ask REAL,
-                    dn_bid REAL,
-                    dn_ask REAL,
-                    up_bid_sz REAL,
-                    up_ask_sz REAL,
-                    dn_bid_sz REAL,
-                    dn_ask_sz REAL,
-                    sigma_1m_bps REAL,
-                    p_fair_up REAL,
-                    session TEXT,
-                    eth_ready INTEGER NOT NULL DEFAULT 0,
-                    btc_ret_60s_bps REAL,
-                    eth_ret_60s_bps REAL,
-                    eth_rel_up_bps REAL,
-                    phase TEXT,
-                    up_shares REAL NOT NULL DEFAULT 0.0,
-                    dn_shares REAL NOT NULL DEFAULT 0.0
-                );
-                CREATE INDEX IF NOT EXISTS idx_cold_tape_ts ON market_tape(ts_ms);
-                CREATE INDEX IF NOT EXISTS idx_cold_tape_cond ON market_tape(condition_id, ts_ms);
-
-                CREATE TABLE IF NOT EXISTS order_events (
-                    source_id INTEGER PRIMARY KEY,
-                    ts_ms INTEGER NOT NULL,
-                    ts_bj TEXT NOT NULL,
-                    strategy_id TEXT NOT NULL DEFAULT '',
-                    symbol TEXT NOT NULL,
-                    interval_mins INTEGER NOT NULL,
-                    condition_id TEXT NOT NULL,
-                    order_id TEXT NOT NULL,
-                    event_type TEXT NOT NULL,
-                    outcome TEXT,
-                    intent TEXT,
-                    price REAL,
-                    qty REAL,
-                    reason TEXT,
-                    latency_ms REAL,
-                    adverse_inflight INTEGER NOT NULL DEFAULT 0,
-                    btc_mid REAL,
-                    eth_mid REAL,
-                    up_bid REAL,
-                    up_ask REAL,
-                    dn_bid REAL,
-                    dn_ask REAL,
-                    p_fair_up REAL,
-                    sigma_1m_bps REAL,
-                    session TEXT,
-                    eth_rel_bps REAL
-                );
-                CREATE INDEX IF NOT EXISTS idx_cold_oe_ts ON order_events(ts_ms);
-                CREATE INDEX IF NOT EXISTS idx_cold_oe_order ON order_events(order_id);
-                """
-            )
-
-        hot_conn = sqlite3.connect(path, timeout=15.0)
+        conn = db.connect(dsn)
         try:
-            tables = {
-                str(r[0])
-                for r in hot_conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
+            db.ensure_schema(conn)
+            conn.execute(_COLD_SCHEMA_SQL)
 
-            for tbl_name, cutoff_ms in (
-                ("market_tape", tape_cutoff_ms),
-                ("order_events", oe_cutoff_ms),
-            ):
-                if tbl_name not in tables:
-                    continue
-                cols = [
-                    str(r[1])
-                    for r in hot_conn.execute(f"PRAGMA table_info({tbl_name})").fetchall()
-                ]
+            now_ms = int(time.time() * 1000)
+            tape_cutoff_ms = now_ms - max(1, int(market_tape_hot_days)) * 86_400_000
+            oe_cutoff_ms = now_ms - max(1, int(order_events_hot_days)) * 86_400_000
+
+            tape_archived = 0
+            oe_archived = 0
+            cold_tables_touched: set[str] = set()
+
+            specs = (
+                (
+                    "market_tape",
+                    "market_tape_cold",
+                    tape_cutoff_ms,
+                    ("ts", *_TAPE_COLUMNS),
+                    lambda r: r[0],
+                ),
+                (
+                    "order_events",
+                    "order_events_cold",
+                    oe_cutoff_ms,
+                    _ORDER_EVENT_COLUMNS,
+                    lambda r: r[0],
+                ),
+            )
+            for hot_tbl, cold_tbl, cutoff_ms, cols, _id_of in specs:
                 col_csv = ", ".join(cols)
-                rows = hot_conn.execute(
-                    f"SELECT {col_csv} FROM {tbl_name} WHERE ts_ms < ? ORDER BY id ASC",
+                rows = conn.execute(
+                    f"SELECT id, {col_csv} FROM {hot_tbl} WHERE ts_ms < %s ORDER BY id ASC",
                     (cutoff_ms,),
                 ).fetchall()
                 if not rows:
                     continue
-
-                # Partition aged rows by YYYY-MM (UTC) into monthly cold SQLite files
-                by_month: dict[str, list[tuple[Any, ...]]] = {}
-                ts_idx = cols.index("ts_ms")
-                id_idx = cols.index("id")
-                for row in rows:
-                    month_key = datetime.fromtimestamp(
-                        float(row[ts_idx]) / 1000.0, tz=UTC
-                    ).strftime("%Y-%m")
-                    by_month.setdefault(month_key, []).append(row)
-
-                cold_cols = ["source_id" if c == "id" else c for c in cols]
+                cold_cols = ["source_id", *cols]
                 cold_csv = ", ".join(cold_cols)
-                placeholders = ", ".join("?" for _ in cold_cols)
-                archived_ids: list[int] = []
-
-                for month_key, m_rows in sorted(by_month.items()):
-                    cold_path = dst_dir / f"telemetry-{month_key}.db"
-                    cold_conn = sqlite3.connect(cold_path, timeout=15.0)
-                    try:
-                        _ensure_cold_schema(cold_conn)
-                        cold_conn.executemany(
-                            f"INSERT OR IGNORE INTO {tbl_name} ({cold_csv}) "
-                            f"VALUES ({placeholders})",
-                            m_rows,
-                        )
-                        cold_conn.commit()
-                        # Strict count verification before removing from hot DB
-                        m_ids = [int(r[id_idx]) for r in m_rows]
-                        verified = 0
-                        for i in range(0, len(m_ids), 500):
-                            chunk = m_ids[i : i + 500]
-                            qmarks = ", ".join("?" for _ in chunk)
-                            cnt = cold_conn.execute(
-                                f"SELECT COUNT(*) FROM {tbl_name} "
-                                f"WHERE source_id IN ({qmarks})",
-                                tuple(chunk),
-                            ).fetchone()
-                            verified += int(cnt[0]) if cnt else 0
-                        if verified != len(m_ids):
-                            msg = (
-                                f"Cold archive verification mismatch for {tbl_name} "
-                                f"({verified}/{len(m_ids)}); aborting hot removal"
-                            )
-                            raise RuntimeError(msg)
-                        archived_ids.extend(m_ids)
-                        cold_files_touched.add(str(cold_path))
-                    finally:
-                        cold_conn.close()
-
-                # Delete verified rows from hot DB in safe chunks
-                for i in range(0, len(archived_ids), 500):
-                    chunk = archived_ids[i : i + 500]
-                    qmarks = ", ".join("?" for _ in chunk)
-                    hot_conn.execute(
-                        f"DELETE FROM {tbl_name} WHERE id IN ({qmarks})",
-                        tuple(chunk),
+                placeholders = ", ".join("%s" for _ in cold_cols)
+                cold_rows = [tuple(r) for r in rows]
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        f"INSERT INTO {cold_tbl} ({cold_csv}) VALUES ({placeholders}) "
+                        "ON CONFLICT (source_id) DO NOTHING",
+                        cold_rows,
                     )
-                hot_conn.commit()
-
-                if tbl_name == "market_tape":
-                    tape_archived = len(archived_ids)
+                # Strict count verification before removing from the hot table.
+                ids = [int(r[0]) for r in rows]
+                verified = 0
+                for i in range(0, len(ids), 500):
+                    chunk = ids[i : i + 500]
+                    cnt = conn.execute(
+                        f"SELECT COUNT(*) FROM {cold_tbl} WHERE source_id = ANY(%s)",
+                        (chunk,),
+                    ).fetchone()
+                    verified += int(cnt[0]) if cnt else 0
+                if verified != len(ids):
+                    conn.rollback()
+                    msg = (
+                        f"Cold archive verification mismatch for {hot_tbl} "
+                        f"({verified}/{len(ids)}); aborting hot removal"
+                    )
+                    raise RuntimeError(msg)
+                # Delete verified rows from the hot table in safe chunks.
+                for i in range(0, len(ids), 500):
+                    chunk = ids[i : i + 500]
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            f"DELETE FROM {hot_tbl} WHERE id = ANY(%s)",
+                            (chunk,),
+                        )
+                if hot_tbl == "market_tape":
+                    tape_archived = len(ids)
                 else:
-                    oe_archived = len(archived_ids)
+                    oe_archived = len(ids)
+                cold_tables_touched.add(cold_tbl)
 
-            if wal_truncate:
-                hot_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            return {
+                "exists": True,
+                "tape_archived": tape_archived,
+                "order_events_archived": oe_archived,
+                "cold_files": sorted(cold_tables_touched),
+                "size_before_mb": 0.0,
+                "size_after_mb": 0.0,
+            }
         finally:
-            hot_conn.close()
-
-        after_bytes = path.stat().st_size
-        if wal_p.exists():
-            after_bytes += wal_p.stat().st_size
-        return {
-            "exists": True,
-            "tape_archived": tape_archived,
-            "order_events_archived": oe_archived,
-            "cold_files": sorted(cold_files_touched),
-            "size_before_mb": round(before_bytes / (1024.0 * 1024.0), 2),
-            "size_after_mb": round(after_bytes / (1024.0 * 1024.0), 2),
-        }
+            conn.close()
 
     @staticmethod
     def record_maintenance_run(
-        db_path: str | Path,
-        report_dict: dict[str, Any],
+        dsn: str | None = None,
+        report_dict: dict[str, Any] | None = None,
     ) -> None:
         """Persist a daily maintenance run record into ``maintenance_runs``."""
         import json
 
-        TradeStore.ensure_risk_tables(db_path)
-        now = datetime.now(UTC)
-        ts_utc = now.isoformat()
-        ts_bj = now.astimezone(_BJ_TZ).strftime("%Y-%m-%d %H:%M:%S")
-        sweep = report_dict.get("redeem_sweep") or {}
-        prune = report_dict.get("prune_result") or {}
-        backup = report_dict.get("backup_result") or {}
-        audit = report_dict.get("env_audit") or {}
-
-        conn = sqlite3.connect(Path(db_path), timeout=5.0)
+        conn = db.connect(dsn)
         try:
+            db.ensure_schema(conn)
+            report = report_dict if report_dict is not None else {}
+            now = datetime.now(UTC)
+            ts_utc = now.isoformat()
+            ts_bj = now.astimezone(_BJ_TZ).strftime("%Y-%m-%d %H:%M:%S")
+            sweep = report.get("redeem_sweep") or {}
+            prune = report.get("prune_result") or {}
+            backup = report.get("backup_result") or {}
+            audit = report.get("env_audit") or {}
+
             conn.execute(
                 """
                 INSERT INTO maintenance_runs (
@@ -2334,47 +1914,40 @@ class TradeStore:
                     wallet_before_usdc, wallet_after_usdc,
                     redeemed_count, redeemed_usdc, tape_pruned,
                     backup_path, env_grade, env_score, summary_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     ts_utc,
                     ts_bj,
-                    str(report_dict.get("trigger") or "unknown"),
-                    1 if report_dict.get("ok") else 0,
-                    float(report_dict.get("duration_sec") or 0.0),
-                    report_dict.get("wallet_equity_before_usdc"),
-                    report_dict.get("wallet_equity_after_usdc"),
+                    str(report.get("trigger") or "unknown"),
+                    1 if report.get("ok") else 0,
+                    float(report.get("duration_sec") or 0.0),
+                    report.get("wallet_equity_before_usdc"),
+                    report.get("wallet_equity_after_usdc"),
                     int(sweep.get("redeemed_count") or 0),
                     float(sweep.get("redeemed_usdc") or 0.0),
                     int(prune.get("tape_deleted") or 0),
                     backup.get("backup_path"),
                     audit.get("grade"),
                     audit.get("score"),
-                    json.dumps(report_dict, ensure_ascii=False),
+                    json.dumps(report, ensure_ascii=False),
                 ),
             )
-            conn.commit()
         finally:
             conn.close()
 
     @staticmethod
     def query_recent_maintenance_runs(
-        db_path: str | Path,
+        dsn: str | None = None,
         *,
         limit: int = 10,
     ) -> list[dict[str, Any]]:
-        """Query the latest ``limit`` daily maintenance runs from SQLite."""
-        path = Path(db_path)
-        if not path.exists():
+        """Query the latest ``limit`` daily maintenance runs from PostgreSQL."""
+        conn = _try_connect(dsn)
+        if conn is None:
             return []
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
-        conn.row_factory = sqlite3.Row
         try:
-            tbl = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='maintenance_runs'"
-            ).fetchone()
-            if tbl is None:
-                return []
+            conn.row_factory = dict_row
             rows = conn.execute(
                 """
                 SELECT ts_utc, ts_bj, trigger, ok, duration_sec,
@@ -2383,7 +1956,7 @@ class TradeStore:
                        backup_path, env_grade, env_score
                 FROM maintenance_runs
                 ORDER BY id DESC
-                LIMIT ?
+                LIMIT %s
                 """,
                 (max(1, int(limit)),),
             ).fetchall()

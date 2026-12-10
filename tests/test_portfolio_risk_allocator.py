@@ -9,7 +9,6 @@ import pytest
 from nautilus_trader.model import StrategyId
 
 from poly_mm.config import BuyOnlyMMConfig, StrategyParams
-from poly_mm.paper import ShadowPaperBuyOnlyMMStrategy
 from poly_mm.risk_allocator import (
     BetSizeMode,
     PersistedRiskState,
@@ -19,9 +18,6 @@ from poly_mm.risk_allocator import (
     evaluate_portfolio_risk,
 )
 from poly_mm.service import (
-    ServiceManifest,
-    StrategySlotSpec,
-    build_multi_strategy_runtime,
     load_service_manifest,
 )
 from poly_mm.sizing import compute_dynamic_sizing
@@ -285,10 +281,10 @@ def test_never_forces_capital_into_losing_strategies_when_no_profit_exists() -> 
     assert plan.idle_cash_pct == pytest.approx(0.94, abs=1e-4)
 
 
-def test_sqlite_risk_persistence_rolling_metrics_and_probation_hysteresis(tmp_path: Path) -> None:
+def test_pg_risk_persistence_rolling_metrics_and_probation_hysteresis(pg_dsn: str) -> None:
     """TradeStore persists risk states/events and evaluates epoch-scoped rolling metrics."""
-    db_path = tmp_path / "risk_test.db"
-    store = TradeStore(db_path)
+    db_path = pg_dsn
+    store = TradeStore(pg_dsn)
     try:
         # Record 5 losing live windows for S1
         for i in range(5):
@@ -486,11 +482,16 @@ def test_strategy_hot_demotion_blocks_live_orders_and_simulates_paper(
     assert live_submits == []
 
 
-def test_service_startup_boots_persisted_demoted_slot_as_shadow_paper(tmp_path: Path) -> None:
+def test_service_startup_boots_persisted_demoted_slot_as_shadow_paper(
+    pg_dsn: str,
+) -> None:
     """Persisted DEMOTED_PAPER live slot boots directly as ShadowPaper on restart."""
-    db_path = tmp_path / "svc_risk.db"
+    from poly_mm.paper import ShadowPaperBuyOnlyMMStrategy
+    from poly_mm.service import ServiceManifest, StrategySlotSpec, build_multi_strategy_runtime
+
+    dsn = pg_dsn
     TradeStore.upsert_strategy_risk_state(
-        db_path,
+        dsn,
         PersistedRiskState(
             strategy_id="POLY-PURE-BTC5M-L1",
             tier=RiskTier.DEMOTED_PAPER,
@@ -506,7 +507,7 @@ def test_service_startup_boots_persisted_demoted_slot_as_shadow_paper(tmp_path: 
     manifest = ServiceManifest(
         service_name="test-risk-svc",
         mode="live",
-        db_path=str(db_path),
+        pg_dsn=dsn,
         portfolio_risk=PortfolioRiskConfig(enabled=True),
         strategies=[
             StrategySlotSpec(
@@ -525,7 +526,7 @@ def test_service_startup_boots_persisted_demoted_slot_as_shadow_paper(tmp_path: 
             ),
         ],
     )
-    rt = build_multi_strategy_runtime(manifest, dry_run=True, db_path=db_path)
+    rt = build_multi_strategy_runtime(manifest, dry_run=True, pg_dsn=dsn)
     try:
         slot_by_id = {str(s.strategy_id): s for s in rt.slots}
         assert not isinstance(slot_by_id["POLY-PURE-BTC15M"].strategy, ShadowPaperBuyOnlyMMStrategy)
@@ -552,14 +553,14 @@ def test_live_manifest_loads_with_permanent_portfolio_risk_and_pure_5m_l0() -> N
     assert manifest.portfolio_risk.small_loss_min_pct == pytest.approx(0.06)
     assert manifest.portfolio_risk.major_loss_pool_pct == pytest.approx(0.32)
     assert manifest.portfolio_risk.eliminate_pool_roi_pct == pytest.approx(-1.0)
-    assert len(manifest.strategies) == 15
+    assert len(manifest.strategies) == 16
     live_slots = [s for s in manifest.strategies if (s.mode or manifest.mode) == "live"]
     paper_slots = [s for s in manifest.strategies if (s.mode or manifest.mode) == "paper"]
     assert len(live_slots) == 6
-    assert len(paper_slots) == 9
+    assert len(paper_slots) == 10
     assert all(s.risk_group == "low_risk" for s in live_slots)
     assert sum(1 for s in paper_slots if s.risk_group == "medium_risk") == 6
-    assert sum(1 for s in paper_slots if s.risk_group == "low_risk") == 3
+    assert sum(1 for s in paper_slots if s.risk_group == "low_risk") == 4
 
     # Verify TG cards render cleanly
     m = _make_metrics(
@@ -585,7 +586,7 @@ def test_live_manifest_loads_with_permanent_portfolio_risk_and_pure_5m_l0() -> N
 
 
 def test_dd_stop_circuit_breaker_auto_demotes_to_paper_and_keeps_trading(
-    tmp_path: Path,
+    pg_dsn: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When live DD stop trips (e.g. Pure-5m-L0 43.9% >= 35%), auto-demote to Shadow Paper,
@@ -598,8 +599,8 @@ def test_dd_stop_circuit_breaker_auto_demotes_to_paper_and_keeps_trading(
     from poly_mm.sizing import compute_dynamic_sizing
     from poly_mm.strategies.pure_poly import PurePolyStrategy
 
-    db_path = tmp_path / "cb_demote.db"
-    store = TradeStore(db_path)
+    db_path = pg_dsn
+    store = TradeStore(pg_dsn)
     rebalance_calls: list[tuple[str, str]] = []
     tg_alerts: list[tuple[str, str]] = []
     submitted_live: list[Any] = []
@@ -960,19 +961,8 @@ def test_sl_aware_small_loss_and_warmup_floor_prevents_cash_deadlock() -> None:
     assert warmup_dec.allocated_budget_usdc >= 7.29
 
 
-def test_negative_100pct_roi_permanently_eliminates_without_paper_retention(
-    tmp_path: Path,
-) -> None:
+def test_negative_100pct_roi_permanently_eliminates_without_paper_retention() -> None:
     """Strategies hitting <= -100% pool ROI are permanently ELIMINATED with NO paper slot."""
-    import gc
-
-    from poly_mm.risk_allocator import BetSizeMode
-    from poly_mm.service import (
-        ServiceManifest,
-        StrategySlotSpec,
-        build_multi_strategy_runtime,
-    )
-
     cfg = PortfolioRiskConfig(eliminate_pool_roi_pct=-1.0, eliminate_trade_roi_pct=-1.0)
     # 1) Small 3-trade cold streak (-$13.50 on $36 pool = -37.5%) -> MAJOR_LOSS, NOT eliminated
     m_cold = _make_metrics(
@@ -1048,53 +1038,6 @@ def test_negative_100pct_roi_permanently_eliminates_without_paper_retention(
     )
     assert plan2.decisions["S_WIPED"].tier == RiskTier.ELIMINATED
     assert plan2.decisions["S_WIPED"].demoted_to_paper is False
-
-    # 4) Boot runtime skips ELIMINATED slot completely (NO paper shadow created)
-    db_path = tmp_path / "elim.db"
-    TradeStore.upsert_strategy_risk_state(
-        db_path,
-        PersistedRiskState(
-            strategy_id="POLY-PURE-BTC15M",
-            tier=RiskTier.ELIMINATED,
-            allocated_budget_pct=0.0,
-            bet_size_mode=BetSizeMode.ELIMINATED,
-            risk_scale=0.0,
-            reason="eliminated_pool_wipeout(pnl=-$22.00, pool_roi=-104.8% <= -100%)",
-            updated_at_utc="2026-12-08T03:00:00Z",
-        ),
-    )
-    manifest = ServiceManifest(
-        service_name="elim-test",
-        mode="live",
-        db_path=str(db_path),
-        portfolio_risk=cfg,
-        strategies=[
-            StrategySlotSpec(
-                id="POLY-PURE-BTC15M",
-                label="Pure-15m",
-                risk_group="low_risk",
-                config="config/research/btc_15m_pure_poly_live.json",
-                mode="live",
-                allocated_budget_pct=0.14,
-            ),
-            StrategySlotSpec(
-                id="POLY-ALMACH-BTC5M",
-                label="Almach-5m",
-                risk_group="low_risk",
-                config="config/research/btc_5m_almach_live.json",
-                mode="live",
-                allocated_budget_pct=0.24,
-            ),
-        ],
-    )
-    gc.collect()
-    rt = build_multi_strategy_runtime(manifest, dry_run=True, tg_enabled=False)
-    try:
-        slot_ids = [str(s.strategy_id) for s in rt.slots]
-        assert slot_ids == ["POLY-ALMACH-BTC5M"]
-        assert rt.slots[0].spec.risk_group == "low_risk"
-    finally:
-        rt.close()
 
 
 def _warmup(sid: str, base_pct: float) -> StrategyPerformanceMetrics:

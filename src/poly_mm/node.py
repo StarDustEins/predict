@@ -189,8 +189,11 @@ POLYMARKET_UPDOWN_SERIES_IDS: dict[tuple[str, int], int] = {
     ("btc", 15): 10192,
     ("btc", 60): 10114,
     ("btc", 240): 10331,
+    ("btc", 1440): 41,
     ("eth", 5): 10683,
+    ("eth", 15): 10191,
     ("sol", 5): 10686,
+    ("sol", 15): 10423,
 }
 
 
@@ -231,6 +234,19 @@ def build_polymarket_multi_interval_instrument_config(
     if not unique_pairs:
         msg = "symbol_intervals must contain at least one (symbol, interval_mins) pair"
         raise ValueError(msg)
+    # ET-aligned 4h (240m) and 1d (1440m) markets MUST load via Gamma series_ids, not UTC slugs
+    if any(iv >= 240 for _, iv in unique_pairs) and all(
+        key in POLYMARKET_UPDOWN_SERIES_IDS for key in unique_pairs
+    ):
+        series_ids_long: list[int] = []
+        for key in unique_pairs:
+            sid = POLYMARKET_UPDOWN_SERIES_IDS[key]
+            if sid not in series_ids_long:
+                series_ids_long.append(sid)
+        return PolymarketInstrumentProviderConfig(
+            series_ids=series_ids_long,
+            use_gamma_markets=True,
+        )
     if len(unique_pairs) == 1:
         asset, iv = unique_pairs[0]
         return build_polymarket_instrument_config(

@@ -18,12 +18,16 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import sqlite3
+import os
 import statistics
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+import psycopg
+
+from poly_mm.db import connect as pg_connect
+from poly_mm.db import resolve_dsn
 from poly_mm.pure_mm import PurePolyParams, PurePolyStateMachine
 from poly_mm.state_machine import (
     BookTop,
@@ -33,10 +37,7 @@ from poly_mm.state_machine import (
     PlaceTakerBuy,
 )
 
-DEFAULT_DB = Path(
-    "/Users/elysioneins/.gemini/antigravity-cli/brain/"
-    "684707ea-c305-4eae-be5f-46432f759e02/scratch/gcp_live.db"
-)
+DEFAULT_DSN = os.environ.get("PREDICT_SNAPSHOT_DSN") or resolve_dsn(None)
 _SQRT2 = math.sqrt(2.0)
 
 
@@ -104,7 +105,7 @@ def summarize_latencies(values: list[float]) -> dict[str, Any]:
     }
 
 
-def audit_latency_and_execution(conn: sqlite3.Connection) -> dict[str, Any]:
+def audit_latency_and_execution(conn: psycopg.Connection) -> dict[str, Any]:
     """Section 1: Horizon & strategy CLOB latency, adverse_inflight, and rejection rates."""
     by_horizon: dict[tuple[int, str], list[float]] = defaultdict(list)
     by_strategy: dict[tuple[int, str, str], list[float]] = defaultdict(list)
@@ -147,7 +148,7 @@ def audit_latency_and_execution(conn: sqlite3.Connection) -> dict[str, Any]:
             conn.execute(
                 """
                 SELECT event_type, COUNT(*) FROM order_events
-                WHERE interval_mins = ? AND strategy_id = ?
+                WHERE interval_mins = %s AND strategy_id = %s
                 GROUP BY event_type
                 """,
                 (iv, sid),
@@ -156,19 +157,19 @@ def audit_latency_and_execution(conn: sqlite3.Connection) -> dict[str, Any]:
         po_rej = conn.execute(
             """
             SELECT COUNT(*) FROM order_events
-            WHERE interval_mins = ? AND strategy_id = ?
+            WHERE interval_mins = %s AND strategy_id = %s
               AND event_type = 'REJECTED' AND LOWER(COALESCE(reason, '')) LIKE '%post-only%'
             """,
             (iv, sid),
-        ).fetchone()[0]
+        ).fetchone()["count"]
         fak_rej = conn.execute(
             """
             SELECT COUNT(*) FROM order_events
-            WHERE interval_mins = ? AND strategy_id = ?
+            WHERE interval_mins = %s AND strategy_id = %s
               AND event_type = 'REJECTED' AND LOWER(COALESCE(reason, '')) LIKE '%fak%'
             """,
             (iv, sid),
-        ).fetchone()[0]
+        ).fetchone()["count"]
         fill_stats = conn.execute(
             """
             SELECT COUNT(*) n,
@@ -178,7 +179,7 @@ def audit_latency_and_execution(conn: sqlite3.Connection) -> dict[str, Any]:
                    SUM(CASE WHEN intent='BUILD' THEN 1 ELSE 0 END) build_n,
                    SUM(CASE WHEN intent='BUILD' AND adverse_inflight=1 THEN 1 ELSE 0 END) build_adv
             FROM fills
-            WHERE interval_mins = ? AND strategy_id = ?
+            WHERE interval_mins = %s AND strategy_id = %s
             """,
             (iv, sid),
         ).fetchone()
@@ -259,7 +260,7 @@ def audit_latency_and_execution(conn: sqlite3.Connection) -> dict[str, Any]:
     }
 
 
-def audit_window_autopsy(conn: sqlite3.Connection) -> dict[str, Any]:
+def audit_window_autopsy(conn: psycopg.Connection) -> dict[str, Any]:
     """Section 2: Complete window-by-window autopsy for all 15m and 1h settlements."""
     fills_by_key: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for f in conn.execute(
@@ -347,11 +348,11 @@ def audit_window_autopsy(conn: sqlite3.Connection) -> dict[str, Any]:
             # Estimate from settled_at_bj minus ~8s grace vs fill ts_bj
             row_t = conn.execute(
                 """
-                SELECT MIN(t_rel) FROM market_tape
-                WHERE strategy_id = ? AND condition_id = ? AND (up_shares > 0 OR dn_shares > 0)
+                SELECT MIN(t_rel) AS min_t_rel FROM market_tape
+                WHERE strategy_id = %s AND condition_id = %s AND (up_shares > 0 OR dn_shares > 0)
                 """,
                 key,
-            ).fetchone()[0]
+            ).fetchone()["min_t_rel"]
             if row_t is not None:
                 fill_t_rel = round(float(row_t), 1)
                 fill_tau = round(dur_sec - fill_t_rel, 1)
@@ -525,7 +526,7 @@ def _episode_durations(
     }
 
 
-def audit_market_tape_microstructure(conn: sqlite3.Connection) -> dict[str, Any]:
+def audit_market_tape_microstructure(conn: psycopg.Connection) -> dict[str, Any]:
     """Section 3: Live market_tape spread, desync, calibrated mispricing, and anchor audit."""
     out: dict[str, Any] = {}
     for iv, cal_sigma in ((15, 11.1), (60, 11.4)):
@@ -537,7 +538,7 @@ def audit_market_tape_microstructure(conn: sqlite3.Connection) -> dict[str, Any]
             FROM market_tape m
             LEFT JOIN window_results w
               ON w.condition_id = m.condition_id AND w.strategy_id = m.strategy_id
-            WHERE m.interval_mins = ?
+            WHERE m.interval_mins = %s
             ORDER BY m.condition_id, m.t_rel
             """,
             (iv,),
@@ -717,23 +718,23 @@ def audit_market_tape_microstructure(conn: sqlite3.Connection) -> dict[str, Any]
 
 
 def _load_settled_tape_windows(
-    conn: sqlite3.Connection, interval_mins: int
-) -> dict[str, tuple[list[sqlite3.Row], str]]:
+    conn: psycopg.Connection, interval_mins: int
+) -> dict[str, tuple[list[dict[str, Any]], str]]:
     winners: dict[str, str] = {}
     for w in conn.execute(
-        "SELECT condition_id, winner FROM window_results WHERE interval_mins = ?",
+        "SELECT condition_id, winner FROM window_results WHERE interval_mins = %s",
         (interval_mins,),
     ):
         if w["winner"] in ("Up", "Down"):
             winners[w["condition_id"]] = w["winner"]
 
-    by_cid: dict[str, list[sqlite3.Row]] = defaultdict(list)
+    by_cid: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in conn.execute(
         """
         SELECT condition_id, ts_ms, window_start_sec, window_end_sec,
                t_rel, up_bid, up_ask, dn_bid, dn_ask
         FROM market_tape
-        WHERE interval_mins = ? AND up_bid IS NOT NULL AND dn_bid IS NOT NULL
+        WHERE interval_mins = %s AND up_bid IS NOT NULL AND dn_bid IS NOT NULL
         ORDER BY condition_id, ts_ms
         """,
         (interval_mins,),
@@ -741,9 +742,9 @@ def _load_settled_tape_windows(
         if r["condition_id"] in winners:
             by_cid[r["condition_id"]].append(r)
 
-    settled: dict[str, tuple[list[sqlite3.Row], str]] = {}
+    settled: dict[str, tuple[list[dict[str, Any]], str]] = {}
     for cid, wrows in by_cid.items():
-        dedup: list[sqlite3.Row] = []
+        dedup: list[dict[str, Any]] = []
         last_ts = -1
         for r in wrows:
             if r["ts_ms"] != last_ts:
@@ -755,7 +756,7 @@ def _load_settled_tape_windows(
 
 
 def _replay_pure_poly(
-    windows: dict[str, tuple[list[sqlite3.Row], str]],
+    windows: dict[str, tuple[list[dict[str, Any]], str]],
     interval_mins: int,
     params_dict: dict[str, Any],
     *,
@@ -886,7 +887,7 @@ def _replay_pure_poly(
     }
 
 
-def audit_counterfactuals(conn: sqlite3.Connection) -> dict[str, Any]:
+def audit_counterfactuals(conn: psycopg.Connection) -> dict[str, Any]:
     """Section 3d: Counterfactual ablation of Pure-15m and Pure-1h on live settled tape."""
     w15 = _load_settled_tape_windows(conn, 15)
     w60 = _load_settled_tape_windows(conn, 60)
@@ -1117,15 +1118,21 @@ def print_report(results: dict[str, Any]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Live GCP BTC 15m & 1h forensic audit")
-    parser.add_argument("--db", type=Path, default=DEFAULT_DB, help="Path to gcp_live.db")
+    parser.add_argument(
+        "--db",
+        type=str,
+        default=None,
+        help="Ledger DSN (default: PREDICT_SNAPSHOT_DSN / POLY_MM_PG_DSN / local dev PG)",
+    )
     parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON output path")
     args = parser.parse_args()
 
-    conn = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
+    dsn = args.db or DEFAULT_DSN
+    conn = pg_connect(resolve_dsn(dsn))
+    conn.row_factory = psycopg.rows.dict_row
     try:
         results = {
-            "db_path": str(args.db),
+            "db_path": dsn,
             "latency": audit_latency_and_execution(conn),
             "autopsy": audit_window_autopsy(conn),
             "microstructure": audit_market_tape_microstructure(conn),

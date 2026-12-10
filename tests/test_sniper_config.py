@@ -257,6 +257,7 @@ def test_taker_buy_build_obeys_max_session_loss_circuit_breaker(
         t0 = W_START + 100 * NS_PER_SEC
         monkeypatch.setattr(strat, "_free_collateral", lambda: 100.0)
         strat._live_cumulative_pnl = -10.50
+        strat._live_epoch_pnl = -10.50
 
         # Simulate an active live position so HARD_SL must still pass through live
         # even after circuit_breaker_loss hot-demotes the strategy to Shadow Paper.

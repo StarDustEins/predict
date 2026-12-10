@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
 """BTC 5m Pre-Open Entry (t_rel <= 0, cost ~0.50) First-Principles & 2-Year Alpha Lab.
 
-Reproducible, strictly causal quantitative research harness answering whether buying
+HISTORICAL REPRODUCTION ONLY (2026-12-09 audit): Regime 2 uses ``ref=idx-2``,
+whose bar closes at T-60s, after the production T-65s entry cutoff. Its scores
+therefore contain lookahead relative to production. Use ``idx-3`` and validate
+against the production scoring functions for new research. The Binance OHLC4
+label is also a proxy, not Chainlink's 60s TWAP. See
+``docs/research/preopen_btc_eth_alpha_20261209.md`` for corrected baselines.
+
+Historical quantitative research harness answering whether buying
 Polymarket BTC 5m BEFORE the next window opens (t_rel <= 0, entry ~0.49-0.51) is net
 positive EV after real 2026 dynamic taker fees (theta = 0.05, 1.25c at p = 0.50) or
 0c-fee Post-Only Maker adverse selection.
@@ -28,7 +35,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import sqlite3
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,67 +45,32 @@ import numpy as np
 import pandas as pd
 from scipy.stats import norm
 
+from poly_mm.db import connect as pg_connect
+from poly_mm.db import resolve_dsn
+
 DEFAULT_DATA_DIR = Path("/Users/elysioneins/orca/workspaces/predict/predict/data")
-DEFAULT_DEC7_DB = Path(
-    "/Users/elysioneins/.gemini/antigravity-cli/brain/"
-    "7ff9596d-40d0-4f7a-b2a0-6f9e5de7e87a/scratch/gcp_live_latest.db"
-)
+DEFAULT_DEC7_DSN: str | None = os.environ.get("POLY_MM_DEC7_DSN") or None
 DEFAULT_PROBE_JSONL = Path(
     "/Users/elysioneins/.gemini/antigravity-cli/brain/"
     "f861a01c-a75d-4e64-9451-ad9f68988969/scratch/live_preopen_probe.jsonl"
 )
 
-NOV_DB_PATHS: tuple[tuple[str, Path], ...] = (
-    (
-        "look-20261128T111220Z",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-            "look-20261128T111220Z.sqlite3"
-        ),
-    ),
-    (
-        "macmini-20261129T1218Z-tape",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-            "macmini-20261129T1218Z-tape.sqlite3"
-        ),
-    ),
-    (
-        "macmini-v41-inc-20261129T1424Z",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-            "macmini-v41-inc-20261129T1424Z.sqlite3"
-        ),
-    ),
-    (
-        "macmini-tonight-20261129T1710Z",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-            "macmini-tonight-20261129T1710Z.sqlite3"
-        ),
-    ),
-    (
-        "macmini-overnight-20261130T0037Z",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-            "macmini-overnight-20261130T0037Z.sqlite3"
-        ),
-    ),
-    (
-        "reactive_paper_slim-20261130T0225Z",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/research/"
-            "macmini-20261130-non-almach/reactive_paper_slim.sqlite3"
-        ),
-    ),
-    (
-        "fresh_audit-20261130T1040Z",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/research/"
-            "macmini-20261130-v316/fresh_audit.sqlite3"
-        ),
-    ),
-)
+# Recorded live-series datasets are PG schemas now. Provide them via
+# POLY_MM_LIVE_SERIES_DSNS as comma-separated ``label=dsn`` pairs.
+# Missing env var -> the corresponding datasets are skipped.
+def _live_series_dsns() -> tuple[tuple[str, str], ...]:
+    out: list[tuple[str, str]] = []
+    for item in os.environ.get("POLY_MM_LIVE_SERIES_DSNS", "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        label, _, dsn = item.partition("=")
+        out.append((label.strip() or f"series{len(out)}", dsn.strip()))
+    return tuple(out)
+
+
+NOV_DSNS: tuple[tuple[str, str], ...] = _live_series_dsns()
+
 
 OOS_SPLIT_UTC = pd.Timestamp("2025-12-01 00:00:00+00:00")
 TAKER_THETA_5M = 0.05
@@ -225,15 +197,15 @@ def daily_stats(
 
 
 def audit_settlement_and_opening_physics(
-    dec7_db: Path,
+    dec7_dsn: str | None,
     probe_jsonl: Path | None,
 ) -> dict[str, Any]:
     """Verify exact 60s TWAP settlement, opening CLOB repricing, and live probe trace."""
     out: dict[str, Any] = {}
 
-    # 1A. Dec 7 gcp_live_latest.db audit
-    if dec7_db.exists():
-        con = sqlite3.connect(str(dec7_db))
+    # 1A. Dec 7 snapshot audit
+    if dec7_dsn:
+        con = pg_connect(resolve_dsn(dec7_dsn))
         wr = pd.read_sql_query(
             "SELECT DISTINCT condition_id, winner, resolution_source, spot_open, spot_close "
             "FROM window_results WHERE symbol='BTC' AND interval_mins=5 "
@@ -350,10 +322,8 @@ def audit_settlement_and_opening_physics(
 
     # 1B. Nov 28-30 archives audit
     nov_map: dict[int, dict[str, Any]] = {}
-    for label, db_path in NOV_DB_PATHS:
-        if not db_path.exists():
-            continue
-        con = sqlite3.connect(str(db_path))
+    for label, dsn in NOV_DSNS:
+        con = pg_connect(resolve_dsn(dsn))
         wins = con.execute(
             "SELECT slug, start_epoch, spot_open, spot_end, up_won, open_source "
             "FROM windows WHERE symbol='BTC' AND horizon_min=5 AND up_won IS NOT NULL"
@@ -1051,16 +1021,14 @@ def replay_real_polymarket_tape(
     ds: TwoYearDataset,
     stats_map: dict[str, tuple[float, float]],
     price4_cutoffs: dict[str, tuple[float, float]],
-    dec7_db: Path,
+    dec7_dsn: str | None,
 ) -> dict[str, Any]:
     """Validate strictly causal Pre-TWAP MR_Price4 on ALL 460 real Polymarket 5m windows."""
     spot_1m: dict[int, float] = dict(zip(ds.ts_sec.tolist(), ds.c.tolist(), strict=True))
     real_wins: dict[int, dict[str, Any]] = {}
 
-    for _, db_path in NOV_DB_PATHS:
-        if not db_path.exists():
-            continue
-        con = sqlite3.connect(str(db_path))
+    for _, dsn in NOV_DSNS:
+        con = pg_connect(resolve_dsn(dsn))
         for ts_m, sp in con.execute(
             "SELECT CAST(ts/60 AS INT)*60, spot_now FROM decision_tape "
             "WHERE symbol='BTC' AND spot_now IS NOT NULL AND spot_now > 0 ORDER BY ts"
@@ -1097,8 +1065,8 @@ def replay_real_polymarket_tape(
                     "ticks": tks,
                 }
 
-    if dec7_db.exists():
-        con = sqlite3.connect(str(dec7_db))
+    if dec7_dsn:
+        con = pg_connect(resolve_dsn(dec7_dsn))
         for ts_m, sp in con.execute(
             "SELECT CAST((ts_ms/1000)/60 AS INT)*60, btc_mid FROM market_tape "
             "WHERE symbol='BTC' AND btc_mid IS NOT NULL AND btc_mid > 0 ORDER BY ts_ms"
@@ -1255,12 +1223,16 @@ def replay_real_polymarket_tape(
 # =============================================================================
 
 
-def run_all(data_dir: Path, dec7_db: Path, probe_jsonl: Path | None) -> dict[str, Any]:
+def run_all(
+    data_dir: Path, dec7_dsn: str | None, probe_jsonl: Path | None
+) -> dict[str, Any]:
     t0 = time.perf_counter()
     results: dict[str, Any] = {}
 
     # Section 1: Settlement & Opening Physics
-    results["section1_physics"] = audit_settlement_and_opening_physics(dec7_db, probe_jsonl)
+    results["section1_physics"] = audit_settlement_and_opening_physics(
+        dec7_dsn, probe_jsonl
+    )
 
     # Section 2: Load 2-Year Data
     ds = load_two_year_dataset(data_dir)
@@ -1355,7 +1327,7 @@ def run_all(data_dir: Path, dec7_db: Path, probe_jsonl: Path | None) -> dict[str
         ds, comp_r2["score_mr5"], comp_r2["rv60"], lo10, hi90
     )
     results["section3_real_poly_replay"] = replay_real_polymarket_tape(
-        ds, comp_r2["stats"], eval_r2_price4["cutoffs"], dec7_db
+        ds, comp_r2["stats"], eval_r2_price4["cutoffs"], dec7_dsn
     )
     results["elapsed_sec"] = round(time.perf_counter() - t0, 2)
     return results
@@ -1508,12 +1480,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="BTC 5m Pre-Open Entry Quantitative Lab")
     parser.add_argument("--mode", choices=("summary", "full"), default="full")
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
-    parser.add_argument("--dec7-db", type=Path, default=DEFAULT_DEC7_DB)
+    parser.add_argument(
+        "--dec7-db",
+        type=str,
+        default=None,
+        help="Dec-7 snapshot DSN (default: POLY_MM_DEC7_DSN; empty skips dataset)",
+    )
     parser.add_argument("--probe-jsonl", type=Path, default=DEFAULT_PROBE_JSONL)
     parser.add_argument("--out-json", type=Path, default=None)
     args = parser.parse_args()
 
-    res = run_all(args.data_dir, args.dec7_db, args.probe_jsonl)
+    res = run_all(args.data_dir, args.dec7_db or DEFAULT_DEC7_DSN, args.probe_jsonl)
     print_report(res, args.mode)
     if args.out_json is not None:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)

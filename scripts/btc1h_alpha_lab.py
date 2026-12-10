@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,11 +35,11 @@ from scipy.optimize import minimize
 from scipy.stats import norm
 from scipy.stats import t as student_t
 
+from poly_mm.db import connect as pg_connect
+from poly_mm.db import resolve_dsn
+
 DEFAULT_DATA_DIR = Path("/Users/elysioneins/orca/workspaces/predict/predict/data")
-DEFAULT_LIVE_DB = Path(
-    "/Users/elysioneins/.gemini/antigravity-cli/brain/"
-    "684707ea-c305-4eae-be5f-46432f759e02/scratch/gcp_live.db"
-)
+DEFAULT_LIVE_DSN = resolve_dsn(None)
 CHECKPOINTS_MIN: tuple[int, ...] = (10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 58)
 OOS_SPLIT_UTC = pd.Timestamp("2025-12-01 00:00:00+00:00")
 TAKER_FEE_THETA_1H = 0.01
@@ -135,9 +134,9 @@ class Fitted1hModel:
 # =============================================================================
 
 
-def analyze_live_clob(live_db: Path) -> dict[str, Any]:
+def analyze_live_clob(live_dsn: str | None) -> dict[str, Any]:
     """Measure empirical Polymarket BTC 1h CLOB spread, IV/RV, lag, and shock response."""
-    conn = sqlite3.connect(str(live_db))
+    conn = pg_connect(resolve_dsn(live_dsn))
     tape_1h = pd.read_sql_query(
         "SELECT * FROM market_tape WHERE symbol='BTC' AND interval_mins=60 "
         "ORDER BY condition_id, ts_ms",
@@ -1760,12 +1759,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="BTC 1h Deep Alpha Mining & Calibration Lab")
     parser.add_argument("--mode", choices=("summary", "full"), default="summary")
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
-    parser.add_argument("--live-db", type=Path, default=DEFAULT_LIVE_DB)
+    parser.add_argument(
+        "--live-db",
+        type=str,
+        default=None,
+        help="Ledger DSN (default: POLY_MM_PG_DSN or local dev PostgreSQL)",
+    )
     parser.add_argument("--out-json", type=Path, default=None)
     args = parser.parse_args()
 
     t0 = time.time()
-    live_info = analyze_live_clob(args.live_db)
+    live_info = analyze_live_clob(args.live_db or DEFAULT_LIVE_DSN)
     panel = load_2yr_panel(args.data_dir)
     model, alpha_info = fit_and_evaluate_alpha(panel, full_mode=(args.mode == "full"))
     oos_info = run_oos_strategy_suite(

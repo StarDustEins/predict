@@ -29,6 +29,12 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from poly_mm import state_machine as _sm
+from poly_mm.intel import (
+    MarketIntelSnapshot,
+    book_obi_net,
+    odds_and_kelly_shares,
+    student_t_cdf_df12,
+)
 
 NS_PER_MS = 1_000_000
 NS_PER_SEC = 1_000_000_000
@@ -197,12 +203,21 @@ def merton_cdf(z: float, q_jump: float = 0.0535, s_jump: float = 2.231) -> float
     return (1.0 - q_jump) * norm_cdf(z) + q_jump * norm_cdf(z / s_jump)
 
 
-def eff_tau_min(t_rel_sec: float) -> float:
-    """Remaining effective variance time in minutes with smooth intra-minute interpolation.
+def eff_tau_min(t_rel_sec: float, duration_sec: float = 3600.0) -> float:
+    """Remaining effective variance time in minutes with smooth interpolation.
 
-    Exact match to ``EFF_TAU_BY_MIN[m]`` at every integer minute ``t_rel_sec = 60 * m``,
-    strictly monotonically decreasing on ``[0, 3600]``, and ``0.0`` at expiry.
+    For 1h windows (``duration_sec <= 3605``), matches ``EFF_TAU_BY_MIN[m]`` at every
+    integer minute ``t_rel_sec = 60 * m``; for multi-hour windows (e.g. 4h = 14400s),
+    uses remaining minutes directly and transitions smoothly into intra-hour decay
+    during the final 60 minutes.
     """
+    if duration_sec > 3605.0:
+        tau_sec = max(0.0, duration_sec - max(0.0, t_rel_sec))
+        if tau_sec <= 0.0:
+            return 0.0
+        if tau_sec <= 3600.0:
+            return eff_tau_min(3600.0 - tau_sec, duration_sec=3600.0)
+        return tau_sec / 60.0
     if t_rel_sec <= 0.0:
         return EFF_TAU_BY_MIN[0]
     if t_rel_sec >= 3600.0:
@@ -251,6 +266,7 @@ class Closed1mBar:
     close: float
     volume: float = 0.0
     taker_buy_base: float = 0.0
+    quote_volume: float = 0.0
 
     @property
     def close_ms(self) -> int:
@@ -554,8 +570,11 @@ class HarMr1hTracker:
         min_sigma_1m_bps: float = 2.0,
         max_sigma_1m_bps: float = 65.0,
         default_sigma_1m_bps: float = 6.0,
+        use_rv60_vol_floor: bool = False,
+        dvol_1m_bps: float | None = None,
+        dvol_vol_weight: float = 0.0,
     ) -> float:
-        """Estimate strictly causal HAR-Parkinson 1-minute volatility in bps."""
+        """Estimate strictly causal HAR-Parkinson (+ optional RV60 floor & DVOL blend) 1m vol."""
         bars = self._causal_bars(ts_ns)
         if len(bars) < 5:
             return _clamp(default_sigma_1m_bps, min_sigma_1m_bps, max_sigma_1m_bps)
@@ -595,6 +614,13 @@ class HarMr1hTracker:
         sigma_bps = math.exp(log_sig) * 1e4
         if not math.isfinite(sigma_bps):
             return _clamp(default_sigma_1m_bps, min_sigma_1m_bps, max_sigma_1m_bps)
+        if use_rv60_vol_floor:
+            sigma_bps = max(sigma_bps, rv_60m * 1e4)
+        if dvol_vol_weight > 0.0 and dvol_1m_bps is not None and dvol_1m_bps > 0.5:
+            dw = _clamp(dvol_vol_weight, 0.0, 0.90)
+            sigma_bps = math.exp(
+                (1.0 - dw) * math.log(max(sigma_bps, 0.5)) + dw * math.log(dvol_1m_bps)
+            )
         return _clamp(sigma_bps, min_sigma_1m_bps, max_sigma_1m_bps)
 
     def _lookup_bar_at_or_before(
@@ -717,9 +743,14 @@ class HarMr1hTracker:
         beta_mr: float = -0.0681,
         merton_q_jump: float = 0.0535,
         merton_s_jump: float = 2.231,
+        use_rv60_vol_floor: bool = False,
+        dvol_1m_bps: float | None = None,
+        dvol_vol_weight: float = 0.0,
+        use_student_t_cdf: bool = False,
     ) -> HarMrFairValue:
-        """Compute HAR-Parkinson + Intra-Hour Decay + Merton Jump + Pre-Open MR fair P(Up)."""
+        """Compute HAR-Parkinson (+ DVOL / Student-t12) + Pre-Open MR fair P(Up)."""
         utc_hour = ((window_start_ns // NS_PER_SEC) // 3600) % 24
+        duration_sec = max(60.0, (window_end_ns - window_start_ns) / 1e9)
         t_rel_sec = max(0.0, (ts_ns - window_start_ns) / 1e9)
         tau_sec = max(0.0, (window_end_ns - ts_ns) / 1e9)
         log_ret = math.log(spot_price / spot_open)
@@ -731,6 +762,9 @@ class HarMr1hTracker:
             min_sigma_1m_bps=min_sigma_1m_bps,
             max_sigma_1m_bps=max_sigma_1m_bps,
             default_sigma_1m_bps=default_sigma_1m_bps,
+            use_rv60_vol_floor=use_rv60_vol_floor,
+            dvol_1m_bps=dvol_1m_bps,
+            dvol_vol_weight=dvol_vol_weight,
         )
         mr_comp = self.compute_pre_open_mr(window_start_ns)
 
@@ -747,11 +781,16 @@ class HarMr1hTracker:
                 utc_hour=utc_hour,
             )
 
-        etau = max(1e-6, eff_tau_min(t_rel_sec))
+        etau = max(1e-6, eff_tau_min(t_rel_sec, duration_sec=duration_sec))
         sigma_1m = sigma_bps * 1e-4
         z_raw = log_ret / (sigma_1m * math.sqrt(etau))
-        z_adj = z_raw + beta_mr * mr_comp * math.sqrt(etau / 60.0)
-        p_up = _clamp(merton_cdf(z_adj, q_jump=merton_q_jump, s_jump=merton_s_jump), 0.0, 1.0)
+        z_adj = z_raw + beta_mr * mr_comp * math.sqrt(min(60.0, etau) / 60.0)
+        raw_p = (
+            student_t_cdf_df12(z_adj)
+            if use_student_t_cdf
+            else merton_cdf(z_adj, q_jump=merton_q_jump, s_jump=merton_s_jump)
+        )
+        p_up = _clamp(raw_p, 0.0, 1.0)
         return HarMrFairValue(
             p_up=p_up,
             sigma_1m_bps=sigma_bps,
@@ -810,11 +849,13 @@ class Btc1hHarMrParams(BaseModel):
     early_p_min: float = Field(default=0.65, ge=0.01, le=0.99)
     late_p_min: float = Field(default=0.65, ge=0.01, le=0.99)
     ramp_end_sec: float = Field(default=2700.0, ge=0.0)
+    entry_min_price: float = Field(default=0.01, ge=0.01, le=0.99)
     entry_max_price: float = Field(default=0.95, ge=0.01, le=0.99)
     min_taker_ev: float = Field(default=0.020, ge=0.0, le=0.50)
     max_book_spread: float = Field(default=0.03, gt=0.0, le=1.0)
     reject_complement_desync: bool = True
     skip_utc_hours: tuple[int, ...] = (0, 8, 16)
+    skip_settlement_utc_hours: tuple[int, ...] = ()
     max_entries_per_window: int = Field(default=1, ge=1)
     order_size: float = Field(default=5.0, gt=0.0)
     max_net_shares: float = Field(default=5.0, gt=0.0)
@@ -839,11 +880,26 @@ class Btc1hHarMrParams(BaseModel):
     merton_q_jump: float = Field(default=0.0535, ge=0.0, le=0.50)
     merton_s_jump: float = Field(default=2.231, gt=1.0)
     min_merge_shares: float = Field(default=1.0, gt=0.0)
+    # P0/P1 multi-signal vol calibration, veto filters & odds/Kelly sizing (opt-in)
+    use_rv60_vol_floor: bool = False
+    dvol_vol_weight: float = Field(default=0.0, ge=0.0, le=0.90)
+    use_student_t_cdf: bool = False
+    max_iv_rv_ratio: float = Field(default=0.0, ge=0.0, le=10.0)
+    max_ret_5m_exhaustion_bps: float = Field(default=0.0, ge=0.0, le=500.0)
+    max_perp_ofi_15m_chase: float = Field(default=0.0, ge=0.0, le=0.50)
+    min_book_obi: float = Field(default=-1.0, ge=-1.0, le=1.0)
+    odds_aware_sizing: bool = False
+    kelly_fraction: float = Field(default=0.0, ge=0.0, le=1.0)
+    kelly_ref_risk_pct: float = Field(default=0.15, gt=0.0, le=1.0)
+    ref_entry_price: float = Field(default=0.78, gt=0.01, le=0.99)
+    min_order_shares: float = Field(default=5.0, gt=0.0)
+    intel_stale_ttl_sec: float = Field(default=300.0, ge=30.0, le=3600.0)
 
     @model_validator(mode="after")
     def _validate(self) -> Btc1hHarMrParams:
         if (
-            self.early_p_min > self.entry_max_price
+            self.entry_min_price > self.entry_max_price
+            or self.early_p_min > self.entry_max_price
             or self.late_p_min > self.entry_max_price
             or self.order_size > self.max_net_shares
             or self.min_sigma_1m_bps > self.max_sigma_1m_bps
@@ -853,6 +909,9 @@ class Btc1hHarMrParams(BaseModel):
         for hr in self.skip_utc_hours:
             if not (0 <= hr <= 23):
                 raise ValueError(f"Invalid UTC hour in skip_utc_hours: {hr}")
+        for hr in self.skip_settlement_utc_hours:
+            if not (0 <= hr <= 23):
+                raise ValueError(f"Invalid UTC hour in skip_settlement_utc_hours: {hr}")
         return self
 
     def dynamic_p_min(self, t_rel_sec: float) -> float:
@@ -896,6 +955,7 @@ class Btc1hHarMrStateMachine:
         self.effective_max_net_shares: float = params.max_net_shares
         self.sizing_frozen: bool = False
         self.sizing_decision: Any = None
+        self._intel: MarketIntelSnapshot | None = None
 
         self.spot_open: float | None = self.tracker.get_hour_open(window_start_ns)
         self.active_order: _sm.ActiveOrder | None = None
@@ -1148,6 +1208,49 @@ class Btc1hHarMrStateMachine:
         if math.isfinite(spot_open) and spot_open > 0.0:
             self.spot_open = float(spot_open)
 
+    def set_intel_snapshot(self, snap: MarketIntelSnapshot | None) -> None:
+        """Attach the latest immutable ``MarketIntelSnapshot`` (non-blocking)."""
+        self._intel = snap
+
+    def _intel_and_obi_veto(
+        self,
+        side: _sm.Outcome,
+        ts_ns: int,
+        book_up: _sm.BookTop,
+        book_dn: _sm.BookTop,
+    ) -> str | None:
+        p = self.params
+        if p.min_book_obi > -0.999:
+            obi = book_obi_net(book_up, book_dn, side)
+            if obi is not None and obi < p.min_book_obi - 1e-9:
+                return "book_obi_adverse"
+        snap = self._intel
+        if snap is None:
+            return None
+        ttl = p.intel_stale_ttl_sec
+        sign = 1.0 if side == "Up" else -1.0
+        if (
+            p.max_iv_rv_ratio > 0.0
+            and snap.is_dvol_fresh(ts_ns, ttl)
+            and snap.iv_rv60_ratio is not None
+            and snap.iv_rv60_ratio > p.max_iv_rv_ratio + 1e-9
+        ):
+            return "iv_rv_spike"
+        if snap.is_binance_fresh(ts_ns, ttl):
+            if (
+                p.max_ret_5m_exhaustion_bps > 0.0
+                and snap.btc_ret_5m_bps is not None
+                and sign * snap.btc_ret_5m_bps > p.max_ret_5m_exhaustion_bps + 1e-9
+            ):
+                return "ret_5m_exhaustion"
+            if (
+                p.max_perp_ofi_15m_chase > 0.0
+                and snap.perp_ofi_15m is not None
+                and sign * snap.perp_ofi_15m > p.max_perp_ofi_15m_chase + 1e-9
+            ):
+                return "perp_ofi_chase"
+        return None
+
     def on_spot_tick(
         self,
         price: float,
@@ -1238,6 +1341,10 @@ class Btc1hHarMrStateMachine:
         utc_hour = ((self.window_start_ns // NS_PER_SEC) // 3600) % 24
         if utc_hour in p.skip_utc_hours:
             return self._block("skip_utc_hour", acts)
+        if p.skip_settlement_utc_hours:
+            end_utc_hour = ((self.window_end_ns // NS_PER_SEC) // 3600) % 24
+            if end_utc_hour in p.skip_settlement_utc_hours:
+                return self._block("skip_settlement_hour", acts)
 
         if self.entries_count >= p.max_entries_per_window:
             self._record_blocked("max_entries")
@@ -1288,9 +1395,18 @@ class Btc1hHarMrStateMachine:
         if sz < _DUST:
             return acts
 
-        # Branch A: Primary HAR-Parkinson + Merton + Pre-Open MR Capped-FAK Taker
+        # Branch A: Primary HAR-Parkinson + DVOL/Student-t12 + Pre-Open MR Capped-FAK Taker
         if spot_fresh and has_anchor:
             assert spot_px is not None and self.spot_open is not None
+            live_dvol_1m = (
+                self._intel.dvol_1m_bps
+                if (
+                    self._intel is not None
+                    and p.dvol_vol_weight > 0.0
+                    and self._intel.is_dvol_fresh(ts_ns, p.intel_stale_ttl_sec)
+                )
+                else None
+            )
             fv = self.tracker.fair_value(
                 spot_price=spot_px,
                 spot_open=self.spot_open,
@@ -1303,6 +1419,10 @@ class Btc1hHarMrStateMachine:
                 beta_mr=p.beta_mr,
                 merton_q_jump=p.merton_q_jump,
                 merton_s_jump=p.merton_s_jump,
+                use_rv60_vol_floor=p.use_rv60_vol_floor,
+                dvol_1m_bps=live_dvol_1m,
+                dvol_vol_weight=p.dvol_vol_weight,
+                use_student_t_cdf=p.use_student_t_cdf,
             )
             self._last_fv = fv
             self.last_p_twap_bs_up = fv.p_up
@@ -1311,7 +1431,9 @@ class Btc1hHarMrStateMachine:
 
             best_side: _sm.Outcome | None = None
             best_ask: float = 0.0
+            best_p_side: float = 0.0
             best_ev: float = -1.0
+            best_eff_ask: float = 0.0
             wide_cnt = 0
             band_fail_cnt = 0
             ev_fail_cnt = 0
@@ -1325,6 +1447,7 @@ class Btc1hHarMrStateMachine:
                     continue
                 if (
                     p_side < p_min_now - 1e-9
+                    or sb.ask < p.entry_min_price - 1e-9
                     or sb.ask > p.entry_max_price + 1e-9
                     or sb.ask >= 0.99
                     or sb.ask < _TICK - 1e-9
@@ -1340,6 +1463,8 @@ class Btc1hHarMrStateMachine:
                     best_ev = ev
                     best_side = side  # type: ignore[assignment]
                     best_ask = sb.ask
+                    best_p_side = p_side
+                    best_eff_ask = eff_ask
 
             if best_side is None:
                 if wide_cnt == 2:
@@ -1352,12 +1477,46 @@ class Btc1hHarMrStateMachine:
                     self._record_blocked("wide_spread")
                 return acts
 
-            cap_px = min(0.99, _round_up_tick(best_ask + p.taker_slip_cap))
+            veto_reason = self._intel_and_obi_veto(best_side, ts_ns, book_up, book_dn)
+            if veto_reason is not None:
+                self._record_blocked(veto_reason)
+                return acts
+
+            raw_cap = min(0.99, p.entry_max_price, _round_up_tick(best_ask + p.taker_slip_cap))
+            ev_cap = best_ask
+            max_steps = max(0, int(round((raw_cap - best_ask) / _TICK)))
+            for step in range(1, max_steps + 1):
+                cand = round(best_ask + step * _TICK, 4)
+                if cand > raw_cap + 1e-9:
+                    break
+                if (
+                    effective_taker_ask(cand, p.taker_fee_theta)
+                    <= best_p_side - p.min_taker_ev + 1e-9
+                ):
+                    ev_cap = cand
+                else:
+                    break
+            cap_px = min(raw_cap, ev_cap)
+            order_sz = (
+                odds_and_kelly_shares(
+                    base_shares=sz,
+                    min_shares=p.min_order_shares,
+                    actual_ask=best_ask,
+                    ref_entry_price=p.ref_entry_price,
+                    ev=best_ev,
+                    eff_ask=best_eff_ask,
+                    kelly_fraction=p.kelly_fraction,
+                    kelly_ref_risk_pct=p.kelly_ref_risk_pct,
+                    odds_aware=p.odds_aware_sizing,
+                )
+                if (p.odds_aware_sizing or p.kelly_fraction > 0.0)
+                else sz
+            )
             self.phase = _sm.WindowPhase.BUILDING
             return acts + [
                 _sm.PlaceTakerBuy(
                     outcome=best_side,
-                    shares=sz,
+                    shares=order_sz,
                     max_price=cap_px,
                     intent=_sm.OrderIntent.BUILD,
                 )
@@ -1396,7 +1555,7 @@ class Btc1hHarMrStateMachine:
             self._record_blocked("lead_hold_short")
             return acts
 
-        cap_px = min(0.99, _round_up_tick(sb.ask + p.taker_slip_cap))
+        cap_px = min(0.99, p.fail_open_max_price, _round_up_tick(sb.ask + p.taker_slip_cap))
         self.phase = _sm.WindowPhase.BUILDING
         return acts + [
             _sm.PlaceTakerBuy(
@@ -1657,6 +1816,7 @@ def parse_binance_1m_klines(
             close_px = float(row[4])
             vol = float(row[5])
             raw_close_ms = int(row[6]) if len(row) > 6 else (open_ms + MS_PER_MIN - 1)
+            qvol = float(row[7]) if len(row) > 7 else 0.0
             tbuy = float(row[9]) if len(row) > 9 else 0.0
         except (TypeError, ValueError):
             continue
@@ -1689,6 +1849,7 @@ def parse_binance_1m_klines(
                 close=close_px,
                 volume=max(0.0, vol) if math.isfinite(vol) else 0.0,
                 taker_buy_base=max(0.0, tbuy) if math.isfinite(tbuy) else 0.0,
+                quote_volume=max(0.0, qvol) if math.isfinite(qvol) else 0.0,
             )
         )
 

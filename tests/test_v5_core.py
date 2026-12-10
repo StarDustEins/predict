@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import gc
 import math
-import sqlite3
 import subprocess
 import sys
 from decimal import Decimal
@@ -485,11 +484,11 @@ def test_v5_candidate_config_loads_cleanly() -> None:
 
 
 def test_trade_store_market_tape_order_events_and_backpressure(
-    tmp_path: Path,
+    pg_dsn: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    db_path = tmp_path / "canary.db"
-    store = TradeStore(db_path, max_queue=32)
+    db_path = pg_dsn
+    store = TradeStore(pg_dsn, max_queue=32)
     t_ms = UTC_NIGHT_START * 1000 + 62_123
     try:
         assert store.record_market_tape(
@@ -576,7 +575,9 @@ def test_trade_store_market_tape_order_events_and_backpressure(
     finally:
         store.close(wait_sec=2.0)
 
-    con = sqlite3.connect(str(db_path))
+    from poly_mm import db as _db
+
+    con = _db.connect(db_path)
     try:
         tape_rows = con.execute("SELECT * FROM market_tape").fetchall()
         oe_rows = con.execute("SELECT * FROM order_events ORDER BY id").fetchall()
@@ -588,11 +589,11 @@ def test_trade_store_market_tape_order_events_and_backpressure(
 
 
 def test_strategy_live_tape_order_events_and_heartbeat(
-    tmp_path: Path,
+    pg_dsn: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    db_path = tmp_path / "live_canary.db"
-    store = TradeStore(db_path)
+    db_path = pg_dsn
+    store = TradeStore(pg_dsn)
     t0 = UTC_NIGHT_START * NS_PER_SEC
     t_end = t0 + 300 * NS_PER_SEC
 
@@ -766,8 +767,12 @@ def test_strategy_live_tape_order_events_and_heartbeat(
         engine.dispose()
         gc.collect()
 
-    con = sqlite3.connect(str(db_path))
-    con.row_factory = sqlite3.Row
+    from psycopg.rows import dict_row
+
+    from poly_mm import db as _db
+
+    con = _db.connect(db_path)
+    con.row_factory = dict_row
     try:
         tapes = con.execute("SELECT * FROM market_tape ORDER BY ts_ms").fetchall()
         oes = con.execute("SELECT * FROM order_events ORDER BY id").fetchall()
@@ -788,7 +793,9 @@ def test_strategy_live_tape_order_events_and_heartbeat(
         con.close()
 
 
-def test_v5_live_canary_config_and_audit_script(tmp_path: Path) -> None:
+def test_v5_live_canary_config_and_audit_script(
+    pg_dsn: str,
+) -> None:
     cfg_path = (
         Path(__file__).resolve().parents[1] / "config" / "research" / "btc_5m_v5_live_canary.json"
     )
@@ -802,8 +809,8 @@ def test_v5_live_canary_config_and_audit_script(tmp_path: Path) -> None:
     assert params.cross_asset_enabled is True
     assert params.session_regime_enabled is True
 
-    db_path = tmp_path / "audit_test.db"
-    store = TradeStore(db_path)
+    db_path = pg_dsn
+    store = TradeStore(pg_dsn)
     t_ms = UTC_NIGHT_START * 1000
     try:
         for i in range(6):
@@ -894,7 +901,7 @@ def test_v5_live_canary_config_and_audit_script(tmp_path: Path) -> None:
 
     script_path = Path(__file__).resolve().parents[1] / "scripts" / "audit_v5_live_canary.py"
     proc = subprocess.run(
-        [sys.executable, str(script_path), str(db_path)],
+        [sys.executable, str(script_path), db_path],
         capture_output=True,
         text=True,
         check=True,
@@ -903,3 +910,5 @@ def test_v5_live_canary_config_and_audit_script(tmp_path: Path) -> None:
     assert "Night (21-00 BJ)" in proc.stdout
     assert "SUBMIT -> ACCEPTED: n=1 p50=640.0ms" in proc.stdout
     assert "ETH mid coverage=100.0%" in proc.stdout
+
+

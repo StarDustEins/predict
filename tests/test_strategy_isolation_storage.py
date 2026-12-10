@@ -1,12 +1,10 @@
-"""Tests for per-strategy TradeStore isolation, legacy migration, and TP_LOCK EV gate."""
+"""Tests for per-strategy TradeStore isolation, PG schema idempotency, and TP_LOCK EV gate."""
 
 from __future__ import annotations
 
-import sqlite3
-from pathlib import Path
-
 import pytest
 
+from poly_mm import db
 from poly_mm.config import StrategyParams
 from poly_mm.state_machine import (
     BookTop,
@@ -28,189 +26,6 @@ class _EvGateStrategyParams(StrategyParams):
 
     tp_require_ev_positive: bool = False
     tp_ev_min_edge_cents: float = 0.005
-
-
-def _create_legacy_db(db_path: Path) -> None:
-    """Create a pre-migration SQLite DB without ``strategy_id`` and with legacy UNIQUE."""
-    conn = sqlite3.connect(db_path)
-    try:
-        conn.executescript(
-            """
-            CREATE TABLE fills (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts_utc TEXT NOT NULL,
-                ts_bj TEXT NOT NULL,
-                mode TEXT NOT NULL,
-                symbol TEXT NOT NULL,
-                interval_mins INTEGER NOT NULL,
-                condition_id TEXT NOT NULL,
-                order_id TEXT NOT NULL,
-                outcome TEXT NOT NULL,
-                side TEXT NOT NULL,
-                intent TEXT NOT NULL,
-                liquidity TEXT NOT NULL,
-                qty REAL NOT NULL,
-                price REAL NOT NULL,
-                notional REAL NOT NULL,
-                fee REAL NOT NULL,
-                adverse_inflight INTEGER NOT NULL DEFAULT 0,
-                spot_mid REAL
-            );
-            CREATE TABLE window_results (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                settled_at_utc TEXT NOT NULL,
-                settled_at_bj TEXT NOT NULL,
-                mode TEXT NOT NULL,
-                symbol TEXT NOT NULL,
-                interval_mins INTEGER NOT NULL,
-                condition_id TEXT NOT NULL,
-                winner TEXT NOT NULL,
-                resolution_source TEXT NOT NULL,
-                side_traded TEXT NOT NULL,
-                spot_open REAL,
-                spot_close REAL,
-                up_shares REAL NOT NULL,
-                dn_shares REAL NOT NULL,
-                merged_shares REAL NOT NULL,
-                total_cost REAL NOT NULL,
-                total_fees REAL NOT NULL,
-                payout REAL NOT NULL,
-                net_pnl REAL NOT NULL,
-                cumulative_pnl REAL NOT NULL,
-                maker_fills INTEGER NOT NULL,
-                taker_fills INTEGER NOT NULL,
-                flips INTEGER NOT NULL,
-                UNIQUE(mode, condition_id)
-            );
-            CREATE TABLE capital_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts_utc TEXT NOT NULL,
-                ts_bj TEXT NOT NULL,
-                mode TEXT NOT NULL,
-                symbol TEXT NOT NULL,
-                interval_mins INTEGER NOT NULL,
-                condition_id TEXT NOT NULL,
-                event_type TEXT NOT NULL,
-                amount_usdc REAL NOT NULL
-            );
-            CREATE TABLE market_tape (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts_ms INTEGER NOT NULL,
-                ts_bj TEXT NOT NULL,
-                symbol TEXT NOT NULL,
-                interval_mins INTEGER NOT NULL,
-                condition_id TEXT NOT NULL,
-                window_start_sec INTEGER NOT NULL,
-                window_end_sec INTEGER NOT NULL,
-                t_rel REAL NOT NULL,
-                btc_mid REAL,
-                eth_mid REAL,
-                spot_open REAL,
-                up_bid REAL,
-                up_ask REAL,
-                dn_bid REAL,
-                dn_ask REAL,
-                sigma_1m_bps REAL,
-                p_fair_up REAL,
-                session TEXT,
-                eth_ready INTEGER NOT NULL DEFAULT 0,
-                btc_ret_60s_bps REAL,
-                eth_ret_60s_bps REAL,
-                eth_rel_up_bps REAL,
-                phase TEXT,
-                up_shares REAL NOT NULL DEFAULT 0.0,
-                dn_shares REAL NOT NULL DEFAULT 0.0
-            );
-            CREATE TABLE order_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts_ms INTEGER NOT NULL,
-                ts_bj TEXT NOT NULL,
-                symbol TEXT NOT NULL,
-                interval_mins INTEGER NOT NULL,
-                condition_id TEXT NOT NULL,
-                order_id TEXT NOT NULL,
-                event_type TEXT NOT NULL,
-                outcome TEXT,
-                intent TEXT,
-                price REAL,
-                qty REAL,
-                reason TEXT,
-                latency_ms REAL,
-                adverse_inflight INTEGER NOT NULL DEFAULT 0,
-                btc_mid REAL,
-                eth_mid REAL,
-                up_bid REAL,
-                up_ask REAL,
-                dn_bid REAL,
-                dn_ask REAL,
-                p_fair_up REAL,
-                sigma_1m_bps REAL,
-                session TEXT,
-                eth_rel_bps REAL
-            );
-            """
-        )
-        conn.execute(
-            """
-            INSERT INTO fills (
-                ts_utc, ts_bj, mode, symbol, interval_mins, condition_id, order_id,
-                outcome, side, intent, liquidity, qty, price, notional, fee,
-                adverse_inflight, spot_mid
-            ) VALUES (
-                '2026-12-01T00:00:00+00:00', '2026-12-01 08:00:00', 'LIVE', 'BTC', 5,
-                '0xLEG1', 'O-LEG-1', 'Up', 'BUY', 'BUILD', 'MAKER', 10.0, 0.60, 6.0, 0.0,
-                0, 95000.0
-            )
-            """
-        )
-        conn.execute(
-            """
-            INSERT INTO window_results (
-                settled_at_utc, settled_at_bj, mode, symbol, interval_mins, condition_id,
-                winner, resolution_source, side_traded, spot_open, spot_close,
-                up_shares, dn_shares, merged_shares, total_cost, total_fees,
-                payout, net_pnl, cumulative_pnl, maker_fills, taker_fills, flips
-            ) VALUES (
-                '2026-12-01T00:05:00+00:00', '2026-12-01 08:05:00', 'LIVE', 'BTC', 5,
-                '0xLEG1', 'Up', 'instrument_close', 'Up', 95000.0, 95120.0,
-                10.0, 0.0, 0.0, 6.0, 0.0, 10.0, 4.0, 4.0, 1, 0, 0
-            )
-            """
-        )
-        conn.execute(
-            """
-            INSERT INTO capital_events (
-                ts_utc, ts_bj, mode, symbol, interval_mins, condition_id, event_type, amount_usdc
-            ) VALUES (
-                '2026-12-01T00:05:01+00:00', '2026-12-01 08:05:01', 'LIVE', 'BTC', 5,
-                '0xLEG1', 'REDEEM', 10.0
-            )
-            """
-        )
-        conn.execute(
-            """
-            INSERT INTO market_tape (
-                ts_ms, ts_bj, symbol, interval_mins, condition_id, window_start_sec,
-                window_end_sec, t_rel, btc_mid
-            ) VALUES (
-                1796083200000, '2026-12-01 08:00:00.000', 'BTC', 5, '0xLEG1',
-                1796083200, 1796083500, 15.0, 95010.0
-            )
-            """
-        )
-        conn.execute(
-            """
-            INSERT INTO order_events (
-                ts_ms, ts_bj, symbol, interval_mins, condition_id, order_id, event_type
-            ) VALUES (
-                1796083205000, '2026-12-01 08:00:05.000', 'BTC', 5, '0xLEG1',
-                'O-LEG-1', 'SUBMITTED'
-            )
-            """
-        )
-        conn.commit()
-    finally:
-        conn.close()
 
 
 def _record_win(
@@ -255,9 +70,8 @@ def _record_win(
 # ---------------------------------------------------------------------------
 
 
-def test_fresh_db_has_strategy_id_on_all_tables_and_indexes(tmp_path: Path) -> None:
-    db_path = tmp_path / "fresh.db"
-    store = TradeStore(db_path)
+def test_fresh_db_has_strategy_id_on_all_tables_and_indexes(pg_dsn: str) -> None:
+    store = TradeStore(pg_dsn)
     try:
         store.record_fill(
             mode="LIVE",
@@ -303,10 +117,17 @@ def test_fresh_db_has_strategy_id_on_all_tables_and_indexes(tmp_path: Path) -> N
     finally:
         store.close()
 
-    conn = sqlite3.connect(db_path)
+    conn = db.connect(pg_dsn)
     try:
         for table in _ALL_TABLES:
-            cols = {r[1]: r for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            cols = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = %s",
+                    (table,),
+                )
+            }
             assert "strategy_id" in cols, f"missing strategy_id on {table}"
             row = conn.execute(f"SELECT strategy_id FROM {table}").fetchone()
             assert row == ("btc5m_v5",)
@@ -316,7 +137,16 @@ def test_fresh_db_has_strategy_id_on_all_tables_and_indexes(tmp_path: Path) -> N
             ("window_results", "idx_windows_mode_strategy_id"),
         ):
             idx_cols = [
-                r[2] for r in conn.execute(f'PRAGMA index_info("{idx_name}")').fetchall()
+                r[0]
+                for r in conn.execute(
+                    "SELECT a.attname FROM pg_index i "
+                    "JOIN pg_class t ON t.oid = i.indrelid "
+                    "JOIN pg_class ci ON ci.oid = i.indexrelid "
+                    "JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(i.indkey) "
+                    "WHERE t.relname = %s AND ci.relname = %s "
+                    "ORDER BY array_position(i.indkey::int[], a.attnum::int)",
+                    (table, idx_name),
+                )
             ]
             assert idx_cols == ["mode", "strategy_id", "id"], f"bad index on {table}"
     finally:
@@ -328,80 +158,27 @@ def test_fresh_db_has_strategy_id_on_all_tables_and_indexes(tmp_path: Path) -> N
 # ---------------------------------------------------------------------------
 
 
-def test_legacy_db_migrates_cleanly_without_data_loss(tmp_path: Path) -> None:
-    db_path = tmp_path / "legacy.db"
-    _create_legacy_db(db_path)
-
-    # Read-only queries against unmigrated legacy DB must not crash
-    assert TradeStore.query_target_stats(
-        db_path, mode="LIVE", symbol="BTC", interval_mins=5
-    ) == (1, 0, pytest.approx(4.0))
-    assert TradeStore.query_target_stats(
-        db_path, mode="LIVE", symbol="BTC", interval_mins=5, strategy_id="btc5m_v5"
-    ) == (0, 0, 0.0)
-    assert TradeStore.query_target_stats(
-        db_path,
-        mode="LIVE",
-        symbol="BTC",
-        interval_mins=5,
-        strategy_id="btc5m_v5",
-        fallback_legacy_unlabeled=True,
-    ) == (1, 0, pytest.approx(4.0))
-    assert TradeStore.query_all_strategy_stats(db_path, mode="LIVE") == [
-        {
-            "strategy_id": "",
-            "symbol": "BTC",
-            "interval_mins": 5,
-            "wins": 1,
-            "losses": 0,
-            "windows": 1,
-            "net_pnl": pytest.approx(4.0),
-            "total_cost": pytest.approx(6.0),
-            "merged_shares": pytest.approx(0.0),
-        }
-    ]
-
-    # First TradeStore init migrates all 5 tables + window_results UNIQUE constraint
-    store = TradeStore(db_path)
+def test_ensure_schema_idempotent_and_preserves_data(pg_dsn: str) -> None:
+    """Repeated TradeStore/schema init on the same DSN must not lose or duplicate rows."""
+    store = TradeStore(pg_dsn)
     try:
-        # Both strategies can now settle the exact same condition_id after migration
         _record_win(store, condition_id="0xLEG1", net_pnl=1.25, strategy_id="btc5m_v5")
-        _record_win(store, condition_id="0xLEG1", net_pnl=-0.75, strategy_id="btc5m_c7")
         store.flush()
     finally:
         store.close()
 
-    # Second TradeStore init must be completely idempotent
-    store2 = TradeStore(db_path)
+    # Re-init (constructor runs ensure_schema again) and re-run schema migrations.
+    store2 = TradeStore(pg_dsn)
+    TradeStore.ensure_risk_tables(pg_dsn)
     store2.close()
 
-    conn = sqlite3.connect(db_path)
+    conn = db.connect(pg_dsn)
     try:
-        for table in _ALL_TABLES:
-            cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-            assert "strategy_id" in cols
-
-        # Legacy rows preserved across all 5 tables with strategy_id == ''
-        assert conn.execute("SELECT COUNT(*), strategy_id FROM fills").fetchone() == (1, "")
-        assert conn.execute(
-            "SELECT COUNT(*), strategy_id FROM capital_events"
-        ).fetchone() == (1, "")
-        assert conn.execute("SELECT COUNT(*), strategy_id FROM market_tape").fetchone() == (
-            1,
-            "",
-        )
-        assert conn.execute(
-            "SELECT COUNT(*), strategy_id FROM order_events"
-        ).fetchone() == (1, "")
-
-        wr_rows = conn.execute(
-            "SELECT strategy_id, condition_id, net_pnl FROM window_results ORDER BY strategy_id"
+        rows = conn.execute(
+            "SELECT strategy_id, condition_id, net_pnl FROM window_results "
+            "WHERE condition_id = '0xLEG1' ORDER BY strategy_id"
         ).fetchall()
-        assert wr_rows == [
-            ("", "0xLEG1", pytest.approx(4.0)),
-            ("btc5m_c7", "0xLEG1", pytest.approx(-0.75)),
-            ("btc5m_v5", "0xLEG1", pytest.approx(1.25)),
-        ]
+        assert rows == [("btc5m_v5", "0xLEG1", pytest.approx(1.25))]
     finally:
         conn.close()
 
@@ -411,9 +188,8 @@ def test_legacy_db_migrates_cleanly_without_data_loss(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_two_strategies_same_symbol_interval_are_isolated(tmp_path: Path) -> None:
-    db_path = tmp_path / "isolated.db"
-    store = TradeStore(db_path)
+def test_two_strategies_same_symbol_interval_are_isolated(pg_dsn: str) -> None:
+    store = TradeStore(pg_dsn)
     try:
         # Legacy unlabeled row on BTC 5m
         _record_win(
@@ -493,20 +269,20 @@ def test_two_strategies_same_symbol_interval_are_isolated(tmp_path: Path) -> Non
 
     # Isolated per-strategy queries on identical (BTC, 5m)
     assert TradeStore.query_target_stats(
-        db_path, mode="LIVE", symbol="BTC", interval_mins=5, strategy_id="btc5m_c7"
+        pg_dsn, mode="LIVE", symbol="BTC", interval_mins=5, strategy_id="btc5m_c7"
     ) == (2, 1, pytest.approx(3.50))
     assert TradeStore.query_target_stats(
-        db_path, mode="LIVE", symbol="BTC", interval_mins=5, strategy_id="btc5m_v5"
+        pg_dsn, mode="LIVE", symbol="BTC", interval_mins=5, strategy_id="btc5m_v5"
     ) == (1, 1, pytest.approx(-0.25))
 
     # Brand-new strategy starts cleanly at (0, 0, 0.0) by default
     assert TradeStore.query_target_stats(
-        db_path, mode="LIVE", symbol="BTC", interval_mins=5, strategy_id="btc5m_brand_new"
+        pg_dsn, mode="LIVE", symbol="BTC", interval_mins=5, strategy_id="btc5m_brand_new"
     ) == (0, 0, 0.0)
 
     # Explicit fallback_legacy_unlabeled=True inherits ONLY strategy_id == '' rows
     assert TradeStore.query_target_stats(
-        db_path,
+        pg_dsn,
         mode="LIVE",
         symbol="BTC",
         interval_mins=5,
@@ -516,11 +292,11 @@ def test_two_strategies_same_symbol_interval_are_isolated(tmp_path: Path) -> Non
 
     # Legacy strategy_id=None preserves total aggregation for (mode, symbol, interval_mins)
     assert TradeStore.query_target_stats(
-        db_path, mode="LIVE", symbol="BTC", interval_mins=5
+        pg_dsn, mode="LIVE", symbol="BTC", interval_mins=5
     ) == (4, 2, pytest.approx(13.25))
 
     # query_all_strategy_stats groups by (strategy_id, symbol, interval_mins)
-    all_stats = TradeStore.query_all_strategy_stats(db_path, mode="LIVE")
+    all_stats = TradeStore.query_all_strategy_stats(pg_dsn, mode="LIVE")
     assert all_stats == [
         {
             "strategy_id": "",

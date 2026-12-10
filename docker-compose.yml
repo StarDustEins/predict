@@ -1,0 +1,21 @@
+# 本地开发用 TimescaleDB（PostgreSQL + timescaledb 扩展）
+# 生产环境把 POLY_MM_PG_DSN 指向服务器上的 TimescaleDB 实例即可。
+services:
+  timescaledb:
+    image: timescale/timescaledb:latest-pg17
+    ports:
+      - "5433:5432"
+    environment:
+      POSTGRES_DB: poly_mm
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: poly_mm
+    volumes:
+      - timescale-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d poly_mm"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  timescale-data:

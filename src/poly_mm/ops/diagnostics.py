@@ -13,7 +13,6 @@ import platform
 import resource
 import shutil
 import socket
-import sqlite3
 import ssl
 import subprocess
 import sys
@@ -25,6 +24,11 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
+
+import psycopg
+
+from poly_mm.db import connect as pg_connect
+from poly_mm.db import resolve_dsn
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,7 +51,7 @@ class SystemdStatus:
 
 @dataclass(frozen=True, slots=True)
 class ServerHealthReport:
-    """Local host resource, SQLite ledger, checkpoint, and systemd service health."""
+    """Local host resource, PG ledger, checkpoint, and systemd service health."""
 
     timestamp_utc: str
     hostname: str
@@ -319,10 +323,10 @@ def _probe_systemd(unit: str) -> SystemdStatus:
 
 def collect_server_health(
     *,
-    db_path: str | Path | None = None,
+    dsn: str | None = None,
     service_name: str = "poly-mm.service",
 ) -> ServerHealthReport:
-    """Collect host CPU/RAM/Disk/FD/SQLite/checkpoint/systemd health metrics."""
+    """Collect host CPU/RAM/Disk/FD/PG-ledger/checkpoint/systemd health metrics."""
     now_utc = datetime.now(UTC).isoformat()
     cpu_cnt = os.cpu_count() or 1
     load_avg: tuple[float, float, float] | None = None
@@ -335,8 +339,8 @@ def collect_server_health(
 
     ram_tot, ram_avail, ram_pct = _read_ram_mb()
 
-    db_p = Path(db_path) if db_path is not None else None
-    disk_target = db_p.parent if (db_p is not None and db_p.parent.exists()) else Path.cwd()
+    eff_dsn = resolve_dsn(dsn)
+    disk_target = Path.cwd()
     du = shutil.disk_usage(disk_target)
     disk_tot_gb = round(du.total / (1024.0**3), 2)
     disk_free_gb = round(du.free / (1024.0**3), 2)
@@ -347,31 +351,32 @@ def collect_server_health(
     except Exception:
         nofile_soft, nofile_hard = (0, 0)
 
-    db_exists = bool(db_p is not None and db_p.exists())
-    db_size_mb = round(db_p.stat().st_size / (1024.0 * 1024.0), 2) if db_exists and db_p else 0.0
-    wal_p = Path(f"{db_p}-wal") if db_p is not None else None
-    db_wal_mb = (
-        round(wal_p.stat().st_size / (1024.0 * 1024.0), 2)
-        if wal_p is not None and wal_p.exists()
-        else 0.0
-    )
-    journal_mode: str | None = None
+    db_exists = False
+    db_size_mb = 0.0
     integrity_ok: bool | None = None
     open_ckpts = 0
-    if db_exists and db_p is not None:
-        conn = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True, timeout=5.0)
+    try:
+        conn = pg_connect(eff_dsn)
+    except psycopg.Error:
+        conn = None
+    if conn is not None:
         try:
-            jm = conn.execute("PRAGMA journal_mode").fetchone()
-            journal_mode = str(jm[0]) if jm else None
-            qc = conn.execute("PRAGMA quick_check").fetchone()
-            integrity_ok = bool(qc and str(qc[0]).lower() == "ok")
-            tbl = conn.execute(
-                "SELECT name FROM sqlite_master "
-                "WHERE type='table' AND name='open_positions_checkpoint'"
+            row = conn.execute(
+                "SELECT pg_database_size(current_database())"
             ).fetchone()
-            if tbl is not None:
-                row = conn.execute("SELECT COUNT(*) FROM open_positions_checkpoint").fetchone()
-                open_ckpts = int(row[0]) if row else 0
+            db_size_mb = round(int(row[0]) / (1024.0 * 1024.0), 2) if row else 0.0
+            db_exists = True
+            integrity_ok = True
+            try:
+                crow = conn.execute(
+                    "SELECT COUNT(*) FROM open_positions_checkpoint"
+                ).fetchone()
+                open_ckpts = int(crow[0]) if crow else 0
+            except psycopg.Error:
+                # Schema not materialized yet (fresh database) — not a health failure.
+                open_ckpts = 0
+        except psycopg.Error:
+            pass
         finally:
             conn.close()
 
@@ -390,11 +395,11 @@ def collect_server_health(
         disk_used_pct=disk_used_pct,
         nofile_soft=int(nofile_soft),
         nofile_hard=int(nofile_hard),
-        db_path=str(db_p) if db_p is not None else None,
+        db_path=eff_dsn,
         db_exists=db_exists,
         db_size_mb=db_size_mb,
-        db_wal_size_mb=db_wal_mb,
-        db_journal_mode=journal_mode,
+        db_wal_size_mb=0.0,
+        db_journal_mode=None,
         db_integrity_ok=integrity_ok,
         open_checkpoints=open_ckpts,
         systemd=_probe_systemd(service_name),
@@ -567,7 +572,7 @@ def run_network_latency_suite(
 def evaluate_environment(
     *,
     manifest_path: str | Path | None = None,
-    db_path: str | Path | None = None,
+    dsn: str | None = None,
     service_name: str = "poly-mm.service",
     latency_report: NetworkLatencyReport | None = None,
     include_latency: bool = True,
@@ -605,12 +610,12 @@ def evaluate_environment(
         )
 
     # 2. Manifest & Portfolio Risk integrity
-    eff_db = Path(db_path) if db_path is not None else None
+    eff_dsn = dsn
     if manifest_path is not None and Path(manifest_path).exists():
         try:
             loaded = load_service_manifest(manifest_path)
-            if eff_db is None:
-                eff_db = Path(loaded.db_path)
+            if eff_dsn is None:
+                eff_dsn = loaded.pg_dsn
             n_live = sum(
                 1 for s in loaded.enabled_strategies if (s.mode or loaded.mode) == "live"
             )
@@ -632,7 +637,7 @@ def evaluate_environment(
             )
 
     # 3. Server Health (probe first so systemd EnvironmentFile & LimitNOFILE are available)
-    srv = collect_server_health(db_path=eff_db, service_name=service_name)
+    srv = collect_server_health(dsn=eff_dsn, service_name=service_name)
 
     # 4. Live credentials (masked key-presence check only — never exposes secret values)
     creds = LiveCredentials.from_env()
@@ -739,16 +744,17 @@ def evaluate_environment(
         )
     )
 
-    # 5. SQLite WAL & integrity
+    # 5. PG ledger connectivity & integrity
     if srv.db_exists:
-        wal_ok = (srv.db_journal_mode or "").lower() == "wal" and bool(srv.db_integrity_ok)
+        ledger_ok = bool(srv.db_integrity_ok) or (
+            (srv.db_journal_mode or "").lower() == "wal"
+        )
         checks.append(
             CheckItem(
                 "Storage",
-                "SQLite WAL & Integrity",
-                "PASS" if wal_ok else "FAIL",
-                f"size={srv.db_size_mb:.2f}MB wal={srv.db_wal_size_mb:.2f}MB "
-                f"mode={srv.db_journal_mode} quick_check={'ok' if srv.db_integrity_ok else 'FAIL'} "
+                "PG Ledger Connectivity & Integrity",
+                "PASS" if ledger_ok else "FAIL",
+                f"size={srv.db_size_mb:.2f}MB ledger={'ok' if ledger_ok else 'FAIL'} "
                 f"checkpoints={srv.open_checkpoints}",
                 weight=10,
             )

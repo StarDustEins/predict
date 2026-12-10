@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import sqlite3
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import psycopg
 import pytest
+from psycopg.rows import dict_row
 
 from poly_mm.config import load_params
+from poly_mm.db import connect as pg_connect
+from poly_mm.db import ensure_schema
 from poly_mm.sniper_state_machine import SniperWindowStateMachine
 from poly_mm.state_machine import BookTop, OrderIntent
-from poly_mm.storage import _SCHEMA_SQL
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = REPO_ROOT / "scripts" / "patrol_report.py"
@@ -34,15 +36,15 @@ patrol = _load_patrol_module()
 REF_NOW = datetime(2026, 12, 6, 19, 30, 0, tzinfo=UTC)
 
 
-def _create_schema_db(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path)
-    conn.executescript(_SCHEMA_SQL)
-    conn.commit()
+def _create_schema_conn(dsn: str) -> psycopg.Connection:
+    conn = pg_connect(dsn)
+    conn.row_factory = dict_row
+    ensure_schema(conn)
     return conn
 
 
 def _insert_window(
-    conn: sqlite3.Connection,
+    conn: psycopg.Connection,
     *,
     ts: datetime,
     mode: str = "LIVE",
@@ -64,8 +66,8 @@ def _insert_window(
             condition_id, winner, resolution_source, side_traded, spot_open, spot_close,
             up_shares, dn_shares, merged_shares, total_cost, total_fees, payout,
             net_pnl, cumulative_pnl, maker_fills, taker_fills, flips
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'close', 'Up', 95000.0, 95100.0,
-                  5.0, 0.0, 0.0, ?, 0.0, ?, ?, ?, ?, ?, 0)
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'close', 'Up', 95000.0, 95100.0,
+                  5.0, 0.0, 0.0, %s, 0.0, %s, %s, %s, %s, %s, 0)
         """,
         (
             ts_iso,
@@ -87,7 +89,7 @@ def _insert_window(
 
 
 def _insert_fill(
-    conn: sqlite3.Connection,
+    conn: psycopg.Connection,
     *,
     ts: datetime,
     mode: str = "LIVE",
@@ -112,7 +114,7 @@ def _insert_fill(
             ts_utc, ts_bj, mode, strategy_id, symbol, interval_mins, condition_id,
             order_id, outcome, side, intent, liquidity, qty, price, notional,
             fee, adverse_inflight, spot_mid
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, 95000.0)
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'BUY', %s, %s, %s, %s, %s, %s, %s, 95000.0)
         """,
         (
             ts_iso,
@@ -136,7 +138,7 @@ def _insert_fill(
 
 
 def _insert_order_event(
-    conn: sqlite3.Connection,
+    conn: psycopg.Connection,
     *,
     ts: datetime,
     strategy_id: str = "POLY-MM-BTC5M",
@@ -157,7 +159,7 @@ def _insert_order_event(
             ts_ms, ts_bj, strategy_id, symbol, interval_mins, condition_id,
             order_id, event_type, outcome, intent, price, qty, reason,
             latency_ms, adverse_inflight
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Up', ?, 0.60, 5.0, ?, ?, ?)
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'Up', %s, 0.60, 5.0, %s, %s, %s)
         """,
         (
             ts_ms,
@@ -177,7 +179,7 @@ def _insert_order_event(
 
 
 def _insert_tape(
-    conn: sqlite3.Connection,
+    conn: psycopg.Connection,
     *,
     ts: datetime,
     strategy_id: str = "POLY-MM-BTC5M",
@@ -196,13 +198,15 @@ def _insert_tape(
     conn.execute(
         """
         INSERT INTO market_tape (
-            ts_ms, ts_bj, strategy_id, symbol, interval_mins, condition_id,
+            ts, ts_ms, ts_bj, strategy_id, symbol, interval_mins, condition_id,
             window_start_sec, window_end_sec, t_rel, btc_mid, eth_mid, spot_open,
             up_bid, up_ask, dn_bid, dn_ask, sigma_1m_bps, p_fair_up, session, eth_ready
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 60.0, 95000.0, 2500.0, 94950.0,
-                  ?, ?, ?, ?, ?, 0.60, 'DAY', ?)
+        ) VALUES (to_timestamp(%s / 1000.0), %s, %s, %s, %s, %s, %s, %s, %s,
+                  60.0, 95000.0, 2500.0, 94950.0,
+                  %s, %s, %s, %s, %s, 0.60, 'DAY', %s)
         """,
         (
+            ts_ms,
             ts_ms,
             ts.isoformat(),
             strategy_id,
@@ -226,11 +230,11 @@ def _insert_tape(
 # ======================================================================
 
 
-def test_patrol_report_healthy_live_and_paper_dbs(tmp_path: Path) -> None:
-    live_db = tmp_path / "live.db"
-    paper_db = tmp_path / "paper.db"
+def test_patrol_report_healthy_live_and_paper_dbs(pg_dsn_factory) -> None:
+    live_dsn = pg_dsn_factory()
+    paper_dsn = pg_dsn_factory()
 
-    lconn = _create_schema_db(live_db)
+    lconn = _create_schema_conn(live_dsn)
     try:
         # 3 live windows: 2W/1L, clean vs adverse, healthy latency, fresh tape
         _insert_window(
@@ -304,11 +308,10 @@ def test_patrol_report_healthy_live_and_paper_dbs(tmp_path: Path) -> None:
             dn_ask=0.41,
             sigma_1m_bps=18.5,
         )
-        lconn.commit()
     finally:
         lconn.close()
 
-    pconn = _create_schema_db(paper_db)
+    pconn = _create_schema_conn(paper_dsn)
     try:
         _insert_window(
             pconn,
@@ -330,12 +333,11 @@ def test_patrol_report_healthy_live_and_paper_dbs(tmp_path: Path) -> None:
             interval_mins=5,
             condition_id="0xP1",
         )
-        pconn.commit()
     finally:
         pconn.close()
 
     rep = patrol.build_patrol_report(
-        live_db, paper_db=paper_db, since_hours=24.0, now_utc=REF_NOW
+        live_dsn, paper_dsn=paper_dsn, since_hours=24.0, now_utc=REF_NOW
     )
     assert rep["overall_status"] == "OK"
     assert len(rep["health_flags"]) == 1
@@ -375,59 +377,49 @@ def test_patrol_report_healthy_live_and_paper_dbs(tmp_path: Path) -> None:
 # ======================================================================
 
 
-def test_patrol_report_handles_empty_db_and_missing_tables(tmp_path: Path) -> None:
-    empty_db = tmp_path / "empty.db"
-    sqlite3.connect(empty_db).close()
+def test_patrol_report_handles_empty_db_and_missing_tables(pg_dsn_factory) -> None:
+    empty_dsn = pg_dsn_factory()
 
-    rep = patrol.build_patrol_report(empty_db, now_utc=REF_NOW)
+    rep = patrol.build_patrol_report(empty_dsn, now_utc=REF_NOW)
     assert rep["overall_status"] == "WARN"
     assert rep["live"]["strategies"] == []
     assert rep["live"]["execution"] == {}
     assert any(f["code"] == "TAPE_MISSING" for f in rep["health_flags"])
 
-    # Legacy schema: only window_results without strategy_id column
-    legacy_db = tmp_path / "legacy.db"
-    conn = sqlite3.connect(legacy_db)
-    conn.execute(
-        """
-        CREATE TABLE window_results (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            settled_at_utc TEXT NOT NULL,
-            mode TEXT NOT NULL,
-            symbol TEXT NOT NULL,
-            interval_mins INTEGER NOT NULL,
-            condition_id TEXT NOT NULL,
-            winner TEXT NOT NULL,
-            total_cost REAL NOT NULL,
-            net_pnl REAL NOT NULL,
-            maker_fills INTEGER NOT NULL,
-            taker_fills INTEGER NOT NULL
+    # Legacy-shaped schema: window_results without the strategy_id column
+    legacy_dsn = pg_dsn_factory()
+    conn = _create_schema_conn(legacy_dsn)
+    try:
+        conn.execute("ALTER TABLE window_results DROP COLUMN strategy_id")
+        conn.execute(
+            """
+            INSERT INTO window_results (
+                settled_at_utc, settled_at_bj, mode, symbol, interval_mins, condition_id,
+                winner, resolution_source, side_traded, up_shares, dn_shares, merged_shares,
+                total_cost, total_fees, payout, net_pnl, cumulative_pnl,
+                maker_fills, taker_fills, flips
+            ) VALUES (%s, %s, 'LIVE', 'BTC', 5, '0xOLD', 'Up', 'close', 'Up',
+                      5.0, 0.0, 0.0, 4.0, 0.0, 5.0, 1.0, 1.0, 1, 0, 0)
+            """,
+            (
+                (REF_NOW - timedelta(hours=1)).isoformat(),
+                (REF_NOW - timedelta(hours=1)).isoformat(),
+            ),
         )
-        """
-    )
-    conn.execute(
-        """
-        INSERT INTO window_results (
-            settled_at_utc, mode, symbol, interval_mins, condition_id,
-            winner, total_cost, net_pnl, maker_fills, taker_fills
-        ) VALUES (?, 'LIVE', 'BTC', 5, '0xOLD', 'Up', 4.0, 1.0, 1, 0)
-        """,
-        ((REF_NOW - timedelta(hours=1)).isoformat(),),
-    )
-    conn.commit()
-    conn.close()
+    finally:
+        conn.close()
 
-    rep_leg = patrol.build_patrol_report(legacy_db, now_utc=REF_NOW)
+    rep_leg = patrol.build_patrol_report(legacy_dsn, now_utc=REF_NOW)
     assert len(rep_leg["live"]["strategies"]) == 1
     assert rep_leg["live"]["strategies"][0]["display_name"] == "LEGACY-BTC-5m"
     assert rep_leg["live"]["strategies"][0]["recent"]["net_pnl"] == pytest.approx(1.0)
 
 
-def test_patrol_report_missing_file_raises_and_cli_fails(tmp_path: Path) -> None:
-    missing = tmp_path / "does_not_exist.db"
+def test_patrol_report_missing_dsn_raises_and_cli_fails() -> None:
+    missing = "postgresql://postgres:poly_mm@127.0.0.1:59999/poly_mm_unreachable"
     with pytest.raises(FileNotFoundError):
         patrol.build_patrol_report(missing, now_utc=REF_NOW)
-    rc = patrol.main(["--live-db", str(missing)])
+    rc = patrol.main(["--live-db", missing])
     assert rc == 1
 
 
@@ -436,9 +428,9 @@ def test_patrol_report_missing_file_raises_and_cli_fails(tmp_path: Path) -> None
 # ======================================================================
 
 
-def test_patrol_report_since_hours_filtering(tmp_path: Path) -> None:
-    db_path = tmp_path / "since.db"
-    conn = _create_schema_db(db_path)
+def test_patrol_report_since_hours_filtering(pg_dsn_factory) -> None:
+    dsn = pg_dsn_factory()
+    conn = _create_schema_conn(dsn)
     try:
         # Old window (30h ago): big loss & slow cancel
         old_ts = REF_NOW - timedelta(hours=30)
@@ -463,11 +455,10 @@ def test_patrol_report_since_hours_filtering(tmp_path: Path) -> None:
         _insert_tape(
             conn, ts=REF_NOW - timedelta(seconds=20), condition_id="0xNEW", sigma_1m_bps=12.0
         )
-        conn.commit()
     finally:
         conn.close()
 
-    rep = patrol.build_patrol_report(db_path, since_hours=6.0, now_utc=REF_NOW)
+    rep = patrol.build_patrol_report(dsn, since_hours=6.0, now_utc=REF_NOW)
     strat = rep["live"]["strategies"][0]
 
     assert strat["all_time"]["total_windows"] == 2
@@ -493,10 +484,10 @@ def test_patrol_report_since_hours_filtering(tmp_path: Path) -> None:
 # ======================================================================
 
 
-def test_patrol_report_all_health_alert_and_warn_triggers(tmp_path: Path) -> None:
-    live_db = tmp_path / "alerts.db"
-    paper_db = tmp_path / "paper_alerts.db"
-    conn = _create_schema_db(live_db)
+def test_patrol_report_all_health_alert_and_warn_triggers(pg_dsn_factory) -> None:
+    live_dsn = pg_dsn_factory()
+    paper_dsn = pg_dsn_factory()
+    conn = _create_schema_conn(live_dsn)
     try:
         # 1. BTC5M near max_session_loss ($13 loss vs $15 limit = 86.7% -> ALERT)
         #    and adverse_inflight > 40% (3/4 = 75% -> ALERT)
@@ -583,12 +574,11 @@ def test_patrol_report_all_health_alert_and_warn_triggers(tmp_path: Path) -> Non
                 qty=5.0,
                 price=0.02,
             )
-        conn.commit()
     finally:
         conn.close()
 
     # Paper DB with >=5 TP_LOCK fills and >$1 drag -> PAPER_TP_LOCK_DRAG WARN
-    pconn = _create_schema_db(paper_db)
+    pconn = _create_schema_conn(paper_dsn)
     try:
         for i in range(6):
             ts = REF_NOW - timedelta(minutes=5 * (i + 1))
@@ -617,13 +607,12 @@ def test_patrol_report_all_health_alert_and_warn_triggers(tmp_path: Path) -> Non
                 qty=10.0,
                 price=0.05,
             )
-        pconn.commit()
     finally:
         pconn.close()
 
     rep = patrol.build_patrol_report(
-        live_db,
-        paper_db=paper_db,
+        live_dsn,
+        paper_dsn=paper_dsn,
         since_hours=24.0,
         thresholds=patrol.Thresholds(max_session_loss_usdc=15.0, stale_tape_sec=300.0),
         now_utc=REF_NOW,
@@ -650,10 +639,10 @@ def test_patrol_report_all_health_alert_and_warn_triggers(tmp_path: Path) -> Non
 
 
 def test_patrol_cli_writes_json_and_markdown_without_touching_db(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    pg_dsn_factory, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    live_db = tmp_path / "cli_live.db"
-    conn = _create_schema_db(live_db)
+    live_dsn = pg_dsn_factory()
+    conn = _create_schema_conn(live_dsn)
     try:
         _insert_window(
             conn,
@@ -664,18 +653,19 @@ def test_patrol_cli_writes_json_and_markdown_without_touching_db(
         )
         _insert_fill(conn, ts=REF_NOW - timedelta(minutes=6), condition_id="0xC1")
         _insert_tape(conn, ts=REF_NOW - timedelta(seconds=15), condition_id="0xC1")
-        conn.commit()
     finally:
         conn.close()
 
-    stat_before = live_db.stat()
+    probe = pg_connect(live_dsn)
+    rows_before = probe.execute("SELECT COUNT(*) FROM window_results").fetchone()[0]
+    probe.close()
     json_out = tmp_path / "out" / "patrol.json"
     md_out = tmp_path / "out" / "patrol.md"
 
     rc = patrol.main(
         [
             "--live-db",
-            str(live_db),
+            live_dsn,
             "--since-hours",
             "12",
             "--now-utc",
@@ -690,9 +680,10 @@ def test_patrol_cli_writes_json_and_markdown_without_touching_db(
     stdout = capsys.readouterr().out
     assert "POLY-MM OVERNIGHT PATROL REPORT [OK]" in stdout
 
-    stat_after = live_db.stat()
-    assert stat_after.st_mtime_ns == stat_before.st_mtime_ns
-    assert stat_after.st_size == stat_before.st_size
+    probe2 = pg_connect(live_dsn)
+    rows_after = probe2.execute("SELECT COUNT(*) FROM window_results").fetchone()[0]
+    probe2.close()
+    assert rows_after == rows_before
 
     parsed = json.loads(json_out.read_text(encoding="utf-8"))
     assert parsed["overall_status"] == "OK"

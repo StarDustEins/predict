@@ -22,7 +22,6 @@ import asyncio
 import base64
 import gc
 import json
-import sqlite3
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -426,6 +425,7 @@ def test_build_live_and_paper_node_register_zero_binance_clients_by_default(
 def test_multi_strategy_service_zero_binance_no_warmup_and_no_eth_paper(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    pg_dsn: str,
 ) -> None:
     """MultiStrategyRuntime defaults to zero-Binance: no client, no REST warmup, no ETH-Paper."""
     _clear_poly_env(monkeypatch)
@@ -450,7 +450,7 @@ def test_multi_strategy_service_zero_binance_no_warmup_and_no_eth_paper(
         manifest,
         credentials=_dummy_live_credentials(),
         dry_run=True,
-        db_path=tmp_path / "live.db",
+        pg_dsn=pg_dsn,
     )
     try:
         assert runtime.use_binance_feed is False
@@ -517,11 +517,11 @@ def test_multi_strategy_service_zero_binance_no_warmup_and_no_eth_paper(
 
 def test_strategy_handles_polymarket_quotes_with_spot_none_and_state_machine_hook(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    pg_dsn: str,
 ) -> None:
     """Polymarket QuoteTicks run end-to-end with spot_mid=None, TradeStore, and TG alerts."""
-    db_path = tmp_path / "zero_binance.db"
-    store = TradeStore(db_path)
+    db_path = pg_dsn
+    store = TradeStore(pg_dsn)
     sent_tg: list[str] = []
 
     class _FakeNotifier:
@@ -713,7 +713,9 @@ def test_strategy_handles_polymarket_quotes_with_spot_none_and_state_machine_hoo
     # Verify TradeStore committed fills, market_tape, order_events & window_results (NULL spot)
     store.flush()
     assert store.write_errors == 0
-    conn = sqlite3.connect(db_path)
+    from poly_mm import db as _db
+
+    conn = _db.connect(db_path)
     try:
         tape_row = conn.execute(
             "SELECT btc_mid, eth_mid, spot_open, up_bid, dn_bid, sigma_1m_bps "
@@ -1024,7 +1026,7 @@ def test_wave2_pure_poly_configs_validate_and_service_dry_run_passes(
     _clear_poly_env(monkeypatch)
 
     expected_configs = {
-        "btc_15m_pure_poly_live.json": ("taker_fak", 0.85, 0.96, True, False),
+        "btc_15m_pure_poly_live.json": ("taker_fak", 0.90, 0.96, False, False),
         "btc_15m_pure_taker_hold.json": ("taker_fak", 0.87, 0.96, False, False),
         "btc_15m_pure_maker_flb.json": ("maker", 0.83, 0.95, False, False),
         "btc_1h_pure_poly_canary.json": ("taker_fak", 0.78, 0.94, False, False),
@@ -1057,8 +1059,8 @@ def test_wave2_pure_poly_configs_validate_and_service_dry_run_passes(
     assert tuple(p1h.pure_poly["skip_utc_hours"]) == (0, 8, 16)
 
     p15 = load_params(RESEARCH_DIR / "btc_15m_pure_poly_live.json")
-    assert p15.dynamic_ref_entry_price == pytest.approx(0.88)
-    assert p15.min_open_sec == pytest.approx(235.0)
+    assert p15.dynamic_ref_entry_price == pytest.approx(0.91)
+    assert p15.min_open_sec == pytest.approx(355.0)
 
     runner = CliRunner()
     res = runner.invoke(
@@ -1067,4 +1069,35 @@ def test_wave2_pure_poly_configs_validate_and_service_dry_run_passes(
     )
     assert res.exit_code == 0, res.output
     gc.collect()
+
+
+def test_pure_poly_taker_fak_caps_at_entry_max_price() -> None:
+    """Capped-FAK BUY max_price must never exceed entry_max_price even with taker_slip_cap."""
+    from poly_mm.pure_mm import PurePolyParams, PurePolyStateMachine
+    from poly_mm.state_machine import BookTop, PlaceTakerBuy
+
+    ws = 1_765_094_400 * 1_000_000_000
+    we = ws + 900 * 1_000_000_000
+    params = PurePolyParams.for_interval(
+        15,
+        entry_mode="taker_fak",
+        entry_start_sec=240.0,
+        entry_cutoff_sec=120.0,
+        entry_min_price=0.85,
+        entry_max_price=0.96,
+        min_lead_hold_sec=0.0,
+        taker_slip_cap=0.04,
+        tp_lock_enabled=False,
+        sl_enabled=False,
+    )
+    sm = PurePolyStateMachine("0xcap_15m", ws, we, params)
+    acts = sm.on_book_update(
+        ws + 300 * 1_000_000_000,
+        BookTop(bid=0.95, ask=0.96),
+        BookTop(bid=0.04, ask=0.05),
+    )
+    assert len(acts) == 1
+    assert isinstance(acts[0], PlaceTakerBuy)
+    assert acts[0].max_price == pytest.approx(0.96)
+
 

@@ -1603,6 +1603,19 @@ class WindowStateMachine:
             self._pending_taker_sl_id = None
             self._pending_taker_sl_remaining = 0.0
 
+    def on_order_rejected(
+        self,
+        client_order_id: str | None = None,
+        reason: str = "",
+        ts_ns: int = 0,
+        intent: OrderIntent | None = None,
+    ) -> None:
+        """Handle order rejection consistently across all state machines."""
+        _ = (reason, intent)
+        if ts_ns > 0:
+            self._monotonic_ts(ts_ns)
+        self.on_order_canceled(client_order_id)
+
     def on_fill(
         self,
         outcome: Outcome,

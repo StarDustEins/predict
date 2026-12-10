@@ -30,8 +30,8 @@ import argparse
 import bisect
 import json
 import math
+import os
 import random
-import sqlite3
 import statistics
 from collections import defaultdict, deque
 from dataclasses import asdict, dataclass, replace
@@ -40,69 +40,31 @@ from itertools import product
 from pathlib import Path
 from typing import Literal
 
+from poly_mm.db import connect as pg_connect
+from poly_mm.db import resolve_dsn
+
 Outcome = Literal["Up", "Down"]
 FillMode = Literal["strict", "bid_clear"]
 CancelMode = Literal["sticky", "set_and_forget", "defensive"]
 AddMode = Literal["none", "add_same", "add_lower"]
 EntryMode = Literal["maker", "taker", "hybrid"]
 
-# All recorded SQLite datasets on disk (6 specified + 2 Nov 30 extensions)
-NOV_DB_PATHS: tuple[tuple[str, Path], ...] = (
-    (
-        "look-20261128T111220Z",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-            "look-20261128T111220Z.sqlite3"
-        ),
-    ),
-    (
-        "macmini-20261129T1218Z-tape",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-            "macmini-20261129T1218Z-tape.sqlite3"
-        ),
-    ),
-    (
-        "macmini-v41-inc-20261129T1424Z",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-            "macmini-v41-inc-20261129T1424Z.sqlite3"
-        ),
-    ),
-    (
-        "macmini-tonight-20261129T1710Z",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-            "macmini-tonight-20261129T1710Z.sqlite3"
-        ),
-    ),
-    (
-        "macmini-overnight-20261130T0037Z",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-            "macmini-overnight-20261130T0037Z.sqlite3"
-        ),
-    ),
-    (
-        "reactive_paper_slim-20261130T0225Z",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/research/"
-            "macmini-20261130-non-almach/reactive_paper_slim.sqlite3"
-        ),
-    ),
-    (
-        "fresh_audit-20261130T1040Z",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/research/"
-            "macmini-20261130-v316/fresh_audit.sqlite3"
-        ),
-    ),
-)
+# Recorded live-series datasets are PG schemas now. Provide them via
+# POLY_MM_LIVE_SERIES_DSNS as comma-separated ``label=dsn`` pairs; Dec-7 snapshot
+# via POLY_MM_DEC7_DSN. Missing env vars -> the corresponding datasets are skipped.
+def _live_series_dsns() -> tuple[tuple[str, str], ...]:
+    out: list[tuple[str, str]] = []
+    for item in os.environ.get("POLY_MM_LIVE_SERIES_DSNS", "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        label, _, dsn = item.partition("=")
+        out.append((label.strip() or f"series{len(out)}", dsn.strip()))
+    return tuple(out)
 
-DEC7_DB_PATH = Path(
-    "/Users/elysioneins/.gemini/antigravity-cli/brain/"
-    "7ff9596d-40d0-4f7a-b2a0-6f9e5de7e87a/scratch/morning_live.db"
-)
+
+NOV_DSNS: tuple[tuple[str, str], ...] = _live_series_dsns()
+DEC7_DSN: str | None = os.environ.get("POLY_MM_DEC7_DSN") or None
 
 SESSIONS: tuple[str, ...] = (
     "S1_Nov29_AM",
@@ -465,18 +427,15 @@ def load_all_datasets() -> tuple[list[MarketWindow], dict[str, dict[str, int]]]:
     raw_15m: dict[int, list[tuple[float, float, float, float, float]]] = {}
     inventory: dict[str, dict[str, int]] = {}
 
-    for label, db_path in NOV_DB_PATHS:
-        if not db_path.exists():
-            inventory[label] = {"btc5_resolved": 0, "btc15_resolved": 0}
-            continue
-        con = sqlite3.connect(str(db_path))
+    for label, dsn in NOV_DSNS:
+        con = pg_connect(resolve_dsn(dsn))
         cur = con.cursor()
         counts = {"btc5_resolved": 0, "btc15_resolved": 0}
         for horizon in (5, 15):
             wins: dict[str, tuple[int, int, Outcome]] = {}
             for slug, s_ep, e_ep, up_won in cur.execute(
                 "SELECT slug, start_epoch, end_epoch, up_won FROM windows "
-                "WHERE symbol='BTC' AND horizon_min=? AND up_won IS NOT NULL",
+                "WHERE symbol='BTC' AND horizon_min=%s AND up_won IS NOT NULL",
                 (horizon,),
             ):
                 wins[slug] = (int(s_ep), int(e_ep), "Up" if int(up_won) == 1 else "Down")
@@ -484,7 +443,7 @@ def load_all_datasets() -> tuple[list[MarketWindow], dict[str, dict[str, int]]]:
             tmap: dict[str, list[tuple[float, float, float, float, float]]] = defaultdict(list)
             for slug, ts, yb, ya, nb, na in cur.execute(
                 "SELECT slug, ts, yes_bid, yes_ask, no_bid, no_ask FROM decision_tape "
-                "WHERE symbol='BTC' AND horizon_min=? ORDER BY ts",
+                "WHERE symbol='BTC' AND horizon_min=%s ORDER BY ts",
                 (horizon,),
             ):
                 meta = wins.get(slug)
@@ -526,14 +485,14 @@ def load_all_datasets() -> tuple[list[MarketWindow], dict[str, dict[str, int]]]:
 
     # Load Dec 7 morning_live.db
     dec_counts = {"btc5_resolved": 0, "btc15_resolved": 0}
-    if DEC7_DB_PATH.exists():
-        con = sqlite3.connect(str(DEC7_DB_PATH))
+    if DEC7_DSN:
+        con = pg_connect(resolve_dsn(DEC7_DSN))
         cur = con.cursor()
         for horizon in (5, 15):
             wr: dict[str, Outcome] = {}
             for cid, winner in cur.execute(
                 "SELECT condition_id, winner FROM window_results "
-                "WHERE symbol='BTC' AND interval_mins=? AND winner IN ('Up', 'Down')",
+                "WHERE symbol='BTC' AND interval_mins=%s AND winner IN ('Up', 'Down')",
                 (horizon,),
             ):
                 wr[str(cid)] = "Up" if winner == "Up" else "Down"
@@ -542,7 +501,7 @@ def load_all_datasets() -> tuple[list[MarketWindow], dict[str, dict[str, int]]]:
             meta_dec: dict[int, tuple[str, Outcome]] = {}
             for ws, cid, t_rel, ub, ua, db, da in cur.execute(
                 "SELECT window_start_sec, condition_id, t_rel, up_bid, up_ask, dn_bid, dn_ask "
-                "FROM market_tape WHERE symbol='BTC' AND interval_mins=? "
+                "FROM market_tape WHERE symbol='BTC' AND interval_mins=%s "
                 "ORDER BY window_start_sec, t_rel",
                 (horizon,),
             ):
@@ -571,14 +530,14 @@ def load_all_datasets() -> tuple[list[MarketWindow], dict[str, dict[str, int]]]:
                     dec_counts["btc5_resolved"] += 1
                     prev = raw_5m.get(ws_i)
                     if prev is None or len(tks) > len(prev[3]):
-                        raw_5m[ws_i] = (f"dec7-5m-{ws_i}", winner, "morning_live.db", tks)
+                        raw_5m[ws_i] = (f"dec7-5m-{ws_i}", winner, "dec7-snapshot", tks)
                 else:
                     dec_counts["btc15_resolved"] += 1
                     prev15 = raw_15m.get(ws_i)
                     if prev15 is None or len(tks) > len(prev15):
                         raw_15m[ws_i] = tks
         con.close()
-    inventory["morning_live.db"] = dec_counts
+    inventory["dec7-snapshot"] = dec_counts
 
     idx_15m = _build_15m_index(raw_15m)
     windows: list[MarketWindow] = []

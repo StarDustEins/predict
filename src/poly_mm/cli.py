@@ -710,9 +710,10 @@ def live(
         ),
     ] = None,
     db_path: Annotated[
-        Path,
-        typer.Option("--db-path", help="SQLite database path for live fills & window PnL."),
-    ] = Path("data/live/trades.db"),
+        str | None,
+        typer.Option("--db-path", help="PostgreSQL DSN for live fills & window PnL "
+                     "(default: POLY_MM_PG_DSN env or local TimescaleDB)."),
+    ] = None,
     log_level: Annotated[
         str,
         typer.Option("--log-level", help="NautilusTrader stdout log level."),
@@ -730,7 +731,7 @@ def live(
         service_name="poly-mm",
         mode="live",
         use_binance_feed=binance_feed,
-        db_path=str(db_path),
+        pg_dsn=db_path,
         backend=backend.value,
         log_level=log_level,
         tg_summary_mins=tg_summary_mins,
@@ -742,7 +743,7 @@ def live(
             dry_run=dry_run,
             use_binance_feed=binance_feed,
             backend=backend.value,
-            db_path=db_path,
+            pg_dsn=db_path,
             log_level=log_level,
             tg_enabled=tg,
             tg_summary_mins=tg_summary_mins,
@@ -797,8 +798,11 @@ def service(
         typer.Option("--backend", help="Override gasless Relayer backend from manifest."),
     ] = None,
     db_path: Annotated[
-        Path | None,
-        typer.Option("--db-path", help="Override SQLite trade DB path from manifest."),
+        str | None,
+        typer.Option(
+            "--db-path",
+            help="PostgreSQL DSN (default: POLY_MM_PG_DSN env or local TimescaleDB).",
+        ),
     ] = None,
     log_level: Annotated[
         str | None,
@@ -891,7 +895,7 @@ def service(
             dry_run=dry_run,
             use_binance_feed=binance_feed,
             backend=backend.value if backend is not None else None,
-            db_path=db_path,
+            pg_dsn=db_path,
             log_level=log_level,
             tg_enabled=tg,
             tg_summary_mins=tg_summary_mins,
@@ -965,8 +969,11 @@ def start_all(
         ),
     ] = False,
     db_path: Annotated[
-        Path | None,
-        typer.Option("--db-path", help="Override SQLite trade DB path from manifest."),
+        str | None,
+        typer.Option(
+            "--db-path",
+            help="PostgreSQL DSN (default: POLY_MM_PG_DSN env or local TimescaleDB).",
+        ),
     ] = None,
     log_level: Annotated[
         str | None,
@@ -1019,7 +1026,7 @@ def start_all(
         runtime = build_multi_strategy_runtime(
             loaded_manifest,
             dry_run=dry_run,
-            db_path=db_path,
+            pg_dsn=db_path,
             log_level=log_level,
             tg_enabled=tg,
             tg_summary_mins=tg_summary_mins,
@@ -1137,12 +1144,16 @@ def tg_summary(
         typer.Option(
             "--manifest",
             "-m",
-            help="Path to ServiceManifest JSON (reads live + paper strategy stats from SQLite).",
+            help="Path to ServiceManifest JSON "
+            "(reads live + paper strategy stats from PostgreSQL).",
         ),
     ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
     db_path: Annotated[
-        Path | None,
-        typer.Option("--db-path", help="Optional SQLite trades.db override."),
+        str | None,
+        typer.Option(
+            "--db-path",
+            help="PostgreSQL DSN (default: POLY_MM_PG_DSN env or local TimescaleDB).",
+        ),
     ] = None,
     card: Annotated[
         str,
@@ -1168,7 +1179,7 @@ def tg_summary(
     )
 
     loaded = load_service_manifest(manifest)
-    eff_db = db_path if db_path is not None else Path(loaded.db_path)
+    eff_dsn = db_path if db_path is not None else loaded.pg_dsn
     enabled = loaded.enabled_strategies
     params_list = [load_params(slot.config) for slot in enabled]
     sids = _resolve_unique_strategy_ids(enabled, params_list, mode=loaded.mode)
@@ -1178,7 +1189,7 @@ def tg_summary(
     for slot, p, sid in zip(enabled, params_list, sids, strict=True):
         slot_mode = (slot.mode or loaded.mode).upper()
         w, lo, pnl = TradeStore.query_target_stats(
-            eff_db,
+            eff_dsn,
             mode=slot_mode,
             symbol=p.symbol,
             interval_mins=p.interval_mins,
@@ -1250,9 +1261,12 @@ def tg_summary(
 @app.command("stats")
 def stats(
     db: Annotated[
-        Path,
-        typer.Option("--db", help="Path to SQLite trades.db file."),
-    ] = Path("data/live/trades.db"),
+        str | None,
+        typer.Option(
+            "--db",
+            help="PostgreSQL DSN (default: POLY_MM_PG_DSN env or local TimescaleDB).",
+        ),
+    ] = None,
     mode: Annotated[
         str | None,
         typer.Option("--mode", help="Optional mode filter (LIVE or PAPER)."),
@@ -1262,10 +1276,12 @@ def stats(
         typer.Option("--symbol", help="Optional symbol filter (e.g. BTC, ETH)."),
     ] = None,
 ) -> None:
-    """Query SQLite trade history and window PnL summary (safe while bot is running)."""
+    """Query PG trade history and window PnL summary (safe while bot is running)."""
     res = TradeStore.query_summary(db, mode=mode, symbol=symbol)
     if not res.get("exists"):
-        console.print(f"[red]SQLite database not found:[/red] {db}")
+        from poly_mm.db import resolve_dsn
+
+        console.print(f"[red]PostgreSQL ledger unreachable or empty:[/red] {db or resolve_dsn()}")
         raise typer.Exit(code=1)
 
     w = res["windows"]
@@ -1288,7 +1304,7 @@ def stats(
     ]
     title_suffix = f" [{' '.join(filter_parts)}]" if filter_parts else ""
     table = Table(
-        title=f"SQLite Trade Ledger ({db}){title_suffix}",
+        title=f"PG Trade Ledger ({db or resolve_dsn()}){title_suffix}",
         show_header=True,
         header_style="bold cyan",
     )
@@ -1423,9 +1439,13 @@ def list_strategies() -> None:
 @app.command("catalog-ingest")
 def catalog_ingest(
     db: Annotated[
-        Path,
-        typer.Option("--db", help="Source SQLite TradeStore database containing market_tape."),
-    ] = Path("data/trades.db"),
+        str | None,
+        typer.Option(
+            "--db",
+            help="Source PostgreSQL DSN containing market_tape "
+            "(default: POLY_MM_PG_DSN env or local TimescaleDB).",
+        ),
+    ] = None,
     catalog: Annotated[
         Path,
         typer.Option("--catalog", help="Target NautilusTrader ParquetDataCatalog directory."),
@@ -1443,11 +1463,11 @@ def catalog_ingest(
         typer.Option("--limit-windows", min=1, help="Optional max windows to ingest."),
     ] = None,
 ) -> None:
-    """Ingest SQLite market_tape into a native NautilusTrader ParquetDataCatalog."""
+    """Ingest PG market_tape into a native NautilusTrader ParquetDataCatalog."""
     from poly_mm.data import PolymarketParquetCatalog
 
     cat = PolymarketParquetCatalog(catalog)
-    summary = cat.ingest_sqlite_market_tape(
+    summary = cat.ingest_pg_market_tape(
         db,
         symbol=symbol,
         interval_mins=interval_mins,
@@ -1542,7 +1562,7 @@ app.add_typer(risk_app, name="risk")
 def _evaluate_manifest_risk(
     manifest_path: Path,
     *,
-    db_path: Path | None = None,
+    dsn: str | None = None,
     wallet_equity_usdc: float | None = None,
     apply: bool = False,
     allow_upgrades: bool = False,
@@ -1555,7 +1575,7 @@ def _evaluate_manifest_risk(
     from poly_mm.storage import TradeStore
 
     loaded = load_service_manifest(manifest_path)
-    eff_db = Path(db_path) if db_path is not None else Path(loaded.db_path)
+    eff_dsn = dsn if dsn is not None else loaded.pg_dsn
     enabled = loaded.enabled_strategies
     params_list = [load_params(slot.config) for slot in enabled]
     sids = _resolve_unique_strategy_ids(enabled, params_list, mode=loaded.mode)
@@ -1565,7 +1585,7 @@ def _evaluate_manifest_risk(
         for slot, p, sid in zip(enabled, params_list, sids, strict=True)
         if (slot.mode or loaded.mode) == "live"
     ]
-    prev_states = TradeStore.query_strategy_risk_states(eff_db) if eff_db.exists() else {}
+    prev_states = TradeStore.query_strategy_risk_states(eff_dsn) if eff_dsn else {}
 
     raw_bases = [
         float(
@@ -1582,7 +1602,7 @@ def _evaluate_manifest_risk(
     for (slot, p, sid), base_w in zip(live_entries, norm_bases, strict=True):
         prev = prev_states.get(sid.value)
         m = TradeStore.build_strategy_performance_metrics(
-            eff_db,
+            eff_dsn,
             strategy_id=sid.value,
             label=slot.label or p.strategy_label or sid.value,
             base_weight_pct=base_w,
@@ -1602,7 +1622,7 @@ def _evaluate_manifest_risk(
     if apply:
         for dec in plan.decisions.values():
             TradeStore.upsert_strategy_risk_state(
-                eff_db,
+                eff_dsn,
                 PersistedRiskState(
                     strategy_id=dec.strategy_id,
                     tier=dec.tier,
@@ -1618,7 +1638,7 @@ def _evaluate_manifest_risk(
             )
             if dec.changed:
                 TradeStore.record_risk_tier_event(
-                    eff_db,
+                    eff_dsn,
                     strategy_id=dec.strategy_id,
                     prev_tier=dec.previous_tier.value if dec.previous_tier else None,
                     new_tier=dec.tier.value,
@@ -1629,10 +1649,10 @@ def _evaluate_manifest_risk(
                     net_pnl=dec.metrics.net_pnl,
                     trades=dec.metrics.trades,
                 )
-    return plan, eff_db
+    return plan, eff_dsn
 
 
-def _render_risk_plan_table(plan: Any, db_path: Path) -> None:
+def _render_risk_plan_table(plan: Any, dsn: str | None) -> None:
     from poly_mm.risk_allocator import format_tier_badge
     from poly_mm.storage import TradeStore
 
@@ -1684,7 +1704,7 @@ def _render_risk_plan_table(plan: Any, db_path: Path) -> None:
         )
     console.print(table)
 
-    events = TradeStore.query_recent_risk_events(db_path, limit=8) if db_path.exists() else []
+    events = TradeStore.query_recent_risk_events(dsn, limit=8) if dsn else []
     if events:
         ev_tbl = Table(title="Recent Risk Tier Events", header_style="bold magenta")
         ev_tbl.add_column("Time (BJ)")
@@ -1710,8 +1730,11 @@ def risk_status(
         typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
     ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
     db_path: Annotated[
-        Path | None,
-        typer.Option("--db-path", help="Override SQLite DB path."),
+        str | None,
+        typer.Option(
+            "--db-path",
+            help="PostgreSQL DSN (default: POLY_MM_PG_DSN env or local TimescaleDB).",
+        ),
     ] = None,
     wallet: Annotated[
         float | None,
@@ -1726,14 +1749,14 @@ def risk_status(
     ] = False,
 ) -> None:
     """Inspect live portfolio risk tiers, dynamic % pools, bet modes, and audit history."""
-    plan, eff_db = _evaluate_manifest_risk(
+    plan, eff_dsn = _evaluate_manifest_risk(
         manifest,
-        db_path=db_path,
+        dsn=db_path,
         wallet_equity_usdc=wallet,
         apply=False,
         allow_upgrades=allow_upgrades,
     )
-    _render_risk_plan_table(plan, eff_db)
+    _render_risk_plan_table(plan, eff_dsn)
 
 
 @risk_app.command("evaluate")
@@ -1743,8 +1766,11 @@ def risk_evaluate(
         typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
     ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
     db_path: Annotated[
-        Path | None,
-        typer.Option("--db-path", help="Override SQLite DB path."),
+        str | None,
+        typer.Option(
+            "--db-path",
+            help="PostgreSQL DSN (default: POLY_MM_PG_DSN env or local TimescaleDB).",
+        ),
     ] = None,
     wallet: Annotated[
         float | None,
@@ -1752,7 +1778,7 @@ def risk_evaluate(
     ] = None,
     apply: Annotated[
         bool,
-        typer.Option("--apply", help="Persist evaluated risk states & events into SQLite."),
+        typer.Option("--apply", help="Persist evaluated risk states & events into PostgreSQL."),
     ] = False,
     allow_upgrades: Annotated[
         bool,
@@ -1762,17 +1788,17 @@ def risk_evaluate(
         ),
     ] = False,
 ) -> None:
-    """Evaluate (dry-run by default, or --apply) portfolio risk tiers against SQLite ledger."""
-    plan, eff_db = _evaluate_manifest_risk(
+    """Evaluate (dry-run by default, or --apply) portfolio risk tiers against the PG ledger."""
+    plan, eff_dsn = _evaluate_manifest_risk(
         manifest,
-        db_path=db_path,
+        dsn=db_path,
         wallet_equity_usdc=wallet,
         apply=apply,
         allow_upgrades=allow_upgrades,
     )
-    _render_risk_plan_table(plan, eff_db)
+    _render_risk_plan_table(plan, eff_dsn)
     if apply:
-        console.print(f"[green]Persisted portfolio risk state to {eff_db}.[/green]")
+        console.print(f"[green]Persisted portfolio risk state to {eff_dsn}.[/green]")
 
 
 @risk_app.command("demote")
@@ -1783,8 +1809,11 @@ def risk_demote(
         typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
     ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
     db_path: Annotated[
-        Path | None,
-        typer.Option("--db-path", help="Override SQLite DB path."),
+        str | None,
+        typer.Option(
+            "--db-path",
+            help="PostgreSQL DSN (default: POLY_MM_PG_DSN env or local TimescaleDB).",
+        ),
     ] = None,
     reason: Annotated[
         str,
@@ -1806,13 +1835,13 @@ def risk_demote(
     from poly_mm.storage import TradeStore
 
     loaded = load_service_manifest(manifest)
-    eff_db = Path(db_path) if db_path is not None else Path(loaded.db_path)
-    prev_map = TradeStore.query_strategy_risk_states(eff_db) if eff_db.exists() else {}
+    eff_dsn = db_path if db_path is not None else loaded.pg_dsn
+    prev_map = TradeStore.query_strategy_risk_states(eff_dsn) if eff_dsn else {}
     prev = prev_map.get(strategy_id)
     now_utc = datetime.now(UTC).isoformat()
 
     TradeStore.upsert_strategy_risk_state(
-        eff_db,
+        eff_dsn,
         PersistedRiskState(
             strategy_id=strategy_id,
             tier=RiskTier.DEMOTED_PAPER,
@@ -1827,7 +1856,7 @@ def risk_demote(
         ),
     )
     TradeStore.record_risk_tier_event(
-        eff_db,
+        eff_dsn,
         strategy_id=strategy_id,
         prev_tier=prev.tier.value if prev else None,
         new_tier=RiskTier.DEMOTED_PAPER.value,
@@ -1836,7 +1865,7 @@ def risk_demote(
         reason=reason,
     )
     console.print(
-        f"[bold red]Demoted {strategy_id} -> DEMOTED_PAPER[/bold red] in {eff_db} "
+        f"[bold red]Demoted {strategy_id} -> DEMOTED_PAPER[/bold red] in {eff_dsn} "
         "(running service hot-applies on next rebalance tick)."
     )
 
@@ -1851,8 +1880,11 @@ def risk_promote(
         typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
     ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
     db_path: Annotated[
-        Path | None,
-        typer.Option("--db-path", help="Override SQLite DB path."),
+        str | None,
+        typer.Option(
+            "--db-path",
+            help="PostgreSQL DSN (default: POLY_MM_PG_DSN env or local TimescaleDB).",
+        ),
     ] = None,
     reason: Annotated[
         str,
@@ -1867,14 +1899,14 @@ def risk_promote(
     from poly_mm.storage import TradeStore
 
     loaded = load_service_manifest(manifest)
-    eff_db = Path(db_path) if db_path is not None else Path(loaded.db_path)
-    prev_map = TradeStore.query_strategy_risk_states(eff_db) if eff_db.exists() else {}
+    eff_dsn = db_path if db_path is not None else loaded.pg_dsn
+    prev_map = TradeStore.query_strategy_risk_states(eff_dsn) if eff_dsn else {}
     prev = prev_map.get(strategy_id)
     now_utc = datetime.now(UTC).isoformat()
     min_pct = loaded.portfolio_risk.small_loss_min_pct
 
     TradeStore.upsert_strategy_risk_state(
-        eff_db,
+        eff_dsn,
         PersistedRiskState(
             strategy_id=strategy_id,
             tier=RiskTier.SMALL_LOSS,
@@ -1889,7 +1921,7 @@ def risk_promote(
         ),
     )
     TradeStore.record_risk_tier_event(
-        eff_db,
+        eff_dsn,
         strategy_id=strategy_id,
         prev_tier=prev.tier.value if prev else None,
         new_tier=RiskTier.SMALL_LOSS.value,
@@ -1899,7 +1931,7 @@ def risk_promote(
     )
     console.print(
         f"[bold green]Promoted {strategy_id} -> SMALL_LOSS (probation {min_pct:.0%}, min-bet)"
-        f"[/bold green] in {eff_db}.\n"
+        f"[/bold green] in {eff_dsn}.\n"
         "[dim]Note: if the strategy booted in ShadowPaper mode at service startup, "
         "restart poly-mm.service cleanly when flat to re-attach live execution.[/dim]"
     )
@@ -1938,14 +1970,14 @@ def _render_server_health(srv: Any) -> None:
     table.add_row("Open FD Limit", f"soft={srv.nofile_soft} | hard={srv.nofile_hard}")
     if srv.db_path:
         table.add_row(
-            "SQLite Ledger",
+            "PostgreSQL Ledger",
             (
-                f"{srv.db_path} | size={srv.db_size_mb:.2f}MB wal={srv.db_wal_size_mb:.2f}MB "
-                f"mode={srv.db_journal_mode} integrity={'OK' if srv.db_integrity_ok else 'FAIL'} "
+                f"{srv.db_path} | size={srv.db_size_mb:.2f}MB "
+                f"integrity={'OK' if srv.db_integrity_ok else 'FAIL'} "
                 f"open_checkpoints={srv.open_checkpoints}"
             )
             if srv.db_exists
-            else f"{srv.db_path} (not created yet)",
+            else f"{srv.db_path} (unreachable)",
         )
     if srv.systemd.available:
         sd = srv.systemd
@@ -2022,8 +2054,11 @@ def ops_health(
         typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
     ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
     db_path: Annotated[
-        Path | None,
-        typer.Option("--db-path", help="Override SQLite DB path."),
+        str | None,
+        typer.Option(
+            "--db-path",
+            help="PostgreSQL DSN (default: POLY_MM_PG_DSN env or local TimescaleDB).",
+        ),
     ] = None,
     service_name: Annotated[
         str,
@@ -2034,14 +2069,14 @@ def ops_health(
         typer.Option("--json", help="Print JSON output."),
     ] = False,
 ) -> None:
-    """Inspect server CPU/RAM/Disk, SQLite WAL integrity, checkpoints, and systemd status."""
+    """Inspect server CPU/RAM/Disk, PG ledger size/integrity, checkpoints, and systemd status."""
     from poly_mm.ops import collect_server_health
     from poly_mm.service import load_service_manifest
 
-    eff_db = db_path
-    if eff_db is None and manifest.exists():
-        eff_db = Path(load_service_manifest(manifest).db_path)
-    srv = collect_server_health(db_path=eff_db, service_name=service_name)
+    eff_dsn = db_path
+    if eff_dsn is None and manifest.exists():
+        eff_dsn = load_service_manifest(manifest).pg_dsn
+    srv = collect_server_health(dsn=eff_dsn, service_name=service_name)
     if as_json:
         console.print(json.dumps(srv.to_dict(), indent=2))
         return
@@ -2084,8 +2119,11 @@ def ops_env_check(
         typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
     ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
     db_path: Annotated[
-        Path | None,
-        typer.Option("--db-path", help="Override SQLite DB path."),
+        str | None,
+        typer.Option(
+            "--db-path",
+            help="PostgreSQL DSN (default: POLY_MM_PG_DSN env or local TimescaleDB).",
+        ),
     ] = None,
     service_name: Annotated[
         str,
@@ -2105,7 +2143,7 @@ def ops_env_check(
 
     report = evaluate_environment(
         manifest_path=manifest if manifest.exists() else None,
-        db_path=db_path,
+        dsn=db_path,
         service_name=service_name,
         include_latency=not skip_latency,
     )
@@ -2122,8 +2160,11 @@ def ops_audit(
         typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
     ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
     db_path: Annotated[
-        Path | None,
-        typer.Option("--db-path", help="Override SQLite DB path."),
+        str | None,
+        typer.Option(
+            "--db-path",
+            help="PostgreSQL DSN (default: POLY_MM_PG_DSN env or local TimescaleDB).",
+        ),
     ] = None,
     service_name: Annotated[
         str,
@@ -2148,7 +2189,7 @@ def ops_audit(
     lat = run_network_latency_suite(samples=samples, proxy_url=proxy)
     report = evaluate_environment(
         manifest_path=manifest if manifest.exists() else None,
-        db_path=db_path,
+        dsn=db_path,
         service_name=service_name,
         latency_report=lat,
         include_latency=True,
@@ -2170,18 +2211,21 @@ def ops_checkpoints(
         typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
     ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
     db_path: Annotated[
-        Path | None,
-        typer.Option("--db-path", help="Override SQLite DB path."),
+        str | None,
+        typer.Option(
+            "--db-path",
+            help="PostgreSQL DSN (default: POLY_MM_PG_DSN env or local TimescaleDB).",
+        ),
     ] = None,
 ) -> None:
-    """List crash-safe / zero-loss upgrade open-position checkpoints in SQLite."""
+    """List crash-safe / zero-loss upgrade open-position checkpoints in PostgreSQL."""
     from poly_mm.service import load_service_manifest
     from poly_mm.storage import TradeStore
 
-    eff_db = db_path if db_path is not None else Path(load_service_manifest(manifest).db_path)
-    rows = TradeStore.query_open_position_checkpoints(eff_db)
+    eff_dsn = db_path if db_path is not None else load_service_manifest(manifest).pg_dsn
+    rows = TradeStore.query_open_position_checkpoints(eff_dsn)
     table = Table(
-        title=f"Open Position Checkpoints ({eff_db})",
+        title=f"Open Position Checkpoints ({eff_dsn})",
         header_style="bold cyan",
     )
     table.add_column("Strategy", style="bold")
@@ -2202,7 +2246,7 @@ def ops_checkpoints(
             str(r["updated_at_utc"])[:19],
         )
     if not rows:
-        console.print(f"[dim]No active open-position checkpoints in {eff_db} (all flat).[/dim]")
+        console.print(f"[dim]No active open-position checkpoints in {eff_dsn} (all flat).[/dim]")
         return
     console.print(table)
 
@@ -2237,8 +2281,19 @@ def ops_upgrade(
         bool,
         typer.Option("--dry-run", help="Validate pre-flight without restarting systemd."),
     ] = False,
+    force_unverified_live: Annotated[
+        bool,
+        typer.Option(
+            "--force-unverified-live",
+            help="Override Shadow-Paper promotion gate for structural LIVE changes (audited).",
+        ),
+    ] = False,
+    skip_promotion_gate: Annotated[
+        bool,
+        typer.Option("--skip-promotion-gate", help="Disable Layer-1 promotion gate check."),
+    ] = False,
 ) -> None:
-    """Zero-loss upgrade & restart (pre-flight dry-run -> checkpoint/drain -> restart -> verify)."""
+    """Zero-loss upgrade & restart (pre-flight dry-run -> promotion gate -> restart -> verify)."""
     from poly_mm.ops import safe_upgrade_restart
 
     clean_mode = mode.strip().lower()
@@ -2254,6 +2309,8 @@ def ops_upgrade(
         verify_sec=verify_sec,
         skip_dry_run=skip_dry_run,
         execute_restart=not dry_run_only,
+        enforce_promotion_gate=not skip_promotion_gate,
+        force_unverified_live=force_unverified_live,
     )
     border = "green" if res.ok else "red"
     console.print(
@@ -2280,12 +2337,18 @@ def ops_archive_cold(
         typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
     ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
     db_path: Annotated[
-        Path | None,
-        typer.Option("--db-path", help="Override hot SQLite DB path."),
+        str | None,
+        typer.Option(
+            "--db-path",
+            help="PostgreSQL DSN (default: POLY_MM_PG_DSN env or local TimescaleDB).",
+        ),
     ] = None,
     cold_dir: Annotated[
         Path | None,
-        typer.Option("--cold-dir", help="Cold archive directory (default <db_dir>/archive)."),
+        typer.Option(
+            "--cold-dir",
+            help="Kept for CLI compatibility; cold data lives in PG *_cold tables (ignored).",
+        ),
     ] = None,
     tape_hot_days: Annotated[
         int,
@@ -2298,20 +2361,20 @@ def ops_archive_cold(
         ),
     ] = 14,
 ) -> None:
-    """Zero-loss hot->cold archive: move aged telemetry to monthly cold SQLite DBs."""
+    """Zero-loss hot->cold archive: move aged telemetry to PG *_cold tables."""
     from poly_mm.service import load_service_manifest
     from poly_mm.storage import TradeStore
 
-    eff_db = db_path if db_path is not None else Path(load_service_manifest(manifest).db_path)
+    eff_dsn = db_path if db_path is not None else load_service_manifest(manifest).pg_dsn
     res = TradeStore.archive_cold_telemetry(
-        eff_db,
+        eff_dsn,
         cold_dir=cold_dir,
         market_tape_hot_days=tape_hot_days,
         order_events_hot_days=order_events_hot_days,
         wal_truncate=True,
     )
     console.print(
-        f"[green]Cold-archived {eff_db}[/green]: "
+        f"[green]Cold-archived {eff_dsn}[/green]: "
         f"market_tape={res['tape_archived']} rows, "
         f"order_events={res['order_events_archived']} rows -> {res['cold_files'] or 'none'} | "
         f"hot size {res['size_before_mb']:.2f}MB -> {res['size_after_mb']:.2f}MB"
@@ -2325,8 +2388,11 @@ def ops_prune_db(
         typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
     ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
     db_path: Annotated[
-        Path | None,
-        typer.Option("--db-path", help="Override SQLite DB path."),
+        str | None,
+        typer.Option(
+            "--db-path",
+            help="PostgreSQL DSN (default: POLY_MM_PG_DSN env or local TimescaleDB).",
+        ),
     ] = None,
     tape_days: Annotated[
         int,
@@ -2338,23 +2404,26 @@ def ops_prune_db(
     ] = 14,
     vacuum: Annotated[
         bool,
-        typer.Option("--vacuum", help="Run SQLite VACUUM to reclaim freed pages immediately."),
+        typer.Option(
+            "--vacuum",
+            help="Kept for CLI compatibility; autovacuum handles space reuse (no-op).",
+        ),
     ] = False,
 ) -> None:
     """Prune old market_tape/order_events while preserving all fills, windows & risk ledgers."""
     from poly_mm.service import load_service_manifest
     from poly_mm.storage import TradeStore
 
-    eff_db = db_path if db_path is not None else Path(load_service_manifest(manifest).db_path)
+    eff_dsn = db_path if db_path is not None else load_service_manifest(manifest).pg_dsn
     res = TradeStore.prune_old_telemetry(
-        eff_db,
+        eff_dsn,
         market_tape_days=tape_days,
         order_events_days=order_events_days,
         wal_truncate=True,
         vacuum=vacuum,
     )
     console.print(
-        f"[green]Pruned {eff_db}[/green]: "
+        f"[green]Pruned {eff_dsn}[/green]: "
         f"market_tape=-{res['tape_deleted']} rows, "
         f"order_events=-{res['order_events_deleted']} rows | "
         f"size {res['size_before_mb']:.2f}MB -> {res['size_after_mb']:.2f}MB"
@@ -2368,8 +2437,11 @@ def ops_daily_maintenance(
         typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
     ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
     db_path: Annotated[
-        Path | None,
-        typer.Option("--db-path", help="Override SQLite DB path."),
+        str | None,
+        typer.Option(
+            "--db-path",
+            help="PostgreSQL DSN (default: POLY_MM_PG_DSN env or local TimescaleDB).",
+        ),
     ] = None,
     env_file: Annotated[
         Path | None,
@@ -2408,7 +2480,7 @@ def ops_daily_maintenance(
     from poly_mm.telegram import format_daily_maintenance_card
 
     loaded = load_service_manifest(manifest)
-    eff_db = Path(db_path) if db_path is not None else Path(loaded.db_path)
+    eff_dsn = db_path if db_path is not None else loaded.pg_dsn
     dm_cfg = loaded.daily_maintenance.model_copy(
         update={
             "sweep_unclaimed_redeems": loaded.daily_maintenance.sweep_unclaimed_redeems
@@ -2424,7 +2496,7 @@ def ops_daily_maintenance(
     def _cli_rebalance() -> Any:
         plan, _ = _evaluate_manifest_risk(
             manifest,
-            db_path=eff_db,
+            dsn=eff_dsn,
             wallet_equity_usdc=wallet_equity,
             apply=not dry_run,
             allow_upgrades=True,
@@ -2434,7 +2506,7 @@ def ops_daily_maintenance(
     report = asyncio.run(
         run_daily_maintenance(
             config=dm_cfg,
-            db_path=eff_db,
+            dsn=eff_dsn,
             manifest_path=manifest,
             wallet_address=resolve_wallet_address(creds),
             relayer_backend=backend,
@@ -2464,6 +2536,342 @@ def ops_daily_maintenance(
             console.print("[yellow]Telegram not configured in env; skipping push.[/yellow]")
 
 
+@ops_app.command("fingerprints")
+def ops_fingerprints(
+    manifest: Annotated[
+        Path,
+        typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
+    ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
+    db_path: Annotated[
+        str | None,
+        typer.Option(
+            "--db-path",
+            help="PostgreSQL DSN (default: POLY_MM_PG_DSN env or local TimescaleDB).",
+        ),
+    ] = None,
+    min_trades: Annotated[
+        int,
+        typer.Option("--min-trades", min=1, help="Minimum PAPER trades to mark promo-ready."),
+    ] = 20,
+    min_roi: Annotated[
+        float,
+        typer.Option("--min-roi", help="Minimum PAPER ROI (e.g. 0.0 for breakeven)."),
+    ] = 0.0,
+    max_dd: Annotated[
+        float,
+        typer.Option("--max-dd", min=0.0, help="Maximum PAPER drawdown (USDC)."),
+    ] = 12.0,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Output structured JSON."),
+    ] = False,
+) -> None:
+    """Inspect config fingerprints, live diff status, and Shadow-Paper promotion readiness."""
+    from poly_mm.promotion import PromotionGatePolicy, summarize_manifest_fingerprints
+
+    rows = summarize_manifest_fingerprints(
+        manifest_path=manifest,
+        dsn=db_path,
+        policy=PromotionGatePolicy(
+            min_paper_trades=min_trades,
+            min_paper_roi=min_roi,
+            max_paper_drawdown_usdc=max_dd,
+        ),
+    )
+    if as_json:
+        typer.echo(json.dumps([r.to_dict() for r in rows], indent=2, ensure_ascii=False))
+        return
+
+    table = Table(title=f"Strategy Config Fingerprints & Promotion Readiness ({manifest.name})")
+    table.add_column("Strategy ID", style="cyan")
+    table.add_column("Mode", justify="center")
+    table.add_column("Group", justify="center")
+    table.add_column("Target", justify="center")
+    table.add_column("Fingerprint", style="magenta")
+    table.add_column("Live Diff", justify="center")
+    table.add_column("Paper N", justify="right")
+    table.add_column("Paper ROI", justify="right")
+    table.add_column("Paper DD", justify="right")
+    table.add_column("Promo Ready", justify="center")
+    for r in rows:
+        diff_style = (
+            "green"
+            if r.change_kind in ("unchanged", "bootstrap", "risk_tightening")
+            else ("yellow" if r.change_kind == "paper_slot" else "red")
+        )
+        ready_str = "[green]YES[/green]" if r.promo_ready else "[dim]NO[/dim]"
+        table.add_row(
+            r.strategy_id,
+            r.mode,
+            r.risk_group,
+            f"{r.symbol} {r.interval_mins}m",
+            r.fingerprint,
+            f"[{diff_style}]{r.change_kind}[/{diff_style}]",
+            str(r.paper_trades),
+            f"{r.paper_roi:+.2%}" if r.paper_trades > 0 else "-",
+            f"${r.paper_max_dd_usdc:.2f}" if r.paper_trades > 0 else "-",
+            ready_str,
+        )
+    console.print(table)
+
+
+@ops_app.command("promo-check")
+def ops_promo_check(
+    manifest: Annotated[
+        Path,
+        typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
+    ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
+    db_path: Annotated[
+        str | None,
+        typer.Option(
+            "--db-path",
+            help="PostgreSQL DSN (default: POLY_MM_PG_DSN env or local TimescaleDB).",
+        ),
+    ] = None,
+    min_trades: Annotated[
+        int,
+        typer.Option("--min-trades", min=1, help="Minimum PAPER trades for structural promotion."),
+    ] = 20,
+    min_roi: Annotated[
+        float,
+        typer.Option("--min-roi", help="Minimum PAPER ROI for structural promotion."),
+    ] = 0.0,
+    max_dd: Annotated[
+        float,
+        typer.Option("--max-dd", min=0.0, help="Maximum PAPER drawdown (USDC)."),
+    ] = 12.0,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Output structured JSON."),
+    ] = False,
+) -> None:
+    """Dry-run the Layer-1 Shadow-Paper promotion gate against all LIVE manifest slots."""
+    from poly_mm.promotion import PromotionGatePolicy, evaluate_live_promotion_gate
+    from poly_mm.service import load_service_manifest
+
+    loaded = load_service_manifest(manifest)
+    eff_dsn = db_path if db_path is not None else loaded.pg_dsn
+    live_pairs = [
+        (slot.id, load_params(slot.config))
+        for slot in loaded.enabled_strategies
+        if (slot.mode or loaded.mode) == "live"
+    ]
+    report = evaluate_live_promotion_gate(
+        live_slots=live_pairs,
+        dsn=eff_dsn,
+        policy=PromotionGatePolicy(
+            min_paper_trades=min_trades,
+            min_paper_roi=min_roi,
+            max_paper_drawdown_usdc=max_dd,
+        ),
+        allow_risk_tightening=True,
+        force_unverified_live=False,
+    )
+    if as_json:
+        typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+        if not report.ok:
+            raise typer.Exit(code=1)
+        return
+
+    table = Table(title="Layer-1 Live Promotion Gate Check")
+    table.add_column("Strategy ID", style="cyan")
+    table.add_column("New FP", style="magenta")
+    table.add_column("Prev FP", style="dim")
+    table.add_column("Change", justify="center")
+    table.add_column("Paper N/ROI/DD", justify="right")
+    table.add_column("Status", justify="center")
+    table.add_column("Reason")
+    for d in report.decisions:
+        st = "[green]PASS[/green]" if d.passed else "[red]BLOCKED[/red]"
+        p_info = (
+            f"{d.paper_trades} / {d.paper_roi:+.1%} / ${d.paper_max_dd_usdc:.2f}"
+            if d.paper_trades > 0
+            else "0"
+        )
+        table.add_row(
+            d.strategy_id,
+            d.new_fingerprint,
+            d.prev_fingerprint or "-",
+            d.change_kind,
+            p_info,
+            st,
+            d.reason,
+        )
+    console.print(table)
+    console.print(
+        Panel(
+            report.summary,
+            title="Promotion Gate Verdict",
+            border_style="green" if report.ok else "red",
+        )
+    )
+    if not report.ok:
+        raise typer.Exit(code=1)
+
+
+@ops_app.command("guardrails")
+def ops_guardrails(
+    manifest: Annotated[
+        Path,
+        typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
+    ] = Path("config/research/live_service_btc_hybrid_1h_har.json"),
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Output structured JSON."),
+    ] = False,
+) -> None:
+    """Run all Layer-5 static & dynamic framework safety proofs (Hard-SL, IV, dual_band)."""
+    from poly_mm.promotion import run_manifest_guardrails
+
+    report = run_manifest_guardrails(manifest)
+    if as_json:
+        typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+        if not report.ok:
+            raise typer.Exit(code=1)
+        return
+
+    table = Table(title=f"Layer-5 Framework Guardrails ({manifest.name})")
+    table.add_column("Check", style="cyan")
+    table.add_column("Result", justify="center")
+    table.add_column("Detail")
+    for item in report.checks:
+        res_txt = "[green]PASS[/green]" if item.passed else "[red]FAIL[/red]"
+        table.add_row(item.name, res_txt, item.detail)
+    console.print(table)
+    console.print(
+        Panel(
+            report.summary,
+            title="Guardrails Verdict",
+            border_style="green" if report.ok else "red",
+        )
+    )
+    if not report.ok:
+        raise typer.Exit(code=1)
+
+
+@ops_app.command("replay")
+def ops_replay(
+    config: Annotated[
+        Path,
+        typer.Option("--config", "-c", help="Path to strategy StrategyParams JSON."),
+    ],
+    db_path: Annotated[
+        str | None,
+        typer.Option(
+            "--db-path",
+            "-d",
+            help="PostgreSQL DSN containing market_tape "
+            "(default: POLY_MM_PG_DSN env or local TimescaleDB).",
+        ),
+    ] = None,
+    symbol: Annotated[
+        str | None,
+        typer.Option("--symbol", help="Override symbol filter (default from config)."),
+    ] = None,
+    interval: Annotated[
+        int | None,
+        typer.Option("--interval", help="Override interval_mins filter (default from config)."),
+    ] = None,
+    maker_rtt_ms: Annotated[
+        int,
+        typer.Option("--maker-rtt-ms", min=0, help="Simulated Maker accept latency (ms)."),
+    ] = 150,
+    cancel_rtt_ms: Annotated[
+        int,
+        typer.Option("--cancel-rtt-ms", min=0, help="Simulated cancel-race RTT window (ms)."),
+    ] = 800,
+    strict_cross: Annotated[
+        bool,
+        typer.Option(
+            "--strict-cross/--touch-fill",
+            help="Require strict price-through (ask<=bid-tick) for normal resting Maker fills.",
+        ),
+    ] = True,
+    max_windows: Annotated[
+        int,
+        typer.Option("--max-windows", min=0, help="Limit to most recent N tape windows (0=all)."),
+    ] = 0,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Output structured JSON report."),
+    ] = False,
+) -> None:
+    """Layer-2 canonical 1s L1 market_tape strict replay with cancel-race & regime audit."""
+    from poly_mm.ops.replay import run_tape_replay
+
+    try:
+        rep = run_tape_replay(
+            config_path=config,
+            dsn=db_path,
+            symbol=symbol,
+            interval_mins=interval,
+            maker_rtt_ms=maker_rtt_ms,
+            cancel_rtt_ms=cancel_rtt_ms,
+            strict_cross=strict_cross,
+            max_windows=max_windows,
+        )
+    except Exception as exc:
+        console.print(f"[red]Replay error: {exc}[/red]")
+        raise typer.Exit(code=2) from exc
+
+    if as_json:
+        typer.echo(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False))
+        return
+
+    fill_mode = "STRICT_CROSS" if rep.strict_cross else "TOUCH_FILL"
+    border = "green" if rep.verdict == "GO" else ("yellow" if "CAUTION" in rep.verdict else "red")
+    reg_str = (
+        ", ".join(f"{k}={v:.0%}" for k, v in rep.vol_regime_pct.items())
+        if rep.vol_regime_pct
+        else "n/a"
+    )
+    console.print(
+        Panel(
+            f"Config: {config.name} (fp={rep.config_fingerprint}) | "
+            f"Target: {rep.symbol} {rep.interval_mins}m | Mode: {fill_mode} "
+            f"(maker={rep.maker_rtt_ms}ms, cancel_race={rep.cancel_rtt_ms}ms)\n"
+            f"Windows: {rep.windows_traded}/{rep.windows_total} traded | "
+            f"W/L: {rep.wins}W/{rep.losses}L ({rep.win_rate:.1%}) | "
+            f"Net PnL: {rep.net_pnl:+.2f} USDC ({rep.roi:+.2%} ROI) | "
+            f"MaxDD: ${rep.max_dd_usdc:.2f}\n"
+            f"Fills: {rep.maker_fills}M/{rep.taker_fills}T | PO Rejects: {rep.po_rejects} | "
+            f"Adverse Cancel-Race Fills: {rep.adverse_cancel_fills} | Fees: ${rep.total_fees:.3f}\n"
+            f"Intel VolRegime Distribution: {reg_str}\n"
+            f"Verdict: {rep.verdict}",
+            title="Layer-2 Canonical 1s Tape Replay",
+            border_style=border,
+        )
+    )
+    if rep.sub_modes:
+        tbl = Table(title="Per Sub-Mode Attribution & Payoff Audit")
+        tbl.add_column("Sub-Mode", style="cyan")
+        tbl.add_column("Traded", justify="right")
+        tbl.add_column("W/L (WR)", justify="right")
+        tbl.add_column("Net PnL", justify="right")
+        tbl.add_column("ROI", justify="right")
+        tbl.add_column("Max DD", justify="right")
+        tbl.add_column("Avg Win", justify="right")
+        tbl.add_column("Worst Loss", justify="right")
+        tbl.add_column("BE WR", justify="right")
+        tbl.add_column("Adv Cancel", justify="right")
+        for s in rep.sub_modes:
+            tbl.add_row(
+                s.sub_mode,
+                str(s.windows_traded),
+                f"{s.wins}/{s.losses} ({s.win_rate:.1%})",
+                f"{s.net_pnl:+.2f}",
+                f"{s.roi:+.2%}",
+                f"${s.max_dd_usdc:.2f}",
+                f"+${s.avg_win_usdc:.2f}",
+                f"${s.worst_loss_usdc:.2f}",
+                f"{s.breakeven_wr:.1%}" if s.breakeven_wr > 0 else "-",
+                str(s.adverse_cancel_fills),
+            )
+        console.print(tbl)
+    for w in rep.warnings:
+        console.print(f"[yellow]WARNING:[/yellow] {w}")
+
+
 # ------------------------------------------------------------------
 # Web Console Server (FastAPI + Uvicorn)
 # ------------------------------------------------------------------
@@ -2472,7 +2880,7 @@ def ops_daily_maintenance(
 def _run_web_console(
     *,
     manifest: Path,
-    db_path: Path | None,
+    pg_dsn: str | None,
     host: str,
     port: int,
     wallet: float | None,
@@ -2499,7 +2907,7 @@ def _run_web_console(
 
     fastapi_app = create_app(
         manifest_path=resolved_manifest,
-        db_path=db_path,
+        pg_dsn=pg_dsn,
         wallet_equity_usdc=wallet,
         demo_fallback=demo,
         static_dir=eff_static,
@@ -2507,12 +2915,19 @@ def _run_web_console(
     backend = fastapi_app.state.backend
     data_src = backend.data_source()
 
-    db_status = "exists" if backend.db_path.exists() else "missing"
+    from poly_mm.db import connect as _pg_connect
+
+    try:
+        _probe = _pg_connect(backend.pg_dsn)
+        _probe.close()
+        db_status = "reachable"
+    except Exception:
+        db_status = "unreachable"
     summary_lines = [
         f"[bold cyan]API URL:[/bold cyan]      http://{host}:{port}/api/health",
         f"[bold cyan]OpenAPI Docs:[/bold cyan] http://{host}:{port}/docs",
         f"[bold cyan]Manifest:[/bold cyan]     {backend.manifest_path}",
-        f"[bold cyan]SQLite DB:[/bold cyan]    {backend.db_path} ({db_status})",
+        f"[bold cyan]PostgreSQL:[/bold cyan]   {backend.pg_dsn} ({db_status})",
         f"[bold cyan]Data Source:[/bold cyan]  {data_src} (demo_fallback={demo})",
     ]
     if eff_static is not None and eff_static.is_dir():
@@ -2527,10 +2942,10 @@ def _run_web_console(
 
     if reload:
         os.environ["POLY_MM_WEB_MANIFEST"] = str(backend.manifest_path)
-        if db_path is not None:
-            os.environ["POLY_MM_WEB_DB_PATH"] = str(db_path)
+        if pg_dsn is not None:
+            os.environ["POLY_MM_WEB_PG_DSN"] = pg_dsn
         else:
-            os.environ.pop("POLY_MM_WEB_DB_PATH", None)
+            os.environ.pop("POLY_MM_WEB_PG_DSN", None)
         if wallet is not None:
             os.environ["POLY_MM_WEB_WALLET"] = str(wallet)
         else:
@@ -2559,8 +2974,11 @@ def web_console(
         typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
     ] = DEFAULT_ALL_STRATEGIES_MANIFEST,
     db_path: Annotated[
-        Path | None,
-        typer.Option("--db-path", help="Override SQLite trades DB path."),
+        str | None,
+        typer.Option(
+            "--db-path",
+            help="PostgreSQL DSN (default: POLY_MM_PG_DSN env or local TimescaleDB).",
+        ),
     ] = None,
     host: Annotated[
         str,
@@ -2578,7 +2996,7 @@ def web_console(
         bool,
         typer.Option(
             "--demo/--no-demo",
-            help="Enable transparent demo fallback when SQLite DB is missing or empty.",
+            help="Enable transparent demo fallback when the PG ledger is unreachable or empty.",
         ),
     ] = True,
     static_dir: Annotated[
@@ -2596,7 +3014,7 @@ def web_console(
     """Launch the Poly-MM v1.0 FastAPI console backend (and optional static Next.js UI)."""
     _run_web_console(
         manifest=manifest,
-        db_path=db_path,
+        pg_dsn=db_path,
         host=host,
         port=port,
         wallet=wallet,
@@ -2613,8 +3031,11 @@ def console_alias(
         typer.Option("--manifest", "-m", help="Path to ServiceManifest JSON."),
     ] = DEFAULT_ALL_STRATEGIES_MANIFEST,
     db_path: Annotated[
-        Path | None,
-        typer.Option("--db-path", help="Override SQLite trades DB path."),
+        str | None,
+        typer.Option(
+            "--db-path",
+            help="PostgreSQL DSN (default: POLY_MM_PG_DSN env or local TimescaleDB).",
+        ),
     ] = None,
     host: Annotated[
         str,
@@ -2632,7 +3053,7 @@ def console_alias(
         bool,
         typer.Option(
             "--demo/--no-demo",
-            help="Enable transparent demo fallback when SQLite DB is missing or empty.",
+            help="Enable transparent demo fallback when the PG ledger is unreachable or empty.",
         ),
     ] = True,
     static_dir: Annotated[
@@ -2650,7 +3071,7 @@ def console_alias(
     """Alias for ``poly-mm web`` to launch the Poly-MM v1.0 web console."""
     _run_web_console(
         manifest=manifest,
-        db_path=db_path,
+        pg_dsn=db_path,
         host=host,
         port=port,
         wallet=wallet,

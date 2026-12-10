@@ -1,0 +1,17 @@
+{
+  "service_name": "poly-mm-paper-convex495",
+  "mode": "paper",
+  "use_binance_feed": true,
+  "backend": "dry-run",
+  "pg_dsn": null,
+  "daily_maintenance": {
+    "enabled": false
+  },
+  "strategies": [
+    {
+      "id": "POLY-PAPER-CREV15M495",
+      "config": "btc_15m_convex_ask495_paper.json",
+      "mode": "paper"
+    }
+  ]
+}

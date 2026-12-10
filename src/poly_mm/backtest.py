@@ -109,6 +109,42 @@ class MarketWindow:
     up_instrument: BinaryOption
     down_instrument: BinaryOption
     ticks: list[QuoteTick]
+    winner: str | None = None
+
+
+def _resolve_window_outcome(window: MarketWindow) -> tuple[str, float, float]:
+    """Return ``(winner, payout_up, payout_dn)`` preferring explicit exchange winner."""
+    raw_winner = (window.winner or "").strip().lower()
+    if raw_winner in {"up", "yes"}:
+        return "Up", 1.0, 0.0
+    if raw_winner in {"down", "dn", "no"}:
+        return "Down", 0.0, 1.0
+    if raw_winner == "tie":
+        return "Tie", 0.5, 0.5
+
+    if window.spot_open > 0.0 and window.spot_close > 0.0:
+        if window.spot_close > window.spot_open:
+            return "Up", 1.0, 0.0
+        if window.spot_close < window.spot_open:
+            return "Down", 0.0, 1.0
+        return "Tie", 0.5, 0.5
+
+    # Pure-Poly fallback when spot is unavailable and winner wasn't recorded
+    last_up_mid: float | None = None
+    last_dn_mid: float | None = None
+    for tick in reversed(window.ticks):
+        if last_up_mid is None and tick.instrument_id == window.up_instrument.id:
+            last_up_mid = 0.5 * (tick.bid_price.as_double() + tick.ask_price.as_double())
+        elif last_dn_mid is None and tick.instrument_id == window.down_instrument.id:
+            last_dn_mid = 0.5 * (tick.bid_price.as_double() + tick.ask_price.as_double())
+        if last_up_mid is not None and last_dn_mid is not None:
+            break
+    if last_up_mid is not None and last_dn_mid is not None:
+        if last_up_mid >= 0.55 and last_up_mid > last_dn_mid:
+            return "Up", 1.0, 0.0
+        if last_dn_mid >= 0.55 and last_dn_mid > last_up_mid:
+            return "Down", 0.0, 1.0
+    return "Tie", 0.5, 0.5
 
 
 @dataclass(slots=True)
@@ -225,6 +261,7 @@ def _make_binary_option(
     expiration_ns: int,
     symbol: str = "BTC",
     interval_mins: int = 5,
+    extra_info: dict[str, Any] | None = None,
 ) -> BinaryOption:
     usdc = Currency.from_str("USDC")
     clean = symbol.strip().upper().removesuffix("USDT")
@@ -235,6 +272,16 @@ def _make_binary_option(
     )
     market_slug = f"{clean.lower()}-updown-{slug_tf}-{activation_ns // NS_PER_SEC}"
     sym = f"{condition_id}-{token_suffix}"
+    info: dict[str, Any] = {
+        "condition_id": condition_id,
+        "market_slug": market_slug,
+        "symbol": clean,
+        "interval_mins": int(interval_mins),
+    }
+    if extra_info:
+        for k, v in extra_info.items():
+            if v is not None:
+                info[k] = v
     return BinaryOption(
         instrument_id=InstrumentId(Symbol(sym), POLYMARKET_VENUE),
         raw_symbol=Symbol(sym),
@@ -250,7 +297,7 @@ def _make_binary_option(
         ts_init=0,
         outcome=outcome,
         description=f"{clean} Up or Down {interval_mins}m ({outcome})",
-        info={"condition_id": condition_id, "market_slug": market_slug},
+        info=info,
     )
 
 
@@ -275,18 +322,23 @@ def _poly_quote(
     ask: float,
     ts_ns: int,
     size: float = 1500.0,
+    *,
+    bid_size: float | None = None,
+    ask_size: float | None = None,
 ) -> QuoteTick:
     b = max(0.01, min(0.98, round_down_tick(bid, 0.01)))
     a = max(round(b + 0.01, 2), min(0.99, round_down_tick(ask, 0.01)))
     if a <= b:
         a = min(0.99, round(b + 0.01, 2))
         b = max(0.01, round(a - 0.01, 2))
+    eff_bid_sz = max(0.01, float(bid_size) if bid_size is not None and bid_size > 0.0 else size)
+    eff_ask_sz = max(0.01, float(ask_size) if ask_size is not None and ask_size > 0.0 else size)
     return QuoteTick(
         instrument_id=inst_id,
         bid_price=Price(b, 2),
         ask_price=Price(a, 2),
-        bid_size=Quantity(size, 2),
-        ask_size=Quantity(size, 2),
+        bid_size=Quantity(eff_bid_sz, 2),
+        ask_size=Quantity(eff_ask_sz, 2),
         ts_event=ts_ns,
         ts_init=ts_ns,
     )
@@ -1455,8 +1507,13 @@ def _run_window(
     *,
     cancel_latency_ms: int,
     base_latency_ms: int,
+    insert_latency_ms: int = 0,
+    update_latency_ms: int = 0,
+    fill_model: Any | None = None,
+    liquidity_consumption: bool = False,
     use_polymarket_fee_model: bool = False,
     ma_engine: MultiTimeframeMAEngine | None = None,
+    har_mr_tracker: Any | None = None,
     bankroll_equity_usdc: float | None = None,
     bankroll_peak_equity_usdc: float | None = None,
 ) -> WindowBacktestResult:
@@ -1490,8 +1547,8 @@ def _run_window(
     )
     latency_model = StaticLatencyModel(
         base_latency_nanos=max(0, base_latency_ms) * NS_PER_MS,
-        insert_latency_nanos=0,
-        update_latency_nanos=0,
+        insert_latency_nanos=max(0, insert_latency_ms) * NS_PER_MS,
+        update_latency_nanos=max(0, update_latency_ms) * NS_PER_MS,
         cancel_latency_nanos=max(0, cancel_latency_ms) * NS_PER_MS,
     )
     max_cap = (
@@ -1500,15 +1557,19 @@ def _run_window(
         else params.max_net_shares
     )
     starting_usdc = max(50_000.0, max_cap * 20.0)
-    engine.add_venue(
-        venue=POLYMARKET_VENUE,
-        oms_type=OmsType.NETTING,
-        account_type=AccountType.CASH,
-        starting_balances=[Money(starting_usdc, usdc)],
-        fee_model=fee_model,
-        latency_model=latency_model,
-        book_type=BookType.L1_MBP,
-    )
+    venue_kwargs: dict[str, Any] = {
+        "venue": POLYMARKET_VENUE,
+        "oms_type": OmsType.NETTING,
+        "account_type": AccountType.CASH,
+        "starting_balances": [Money(starting_usdc, usdc)],
+        "fee_model": fee_model,
+        "latency_model": latency_model,
+        "book_type": BookType.L1_MBP,
+        "liquidity_consumption": bool(liquidity_consumption),
+    }
+    if fill_model is not None:
+        venue_kwargs["fill_model"] = fill_model
+    engine.add_venue(**venue_kwargs)
 
     engine.add_instrument(window.spot_instrument)
     engine.add_instrument(window.up_instrument)
@@ -1530,6 +1591,7 @@ def _run_window(
         params=params,
         merge_callback=_on_merge,
         ma_engine=ma_engine,
+        har_mr_tracker=har_mr_tracker,
         initial_equity_usdc=bankroll_equity_usdc,
         initial_peak_equity_usdc=bankroll_peak_equity_usdc,
         strategy_id=StrategyId(f"POLY-MM-{window.window_idx:03d}"),
@@ -1572,15 +1634,7 @@ def _run_window(
     total_fees = float(win_metrics.get("total_fees", 0.0))
 
     # Settlement payout at window expiry
-    if window.spot_close > window.spot_open:
-        winner = "Up"
-        payout_up, payout_dn = 1.0, 0.0
-    elif window.spot_close < window.spot_open:
-        winner = "Down"
-        payout_up, payout_dn = 0.0, 1.0
-    else:
-        winner = "Tie"
-        payout_up, payout_dn = 0.5, 0.5
+    winner, payout_up, payout_dn = _resolve_window_outcome(window)
 
     rem_up = max(0.0, up_bought - merged_shares)
     rem_dn = max(0.0, dn_bought - merged_shares)

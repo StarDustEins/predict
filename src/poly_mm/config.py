@@ -28,11 +28,18 @@ class StrategyParams(BaseModel):
         "btc_1h_har_mr",
         "btc_5m_preopen_mr",
         "twap_endgame",
+        "almach_btc5m",
+        "convex_reversal",
+        "convex_ask495",
+        "regime_mm",
     ] = "favorite_mm"
     pure_poly: dict[str, Any] | None = None
     har_mr_1h: dict[str, Any] | None = None
     preopen_mr_5m: dict[str, Any] | None = None
     twap_endgame: dict[str, Any] | None = None
+    almach_btc5m: dict[str, Any] | None = None
+    convex_reversal: dict[str, Any] | None = None
+    regime_mm: dict[str, Any] | None = None
     strategy_label: str | None = None
     allocated_budget_usdc: float | None = Field(default=None, gt=0.0)
     allocated_budget_pct: float | None = Field(default=None, gt=0.0, le=1.0)
@@ -135,7 +142,7 @@ class StrategyParams(BaseModel):
     # 60s TWAP Settlement, Volatility & Merge thresholds
     twap_window_sec: float = Field(default=60.0, ge=0.0)
     vol_lookback_sec: float = Field(default=900.0, gt=0.0)
-    vol_fast_lookback_sec: float = Field(default=0.0, ge=0.0, le=900.0)
+    vol_fast_lookback_sec: float = Field(default=0.0, ge=0.0, le=86400.0)
     vol_sample_sec: float = Field(default=15.0, gt=0.0)
     vol_iv_scale: float = Field(default=0.80, gt=0.0, le=2.0)
     default_sigma_1m_bps: float = Field(default=22.0, gt=0.0)
@@ -266,7 +273,7 @@ class StrategyParams(BaseModel):
     cross_asset_cancel_hyst_bps: float = Field(default=1.5, ge=0.0, le=20.0)
     cross_asset_fail_closed: bool = False
 
-    # Live High-Frequency Telemetry Recording (opt-in; non-blocking SQLite WAL)
+    # Live High-Frequency Telemetry Recording (opt-in; non-blocking PG ledger)
     record_market_tape: bool = False
     record_market_tape_interval_ms: int = Field(default=1000, ge=200, le=60000)
 
@@ -346,8 +353,43 @@ class StrategyParams(BaseModel):
             return cleaned
         return v
 
+    @model_validator(mode="before")
+    @classmethod
+    def _ask495_defaults(cls, values: Any) -> Any:
+        if not isinstance(values, dict) or values.get("strategy_type") != "convex_ask495":
+            return values
+        return {
+            "interval_mins": 15,
+            "entry_min_price": 0.18,
+            "entry_max_price": 0.495,
+            "min_open_sec": 135.0,
+            "entry_cutoff_sec": 135.0,
+            "entry_cutoff_pct": 0.85,
+            "clip_shares": 10.0,
+            "max_net_shares": 10.0,
+            "min_order_shares": 5.0,
+            "taker_slip_cap": 0.02,
+            **values,
+        }
+
     @model_validator(mode="after")
     def _validate_bounds(self) -> StrategyParams:
+        if self.strategy_type == "convex_ask495":
+            block = self.convex_reversal or {}
+            if (
+                self.symbol != "BTC" or self.interval_mins != 15
+                or block.get("interval_mins", 15) != 15
+            ):
+                raise ValueError("convex_ask495 requires BTC 15m")
+            if self.entry_max_price != 0.495 or block.get("entry_max_price", 0.495) != 0.495:
+                raise ValueError("convex_ask495 requires entry_max_price=0.495")
+            # 独立纸盘和注册策略都从此处取得同一组反转参数。
+            self.convex_reversal = {
+                "min_impulse_bps": 3.5,
+                "min_taker_ev": 0.06,
+                **block,
+                "entry_max_price": self.entry_max_price,
+            }
         if self.entry_min_price > self.entry_max_price:
             msg = (
                 f"entry_min_price ({self.entry_min_price}) must be "
@@ -572,6 +614,11 @@ class StrategyParams(BaseModel):
         return self
 
     @property
+    def execution_family(self) -> str:
+        """Select the shared engine while preserving the registered strategy identity."""
+        return "convex_reversal" if self.strategy_type == "convex_ask495" else self.strategy_type
+
+    @property
     def needs_ma_engine(self) -> bool:
         """Whether the multi-timeframe MA engine must be initialized and warmed up."""
         return bool(self.ma_enabled or self.strategy_type == "mtf_sniper")
@@ -611,6 +658,7 @@ class BuyOnlyMMConfig(StrategyConfig):
     ma_engine: Any | None
     chop_monitor: Any | None
     har_mr_tracker: Any | None
+    intel_hub: Any | None
     initial_equity_usdc: float | None
     initial_peak_equity_usdc: float | None
     sibling_locked_collateral_fn: Callable[[], float] | None
@@ -622,6 +670,7 @@ class BuyOnlyMMConfig(StrategyConfig):
     tg_notify_settlements: bool | None
     tg_notify_circuit_breakers: bool | None
     on_circuit_breaker_demote_fn: Callable[[str, str], None] | None
+    live_realtime_mode: bool
 
     def __new__(
         cls,
@@ -643,6 +692,7 @@ class BuyOnlyMMConfig(StrategyConfig):
         cross_asset_instrument_id: InstrumentId | None = None,
         chop_monitor: Any | None = None,
         har_mr_tracker: Any | None = None,
+        intel_hub: Any | None = None,
         sibling_locked_collateral_fn: Callable[[], float] | None = None,
         sibling_cumulative_pnl_fn: Callable[[], float] | None = None,
         strategy_label: str | None = None,
@@ -652,6 +702,7 @@ class BuyOnlyMMConfig(StrategyConfig):
         tg_notify_settlements: bool | None = None,
         tg_notify_circuit_breakers: bool | None = None,
         on_circuit_breaker_demote_fn: Callable[[str, str], None] | None = None,
+        live_realtime_mode: bool = False,
         **kwargs: Any,
     ) -> BuyOnlyMMConfig:
         if allocated_budget_usdc is not None and allocated_budget_usdc <= 0.0:
@@ -677,6 +728,7 @@ class BuyOnlyMMConfig(StrategyConfig):
         inst.ma_engine = ma_engine
         inst.chop_monitor = chop_monitor
         inst.har_mr_tracker = har_mr_tracker
+        inst.intel_hub = intel_hub
         inst.initial_equity_usdc = initial_equity_usdc
         inst.initial_peak_equity_usdc = initial_peak_equity_usdc
         inst.sibling_locked_collateral_fn = sibling_locked_collateral_fn
@@ -692,4 +744,5 @@ class BuyOnlyMMConfig(StrategyConfig):
         inst.tg_notify_settlements = tg_notify_settlements
         inst.tg_notify_circuit_breakers = tg_notify_circuit_breakers
         inst.on_circuit_breaker_demote_fn = on_circuit_breaker_demote_fn
+        inst.live_realtime_mode = bool(live_realtime_mode)
         return inst

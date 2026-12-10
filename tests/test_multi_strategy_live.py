@@ -61,7 +61,7 @@ def test_multi_interval_instrument_config_uses_verified_series_ids() -> None:
     assert multi.use_gamma_markets is True
 
     with pytest.raises(ValueError, match="series_id"):
-        build_polymarket_multi_interval_instrument_config([("SOL", 5), ("SOL", 15)])
+        build_polymarket_multi_interval_instrument_config([("DOGE", 5), ("DOGE", 15)])
 
 
 def test_sibling_collateral_isolation_protects_c7_equity() -> None:

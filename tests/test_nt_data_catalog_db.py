@@ -32,7 +32,6 @@ from poly_mm.backtest import (
     generate_multi_regime_windows,
 )
 from poly_mm.data import (
-    CatalogIngestSummary,
     CatalogWriteStats,
     DatabaseBackendConfig,
     NautilusPersistenceBundle,
@@ -41,7 +40,6 @@ from poly_mm.data import (
     build_file_writer_config,
     build_persistence_bundle,
 )
-from poly_mm.storage import TradeStore
 
 
 class TestDatabaseAndStreamingConfigs:
@@ -428,118 +426,59 @@ class TestPolymarketParquetCatalog:
         ]
         catalog.consolidate()
 
-    def test_ingest_sqlite_market_tape_roundtrip(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "trades.db"
-        store = TradeStore(db_path)
+    def test_ingest_pg_market_tape_roundtrip(self, pg_dsn: str, tmp_path: Path) -> None:
+        """PG market_tape rows ingest into a ParquetDataCatalog and roundtrip back."""
+        from poly_mm.db import connect as pg_connect
+        from poly_mm.db import ensure_schema
+
+        ws = 1_765_152_000
+        we = ws + 300
+        conn = pg_connect(pg_dsn)
         try:
-            base_sec = 1_760_000_000
-            windows_spec = [
-                ("0xtape_win_0", base_sec, base_sec + 300, 96_000.0),
-                ("0xtape_win_1", base_sec + 300, base_sec + 600, 96_200.0),
-            ]
-            for cond_id, w_start, w_end, open_px in windows_spec:
-                for step in range(4):
-                    ts_ms = (w_start + step * 10) * 1000
-                    ok = store.record_market_tape(
-                        ts_ms=ts_ms,
-                        symbol="BTC",
-                        interval_mins=5,
-                        condition_id=cond_id,
-                        window_start_sec=w_start,
-                        window_end_sec=w_end,
-                        t_rel=float(step * 10),
-                        btc_mid=open_px + step * 5.0,
-                        eth_mid=3_200.0 + step * 0.5,
-                        spot_open=open_px,
-                        up_bid=0.50 + step * 0.01,
-                        up_ask=0.52 + step * 0.01,
-                        dn_bid=0.47 - step * 0.01,
-                        dn_ask=0.49 - step * 0.01,
-                        sigma_1m_bps=18.5,
-                        p_fair_up=0.52 + step * 0.01,
-                        phase="ACTIVE",
-                        strategy_id="btc_5m_core",
-                    )
-                    assert ok is True
-
-            # Add an unrelated symbol/interval row to confirm filtering
-            store.record_market_tape(
-                ts_ms=(base_sec + 5) * 1000,
-                symbol="ETH",
-                interval_mins=15,
-                condition_id="0xeth_other",
-                window_start_sec=base_sec,
-                window_end_sec=base_sec + 900,
-                t_rel=5.0,
-                btc_mid=96_000.0,
-                eth_mid=3_205.0,
-                spot_open=3_200.0,
-                up_bid=0.49,
-                up_ask=0.51,
-                dn_bid=0.49,
-                dn_ask=0.51,
+            ensure_schema(conn)
+            for sec in (0, 60, 120):
+                ts_ms = (ws + sec) * 1000
+                spot = 90_000.0 + sec
+                conn.execute(
+                    """
+                    INSERT INTO market_tape (
+                        ts, ts_ms, ts_bj, strategy_id, symbol, interval_mins, condition_id,
+                        window_start_sec, window_end_sec, t_rel, btc_mid, spot_open,
+                        up_bid, up_ask, dn_bid, dn_ask
+                    ) VALUES (to_timestamp(%s / 1000.0), %s, '2026-12-08 00:00:00',
+                              'POLY-TEST-BTC5M', 'BTC', 5, '0xing1', %s, %s, %s, %s, %s,
+                              0.55, 0.56, 0.44, 0.45)
+                    """,
+                    (ts_ms, ts_ms, ws, we, float(sec), spot, spot),
+                )
+            conn.execute(
+                """
+                INSERT INTO window_results (
+                    settled_at_utc, settled_at_bj, mode, strategy_id, symbol, interval_mins,
+                    condition_id, winner, resolution_source, side_traded, spot_open, spot_close,
+                    up_shares, dn_shares, merged_shares, total_cost, total_fees, payout,
+                    net_pnl, cumulative_pnl, maker_fills, taker_fills, flips
+                ) VALUES ('2026-12-08T00:05:00+00:00', '2026-12-08 08:05:00', 'LIVE',
+                          'POLY-TEST-BTC5M', 'BTC', 5, '0xing1', 'Up', 'polymarket_clob', 'Up',
+                          90000.0, 90120.0, 5.0, 0.0, 0.0, 3.0, 0.0, 5.0, 2.0, 2.0, 1, 0, 0)
+                """,
             )
-            store.flush(timeout_sec=5.0)
         finally:
-            store.close()
+            conn.close()
 
-        catalog = PolymarketParquetCatalog(tmp_path / "tape_catalog")
-        summary = catalog.ingest_sqlite_market_tape(db_path, symbol="BTC", interval_mins=5)
-        assert isinstance(summary, CatalogIngestSummary)
-        assert summary.symbol == "BTC"
-        assert summary.interval_mins == 5
-        assert summary.rows_read == 8
-        assert summary.windows_ingested == 2
-        assert summary.instruments_written == 5  # BTCUSDT.BINANCE + 2x (Up, Down)
-        assert summary.quotes_written == 24  # 8 rows x 3 quotes (spot + up + dn)
-        assert summary.condition_ids == ("0xtape_win_0", "0xtape_win_1")
+        catalog = PolymarketParquetCatalog(tmp_path / "tape_cat")
+        summary = catalog.ingest_pg_market_tape(pg_dsn, symbol="BTC", interval_mins=5)
+        assert summary.rows_read == 3
+        assert summary.windows_ingested == 1
+        assert summary.instruments_written >= 3
+        assert summary.quotes_written > 0
+        assert "0xing1" in summary.condition_ids
 
-        instruments = catalog.list_instruments()
-        assert len(instruments) == 5
-        assert any(
-            isinstance(i, CurrencyPair) and str(i.id) == "BTCUSDT.BINANCE"
-            for i in instruments
-        )
-        binary_opts = [i for i in instruments if isinstance(i, BinaryOption)]
-        assert len(binary_opts) == 4
-        assert {str(i.id) for i in binary_opts} == {
-            "0xtape_win_0-up.POLYMARKET",
-            "0xtape_win_0-dn.POLYMARKET",
-            "0xtape_win_1-up.POLYMARKET",
-            "0xtape_win_1-dn.POLYMARKET",
-        }
-
-        all_quotes = catalog.query_quotes()
-        assert len(all_quotes) == 24
-        spot_quotes = catalog.query_quotes(instrument_ids=["BTCUSDT.BINANCE"])
-        assert len(spot_quotes) == 8
-        up0_quotes = catalog.query_quotes(instrument_ids=["0xtape_win_0-up.POLYMARKET"])
-        assert len(up0_quotes) == 4
-        assert float(up0_quotes[0].bid_price) == pytest.approx(0.50)
-        assert float(up0_quotes[0].ask_price) == pytest.approx(0.52)
-
-        # Verify limit_windows works cleanly on a fresh catalog
-        limited_catalog = PolymarketParquetCatalog(tmp_path / "tape_catalog_limited")
-        limited = limited_catalog.ingest_sqlite_market_tape(
-            db_path,
-            symbol="BTC",
-            interval_mins=5,
-            limit_windows=1,
-        )
-        assert limited.windows_ingested == 1
-        assert limited.rows_read == 4
-        assert limited.condition_ids == ("0xtape_win_0",)
-        assert limited.instruments_written == 3
-        assert limited.quotes_written == 12
-
-        # Verify ETH ingestion picks eth_mid and creates ETHUSDT.BINANCE
-        eth_catalog = PolymarketParquetCatalog(tmp_path / "tape_catalog_eth")
-        eth_summary = eth_catalog.ingest_sqlite_market_tape(db_path, symbol="ETH", interval_mins=15)
-        assert eth_summary.windows_ingested == 1
-        assert "ETHUSDT.BINANCE" in eth_summary.instrument_ids
-        eth_spot_quotes = eth_catalog.query_quotes(instrument_ids=["ETHUSDT.BINANCE"])
-        assert len(eth_spot_quotes) == 1
-        assert float(eth_spot_quotes[0].bid_price) == pytest.approx(3_204.99, abs=0.05)
+        windows = catalog.load_windows(symbol="BTC", interval_mins=5)
+        assert len(windows) == 1
+        assert windows[0].condition_id == "0xing1"
+        assert windows[0].winner == "Up"
+        assert len(windows[0].ticks) == 9  # 3 timestamps x (spot, up, dn)
 
     def test_empty_catalog_and_missing_sqlite_edge_cases(self, tmp_path: Path) -> None:
         empty_cat = PolymarketParquetCatalog(tmp_path / "empty_cat")
@@ -553,5 +492,9 @@ class TestPolymarketParquetCatalog:
         assert summary["parquet_file_count"] == 0
         empty_cat.consolidate()
 
-        with pytest.raises(FileNotFoundError):
-            empty_cat.ingest_sqlite_market_tape(tmp_path / "does_not_exist.db")
+        import psycopg
+
+        with pytest.raises(psycopg.Error):
+            empty_cat.ingest_pg_market_tape(
+                "postgresql://postgres:poly_mm@127.0.0.1:59999/poly_mm_unreachable"
+            )

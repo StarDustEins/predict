@@ -24,7 +24,7 @@ import argparse
 import importlib.util
 import json
 import math
-import sqlite3
+import os
 import sys
 import types
 from collections import defaultdict
@@ -52,6 +52,8 @@ if "poly_mm" not in sys.modules and importlib.util.find_spec("nautilus_trader") 
     _pkg.__path__ = [str(_REPO_SRC / "poly_mm")]
     sys.modules["poly_mm"] = _pkg
 
+from poly_mm.db import connect as pg_connect  # noqa: E402
+from poly_mm.db import resolve_dsn  # noqa: E402
 from poly_mm.preopen_mr_5m import compute_mr_price4_from_closes  # noqa: E402
 from poly_mm.pricing import effective_taker_price, round_down_tick  # noqa: E402
 from poly_mm.state_machine import BookTop, Outcome  # noqa: E402
@@ -63,10 +65,21 @@ from poly_mm.twap_preopen_probe import (  # noqa: E402
 )
 
 DEFAULT_DATA_DIR = Path("/Users/elysioneins/orca/workspaces/predict/predict/data")
-DEFAULT_DEC7_DB = Path(
-    "/Users/elysioneins/.gemini/antigravity-cli/brain/"
-    "7ff9596d-40d0-4f7a-b2a0-6f9e5de7e87a/scratch/gcp_live_latest.db"
-)
+# Live-series datasets are PG schemas now. Provide them via POLY_MM_LIVE_SERIES_DSNS
+# as comma-separated ``label=dsn`` pairs; Dec-7 snapshot via POLY_MM_DEC7_DSN.
+# Missing env vars -> the corresponding datasets are skipped.
+def _live_series_dsns() -> tuple[tuple[str, str], ...]:
+    out: list[tuple[str, str]] = []
+    for item in os.environ.get("POLY_MM_LIVE_SERIES_DSNS", "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        label, _, dsn = item.partition("=")
+        out.append((label.strip() or f"series{len(out)}", dsn.strip()))
+    return tuple(out)
+
+
+DEFAULT_DEC7_DSN: str | None = os.environ.get("POLY_MM_DEC7_DSN") or None
 LIVE_PROBE_PATHS: tuple[Path, ...] = (
     Path(
         "/Users/elysioneins/.gemini/antigravity-cli/brain/"
@@ -78,57 +91,7 @@ LIVE_PROBE_PATHS: tuple[Path, ...] = (
     ),
 )
 
-NOV_DB_PATHS: tuple[tuple[str, Path], ...] = (
-    (
-        "look-20261128T111220Z",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-            "look-20261128T111220Z.sqlite3"
-        ),
-    ),
-    (
-        "macmini-20261129T1218Z-tape",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-            "macmini-20261129T1218Z-tape.sqlite3"
-        ),
-    ),
-    (
-        "macmini-v41-inc-20261129T1424Z",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-            "macmini-v41-inc-20261129T1424Z.sqlite3"
-        ),
-    ),
-    (
-        "macmini-tonight-20261129T1710Z",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-            "macmini-tonight-20261129T1710Z.sqlite3"
-        ),
-    ),
-    (
-        "macmini-overnight-20261130T0037Z",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-            "macmini-overnight-20261130T0037Z.sqlite3"
-        ),
-    ),
-    (
-        "reactive_paper_slim-20261130T0225Z",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/research/"
-            "macmini-20261130-non-almach/reactive_paper_slim.sqlite3"
-        ),
-    ),
-    (
-        "fresh_audit-20261130T1040Z",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/research/"
-            "macmini-20261130-v316/fresh_audit.sqlite3"
-        ),
-    ),
-)
+NOV_DSNS: tuple[tuple[str, str], ...] = _live_series_dsns()
 
 SESSIONS_5M: tuple[str, ...] = (
     "S1_Nov29_AM",
@@ -297,17 +260,15 @@ def _build_tape_ticks(
 def load_real_polymarket_windows(
     interval_mins: int,
     data_dir: Path = DEFAULT_DATA_DIR,
-    dec7_db: Path = DEFAULT_DEC7_DB,
+    dec7_dsn: str | None = DEFAULT_DEC7_DSN,
 ) -> list[RealWindow]:
     """Load deduplicated real Polymarket BTC 5m or 15m windows with causal pre-open 1s spot."""
     duration_sec = float(interval_mins * 60)
 
     # 1. Gather global 1s spot tape across all archives for strictly causal [-60s, 0s] lookup
     spot_by_sec: dict[int, float] = {}
-    for _, db_path in NOV_DB_PATHS:
-        if not db_path.exists():
-            continue
-        con = sqlite3.connect(str(db_path))
+    for _, dsn in NOV_DSNS:
+        con = pg_connect(resolve_dsn(dsn))
         for ts, sp in con.execute(
             "SELECT ts, spot_now FROM decision_tape "
             "WHERE symbol='BTC' AND spot_now IS NOT NULL AND spot_now > 0"
@@ -315,8 +276,8 @@ def load_real_polymarket_windows(
             spot_by_sec[int(round(float(ts)))] = float(sp)
         con.close()
 
-    if dec7_db.exists():
-        con = sqlite3.connect(str(dec7_db))
+    if dec7_dsn:
+        con = pg_connect(resolve_dsn(dec7_dsn))
         for ts_ms, sp in con.execute(
             "SELECT ts_ms, btc_mid FROM market_tape "
             "WHERE symbol='BTC' AND btc_mid IS NOT NULL AND btc_mid > 0"
@@ -348,14 +309,12 @@ def load_real_polymarket_windows(
         ],
     ] = {}
 
-    for label, db_path in NOV_DB_PATHS:
-        if not db_path.exists():
-            continue
-        con = sqlite3.connect(str(db_path))
+    for label, dsn in NOV_DSNS:
+        con = pg_connect(resolve_dsn(dsn))
         wins: dict[str, tuple[int, int, Outcome]] = {}
         for slug, s_ep, e_ep, up_won in con.execute(
             "SELECT slug, start_epoch, end_epoch, up_won FROM windows "
-            "WHERE symbol='BTC' AND horizon_min=? AND up_won IS NOT NULL",
+            "WHERE symbol='BTC' AND horizon_min=%s AND up_won IS NOT NULL",
             (interval_mins,),
         ):
             wins[str(slug)] = (int(s_ep), int(e_ep), "Up" if int(up_won) == 1 else "Down")
@@ -365,7 +324,7 @@ def load_real_polymarket_windows(
         ] = defaultdict(list)
         for slug, ts, yb, ya, nb, na, sn, so in con.execute(
             "SELECT slug, ts, yes_bid, yes_ask, no_bid, no_ask, spot_now, spot_open "
-            "FROM decision_tape WHERE symbol='BTC' AND horizon_min=? ORDER BY ts",
+            "FROM decision_tape WHERE symbol='BTC' AND horizon_min=%s ORDER BY ts",
             (interval_mins,),
         ):
             meta = wins.get(str(slug))
@@ -401,12 +360,12 @@ def load_real_polymarket_windows(
             if prev is None or len(tks) > len(prev[3]):
                 raw_wins[s_ep] = (slug, winner, label, tks)
 
-    if dec7_db.exists():
-        con = sqlite3.connect(str(dec7_db))
+    if dec7_dsn:
+        con = pg_connect(resolve_dsn(dec7_dsn))
         wr_map: dict[str, Outcome] = {}
         for cid, winner in con.execute(
             "SELECT condition_id, winner FROM window_results "
-            "WHERE symbol='BTC' AND interval_mins=? AND winner IN ('Up', 'Down')",
+            "WHERE symbol='BTC' AND interval_mins=%s AND winner IN ('Up', 'Down')",
             (interval_mins,),
         ):
             wr_map[str(cid)] = "Up" if winner == "Up" else "Down"
@@ -419,7 +378,7 @@ def load_real_polymarket_windows(
         for ws, sid, cid, t_rel, ub, ua, db, da, bm, so in con.execute(
             "SELECT window_start_sec, strategy_id, condition_id, t_rel, "
             "up_bid, up_ask, dn_bid, dn_ask, btc_mid, spot_open "
-            "FROM market_tape WHERE symbol='BTC' AND interval_mins=? "
+            "FROM market_tape WHERE symbol='BTC' AND interval_mins=%s "
             "ORDER BY window_start_sec, strategy_id, t_rel",
             (interval_mins,),
         ):
@@ -467,7 +426,7 @@ def load_real_polymarket_windows(
                 raw_wins[ws_i] = (
                     f"dec7-{interval_mins}m-{ws_i}",
                     wr_map[cid],
-                    "gcp_live_latest.db",
+                    "dec7-snapshot",
                     tks,
                 )
 
@@ -2087,13 +2046,20 @@ def analyze_upgrade3_merge_overlay(windows_5m: list[RealWindow]) -> dict[str, An
 def main() -> None:
     parser = argparse.ArgumentParser(description="Module B & Existing Strategy Upgrade Lab")
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
-    parser.add_argument("--dec7-db", type=Path, default=DEFAULT_DEC7_DB)
+    parser.add_argument(
+        "--dec7-db",
+        type=str,
+        default=None,
+        help="Dec-7 snapshot DSN (default: POLY_MM_DEC7_DSN; empty skips dataset)",
+    )
     parser.add_argument("--out-json", type=Path, default=None)
     args = parser.parse_args()
 
     print("[1/5] Loading deduplicated real Polymarket BTC 5m and 15m archives...")
-    windows_5m = load_real_polymarket_windows(5, args.data_dir, args.dec7_db)
-    windows_15m = load_real_polymarket_windows(15, args.data_dir, args.dec7_db)
+    windows_5m = load_real_polymarket_windows(5, args.data_dir, args.dec7_db or DEFAULT_DEC7_DSN)
+    windows_15m = load_real_polymarket_windows(
+        15, args.data_dir, args.dec7_db or DEFAULT_DEC7_DSN
+    )
     print(f"      Loaded BTC 5m: {len(windows_5m)} windows | BTC 15m: {len(windows_15m)} windows")
 
     print("[2/5] Q1: Analyzing live pre-open CLOB probes & Module B latency/flow sweep...")

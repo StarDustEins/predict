@@ -111,7 +111,7 @@ def _normalize_tab(raw: str) -> TradesTab:
 def create_app(
     *,
     manifest_path: str | Path = DEFAULT_MANIFEST_PATH,
-    db_path: str | Path | None = None,
+    pg_dsn: str | None = None,
     wallet_equity_usdc: float | None = None,
     demo_fallback: bool = True,
     reports_dir: str | Path = DEFAULT_REPORTS_DIR,
@@ -122,7 +122,7 @@ def create_app(
     """Build and configure the FastAPI application for the Poly-MM console."""
     backend = ConsoleBackend(
         manifest_path=manifest_path,
-        db_path=db_path,
+        pg_dsn=pg_dsn,
         wallet_equity_usdc=wallet_equity_usdc,
         demo_fallback=demo_fallback,
         reports_dir=reports_dir,
@@ -367,7 +367,7 @@ def create_app(
 def create_app_from_env() -> FastAPI:
     """Factory used by ``uvicorn --reload`` via ``POLY_MM_WEB_*`` environment variables."""
     manifest_env = os.environ.get("POLY_MM_WEB_MANIFEST") or str(DEFAULT_MANIFEST_PATH)
-    db_env = os.environ.get("POLY_MM_WEB_DB_PATH") or None
+    db_env = os.environ.get("POLY_MM_WEB_PG_DSN") or None
     wallet_env = os.environ.get("POLY_MM_WEB_WALLET")
     wallet_val = float(wallet_env) if wallet_env else None
     demo_env = os.environ.get("POLY_MM_WEB_DEMO", "1").strip().lower()
@@ -379,7 +379,7 @@ def create_app_from_env() -> FastAPI:
     )
     return create_app(
         manifest_path=manifest_env,
-        db_path=db_env,
+        pg_dsn=db_env,
         wallet_equity_usdc=wallet_val,
         demo_fallback=demo_val,
         static_dir=static_env,

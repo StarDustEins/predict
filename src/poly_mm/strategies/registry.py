@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
-from typing import Any, Literal, overload
+from dataclasses import asdict, dataclass
+from typing import Any, Literal, get_args, get_protocol_members, overload
 
 from nautilus_trader.model import InstrumentId, StrategyId
 from nautilus_trader.trading import ImportableStrategyConfig, Strategy, StrategyConfig
@@ -12,7 +12,12 @@ from pydantic import BaseModel
 
 from poly_mm.config import BuyOnlyMMConfig, StrategyParams
 from poly_mm.strategies.base import BasePolymarketStrategy
+from poly_mm.strategies.protocols import STRATEGY_PROTOCOLS, PolyStrategyProtocol
 from poly_mm.strategies.shadow import build_shadow_strategy
+
+_BUILTIN_PARAM_STRATEGY_TYPES: frozenset[str] = frozenset(
+    get_args(StrategyParams.model_fields["strategy_type"].annotation)
+)
 
 
 def _qualified_import_path(cls: type[Any]) -> str:
@@ -43,6 +48,7 @@ class StrategySpec:
     requires_binance_feed: bool
     config_cls: type[StrategyConfig] = BuyOnlyMMConfig
     description: str = ""
+    strategy_version: str = "1.0.0"
 
     @property
     def strategy_path(self) -> str:
@@ -53,6 +59,24 @@ class StrategySpec:
     def config_path(self) -> str:
         """NautilusTrader ``module:ClassName`` path for ``config_cls``."""
         return _qualified_import_path(self.config_cls)
+
+
+@dataclass(frozen=True, slots=True)
+class ProtocolComplianceReport:
+    """Protocol conformance audit result for a registered strategy."""
+
+    strategy_type: str
+    class_name: str
+    strategy_version: str
+    is_nautilus_strategy: bool
+    conforms_all: bool
+    protocols: dict[str, bool]
+    missing_members: tuple[str, ...] = ()
+    shadow_conforms_all: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dictionary representation."""
+        return asdict(self)
 
 
 class StrategyRegistry:
@@ -70,6 +94,7 @@ class StrategyRegistry:
         requires_binance_feed: bool | None = None,
         config_cls: type[StrategyConfig] = BuyOnlyMMConfig,
         description: str = "",
+        strategy_version: str | None = None,
         overwrite: bool = False,
     ) -> StrategySpec:
         """Register a :class:`StrategySpec` or :class:`BasePolymarketStrategy` subclass."""
@@ -87,6 +112,11 @@ class StrategyRegistry:
             )
             doc_lines = (spec_or_cls.__doc__ or "").strip().splitlines()
             resolved_desc = description or (doc_lines[0] if doc_lines else "")
+            resolved_version = (
+                strategy_version
+                if strategy_version is not None
+                else str(getattr(spec_or_cls, "STRATEGY_VERSION", "1.0.0"))
+            ).strip()
             spec = StrategySpec(
                 strategy_type=resolved_type,
                 strategy_cls=spec_or_cls,
@@ -94,6 +124,7 @@ class StrategyRegistry:
                 requires_binance_feed=resolved_binance,
                 config_cls=config_cls,
                 description=resolved_desc,
+                strategy_version=resolved_version,
             )
         else:
             msg = (
@@ -147,6 +178,111 @@ class StrategyRegistry:
     def list_specs(self) -> list[StrategySpec]:
         """Return registered :class:`StrategySpec` descriptors in registration order."""
         return list(self._specs.values())
+
+    def validate_protocols(self, strategy_type: str) -> ProtocolComplianceReport:
+        """Audit a registered strategy (and its Shadow Paper wrapper) against all 6 protocols."""
+        spec = self.get(strategy_type)
+        cls = spec.strategy_cls
+        is_nt = issubclass(cls, Strategy)
+
+        raw_ver = getattr(cls, "STRATEGY_VERSION", None)
+        ver_str = raw_ver.strip() if isinstance(raw_ver, str) else ""
+        ver_ok = bool(ver_str)
+
+        missing: list[str] = []
+        class_proto_ok: dict[str, bool] = {}
+        for proto_name, proto in STRATEGY_PROTOCOLS:
+            proto_missing = False
+            for member in sorted(get_protocol_members(proto)):
+                if not hasattr(cls, member):
+                    missing.append(member)
+                    proto_missing = True
+                elif member == "STRATEGY_VERSION":
+                    if not ver_ok:
+                        missing.append(member)
+                        proto_missing = True
+                elif not callable(getattr(cls, member)):
+                    missing.append(member)
+                    proto_missing = True
+            class_proto_ok[proto_name] = not proto_missing
+
+        live_composite_ok = False
+        shadow_conforms_all = False
+        proto_results: dict[str, bool] = dict(class_proto_ok)
+
+        if spec.config_cls is BuyOnlyMMConfig:
+            param_type = (
+                spec.strategy_type
+                if spec.strategy_type in _BUILTIN_PARAM_STRATEGY_TYPES
+                else "favorite_mm"
+            )
+            interval_mins = {"btc_1h_har_mr": 60, "convex_ask495": 15}.get(param_type, 5)
+            audit_params = StrategyParams(
+                symbol="BTC",
+                interval_mins=interval_mins,
+                strategy_type=param_type,  # type: ignore[arg-type]
+            )
+            slug = spec.strategy_type.upper().replace("_", "-")
+            audit_cfg = BuyOnlyMMConfig(
+                spot_instrument_id=(
+                    InstrumentId.from_str("BTCUSDT.BINANCE")
+                    if spec.requires_binance_feed
+                    else None  # type: ignore[arg-type]
+                ),
+                params=audit_params,
+                strategy_id=StrategyId(f"AUDIT-{slug}-01"),
+            )
+            live_inst = self.create_strategy(
+                audit_cfg,
+                mode="live",
+                strategy_type=spec.strategy_type,
+            )
+            shadow_inst = self.create_strategy(
+                audit_cfg,
+                mode="paper",
+                strategy_type=spec.strategy_type,
+            )
+            proto_results = {
+                name: (
+                    class_proto_ok[name]
+                    and isinstance(live_inst, proto)
+                    and (name != "versioned" or ver_ok)
+                )
+                for name, proto in STRATEGY_PROTOCOLS
+            }
+            live_composite_ok = isinstance(live_inst, PolyStrategyProtocol)
+            shadow_conforms_all = (
+                isinstance(shadow_inst, Strategy)
+                and isinstance(shadow_inst, PolyStrategyProtocol)
+                and all(isinstance(shadow_inst, proto) for _, proto in STRATEGY_PROTOCOLS)
+                and ver_ok
+            )
+        else:
+            live_composite_ok = all(class_proto_ok.values())
+
+        conforms_all = (
+            is_nt
+            and live_composite_ok
+            and all(proto_results.values())
+            and not missing
+        )
+        return ProtocolComplianceReport(
+            strategy_type=spec.strategy_type,
+            class_name=cls.__name__,
+            strategy_version=ver_str or spec.strategy_version,
+            is_nautilus_strategy=is_nt,
+            conforms_all=conforms_all,
+            protocols=proto_results,
+            missing_members=tuple(dict.fromkeys(missing)),
+            shadow_conforms_all=shadow_conforms_all,
+        )
+
+    def validate_all_protocols(self) -> dict[str, ProtocolComplianceReport]:
+        """Audit every registered strategy in order against ``PolyStrategyProtocol``."""
+        return {
+            strategy_type: self.validate_protocols(strategy_type)
+            for strategy_type in self._specs
+        }
 
     def create_strategy(
         self,
@@ -250,11 +386,15 @@ _DEFAULT_REGISTRY: StrategyRegistry | None = None
 
 
 def _populate_builtin_strategies(registry: StrategyRegistry) -> StrategyRegistry:
+    from poly_mm.strategies.almach_btc5m.strategy import AlmachBtc5mStrategy
+    from poly_mm.strategies.convex_reversal.ask495 import ConvexAsk495Strategy
+    from poly_mm.strategies.convex_reversal.strategy import ConvexReversalStrategy
     from poly_mm.strategies.favorite_mm.strategy import FavoriteMMStrategy
     from poly_mm.strategies.har_mr_1h.strategy import HarMr1hStrategy
     from poly_mm.strategies.mtf_sniper.strategy import MtfSniperStrategy
     from poly_mm.strategies.preopen_mr_5m.strategy import PreOpenMr5mStrategy
     from poly_mm.strategies.pure_poly.strategy import PurePolyStrategy
+    from poly_mm.strategies.regime_mm.strategy import RegimeAdaptiveMMStrategy
     from poly_mm.strategies.twap_endgame.strategy import TwapEndgameStrategy
 
     builtins: tuple[tuple[type[BasePolymarketStrategy], str], ...] = (
@@ -282,6 +422,19 @@ def _populate_builtin_strategies(registry: StrategyRegistry) -> StrategyRegistry
             TwapEndgameStrategy,
             "Final-60s TWAP variance-collapse endgame harvester (no mid-window anchor fallback).",
         ),
+        (
+            AlmachBtc5mStrategy,
+            "Optimized Almach dual-mode BTC 5m buy-only maker (Mode A endgame + Mode B Pair-Arb).",
+        ),
+        (
+            ConvexReversalStrategy,
+            "Strictly causal impulse-confirmed underdog convex reversal taker (0.18-0.45).",
+        ),
+        (ConvexAsk495Strategy, "BTC 15m impulse-confirmed reversal with a 0.495 trigger ask cap."),
+        (
+            RegimeAdaptiveMMStrategy,
+            "Causal 3-state regime-adaptive fair-value & pre-open 60s TWAP engine.",
+        ),
     )
     for cls, desc in builtins:
         registry.register(cls, description=desc)
@@ -289,7 +442,7 @@ def _populate_builtin_strategies(registry: StrategyRegistry) -> StrategyRegistry
 
 
 def default_registry() -> StrategyRegistry:
-    """Return the singleton :class:`StrategyRegistry` pre-populated with all 6 built-ins."""
+    """Return the singleton :class:`StrategyRegistry` pre-populated with the built-in strategies."""
     global _DEFAULT_REGISTRY
     if _DEFAULT_REGISTRY is None:
         _DEFAULT_REGISTRY = _populate_builtin_strategies(StrategyRegistry())
@@ -306,6 +459,7 @@ def register_strategy[StrategyClsT: type[BasePolymarketStrategy]](
     requires_binance_feed: bool | None = None,
     config_cls: type[StrategyConfig] = BuyOnlyMMConfig,
     description: str = "",
+    strategy_version: str | None = None,
     overwrite: bool = False,
 ) -> StrategyClsT: ...
 
@@ -320,6 +474,7 @@ def register_strategy[StrategyClsT: type[BasePolymarketStrategy]](
     requires_binance_feed: bool | None = None,
     config_cls: type[StrategyConfig] = BuyOnlyMMConfig,
     description: str = "",
+    strategy_version: str | None = None,
     overwrite: bool = False,
 ) -> Callable[[StrategyClsT], StrategyClsT]: ...
 
@@ -333,6 +488,7 @@ def register_strategy[StrategyClsT: type[BasePolymarketStrategy]](
     requires_binance_feed: bool | None = None,
     config_cls: type[StrategyConfig] = BuyOnlyMMConfig,
     description: str = "",
+    strategy_version: str | None = None,
     overwrite: bool = False,
 ) -> StrategyClsT | Callable[[StrategyClsT], StrategyClsT]:
     """Class decorator registering a :class:`BasePolymarketStrategy` subclass."""
@@ -346,6 +502,7 @@ def register_strategy[StrategyClsT: type[BasePolymarketStrategy]](
             requires_binance_feed=requires_binance_feed,
             config_cls=config_cls,
             description=description,
+            strategy_version=strategy_version,
             overwrite=overwrite,
         )
         return strategy_cls
@@ -356,6 +513,7 @@ def register_strategy[StrategyClsT: type[BasePolymarketStrategy]](
 
 
 __all__ = [
+    "ProtocolComplianceReport",
     "StrategyRegistry",
     "StrategySpec",
     "default_registry",

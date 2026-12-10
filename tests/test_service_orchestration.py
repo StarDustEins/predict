@@ -608,6 +608,42 @@ def test_cli_service_dry_run_live_btc_multi() -> None:
     assert "cid-routed (5 isolated strategies)" in out
 
 
+@pytest.mark.parametrize(("ask", "should_enter"), [(0.49, True), (0.50, False)])
+def test_convex_ask495_paper_entry_boundary(ask: float, should_enter: bool) -> None:
+    from poly_mm.convex_reversal import ConvexReversalStateMachine
+    from poly_mm.state_machine import BookTop, PlaceTakerBuy
+
+    manifest = load_service_manifest(RESEARCH_DIR / "paper_service_convex495.json")
+    runtime = build_multi_strategy_runtime(manifest, dry_run=True)
+    try:
+        slot, = runtime.slots
+        assert runtime.mode == slot.mode == "paper"
+        assert runtime.use_binance_feed and not runtime.include_exec_client
+        assert slot.params.strategy_type == "convex_ask495"
+        assert str(slot.strategy_id) == "POLY-PAPER-CREV15M495"
+        start = 1_800_000_000_000_000_000
+        sm = slot.strategy._create_state_machine(
+            condition_id="ask495", window_start_ns=start, window_end_ns=start + 900 * 10**9,
+        )
+        assert isinstance(sm, ConvexReversalStateMachine)
+        assert sm.tracker is slot.strategy._har_mr_tracker
+        sm.set_spot_open(100.0)
+        sm.on_spot_tick(100.0, start + 180 * 10**9)
+        now = start + 190 * 10**9
+        sm.on_spot_tick(100.12, now)
+        actions = sm.on_book_update(
+            now, BookTop(ask - 0.01, ask, 30, 30), BookTop(1 - ask, 1.01 - ask, 30, 30)
+        )
+        if should_enter:
+            buy, = actions
+            assert isinstance(buy, PlaceTakerBuy)
+            assert (buy.outcome, buy.shares, buy.max_price) == ("Up", 10, 0.51)
+        else:
+            assert actions == []
+    finally:
+        runtime.close()
+
+
 def test_cli_service_dry_run_paper_manifest(tmp_path: Path) -> None:
     gc.collect()
     paper_manifest = tmp_path / "paper_multi.json"
@@ -647,11 +683,17 @@ def test_cli_service_dry_run_paper_manifest(tmp_path: Path) -> None:
     assert "total=$100.00" in res.output
 
 
-def test_tg_notification_switches_precedence_and_paper_monitors(tmp_path: Path) -> None:
+#: DSN that is guaranteed unreachable: simulates a missing/disconnected ledger.
+PG_UNREACHABLE_DSN = "postgresql://postgres:poly_mm@127.0.0.1:59999/poly_mm_unreachable"
+
+
+def test_tg_notification_switches_precedence_and_paper_monitors(
+    pg_dsn: str, pg_dsn_factory,
+) -> None:
     gc.collect()
-    # Create a real temporary paper SQLite DB to verify read-only paper monitor stats
-    paper_db = tmp_path / "eth_paper.db"
-    store = TradeStore(paper_db)
+    # Create a real temporary paper PG schema to verify read-only paper monitor stats
+    paper_dsn = pg_dsn_factory()
+    store = TradeStore(paper_dsn)
     store.record_window_result(
         mode="PAPER",
         symbol="ETH",
@@ -713,14 +755,14 @@ def test_tg_notification_switches_precedence_and_paper_monitors(tmp_path: Path) 
                 label="ETH-Paper",
                 symbol="ETH",
                 interval_mins=5,
-                db_path=str(paper_db),
+                pg_dsn=paper_dsn,
             ),
             PaperMonitorSpec(
                 id="POLY-PAPER-MISSING",
                 label="Missing-Paper",
                 symbol="SOL",
                 interval_mins=5,
-                db_path=str(tmp_path / "does_not_exist.db"),
+                pg_dsn=PG_UNREACHABLE_DSN,
                 enabled=False,
             ),
         ],
@@ -741,6 +783,9 @@ def test_tg_notification_switches_precedence_and_paper_monitors(tmp_path: Path) 
             ),
         ],
     )
+
+    store.flush(timeout_sec=5.0)
+    store.close()
 
     runtime = build_multi_strategy_runtime(manifest, dry_run=True)
     try:
@@ -873,6 +918,7 @@ def test_allocated_budget_below_wallet_min_free_does_not_false_trip_circuit_brea
 
 def test_unified_hybrid_manifest_shadow_paper_isolation_and_h1_no_tp_lock(
     tmp_path: Path,
+    pg_dsn: str,
 ) -> None:
     """Unified 5-slot live service hosts ETH/SOL shadow paper safely with 1h TP_LOCK off."""
     from poly_mm.paper import ShadowPaperBuyOnlyMMStrategy
@@ -882,50 +928,63 @@ def test_unified_hybrid_manifest_shadow_paper_isolation_and_h1_no_tp_lock(
     hybrid_manifest = load_service_manifest(RESEARCH_DIR / "live_service_btc_hybrid_1h_har.json")
     runtime = build_multi_strategy_runtime(hybrid_manifest, dry_run=True)
     try:
-        assert len(runtime.slots) == 9
-        assert [s.mode for s in runtime.slots] == [
-            "live",
-            "live",
-            "live",
-            "live",
-            "live",
-            "live",
-            "paper",
-            "paper",
-            "paper",
-        ]
-        for paper_slot in runtime.slots[6:]:
-            assert isinstance(paper_slot.strategy, ShadowPaperBuyOnlyMMStrategy)
-        assert runtime.slots[1].params.pure_poly is not None
-        assert runtime.slots[1].params.pure_poly.get("early_tranche_enabled") is False
+        assert len(runtime.slots) == 16
+        assert [s.mode for s in runtime.slots] == (
+            ["live"] * 6 + ["paper"] * 10
+        )
+        assert all(s.spec.risk_group == "low_risk" for s in runtime.slots[:9])
+        assert all(s.spec.risk_group == "medium_risk" for s in runtime.slots[9:-1])
         assert runtime.portfolio_risk.enabled is True
-        assert runtime.slots[3].params.strategy_type == "twap_endgame"
-        assert runtime.slots[4].params.strategy_type == "twap_endgame"
-        assert runtime.slots[5].params.strategy_type == "twap_endgame"
-        assert runtime.slots[6].params.strategy_type == "btc_5m_preopen_mr"
+        assert runtime.slots[0].params.strategy_type == "btc_1h_har_mr"
+        assert runtime.slots[1].params.strategy_type == "btc_1h_har_mr"
+        assert runtime.slots[1].params.interval_mins == 240
+        assert runtime.slots[2].params.strategy_type == "convex_reversal"
+        assert runtime.slots[3].params.strategy_type == "regime_mm"
+        assert runtime.slots[4].params.strategy_type == "convex_reversal"
+        assert runtime.slots[5].params.strategy_type == "favorite_mm"
+        assert runtime.slots[6].params.strategy_type == "pure_poly"
+        assert runtime.slots[6].strategy.use_binance_feed is False
+        assert runtime.slots[7].params.strategy_type == "almach_btc5m"
+        assert runtime.slots[8].params.strategy_type == "regime_mm"
+        assert runtime.slots[9].params.strategy_type == "btc_5m_preopen_mr"
+        assert runtime.slots[10].params.strategy_type == "btc_5m_preopen_mr"
+        assert [s.params.preopen_mr_5m["signal_version"] for s in runtime.slots[11:-1]] == [
+            "v2_5m",
+            "v2_5m",
+            "v2_15m",
+            "v2_15m",
+        ]
+        assert all(s.strategy.use_binance_feed is True for s in runtime.slots[:6])
+        assert all(s.strategy.use_binance_feed is True for s in runtime.slots[7:-1])
+        c1 = runtime.slots[-1]
+        assert str(c1.strategy_id) == "POLY-PAPER-C1FLB15M"
+        assert c1.mode == "paper"
+        assert c1.spec.risk_group == "low_risk"
+        assert c1.strategy.use_binance_feed is False
+        assert c1.params.strategy_type == "pure_poly"
+        assert c1.params.entry_min_price == pytest.approx(0.87)
+        assert c1.params.entry_max_price == pytest.approx(0.96)
+        assert c1.params.min_open_sec == pytest.approx(235.0)
+        assert c1.params.entry_cutoff_sec == pytest.approx(120.0)
+        assert c1.params.pure_poly["entry_mode"] == "taker_fak"
+        assert c1.params.pure_poly["entry_start_sec"] == pytest.approx(240.0)
+        assert c1.params.pure_poly["entry_cutoff_sec"] == pytest.approx(120.0)
+        assert c1.params.pure_poly["entry_min_price"] == pytest.approx(0.87)
+        assert c1.params.pure_poly["entry_max_price"] == pytest.approx(0.96)
+        assert c1.params.pure_poly["min_lead_hold_sec"] == pytest.approx(0.0)
+        assert c1.params.pure_poly["max_window_lead_flips"] == 1
+        assert c1.params.pure_poly["max_flips"] == 0
+        assert c1.params.pure_poly["tp_lock_enabled"] is False
+        assert c1.params.pure_poly["sl_enabled"] is False
 
         # 1h TP_LOCK must be disabled
         assert runtime._h1_tp_lock_enabled() is False
         h1_pure = load_params(RESEARCH_DIR / "btc_1h_pure_poly_canary.json")
         assert h1_pure.pure_poly.get("tp_lock_enabled") is False
 
-        # Shadow paper slots NEVER send real-time fills/settlements/CB and NEVER touch live venue
-        for paper_slot in runtime.slots[6:]:
-            strat = paper_slot.strategy
-            assert strat._tg_fills_enabled() is False
-            assert strat._tg_settlements_enabled() is False
-            assert strat._tg_circuit_breakers_enabled() is False
-            assert strat.config.merge_callback is None
-            assert strat.config.redeem_callback is None
-            assert strat.config.notifier is None
-            with pytest.raises(RuntimeError, match="must NEVER submit"):
-                strat.submit_order(object())
-            with pytest.raises(RuntimeError, match="must NEVER cancel"):
-                strat.cancel_order(object())
-
         # Verify simulated FAK fill + window settlement records mode='PAPER' in TradeStore
-        db_path = tmp_path / "shadow_test.db"
-        store = TradeStore(db_path)
+        # and ShadowPaperBuyOnlyMMStrategy NEVER touches live venue or sends real-time TG
+        store = TradeStore(pg_dsn)
         eth_p = load_params(RESEARCH_DIR / "eth_5m_pure_taker_paper.json")
         cfg = BuyOnlyMMConfig(
             spot_instrument_id=None,  # type: ignore[arg-type]
@@ -939,6 +998,13 @@ def test_unified_hybrid_manifest_shadow_paper_isolation_and_h1_no_tp_lock(
             taker_latency_ms=100,
             use_binance_feed=False,
         )
+        assert shadow.config.merge_callback is None
+        assert shadow.config.redeem_callback is None
+        assert shadow.config.notifier is None
+        with pytest.raises(RuntimeError, match="must NEVER submit"):
+            shadow.submit_order(object())
+        with pytest.raises(RuntimeError, match="must NEVER cancel"):
+            shadow.cancel_order(object())
         start_ns = 1_760_000_000 * 1_000_000_000
         end_ns = start_ns + 300 * 1_000_000_000
         sm = shadow._create_state_machine(
@@ -971,7 +1037,7 @@ def test_unified_hybrid_manifest_shadow_paper_isolation_and_h1_no_tp_lock(
         assert shadow._live_losses == 0
         assert shadow._live_cumulative_pnl > 0.0
         w, lo, pnl = TradeStore.query_target_stats(
-            db_path,
+            pg_dsn,
             mode="PAPER",
             symbol="ETH",
             interval_mins=5,
@@ -980,28 +1046,25 @@ def test_unified_hybrid_manifest_shadow_paper_isolation_and_h1_no_tp_lock(
         assert (w, lo) == (1, 0)
         assert pnl == pytest.approx(shadow._live_cumulative_pnl)
 
-        # Verify TG command poller replies cleanly with beautified summary & paper cards
+        # Verify TG command poller replies cleanly with live-only summary & status cards
         poller = runtime.build_command_poller()
         sum_reply = poller.dispatch_command("/summary")
         assert sum_reply is not None
         assert "📊 周期汇总" in sum_reply
-        assert "━━ ⚡ 实盘策略 ━━" in sum_reply
-        assert "━━ 📝 模拟纸盘（仅周期）━━" in sum_reply
-        assert "PreOpen-5m-MR" in sum_reply
-        assert "ETH-5m-Paper" in sum_reply
-        assert "SOL-5m-Paper" in sum_reply
+        assert "Pure-15m-FLB" in sum_reply
+        assert "HAR-MR-1h" in sum_reply
+        assert "HAR-MR-4h" in sum_reply
+        assert "Almach-5m-Opt" in sum_reply
+        assert "PreOpen-MA-BTC5m" in sum_reply
+        assert "PreOpen-MA-ETH5m" in sum_reply
 
         paper_reply = poller.dispatch_command("/纸盘")
         assert paper_reply is not None
-        assert "📝 模拟纸盘明细（仅周期）" in paper_reply
-        assert "PreOpen-5m-MR" in paper_reply
-        assert "ETH-5m-Paper" in paper_reply
-        assert "SOL-5m-Paper" in paper_reply
 
         status_reply = poller.dispatch_command("/status")
         assert status_reply is not None
         assert "🔒 1h 锁利：关闭" in status_reply
-        assert "6 实盘 + 3 模拟纸盘（同进程）" in status_reply
+        assert "6 实盘" in status_reply
 
         # Regression test: _command_loop MUST run fetch_updates off-thread and
         # handle_updates (PyO3 Strategy access) strictly on the main thread.
@@ -1046,8 +1109,7 @@ def test_unified_hybrid_manifest_shadow_paper_isolation_and_h1_no_tp_lock(
         runtime.close()
 
 
-def test_cli_tg_summary_preview_no_send(tmp_path: Path) -> None:
-    db_path = tmp_path / "preview.db"
+def test_cli_tg_summary_preview_no_send(pg_dsn: str) -> None:
     runner = CliRunner()
     res = runner.invoke(
         app,
@@ -1056,34 +1118,52 @@ def test_cli_tg_summary_preview_no_send(tmp_path: Path) -> None:
             "--manifest",
             str(RESEARCH_DIR / "live_service_btc_hybrid_1h_har.json"),
             "--db-path",
-            str(db_path),
+            pg_dsn,
             "--no-send",
         ],
     )
     assert res.exit_code == 0, res.output
     assert "📊 周期汇总" in res.output
-    assert "━━ ⚡ 实盘策略 ━━" in res.output
-    assert "━━ 📝 模拟纸盘（仅周期）━━" in res.output
-    assert "ETH-5m-Paper" in res.output
-    assert "SOL-5m-Paper" in res.output
+    assert "Pure-15m-FLB" in res.output
+    assert "HAR-MR-1h" in res.output
+    assert "HAR-MR-4h" in res.output
+    assert "Almach-5m-Opt" in res.output
+    assert "ConvexRev-5m" in res.output
+    assert "Regime-MM-5m" in res.output
+    assert "ConvexRev-15m" in res.output
+    assert "PreOpen-MA-BTC5m" in res.output
+    assert "PreOpen-MA-ETH5m" in res.output
 
 
 def test_cli_start_all_one_click_dry_run_and_paper() -> None:
-    """`poly-mm start` launches all 9 strategies with zero required flags."""
+    """`poly-mm start` launches all 4 low-risk live strategies with zero required flags."""
     gc.collect()
     runner = CliRunner()
     res_live = runner.invoke(app, ["start", "--dry-run"], env={"COLUMNS": "220"})
     assert res_live.exit_code == 0, res_live.output
     assert "All-Strategies Dry-Run" in res_live.output
-    assert "9 strategies" in res_live.output
-    assert "POLY-TWAP-END-15M" in res_live.output
-    assert "POLY-TWAP-END-1H" in res_live.output
-    assert "POLY-TWAP-END-4H" in res_live.output
+    assert "16 strategies" in res_live.output
+    assert "POLY-HAR-BTC60M:low_risk" in res_live.output
+    assert "POLY-HAR-BTC4H:low_risk" in res_live.output
+    assert "POLY-LIVE-CREV5M:low_risk" in res_live.output
+    assert "POLY-LIVE-RGMM5M:low_risk" in res_live.output
+    assert "POLY-LIVE-CREV15M:low_risk" in res_live.output
+    assert "POLY-LIVE-CLASSIC5M:low_risk" in res_live.output
+    assert "POLY-PURE-BTC15M:low_risk" in res_live.output
+    assert "POLY-ALMACH-BTC5M:low_risk" in res_live.output
+    assert "POLY-PAPER-RGMM15M:low_risk" in res_live.output
+    assert "POLY-PAPER-PO2BTC5M:medium_risk" in res_live.output
+    assert "POLY-PAPER-PO3ETH5M:medium_risk" in res_live.output
+    assert "POLY-PAPER-V2BTC5M:medium_risk" in res_live.output
+    assert "POLY-PAPER-V2ETH5M:medium_risk" in res_live.output
+    assert "POLY-PAPER-V2BTC15M:medium_risk" in res_live.output
+    assert "POLY-PAPER-V2ETH15M:medium_risk" in res_live.output
+    assert "POLY-PAPER-C1FLB15M:low_risk" in res_live.output
 
     gc.collect()
     res_paper = runner.invoke(app, ["start", "--paper", "--dry-run"], env={"COLUMNS": "220"})
     assert res_paper.exit_code == 0, res_paper.output
-    assert "PAPER, 9 strategies" in res_paper.output
+    assert "PAPER, 16 strategies" in res_paper.output
 
 
 def test_dynamic_allocated_budget_pct_scaling_and_manifest_guard() -> None:
@@ -1096,7 +1176,7 @@ def test_dynamic_allocated_budget_pct_scaling_and_manifest_guard() -> None:
     live_slots = [s for s in manifest.enabled_strategies if (s.mode or manifest.mode) == "live"]
     pcts = [s.allocated_budget_pct for s in live_slots]
     assert all(p is not None and 0.0 < p <= 1.0 for p in pcts)
-    # 70% live base deployment + 30% permanent cash reserve
+    # 70% diversified live deployment + 30% permanent cash reserve
     assert manifest.portfolio_risk.cash_reserve_pct == pytest.approx(0.30)
     assert sum(float(p) for p in pcts if p is not None) == pytest.approx(0.70)
 

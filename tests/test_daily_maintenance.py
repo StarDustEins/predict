@@ -10,9 +10,10 @@ from pathlib import Path
 import pytest
 
 from poly_mm.ops.maintenance import (
+    BackupResult,
     DailyMaintenanceConfig,
     RedeemablePosition,
-    backup_sqlite_ledger,
+    backup_pg_ledger,
     run_daily_maintenance,
     seconds_until_next_run,
     sweep_unclaimed_redeems,
@@ -21,6 +22,28 @@ from poly_mm.risk_allocator import StrategyPerformanceMetrics, evaluate_portfoli
 from poly_mm.service import load_service_manifest
 from poly_mm.storage import TradeStore
 from poly_mm.telegram import format_daily_maintenance_card
+
+
+def _install_fake_pg_dump(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Install a fake ``pg_dump`` executable that writes a synthetic dump file."""
+    fake_bin = tmp_path / "fake_pg_dump"
+    fake_bin.write_text(
+        "#!/bin/sh\n"
+        "# fake pg_dump: writes marker bytes to the --file target\n"
+        'out=""\n'
+        "while [ $# -gt 0 ]; do\n"
+        '  if [ "$1" = "--file" ]; then shift; out="$1"; fi\n'
+        "  shift\n"
+        "done\n"
+        'printf "PGDMP-fake-backup" > "$out"\n',
+        encoding="utf-8",
+    )
+    fake_bin.chmod(0o755)
+    monkeypatch.setattr(
+        "poly_mm.ops.maintenance.shutil.which",
+        lambda name: str(fake_bin) if name == "pg_dump" else None,
+    )
+    return fake_bin
 
 
 class _FakeRelayerBackend:
@@ -59,12 +82,11 @@ def test_seconds_until_next_run_default_0600_bj() -> None:
 
 
 @pytest.mark.asyncio
-async def test_sweep_unclaimed_redeems_batches_and_cleans_checkpoints(tmp_path: Path) -> None:
-    """Unclaimed winners from Data API + expired SQLite checkpoints are batch-redeemed."""
-    db_path = tmp_path / "sweep.db"
-    # Insert 1 expired SQLite checkpoint not returned by Data API
+async def test_sweep_unclaimed_redeems_batches_and_cleans_checkpoints(pg_dsn: str) -> None:
+    """Unclaimed winners from Data API + expired PG checkpoints are batch-redeemed."""
+    # Insert 1 expired PG checkpoint not returned by Data API
     TradeStore.upsert_open_position_checkpoint(
-        db_path,
+        pg_dsn,
         strategy_id="POLY-HAR-BTC60M",
         condition_id="0xexpired_ckpt",
         symbol="BTC",
@@ -99,7 +121,7 @@ async def test_sweep_unclaimed_redeems_batches_and_cleans_checkpoints(tmp_path: 
     res = await sweep_unclaimed_redeems(
         wallet_address="0x1111111111111111111111111111111111111111",
         backend=backend,
-        db_path=db_path,
+        dsn=pg_dsn,
         batch_size=2,
         fetcher=_fake_fetch,
     )
@@ -109,37 +131,50 @@ async def test_sweep_unclaimed_redeems_batches_and_cleans_checkpoints(tmp_path: 
     assert len(backend.redeemed_batches) == 2
     assert res.tx_hashes == ["0xtx_1", "0xtx_2"]
     # Expired checkpoint was cleaned after redemption
-    assert TradeStore.query_open_position_checkpoints(db_path) == []
+    assert TradeStore.query_open_position_checkpoints(pg_dsn) == []
 
 
-def test_backup_sqlite_ledger_creates_valid_copy_and_rotates_old(tmp_path: Path) -> None:
-    """Hot online backup creates a valid SQLite copy and removes backups older than retention."""
-    db_path = tmp_path / "trades.db"
-    store = TradeStore(db_path)
-    store.close(wait_sec=2.0)
+def test_backup_pg_ledger_creates_valid_copy_and_rotates_old(
+    pg_dsn: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pg_dump snapshot is written and backups older than retention are rotated."""
+    _install_fake_pg_dump(tmp_path, monkeypatch)
 
     bdir = tmp_path / "backups"
     bdir.mkdir()
-    stale = bdir / "trades-20200101.db"
+    # Rotation key is the resolved DSN's dbname; age the stale file beyond retention.
+    import psycopg
+
+    stem = psycopg.conninfo.conninfo_to_dict(pg_dsn)["dbname"]
+    stale = bdir / f"{stem}-20200101.dump"
     stale.write_bytes(b"old")
     old_mtime = time.time() - 30 * 86_400
     os.utime(stale, (old_mtime, old_mtime))
 
-    res = backup_sqlite_ledger(db_path, backup_dir=bdir, retention_days=7)
+    res = backup_pg_ledger(pg_dsn, backup_dir=bdir, retention_days=7)
     assert res.ok is True
     assert res.backup_path is not None and Path(res.backup_path).exists()
+    assert Path(res.backup_path).read_bytes() == b"PGDMP-fake-backup"
     assert res.rotated_count == 1
     assert not stale.exists()
+
+    # Graceful degradation: no pg_dump binary on PATH -> ok=False, never raises
+    monkeypatch.setattr("poly_mm.ops.maintenance.shutil.which", lambda _name: None)
+    degraded = backup_pg_ledger(pg_dsn, backup_dir=bdir, retention_days=7)
+    assert degraded.ok is False
+    assert degraded.backup_path is None
+    assert "pg_dump" in (degraded.error or "")
 
 
 @pytest.mark.asyncio
 async def test_run_daily_maintenance_end_to_end_redeem_rebalance_backup_persist(
-    tmp_path: Path,
+    pg_dsn: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Full daily pipeline redeems winnings, refreshes equity, rebalances, backs up & logs."""
-    db_path = tmp_path / "daily_e2e.db"
-    store = TradeStore(db_path)
-    store.close(wait_sec=2.0)
+    # Backup step is exercised with a fake pg_dump binary (real one may not exist).
+    _install_fake_pg_dump(tmp_path, monkeypatch)
+    # Materialize the schema up-front (mirrors service boot).
+    TradeStore(pg_dsn).close(wait_sec=2.0)
 
     equity_state = {"eq": 100.0}
     backend = _FakeRelayerBackend()
@@ -191,7 +226,7 @@ async def test_run_daily_maintenance_end_to_end_redeem_rebalance_backup_persist(
     )
     report = await run_daily_maintenance(
         config=cfg,
-        db_path=db_path,
+        dsn=pg_dsn,
         wallet_address="0x1111111111111111111111111111111111111111",
         relayer_backend=backend,
         trigger="scheduled_06:00",
@@ -208,8 +243,8 @@ async def test_run_daily_maintenance_end_to_end_redeem_rebalance_backup_persist(
     assert report.rebalance_summary["wallet_equity_usdc"] == pytest.approx(115.0)
     assert report.backup_result is not None and report.backup_result.ok is True
 
-    # Persisted to SQLite maintenance_runs
-    runs = TradeStore.query_recent_maintenance_runs(db_path, limit=5)
+    # Persisted to PG maintenance_runs
+    runs = TradeStore.query_recent_maintenance_runs(pg_dsn, limit=5)
     assert len(runs) == 1
     assert runs[0]["redeemed_count"] == 1
     assert runs[0]["wallet_after_usdc"] == pytest.approx(115.0)
@@ -233,17 +268,17 @@ def test_live_manifest_daily_maintenance_default_0600_bj() -> None:
     assert dm.rebalance_portfolio is True
     assert dm.archive_cold_telemetry is True
     assert dm.prune_telemetry is False
-    assert dm.backup_sqlite is True
+    assert dm.backup_ledger is True
     assert dm.backup_retention_days == 0
 
 
-def test_archive_cold_telemetry_zero_data_loss_and_idempotent(tmp_path: Path) -> None:
-    """Hot->cold monthly archive preserves 100% of rows across hot+cold DBs with zero deletion."""
-    import sqlite3
+def test_archive_cold_telemetry_zero_data_loss_and_idempotent(
+    pg_dsn: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hot->cold archive preserves 100% of rows across hot+cold PG tables with zero deletion."""
+    import psycopg
 
-    db_path = tmp_path / "hot.db"
-    cold_dir = tmp_path / "archive"
-    store = TradeStore(db_path)
+    store = TradeStore(pg_dsn)
     now_ms = int(time.time() * 1000)
     old_ms = now_ms - 10 * 86_400_000
     try:
@@ -279,8 +314,7 @@ def test_archive_cold_telemetry_zero_data_loss_and_idempotent(tmp_path: Path) ->
         store.close(wait_sec=2.0)
 
     res = TradeStore.archive_cold_telemetry(
-        db_path,
-        cold_dir=cold_dir,
+        pg_dsn,
         market_tape_hot_days=7,
         order_events_hot_days=14,
     )
@@ -288,26 +322,25 @@ def test_archive_cold_telemetry_zero_data_loss_and_idempotent(tmp_path: Path) ->
     assert len(res["cold_files"]) == 1
 
     # Verify exact row conservation: 1 hot + 2 cold = 3 total (ZERO loss!)
-    with sqlite3.connect(db_path) as hc:
-        hot_cnt = hc.execute("SELECT COUNT(*) FROM market_tape").fetchone()[0]
-    with sqlite3.connect(res["cold_files"][0]) as cc:
-        cold_cnt = cc.execute("SELECT COUNT(*) FROM market_tape").fetchone()[0]
+    with psycopg.connect(pg_dsn) as conn:
+        hot_cnt = conn.execute("SELECT COUNT(*) FROM market_tape").fetchone()[0]
+        cold_cnt = conn.execute("SELECT COUNT(*) FROM market_tape_cold").fetchone()[0]
     assert hot_cnt == 1
     assert cold_cnt == 2
 
     # Second run is a clean idempotent no-op
-    res2 = TradeStore.archive_cold_telemetry(
-        db_path, cold_dir=cold_dir, market_tape_hot_days=7
-    )
+    res2 = TradeStore.archive_cold_telemetry(pg_dsn, market_tape_hot_days=7)
     assert res2["tape_archived"] == 0
 
     # Backup with retention_days=0 NEVER deletes existing backups
+    _install_fake_pg_dump(tmp_path, monkeypatch)
     bdir = tmp_path / "backups"
     bdir.mkdir()
-    ancient = bdir / "hot-20200101.db"
+    stem = psycopg.conninfo.conninfo_to_dict(pg_dsn)["dbname"]
+    ancient = bdir / f"{stem}-20200101.dump"
     ancient.write_bytes(b"keep-me")
     os.utime(ancient, (time.time() - 365 * 86_400, time.time() - 365 * 86_400))
-    bk = backup_sqlite_ledger(db_path, backup_dir=bdir, retention_days=0)
+    bk = backup_pg_ledger(pg_dsn, backup_dir=bdir, retention_days=0)
     assert bk.ok is True
     assert bk.rotated_count == 0
     assert ancient.exists()

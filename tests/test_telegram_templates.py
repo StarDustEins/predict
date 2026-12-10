@@ -3,18 +3,16 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
+
+import pytest
 
 import poly_mm.telegram as tg
-from poly_mm.operator_control import run_strategy_control
-from poly_mm.storage import TradeStore
 from poly_mm.telegram import (
     TelegramCommandPoller,
     _fmt_signed_usdc,
     _render_alert_card,
     format_circuit_breaker_alert,
     format_fill_alert,
-    format_operator_control_card,
     format_paper_monitors_card,
     format_service_lifecycle_alert,
     format_service_status_card,
@@ -618,7 +616,19 @@ def test_telegram_notifier_retries_transient_connection_reset() -> None:
         notifier.stop(wait_sec=1.0)
 
 
-def test_operator_commands_run_for_authorized_chat_only(tmp_path: Path) -> None:
+def test_operator_commands_run_for_authorized_chat_only(
+    pg_dsn: str,
+) -> None:
+    from types import SimpleNamespace
+
+    from poly_mm.operator_control import run_strategy_control
+    from poly_mm.storage import TradeStore
+    from poly_mm.telegram import (
+        TelegramCommandPoller,
+        format_operator_control_card,
+        format_tg_help_card,
+    )
+
     help_card = format_tg_help_card()
     assert "/pause" in help_card
     assert "/resume" in help_card
@@ -727,34 +737,34 @@ def test_operator_commands_run_for_authorized_chat_only(tmp_path: Path) -> None:
             strategy=paper,
         ),
     ]
-    db_path = tmp_path / "controls.db"
+    dsn = pg_dsn
     memory: dict[str, bool] = {}
     pause_card = run_strategy_control(
         action="pause",
         argument="POLY-HAR-BTC60M",
         slots=slots,
-        db_path=db_path,
+        dsn=dsn,
         paused_memory=memory,
     )
     assert live.drain_reasons == ["operator_pause"]
     assert memory["POLY-HAR-BTC60M"] is True
     assert "已停止新的实盘建仓" in pause_card
     assert "⏸️ 策略已暂停" in pause_card
-    stored = TradeStore.query_strategy_risk_states(db_path)["POLY-HAR-BTC60M"]
+    stored = TradeStore.query_strategy_risk_states(dsn)["POLY-HAR-BTC60M"]
     assert stored.paused is True
 
     quota_card = run_strategy_control(
         action="quota",
         argument="POLY-HAR-BTC60M 16",
         slots=slots,
-        db_path=db_path,
+        dsn=dsn,
         paused_memory=memory,
     )
     assert "16%" in quota_card
     assert "📐 配额已更新" in quota_card
     assert "本进程已立即按这个比例开仓" in quota_card
     assert live._dynamic_budget_pct_override == 0.16
-    pinned = TradeStore.query_strategy_risk_states(db_path)["POLY-HAR-BTC60M"]
+    pinned = TradeStore.query_strategy_risk_states(dsn)["POLY-HAR-BTC60M"]
     assert pinned.paused is True
     assert pinned.control_only is True
     assert pinned.operator_quota_pct is not None
@@ -764,14 +774,14 @@ def test_operator_commands_run_for_authorized_chat_only(tmp_path: Path) -> None:
         action="quota",
         argument="POLY-HAR-BTC60M 自动",
         slots=slots,
-        db_path=db_path,
+        dsn=dsn,
         paused_memory=memory,
     )
     assert "自动分配" in cleared
     assert "本进程已取消固定比例" in cleared
     assert live._dynamic_budget_pct_override is None
     assert (
-        TradeStore.query_strategy_risk_states(db_path)["POLY-HAR-BTC60M"].operator_quota_pct
+        TradeStore.query_strategy_risk_states(dsn)["POLY-HAR-BTC60M"].operator_quota_pct
         is None
     )
 
@@ -779,7 +789,7 @@ def test_operator_commands_run_for_authorized_chat_only(tmp_path: Path) -> None:
         action="quota",
         argument="POLY-PURE-BTC15M 10",
         slots=slots,
-        db_path=db_path,
+        dsn=dsn,
         paused_memory=memory,
     )
     assert "纸盘" in paper_quota
@@ -789,24 +799,24 @@ def test_operator_commands_run_for_authorized_chat_only(tmp_path: Path) -> None:
         action="promote",
         argument="POLY-PURE-BTC15M",
         slots=slots,
-        db_path=db_path,
+        dsn=dsn,
         paused_memory=memory,
     )
     assert paper.promote_calls == 0
     assert "mode=paper" in rejected
-    assert "POLY-PURE-BTC15M" not in TradeStore.query_strategy_risk_states(db_path)
+    assert "POLY-PURE-BTC15M" not in TradeStore.query_strategy_risk_states(dsn)
 
     demote_card = run_strategy_control(
         action="demote",
         argument="POLY-HAR-BTC60M",
         slots=slots,
-        db_path=db_path,
+        dsn=dsn,
         paused_memory=memory,
     )
     assert live.demote_calls == 1
     assert "已停止新的实盘建仓" in demote_card
     assert "🧊 策略已降为纸盘" in demote_card
-    demoted = TradeStore.query_strategy_risk_states(db_path)["POLY-HAR-BTC60M"]
+    demoted = TradeStore.query_strategy_risk_states(dsn)["POLY-HAR-BTC60M"]
     assert demoted.tier.value == "DEMOTED_PAPER"
     assert demoted.manual_override == "FORCE_PAPER"
 
@@ -819,3 +829,5 @@ def test_operator_commands_run_for_authorized_chat_only(tmp_path: Path) -> None:
     )
     assert "▶️ 策略已恢复" in sample
     assert "POLY-HAR-BTC60M" in sample
+
+

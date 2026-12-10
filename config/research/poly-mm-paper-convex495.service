@@ -1,0 +1,15 @@
+[Unit]
+Description=BTC 15m Convex Ask495 paper trading
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=poly-mm-paper-convex495
+WorkingDirectory=/var/lib/poly-mm-paper-convex495
+ExecStart=/opt/poly-mm/app/.venv/bin/poly-mm service --manifest /etc/poly-mm-paper-convex495/paper_service_convex495.json --no-tg
+Restart=on-failure
+RestartSec=15s
+
+[Install]
+WantedBy=multi-user.target

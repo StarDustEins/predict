@@ -1,15 +1,16 @@
-"""Read-only SQLite + ServiceManifest query engine with transparent demo fallback."""
+"""Read-only PostgreSQL + ServiceManifest query engine with transparent demo fallback."""
 
 from __future__ import annotations
 
 import importlib.metadata
 import random
-import sqlite3
 import threading
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
+
+import psycopg
 
 from poly_mm.api.schemas import (
     CheckpointRow,
@@ -40,6 +41,8 @@ from poly_mm.api.schemas import (
     WindowResultRow,
 )
 from poly_mm.config import StrategyParams, load_params
+from poly_mm.db import connect as pg_connect
+from poly_mm.db import resolve_dsn
 from poly_mm.operator_control import (
     describe_demote,
     describe_paper_promote,
@@ -116,22 +119,37 @@ def _short_label_from_bj(ts_bj: str) -> str:
     return ts_bj
 
 
-def _connect_ro(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
-    conn.row_factory = sqlite3.Row
+def _redact_dsn(dsn: str | None) -> str | None:
+    """Mask the password in a DSN for display purposes (e.g. /api/health)."""
+    if not dsn or "://" not in dsn:
+        return dsn
+    scheme, rest = dsn.split("://", 1)
+    if "@" not in rest:
+        return dsn
+    creds, host = rest.split("@", 1)
+    user = creds.split(":", 1)[0]
+    return f"{scheme}://{user}:***@{host}"
+
+
+def _connect_pg(dsn: str | None) -> psycopg.Connection:
+    """Open a dict-row read connection to the PG ledger (5s connect timeout)."""
+    conn = pg_connect(dsn)
+    conn.row_factory = psycopg.rows.dict_row
     return conn
 
 
-def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
-    row = conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-        (table_name,),
-    ).fetchone()
-    return row is not None
-
-
-def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
-    return {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
+def _pg_reachable(dsn: str | None) -> bool:
+    try:
+        conn = pg_connect(dsn)
+    except psycopg.Error:
+        return False
+    try:
+        conn.execute("SELECT 1")
+    except psycopg.Error:
+        return False
+    finally:
+        conn.close()
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,7 +180,7 @@ class _DemoDataset:
     wallet_equity_usdc: float
 
 
-def _row_to_window(row: sqlite3.Row | dict[str, Any]) -> WindowResultRow:
+def _row_to_window(row: Any) -> WindowResultRow:
     r = dict(row)
     return WindowResultRow(
         id=int(r["id"]),
@@ -192,7 +210,7 @@ def _row_to_window(row: sqlite3.Row | dict[str, Any]) -> WindowResultRow:
     )
 
 
-def _row_to_fill(row: sqlite3.Row | dict[str, Any]) -> FillRow:
+def _row_to_fill(row: Any) -> FillRow:
     r = dict(row)
     return FillRow(
         id=int(r["id"]),
@@ -218,7 +236,7 @@ def _row_to_fill(row: sqlite3.Row | dict[str, Any]) -> FillRow:
 
 
 def _row_to_checkpoint(
-    row: sqlite3.Row | dict[str, Any],
+    row: Any,
     *,
     mode: str = "LIVE",
     strategy_label: str | None = None,
@@ -423,7 +441,7 @@ class ConsoleBackend:
         self,
         *,
         manifest_path: str | Path = DEFAULT_MANIFEST_PATH,
-        db_path: str | Path | None = None,
+        pg_dsn: str | None = None,
         wallet_equity_usdc: float | None = None,
         demo_fallback: bool = True,
         reports_dir: str | Path = DEFAULT_REPORTS_DIR,
@@ -431,9 +449,7 @@ class ConsoleBackend:
     ) -> None:
         self.manifest_path = _resolve_repo_path(manifest_path).resolve()
         self.manifest: ServiceManifest = load_service_manifest(self.manifest_path)
-        self.db_path = (
-            Path(db_path) if db_path is not None else Path(self.manifest.db_path)
-        )
+        self.pg_dsn = pg_dsn if pg_dsn is not None else self.manifest.pg_dsn
         self.wallet_equity_usdc = wallet_equity_usdc
         self.demo_fallback = demo_fallback
         self.reports_dir = _resolve_repo_path(reports_dir)
@@ -507,25 +523,23 @@ class ConsoleBackend:
     # Data source detection
     # ------------------------------------------------------------------
 
-    def _has_real_sqlite_rows(self) -> bool:
-        if not self.db_path.exists():
+    def _has_real_pg_rows(self) -> bool:
+        try:
+            conn = _connect_pg(self.pg_dsn)
+        except psycopg.Error:
             return False
         try:
-            conn = _connect_ro(self.db_path)
-            try:
-                if not _table_exists(conn, "window_results"):
-                    return False
-                row = conn.execute("SELECT 1 FROM window_results LIMIT 1").fetchone()
-                return row is not None
-            finally:
-                conn.close()
-        except sqlite3.Error:
+            row = conn.execute("SELECT 1 FROM window_results LIMIT 1").fetchone()
+            return row is not None
+        except psycopg.Error:
             return False
+        finally:
+            conn.close()
 
     def data_source(self) -> DataSource:
-        if self.demo_fallback and not self._has_real_sqlite_rows():
+        if self.demo_fallback and not self._has_real_pg_rows():
             return "demo"
-        return "sqlite"
+        return "pg"
 
     # ------------------------------------------------------------------
     # Deterministic demo dataset (generated from actual ServiceManifest)
@@ -867,29 +881,27 @@ class ConsoleBackend:
         )
 
     # ------------------------------------------------------------------
-    # SQLite read helpers
+    # PG read helpers
     # ------------------------------------------------------------------
 
-    def _query_windows_sqlite(
+    def _query_windows_pg(
         self,
         *,
         mode: str | None = None,
         strategy_id: str | None = None,
     ) -> list[WindowResultRow]:
-        if not self.db_path.exists():
-            return []
-        conn = _connect_ro(self.db_path)
         try:
-            if not _table_exists(conn, "window_results"):
-                return []
-            cols = _table_columns(conn, "window_results")
+            conn = _connect_pg(self.pg_dsn)
+        except psycopg.Error:
+            return []
+        try:
             clauses: list[str] = []
             args: list[Any] = []
             if mode and mode != "ALL":
-                clauses.append("mode = ?")
+                clauses.append("mode = %s")
                 args.append(mode.upper())
-            if strategy_id and "strategy_id" in cols:
-                clauses.append("strategy_id = ?")
+            if strategy_id:
+                clauses.append("strategy_id = %s")
                 args.append(strategy_id)
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             rows = conn.execute(
@@ -897,10 +909,12 @@ class ConsoleBackend:
                 tuple(args),
             ).fetchall()
             return [_row_to_window(r) for r in rows]
+        except psycopg.Error:
+            return []
         finally:
             conn.close()
 
-    def _query_fills_sqlite(
+    def _query_fills_pg(
         self,
         *,
         mode: str | None = None,
@@ -908,43 +922,42 @@ class ConsoleBackend:
         limit: int | None = None,
         descending: bool = False,
     ) -> list[FillRow]:
-        if not self.db_path.exists():
-            return []
-        conn = _connect_ro(self.db_path)
         try:
-            if not _table_exists(conn, "fills"):
-                return []
-            cols = _table_columns(conn, "fills")
+            conn = _connect_pg(self.pg_dsn)
+        except psycopg.Error:
+            return []
+        try:
             clauses: list[str] = []
             args: list[Any] = []
             if mode and mode != "ALL":
-                clauses.append("mode = ?")
+                clauses.append("mode = %s")
                 args.append(mode.upper())
-            if strategy_id and "strategy_id" in cols:
-                clauses.append("strategy_id = ?")
+            if strategy_id:
+                clauses.append("strategy_id = %s")
                 args.append(strategy_id)
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             order = "DESC" if descending else "ASC"
             lim_sql = ""
             if limit is not None:
-                lim_sql = " LIMIT ?"
+                lim_sql = " LIMIT %s"
                 args.append(max(1, int(limit)))
             rows = conn.execute(
                 f"SELECT * FROM fills {where} ORDER BY id {order}{lim_sql}",
                 tuple(args),
             ).fetchall()
             return [_row_to_fill(r) for r in rows]
+        except psycopg.Error:
+            return []
         finally:
             conn.close()
 
-    def _query_fill_counts_sqlite(self, mode: ModeFilter) -> tuple[int, int, int]:
-        if not self.db_path.exists():
-            return (0, 0, 0)
-        conn = _connect_ro(self.db_path)
+    def _query_fill_counts_pg(self, mode: ModeFilter) -> tuple[int, int, int]:
         try:
-            if not _table_exists(conn, "fills"):
-                return (0, 0, 0)
-            where = "WHERE mode = ?" if mode != "ALL" else ""
+            conn = _connect_pg(self.pg_dsn)
+        except psycopg.Error:
+            return (0, 0, 0)
+        try:
+            where = "WHERE mode = %s" if mode != "ALL" else ""
             args = (mode,) if mode != "ALL" else ()
             row = conn.execute(
                 f"""
@@ -965,30 +978,26 @@ class ConsoleBackend:
                 int(row["maker_fills"] or 0),
                 int(row["taker_fills"] or 0),
             )
+        except psycopg.Error:
+            return (0, 0, 0)
         finally:
             conn.close()
 
-    def _query_latest_wallet_equity_sqlite(self) -> float | None:
-        """Latest recorded wallet equity from SQLite (read-only), or ``None``.
+    def _query_latest_wallet_equity_pg(self) -> float | None:
+        """Latest recorded wallet equity from PG (read-only), or ``None``.
 
         Prefers the newest non-null ``risk_tier_events.wallet_equity_usdc`` and
         falls back to the newest non-null ``maintenance_runs.wallet_after_usdc``.
         """
-        if not self.db_path.exists():
-            return None
         try:
-            conn = _connect_ro(self.db_path)
-        except sqlite3.Error:
+            conn = _connect_pg(self.pg_dsn)
+        except psycopg.Error:
             return None
         try:
             for table, column in (
                 ("risk_tier_events", "wallet_equity_usdc"),
                 ("maintenance_runs", "wallet_after_usdc"),
             ):
-                if not _table_exists(conn, table) or column not in _table_columns(
-                    conn, table
-                ):
-                    continue
                 row = conn.execute(
                     f"SELECT {column} AS v FROM {table} "
                     f"WHERE {column} IS NOT NULL ORDER BY id DESC LIMIT 1"
@@ -996,17 +1005,17 @@ class ConsoleBackend:
                 if row is not None and row["v"] is not None:
                     return float(row["v"])
             return None
-        except sqlite3.Error:
+        except psycopg.Error:
             return None
         finally:
             conn.close()
 
     def _resolve_wallet_equity(self, source: DataSource) -> float | None:
-        """Explicit ``wallet_equity_usdc`` wins; otherwise auto-resolve from SQLite."""
+        """Explicit ``wallet_equity_usdc`` wins; otherwise auto-resolve from PG."""
         if self.wallet_equity_usdc is not None:
             return self.wallet_equity_usdc
-        if source == "sqlite":
-            return self._query_latest_wallet_equity_sqlite()
+        if source == "pg":
+            return self._query_latest_wallet_equity_pg()
         return None
 
     def _slot_mode_and_label(self, strategy_id: str) -> tuple[str, str | None]:
@@ -1019,18 +1028,17 @@ class ConsoleBackend:
         if source == "demo":
             return list(self._get_demo_dataset().checkpoints)
         checkpoints: list[CheckpointRow] = []
-        for r in TradeStore.query_open_position_checkpoints(self.db_path):
+        for r in TradeStore.query_open_position_checkpoints(self.pg_dsn):
             mode, label = self._slot_mode_and_label(str(dict(r)["strategy_id"]))
             checkpoints.append(_row_to_checkpoint(r, mode=mode, strategy_label=label))
         return checkpoints
 
-    def _query_risk_events_sqlite(self, limit: int = 50) -> list[RiskEventRow]:
-        if not self.db_path.exists():
-            return []
-        conn = _connect_ro(self.db_path)
+    def _query_risk_events_pg(self, limit: int = 50) -> list[RiskEventRow]:
         try:
-            if not _table_exists(conn, "risk_tier_events"):
-                return []
+            conn = _connect_pg(self.pg_dsn)
+        except psycopg.Error:
+            return []
+        try:
             rows = conn.execute(
                 """
                 SELECT id, ts_utc, ts_bj, strategy_id, prev_tier, new_tier,
@@ -1038,7 +1046,7 @@ class ConsoleBackend:
                        wallet_equity_usdc, net_pnl, trades
                 FROM risk_tier_events
                 ORDER BY id DESC
-                LIMIT ?
+                LIMIT %s
                 """,
                 (max(1, int(limit)),),
             ).fetchall()
@@ -1066,13 +1074,12 @@ class ConsoleBackend:
         finally:
             conn.close()
 
-    def _query_maintenance_runs_sqlite(self, limit: int = 20) -> list[MaintenanceRunRow]:
-        if not self.db_path.exists():
-            return []
-        conn = _connect_ro(self.db_path)
+    def _query_maintenance_runs_pg(self, limit: int = 20) -> list[MaintenanceRunRow]:
         try:
-            if not _table_exists(conn, "maintenance_runs"):
-                return []
+            conn = _connect_pg(self.pg_dsn)
+        except psycopg.Error:
+            return []
+        try:
             rows = conn.execute(
                 """
                 SELECT id, ts_utc, ts_bj, trigger, ok, duration_sec,
@@ -1081,7 +1088,7 @@ class ConsoleBackend:
                        backup_path, env_grade, env_score
                 FROM maintenance_runs
                 ORDER BY id DESC
-                LIMIT ?
+                LIMIT %s
                 """,
                 (max(1, int(limit)),),
             ).fetchall()
@@ -1118,7 +1125,7 @@ class ConsoleBackend:
             conn.close()
 
     # ------------------------------------------------------------------
-    # Portfolio risk & strategy aggregation (shared across sqlite & demo)
+    # Portfolio risk & strategy aggregation (shared across PG & demo)
     # ------------------------------------------------------------------
 
     def _evaluate_risk_plan(
@@ -1154,15 +1161,11 @@ class ConsoleBackend:
                 for s in live_slots
             ]
         else:
-            prev_states = (
-                TradeStore.query_strategy_risk_states(self.db_path)
-                if self.db_path.exists()
-                else {}
-            )
-            wallet_eq = self._resolve_wallet_equity("sqlite")
+            prev_states = TradeStore.query_strategy_risk_states(self.pg_dsn)
+            wallet_eq = self._resolve_wallet_equity("pg")
             metrics_list = [
                 TradeStore.build_strategy_performance_metrics(
-                    self.db_path,
+                    self.pg_dsn,
                     strategy_id=s.strategy_id,
                     label=s.label,
                     base_weight_pct=s.base_weight_pct,
@@ -1314,8 +1317,8 @@ class ConsoleBackend:
             version=_pkg_version(),
             service_name=self.manifest.service_name,
             data_source=source,
-            db_path=str(self.db_path),
-            db_exists=self.db_path.exists(),
+            db_path=_redact_dsn(self.pg_dsn or resolve_dsn()),
+            db_exists=_pg_reachable(self.pg_dsn),
             manifest_path=str(self.manifest_path),
             timestamp_utc=datetime.now(UTC).isoformat(),
         )
@@ -1327,7 +1330,7 @@ class ConsoleBackend:
             all_windows = demo.windows
             all_fills = demo.fills
         else:
-            all_windows = self._query_windows_sqlite()
+            all_windows = self._query_windows_pg()
             all_fills = []
         checkpoints = self._load_checkpoints(source)
 
@@ -1364,7 +1367,7 @@ class ConsoleBackend:
             maker_fills = sum(1 for f in filtered_fills if f.liquidity == "MAKER")
             taker_fills = sum(1 for f in filtered_fills if f.liquidity == "TAKER")
         else:
-            total_fills, maker_fills, taker_fills = self._query_fill_counts_sqlite(mode)
+            total_fills, maker_fills, taker_fills = self._query_fill_counts_pg(mode)
             if total_fills == 0 and filtered_windows:
                 maker_fills = sum(w.maker_fills for w in filtered_windows)
                 taker_fills = sum(w.taker_fills for w in filtered_windows)
@@ -1435,7 +1438,7 @@ class ConsoleBackend:
         all_windows = (
             self._get_demo_dataset().windows
             if source == "demo"
-            else self._query_windows_sqlite()
+            else self._query_windows_pg()
         )
         plan = self._evaluate_risk_plan(source=source, all_windows=all_windows)
         strategies = self._build_strategy_summaries(plan=plan, all_windows=all_windows)
@@ -1463,9 +1466,9 @@ class ConsoleBackend:
             strat_fills = [f for f in demo.fills if f.strategy_id == strategy_id]
             recent_fills = list(reversed(strat_fills[-50:]))
         else:
-            all_windows = self._query_windows_sqlite()
+            all_windows = self._query_windows_pg()
             strat_windows = [w for w in all_windows if w.strategy_id == strategy_id]
-            recent_fills = self._query_fills_sqlite(
+            recent_fills = self._query_fills_pg(
                 strategy_id=strategy_id, limit=50, descending=True
             )
 
@@ -1563,8 +1566,10 @@ class ConsoleBackend:
                 fills=page_f,
             )
 
-        # SQLite mode
-        if not self.db_path.exists():
+        # PG mode
+        try:
+            conn = _connect_pg(self.pg_dsn)
+        except psycopg.Error:
             return TradesResponse(
                 data_source=source,
                 tab=tab,
@@ -1576,71 +1581,50 @@ class ConsoleBackend:
             )
 
         table = "window_results" if tab == "windows" else "fills"
-        conn = _connect_ro(self.db_path)
         try:
-            if not _table_exists(conn, table):
-                return TradesResponse(
-                    data_source=source,
-                    tab=tab,
-                    total=0,
-                    limit=safe_limit,
-                    offset=safe_offset,
-                    windows=[],
-                    fills=[],
-                )
-            cols = _table_columns(conn, table)
+            if tab == "windows":
+                search_cols = [
+                    "strategy_id",
+                    "symbol",
+                    "condition_id",
+                    "side_traded",
+                    "winner",
+                ]
+            else:
+                search_cols = [
+                    "strategy_id",
+                    "symbol",
+                    "condition_id",
+                    "order_id",
+                    "outcome",
+                    "intent",
+                    "liquidity",
+                ]
             clauses: list[str] = []
             args: list[Any] = []
             if mode != "ALL":
-                clauses.append("mode = ?")
+                clauses.append("mode = %s")
                 args.append(mode)
-            if sid_filter and "strategy_id" in cols:
-                clauses.append("strategy_id = ?")
+            if sid_filter:
+                clauses.append("strategy_id = %s")
                 args.append(sid_filter)
             if sym_filter:
-                clauses.append("UPPER(symbol) = ?")
+                clauses.append("UPPER(symbol) = %s")
                 args.append(sym_filter)
             if q_filter:
                 like = f"%{q_filter}%"
-                if tab == "windows":
-                    search_cols = [
-                        c
-                        for c in (
-                            "strategy_id",
-                            "symbol",
-                            "condition_id",
-                            "side_traded",
-                            "winner",
-                        )
-                        if c in cols
-                    ]
-                else:
-                    search_cols = [
-                        c
-                        for c in (
-                            "strategy_id",
-                            "symbol",
-                            "condition_id",
-                            "order_id",
-                            "outcome",
-                            "intent",
-                            "liquidity",
-                        )
-                        if c in cols
-                    ]
-                if search_cols:
-                    or_expr = " OR ".join(f"LOWER({c}) LIKE ?" for c in search_cols)
-                    clauses.append(f"({or_expr})")
-                    args.extend([like] * len(search_cols))
+                or_expr = " OR ".join(f"LOWER({c}) LIKE %s" for c in search_cols)
+                clauses.append(f"({or_expr})")
+                args.extend([like] * len(search_cols))
 
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             total_row = conn.execute(
-                f"SELECT COUNT(*) FROM {table} {where}", tuple(args)
+                f"SELECT COUNT(*) AS n FROM {table} {where}", tuple(args)
             ).fetchone()
-            total = int(total_row[0]) if total_row else 0
+            total = int(total_row["n"]) if total_row else 0
 
             page_rows = conn.execute(
-                f"SELECT * FROM {table} {where} ORDER BY id DESC LIMIT ? OFFSET ?",
+                f"SELECT * FROM {table} {where} ORDER BY id DESC LIMIT %s OFFSET %s",
                 (*args, safe_limit, safe_offset),
             ).fetchall()
 
@@ -1683,8 +1667,8 @@ class ConsoleBackend:
             with self._lock:
                 events = list(self._demo_risk_events[:50])
         else:
-            all_windows = self._query_windows_sqlite()
-            events = self._query_risk_events_sqlite(limit=50)
+            all_windows = self._query_windows_pg()
+            events = self._query_risk_events_pg(limit=50)
 
         plan = self._evaluate_risk_plan(source=source, all_windows=all_windows)
         decisions = [
@@ -1712,13 +1696,11 @@ class ConsoleBackend:
         )
 
     def _pause_flags(self) -> dict[str, bool]:
-        """Paused flags from the demo overlay, or from the shared SQLite risk rows."""
+        """Paused flags from the demo overlay, or from the shared PG risk rows."""
         if self.data_source() == "demo":
             with self._lock:
                 return dict(self._demo_paused)
-        if not self.db_path.exists():
-            return {}
-        states = TradeStore.query_strategy_risk_states(self.db_path)
+        states = TradeStore.query_strategy_risk_states(self.pg_dsn)
         return {sid: bool(state.paused) for sid, state in states.items()}
 
     def _risk_action_from_control(self, result: Any, source: DataSource) -> RiskActionResponse:
@@ -1753,7 +1735,7 @@ class ConsoleBackend:
                 data_source=source,
             )
         result = persist_pause(
-            self.db_path,
+            self.pg_dsn,
             strategy_id,
             reason=(reason or "").strip() or "operator_pause",
         )
@@ -1788,7 +1770,7 @@ class ConsoleBackend:
                 data_source=source,
             )
         result = persist_resume(
-            self.db_path,
+            self.pg_dsn,
             strategy_id,
             reason=(reason or "").strip() or "operator_resume",
         )
@@ -1857,7 +1839,7 @@ class ConsoleBackend:
                     self._apply_demo_quota(strategy_id, result)
             return self._risk_action_from_control(result, source)
         result = persist_quota(
-            self.db_path,
+            self.pg_dsn,
             strategy_id,
             slots=self._slots,
             manifest_mode=slot.mode,
@@ -1930,10 +1912,10 @@ class ConsoleBackend:
             )
 
         result = persist_demote(
-            self.db_path,
+            self.pg_dsn,
             strategy_id,
             reason=eff_reason,
-            wallet_equity_usdc=self._resolve_wallet_equity("sqlite"),
+            wallet_equity_usdc=self._resolve_wallet_equity("pg"),
         )
         return self._risk_action_from_control(result, source)
 
@@ -2009,12 +1991,12 @@ class ConsoleBackend:
             )
 
         result = persist_promote(
-            self.db_path,
+            self.pg_dsn,
             strategy_id,
             reason=eff_reason,
             manifest_mode=slot.mode,
             small_loss_min_pct=min_pct,
-            wallet_equity_usdc=self._resolve_wallet_equity("sqlite"),
+            wallet_equity_usdc=self._resolve_wallet_equity("pg"),
         )
         return self._risk_action_from_control(result, source)
 
@@ -2067,7 +2049,7 @@ class ConsoleBackend:
     def get_ops(self) -> OpsResponse:
         source = self.data_source()
         health_dict = collect_server_health(
-            db_path=self.db_path,
+            dsn=self.pg_dsn,
             service_name=self.service_unit,
         ).to_dict()
         if health_dict.get("load_avg") is not None:
@@ -2082,7 +2064,7 @@ class ConsoleBackend:
         else:
             with self._lock:
                 latency = self._cached_latency
-            maintenance_runs = self._query_maintenance_runs_sqlite(limit=20)
+            maintenance_runs = self._query_maintenance_runs_pg(limit=20)
 
         return OpsResponse(
             data_source=source,

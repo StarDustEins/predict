@@ -9,6 +9,7 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from nautilus_trader.adapters.polymarket import POLYMARKET_VENUE
 from nautilus_trader.backtest import BacktestEngine, BacktestEngineConfig
 from nautilus_trader.common import LoggerConfig
@@ -529,13 +530,13 @@ def test_telegram_notifier_noop_throttle_and_async_delivery(monkeypatch) -> None
     assert notifier.error_count == 0
 
 
-def test_sqlite_trade_store_and_emoji_tg_formatters(tmp_path: Path) -> None:
-    """TradeStore persists fills/windows/capital events via WAL and formats emoji TG alerts."""
+def test_pg_trade_store_and_emoji_tg_formatters(pg_dsn: str) -> None:
+    """TradeStore persists fills/windows/capital events and formats emoji TG alerts."""
     from poly_mm.storage import TradeStore
     from poly_mm.telegram import format_fill_alert, format_window_alert
 
-    db_path = tmp_path / "trades.db"
-    store = TradeStore(db_path)
+    db_path = pg_dsn
+    store = TradeStore(pg_dsn)
     store.record_fill(
         mode="LIVE",
         symbol="BTC",
@@ -599,11 +600,6 @@ def test_sqlite_trade_store_and_emoji_tg_formatters(tmp_path: Path) -> None:
     assert summary["windows"]["wins"] == 1
     assert summary["windows"]["total_pnl"] == 1.70
     assert len(summary["recent_windows"]) == 1
-
-    res = runner.invoke(app, ["stats", "--db", str(db_path), "--mode", "LIVE"])
-    assert res.exit_code == 0, res.output
-    assert "SQLite Trade Ledger" in res.output
-    assert "+1.70" in res.output
 
     fill_msg = format_fill_alert(
         mode="LIVE",

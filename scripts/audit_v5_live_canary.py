@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Read-only SQLite WAL audit tool for BTC 5m v5 Live Canary performance, latency & sync."""
+"""Read-only PG ledger audit tool for BTC 5m v5 Live Canary performance, latency & sync."""
 
 from __future__ import annotations
 
 import argparse
 import math
-import sqlite3
 import statistics
 import sys
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+
+import psycopg
+from psycopg.rows import dict_row
+
+from poly_mm.db import connect as pg_connect
 
 BJ_TZ = timezone(timedelta(hours=8))
 
@@ -50,22 +53,23 @@ def _classify_reject(reason: str | None) -> str:
     return "other"
 
 
-def audit_db(db_path: Path, *, mode: str = "LIVE") -> None:
-    if not db_path.exists():
-        msg = f"SQLite DB not found: {db_path}"
-        raise FileNotFoundError(msg)
-
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
-    conn.row_factory = sqlite3.Row
+def audit_db(dsn: str, *, mode: str = "LIVE") -> None:
+    try:
+        conn = pg_connect(dsn)
+    except psycopg.Error as exc:
+        msg = f"PostgreSQL ledger not reachable: {dsn} ({exc})"
+        raise FileNotFoundError(msg) from exc
+    conn.row_factory = dict_row
     try:
         tables = {
-            str(r[0])
+            str(r["tablename"])
             for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
+                "SELECT tablename FROM pg_catalog.pg_tables "
+                "WHERE schemaname = current_schema()"
             ).fetchall()
         }
 
-        print(f"=== BTC 5m v5 Live Canary Audit ({db_path}) ===")
+        print(f"=== BTC 5m v5 Live Canary Audit ({dsn}) ===")
 
         # ------------------------------------------------------------------
         # 1. Window Performance Summary & Session Breakdown
@@ -79,18 +83,18 @@ def audit_db(db_path: Path, *, mode: str = "LIVE") -> None:
                 if r["ws"] is not None:
                     win_start_by_cid[str(r["condition_id"])] = int(r["ws"])
 
-        fills_by_cid: dict[str, list[sqlite3.Row]] = {}
-        all_fills: list[sqlite3.Row] = []
+        fills_by_cid: dict[str, list[dict_row]] = {}
+        all_fills: list[dict_row] = []
         if "fills" in tables:
             all_fills = conn.execute(
-                "SELECT * FROM fills WHERE mode = ? ORDER BY id", (mode.upper(),)
+                "SELECT * FROM fills WHERE mode = %s ORDER BY id", (mode.upper(),)
             ).fetchall()
             for fr in all_fills:
                 fills_by_cid.setdefault(str(fr["condition_id"]), []).append(fr)
 
         win_rows = (
             conn.execute(
-                "SELECT * FROM window_results WHERE mode = ? ORDER BY id",
+                "SELECT * FROM window_results WHERE mode = %s ORDER BY id",
                 (mode.upper(),),
             ).fetchall()
             if "window_results" in tables
@@ -101,7 +105,7 @@ def audit_db(db_path: Path, *, mode: str = "LIVE") -> None:
         if not win_rows:
             print("No settled window_results recorded yet.")
         else:
-            buckets: dict[str, list[sqlite3.Row]] = {
+            buckets: dict[str, list[dict_row]] = {
                 "OVERALL": list(win_rows),
                 "Day (08-20 BJ)": [],
                 "Night (21-00 BJ)": [],
@@ -246,7 +250,7 @@ def audit_db(db_path: Path, *, mode: str = "LIVE") -> None:
                 rets_by_hr: dict[int, list[float]] = {}
                 sec_btc: dict[tuple[str, int], float] = {}
                 sec_mid: dict[tuple[str, int], float] = {}
-                prev: sqlite3.Row | None = None
+                prev: dict_row | None = None
                 for r in tape:
                     cid = str(r["condition_id"])
                     ts_ms = int(r["ts_ms"])
@@ -310,12 +314,19 @@ def audit_db(db_path: Path, *, mode: str = "LIVE") -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Audit BTC 5m v5 Live Canary SQLite WAL DB")
-    parser.add_argument("db_path", type=Path, help="Path to SQLite WAL database")
+    parser = argparse.ArgumentParser(description="Audit BTC 5m v5 Live Canary PG ledger")
+    parser.add_argument(
+        "dsn",
+        nargs="?",
+        default=None,
+        help="PostgreSQL DSN (default: POLY_MM_PG_DSN env or local TimescaleDB)",
+    )
     parser.add_argument("--mode", default="LIVE", help="Mode filter for window_results/fills")
     args = parser.parse_args()
     try:
-        audit_db(args.db_path, mode=args.mode)
+        from poly_mm.db import resolve_dsn
+
+        audit_db(resolve_dsn(args.dsn), mode=args.mode)
     except Exception as exc:
         print(f"Audit failed: {exc}", file=sys.stderr)
         return 1

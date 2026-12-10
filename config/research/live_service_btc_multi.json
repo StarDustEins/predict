@@ -1,7 +1,7 @@
 {
   "service_name": "poly-mm-btc-pure",
   "mode": "live",
-  "db_path": "/var/lib/poly-mm/trades.db",
+  "pg_dsn": null,
   "backend": "auto",
   "log_level": "INFO",
   "use_binance_feed": false,

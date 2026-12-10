@@ -50,10 +50,9 @@ def _make_live_strategy(
     return BuyOnlyFavoriteMMStrategy(cfg, use_binance_feed=False)
 
 
-def test_checkpoint_save_and_startup_hydration_prevents_double_entry(tmp_path: Path) -> None:
+def test_checkpoint_save_and_startup_hydration_prevents_double_entry(pg_dsn: str) -> None:
     """Mid-window restart hydrates inventory, cost basis, and entries_count without double-entry."""
-    db_path = tmp_path / "ckpt_live.db"
-    store1 = TradeStore(db_path)
+    store1 = TradeStore(pg_dsn)
     try:
         s1 = _make_live_strategy(store1)
         sm1 = s1._create_state_machine(
@@ -83,7 +82,7 @@ def test_checkpoint_save_and_startup_hydration_prevents_double_entry(tmp_path: P
         store1.close(wait_sec=2.0)
 
     # Boot brand-new strategy instance (simulating instant restart)
-    store2 = TradeStore(db_path)
+    store2 = TradeStore(pg_dsn)
     try:
         s2 = _make_live_strategy(store2)
         assert "0x1h_active" in s2._hydrated_checkpoints
@@ -120,10 +119,10 @@ def test_checkpoint_save_and_startup_hydration_prevents_double_entry(tmp_path: P
 
 
 def test_expired_checkpoint_enqueues_post_restart_redeem_and_clears_on_confirm(
-    tmp_path: Path,
+    pg_dsn: str,
 ) -> None:
     """Window that expired during restart downtime auto-enqueues Relayer redeem on startup."""
-    db_path = tmp_path / "ckpt_expired.db"
+    db_path = pg_dsn
     TradeStore.upsert_open_position_checkpoint(
         db_path,
         strategy_id="POLY-HAR-BTC60M",
@@ -158,10 +157,12 @@ def test_expired_checkpoint_enqueues_post_restart_redeem_and_clears_on_confirm(
         store.close(wait_sec=2.0)
 
 
-def test_drain_mode_blocks_new_build_orders(tmp_path: Path) -> None:
+def test_drain_mode_blocks_new_build_orders(
+    tmp_path: Path,
+    pg_dsn: str,
+) -> None:
     """Enabling drain mode blocks BUILD orders cleanly via circuit breaker."""
-    db_path = tmp_path / "drain_test.db"
-    store = TradeStore(db_path)
+    store = TradeStore(pg_dsn)
     try:
         s = _make_live_strategy(
             store, sid="POLY-PURE-BTC5M-L1", strategy_type="pure_poly", interval_mins=5
@@ -186,25 +187,23 @@ def test_drain_mode_blocks_new_build_orders(tmp_path: Path) -> None:
         assert s._check_build_circuit_breakers(ctx, 5.0) is False
         assert ctx.sm.blocked_by_reason.get("draining_upgrade", 0) == 1
 
-        # Drain sentinel helpers work cleanly
-        sentinel = set_drain_sentinel(db_path, reason="unit_test")
+        # Drain sentinel helpers work cleanly (file-based API keyed off a directory)
+        sentinel = set_drain_sentinel(tmp_path, reason="unit_test")
         assert sentinel.exists()
-        assert clear_drain_sentinel(db_path) is True
+        assert clear_drain_sentinel(tmp_path) is True
         assert not sentinel.exists()
     finally:
         store.close(wait_sec=2.0)
 
 
-def test_server_health_and_environment_audit_scoring(tmp_path: Path) -> None:
+def test_server_health_and_environment_audit_scoring(pg_dsn: str) -> None:
     """Server health + environment evaluation produces structured grade & score."""
-    db_path = tmp_path / "ops_audit.db"
-    store = TradeStore(db_path)
+    store = TradeStore(pg_dsn)
     store.close(wait_sec=2.0)
 
-    srv = collect_server_health(db_path=db_path)
+    srv = collect_server_health(dsn=pg_dsn)
     assert srv.cpu_count >= 1
     assert srv.db_exists is True
-    assert srv.db_journal_mode == "wal"
     assert srv.db_integrity_ok is True
     assert srv.open_checkpoints == 0
 
@@ -248,7 +247,7 @@ def test_server_health_and_environment_audit_scoring(tmp_path: Path) -> None:
     )
     audit = evaluate_environment(
         manifest_path="config/research/live_service_btc_hybrid_1h_har.json",
-        db_path=db_path,
+        dsn=pg_dsn,
         latency_report=fake_lat,
         include_latency=False,
     )
@@ -270,12 +269,12 @@ def test_safe_upgrade_restart_preflight_dry_run_mode() -> None:
     assert res.active_state == "dry-run-only"
 
 
-def test_prune_old_telemetry_preserves_fills_and_window_results(tmp_path: Path) -> None:
+def test_prune_old_telemetry_preserves_fills_and_window_results(pg_dsn: str) -> None:
     """prune_old_telemetry deletes old market_tape/order_events while keeping ledgers intact."""
     import time
 
-    db_path = tmp_path / "prune_test.db"
-    store = TradeStore(db_path)
+    db_path = pg_dsn
+    store = TradeStore(pg_dsn)
     now_ms = int(time.time() * 1000)
     old_ms = now_ms - 10 * 86_400_000
     try:
@@ -344,3 +343,184 @@ def test_prune_old_telemetry_preserves_fills_and_window_results(tmp_path: Path) 
     )
     assert (w, lo) == (1, 0)
     assert pnl == pytest.approx(0.73)
+
+
+def test_active_checkpoints_filter_expired_dust_and_race_free_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pg_dsn: str
+) -> None:
+    """Expired dust checkpoints never block drain, and upgrade stops BEFORE clearing drain.flag."""
+    import json
+    import time
+
+    from poly_mm.ops import lifecycle as lc
+    from poly_mm.ops.diagnostics import SystemdStatus
+
+    db_path = pg_dsn
+    store = TradeStore(pg_dsn)
+    now_ns = int(time.time() * 1_000_000_000)
+    try:
+        # 1) Expired unmergeable dust (< 1.0sh) -> MUST be ignored by _active_open_checkpoints
+        TradeStore.upsert_open_position_checkpoint(
+            db_path,
+            strategy_id="POLY-ALMACH-BTC5M",
+            condition_id="0xdust_expired",
+            symbol="BTC",
+            interval_mins=5,
+            window_start_ns=now_ns - 900_000_000_000,
+            window_end_ns=now_ns - 600_000_000_000,
+            up_shares=0.87,
+            dn_shares=0.0,
+            merged_shares=12.4,
+            total_cost=20.0,
+            total_fees=0.1,
+            side_traded="Down",
+            pending_redeem_usdc=0.0,
+        )
+        # 2) Genuinely active live position -> MUST be counted
+        TradeStore.upsert_open_position_checkpoint(
+            db_path,
+            strategy_id="POLY-PURE-BTC15M",
+            condition_id="0xactive_15m",
+            symbol="BTC",
+            interval_mins=15,
+            window_start_ns=now_ns - 300_000_000_000,
+            window_end_ns=now_ns + 600_000_000_000,
+            up_shares=0.0,
+            dn_shares=5.1,
+            merged_shares=0.0,
+            total_cost=4.6,
+            total_fees=0.02,
+            side_traded="Down",
+            pending_redeem_usdc=0.0,
+        )
+    finally:
+        store.close(wait_sec=2.0)
+
+    active = lc._active_open_checkpoints(db_path, now_ns=now_ns)
+    assert len(active) == 1
+    assert active[0]["condition_id"] == "0xactive_15m"
+
+    # Verify race-free order: drain.flag is PRESENT during systemctl stop, CLEARED before start!
+    manifest_path = tmp_path / "manifest.json"
+    cfg_src = Path("config/research/btc_15m_pure_poly_live.json").resolve()
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "service_name": "test-upgrade",
+                "mode": "live",
+                "pg_dsn": db_path,
+                "strategies": [
+                    {
+                        "id": "POLY-PURE-BTC15M",
+                        "config": str(cfg_src),
+                        "mode": "live",
+                        "allocated_budget_pct": 0.20,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    events: list[tuple[str, bool]] = []
+    sentinel = lc.drain_sentinel_for_manifest(manifest_path)
+
+    def _fake_systemctl(action: str, _svc: str) -> tuple[bool, str]:
+        events.append((action, sentinel.exists()))
+        return (True, action)
+
+    monkeypatch.setattr(lc, "_run_systemctl", _fake_systemctl)
+    monkeypatch.setattr(
+        lc,
+        "_probe_systemd",
+        lambda unit: SystemdStatus(
+            available=True,
+            unit=unit,
+            active_state="active",
+            sub_state="running",
+            main_pid=99999,
+            n_restarts=0,
+            recent_error_count=0,
+        ),
+    )
+
+    res = lc.safe_upgrade_restart(
+        manifest_path=manifest_path,
+        mode="checkpoint",
+        pre_stop_drain_sec=0.05,
+        verify_sec=0.01,
+        skip_dry_run=True,
+        execute_restart=True,
+    )
+    assert res.ok is True
+    assert res.new_pid == 99999
+    assert events == [("stop", True), ("start", False)]
+    assert not sentinel.exists()
+
+
+def test_almach_mid_window_checkpoint_hydration_prevents_double_entry(tmp_path: Path) -> None:
+    """Hydrating Almach-5m mid-window restores fill bounds, risk cost, and locks mode."""
+    import math
+
+    from poly_mm.almach_btc5m import AlmachBtc5mParams, AlmachBtc5mStateMachine
+    from poly_mm.pricing import SpotTwapTracker
+    from poly_mm.strategy import BuyOnlyFavoriteMMStrategy, _WindowContext
+
+    class _V:
+        sigma_1s = 8.0 / 1e4 / math.sqrt(60.0)
+        sigma_1m_bps = 8.0
+
+    ws_ns = 1_796_641_200 * 1_000_000_000
+    sm = AlmachBtc5mStateMachine(
+        condition_id="0xalmach_hydrate",
+        window_start_ns=ws_ns,
+        window_end_ns=ws_ns + 300_000_000_000,
+        params=AlmachBtc5mParams(mode_a_entry_mode="taker_fak", order_size=5.0, max_net_shares=5.0),
+        twap_tracker=SpotTwapTracker(window_sec=60.0),
+        vol_estimator=_V(),  # type: ignore[arg-type]
+    )
+
+    # Lightweight stub strategy to invoke real _hydrate_window_from_checkpoint
+    from types import SimpleNamespace
+
+    class _Log:
+        def info(self, _msg: str) -> None:
+            return None
+
+    strat = SimpleNamespace(
+        _hydrated_checkpoints={
+            "0xalmach_hydrate": {
+                "up_shares": 5.1,
+                "dn_shares": 0.0,
+                "merged_shares": 0.0,
+                "total_cost": 4.45,
+                "total_fees": 0.02,
+                "maker_fills": 0,
+                "taker_fills": 1,
+                "flips": 0,
+                "tp_cycles": 0,
+                "dominant_vwap": 0.87,
+                "spot_open": 47_000.0,
+                "side_traded": "Up",
+            }
+        },
+        _live_window_cost={},
+        _live_window_side={},
+        log=_Log(),
+        strategy_id=SimpleNamespace(value="POLY-ALMACH-BTC5M"),
+    )
+
+    ctx = _WindowContext(
+        condition_id="0xalmach_hydrate",
+        up_instrument_id=object(),  # type: ignore[arg-type]
+        down_instrument_id=object(),  # type: ignore[arg-type]
+        sm=sm,
+    )
+    assert BuyOnlyFavoriteMMStrategy._hydrate_window_from_checkpoint(strat, ctx) is True  # type: ignore[arg-type]
+    assert sm.up_shares == pytest.approx(5.1)
+    assert sm.up_max_fill_px == pytest.approx(0.87)
+    assert sm.risk_increasing_cost_usdc == pytest.approx(4.45)
+    assert sm._mode_locked is True
+    assert sm.sizing_frozen is True
+    assert sm.spot_open == pytest.approx(47_000.0)
+

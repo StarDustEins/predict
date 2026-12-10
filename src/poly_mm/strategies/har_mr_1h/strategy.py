@@ -13,6 +13,7 @@ from poly_mm.strategies.base import BasePolymarketStrategy
 class HarMr1hStrategy(BasePolymarketStrategy):
     """1-hour HAR realized-volatility + pre-open mean-reversion taker strategy."""
 
+    STRATEGY_VERSION: ClassVar[str] = "1.0.0"
     STRATEGY_TYPE: ClassVar[str] = "btc_1h_har_mr"
     DEFAULT_LABEL: ClassVar[str] = "HAR-MR-1h"
     REQUIRES_BINANCE_FEED: ClassVar[bool] = True
@@ -45,6 +46,7 @@ class HarMr1hStrategy(BasePolymarketStrategy):
             "order_size": self.params.clip_shares,
             "max_net_shares": self.params.max_net_shares,
             "taker_fee_theta": self.params.taker_fee_theta,
+            "entry_min_price": self.params.entry_min_price,
         }
         if self.params.har_mr_1h:
             har_overrides.update(self.params.har_mr_1h)

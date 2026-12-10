@@ -14,6 +14,7 @@ from poly_mm.strategies.base import BasePolymarketStrategy
 class PreOpenMr5mStrategy(BasePolymarketStrategy):
     """5-minute pre-open (-65s to -5s) mean-reversion taker strategy."""
 
+    STRATEGY_VERSION: ClassVar[str] = "1.0.0"
     STRATEGY_TYPE: ClassVar[str] = "btc_5m_preopen_mr"
     DEFAULT_LABEL: ClassVar[str] = "PreOpen-MR-5m"
     REQUIRES_BINANCE_FEED: ClassVar[bool] = True
@@ -43,6 +44,7 @@ class PreOpenMr5mStrategy(BasePolymarketStrategy):
         window_end_ns: int,
     ) -> PreOpenMr5mStateMachine:
         po_overrides: dict[str, Any] = {
+            "symbol": self.params.symbol,
             "interval_mins": self.params.interval_mins,
             "order_size": self.params.clip_shares,
             "max_net_shares": self.params.max_net_shares,
@@ -57,6 +59,7 @@ class PreOpenMr5mStrategy(BasePolymarketStrategy):
             window_end_ns=window_end_ns,
             params=po_params,
             tracker=self._har_mr_tracker,
+            intel_hub=self._intel_hub,
         )
 
 

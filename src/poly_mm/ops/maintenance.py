@@ -4,16 +4,17 @@ Runs automatically once every 24 hours (default **06:00 UTC+8 / Beijing Time**) 
 ``MultiStrategyRuntime`` and on-demand via ``poly-mm ops daily-maintenance``:
 
 1. **Unclaimed Winnings Sweep**: Queries Polymarket Data API (``redeemable=true``) plus
-   any expired SQLite checkpoints and executes gasless batch redemptions via the active
+   any expired PG checkpoints and executes gasless batch redemptions via the active
    :class:`RelayerBackend` so all settled profits return to free USDC collateral.
 2. **Post-Sweep Equity Refresh & Dynamic Risk Rebalance**: Refreshes live wallet equity
    and runs ``rebalance_portfolio_risk`` so every strategy's percentage pool and bet tier
    immediately adapts to the latest bankroll and 24h performance.
-3. **SQLite Telemetry Retention & WAL Truncation**: Prunes old ``market_tape`` (7d) and
-   ``order_events`` (14d), checkpoints WAL (``TRUNCATE``), and verifies integrity.
-4. **Hot Online SQLite Backup**: Creates a consistent daily snapshot in
-   ``<db_dir>/backups/trades-YYYYMMDD.db`` using SQLite's non-blocking Online Backup API
-   and rotates backups older than ``backup_retention_days``.
+3. **PG Telemetry Retention**: Prunes old ``market_tape`` (7d) and ``order_events`` (14d)
+   rows by timestamp (hot/cold archive lives in PG cold tables; no file semantics).
+4. **pg_dump Ledger Backup**: Creates a consistent daily snapshot in
+   ``<backup_dir>/<dbname>-YYYYMMDD.dump`` via ``pg_dump --format=custom`` (subprocess;
+   degrades gracefully to a logged failure when ``pg_dump`` is unavailable) and rotates
+   backups older than ``backup_retention_days``.
 5. **Server Health, Latency & Environment Audit**: Runs ``evaluate_environment`` and
    summarizes any disk/RAM/FD/latency/clock warnings.
 6. **Daily Morning Telegram Briefing**: Sends one concise mobile-friendly 06:00 summary.
@@ -23,7 +24,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sqlite3
+import logging
+import shutil
+import subprocess
 import time
 import urllib.parse
 import urllib.request
@@ -33,10 +36,13 @@ from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from poly_mm.db import resolve_dsn
 from poly_mm.ops.diagnostics import EnvironmentAuditReport, evaluate_environment
 from poly_mm.storage import TradeStore
+
+logger = logging.getLogger(__name__)
 
 DATA_API_POSITIONS_URL = "https://data-api.polymarket.com/v2/positions"
 
@@ -66,9 +72,24 @@ class DailyMaintenanceConfig(BaseModel):
     market_tape_retention_days: int = Field(default=7, ge=1, le=365)
     order_events_retention_days: int = Field(default=14, ge=1, le=365)
 
-    # 4. SQLite hot online backup (retention_days=0 keeps all backups forever)
-    backup_sqlite: bool = True
+    # 4. pg_dump ledger backup (retention_days=0 keeps all backups forever)
+    backup_ledger: bool = True
+    #: Deprecated Phase-1 name for ``backup_ledger``; accepted with a warning
+    #: and mapped onto ``backup_ledger`` so old manifests keep parsing.
+    backup_sqlite: bool | None = None
     backup_retention_days: int = Field(default=0, ge=0, le=3650)
+
+    @model_validator(mode="after")
+    def _deprecate_backup_sqlite(self) -> DailyMaintenanceConfig:
+        if self.backup_sqlite is not None:
+            logger.warning(
+                "DailyMaintenanceConfig.backup_sqlite is deprecated; "
+                "use backup_ledger (SQLite backups are gone, backups are "
+                "pg_dump snapshots now). Mapping value onto backup_ledger."
+            )
+            self.backup_ledger = self.backup_sqlite
+            self.backup_sqlite = None
+        return self
 
     # 5. Server health, latency & environment audit
     run_env_audit: bool = True
@@ -112,7 +133,7 @@ class RedeemSweepResult:
 
 @dataclass(frozen=True, slots=True)
 class BackupResult:
-    """Outcome of the daily SQLite online backup & rotation step."""
+    """Outcome of the daily pg_dump ledger backup & rotation step."""
 
     ok: bool
     backup_path: str | None
@@ -345,12 +366,12 @@ def fetch_redeemable_positions(
 def discover_unclaimed_positions(
     *,
     wallet_address: str | None,
-    db_path: Path | None = None,
+    dsn: str | None = None,
     min_redeem_usdc: float = 0.10,
     proxy_url: str | None = None,
     fetcher: Callable[..., list[RedeemablePosition]] | None = None,
 ) -> tuple[list[RedeemablePosition], list[str]]:
-    """Combine Polymarket Data API redeemable positions + expired SQLite checkpoints."""
+    """Combine Polymarket Data API redeemable positions + expired PG checkpoints."""
     errors: list[str] = []
     merged: dict[str, RedeemablePosition] = {}
 
@@ -366,11 +387,11 @@ def discover_unclaimed_positions(
         except Exception as exc:
             errors.append(f"data_api_positions_query_failed: {exc}")
 
-    # Also include expired SQLite checkpoints with pending_redeem_usdc (safety net)
-    if db_path is not None and db_path.exists():
+    # Also include expired PG checkpoints with pending_redeem_usdc (safety net)
+    if dsn is not None:
         now_ns = int(time.time() * 1_000_000_000)
         grace_ns = 180_000_000_000
-        for ckpt in TradeStore.query_open_position_checkpoints(db_path):
+        for ckpt in TradeStore.query_open_position_checkpoints(dsn):
             win_end = int(ckpt.get("window_end_ns") or 0)
             if win_end <= 0 or (now_ns - win_end) < grace_ns:
                 continue
@@ -386,7 +407,7 @@ def discover_unclaimed_positions(
                     condition_id=cid,
                     size=round(est, 6),
                     estimated_usdc=round(est, 4),
-                    source="sqlite_expired_checkpoint",
+                    source="pg_expired_checkpoint",
                     title=f"{ckpt.get('symbol', '')} {ckpt.get('interval_mins', '')}m",
                 )
 
@@ -397,7 +418,7 @@ async def sweep_unclaimed_redeems(
     *,
     wallet_address: str | None,
     backend: Any | None,
-    db_path: Path | None = None,
+    dsn: str | None = None,
     min_redeem_usdc: float = 0.10,
     batch_size: int = 8,
     proxy_url: str | None = None,
@@ -408,7 +429,7 @@ async def sweep_unclaimed_redeems(
     positions, errors = await asyncio.to_thread(
         discover_unclaimed_positions,
         wallet_address=wallet_address,
-        db_path=db_path,
+        dsn=dsn,
         min_redeem_usdc=min_redeem_usdc,
         proxy_url=proxy_url,
         fetcher=fetcher,
@@ -452,12 +473,12 @@ async def sweep_unclaimed_redeems(
                 tx_hashes.append(str(tx))
             redeemed_count += len(chunk)
             redeemed_usdc += sum(p.estimated_usdc for p in chunk)
-            # Clean any expired SQLite checkpoints matching these redeemed condition IDs
-            if db_path is not None and db_path.exists():
-                for ckpt in TradeStore.query_open_position_checkpoints(db_path):
+            # Clean any expired PG checkpoints matching these redeemed condition IDs
+            if dsn is not None:
+                for ckpt in TradeStore.query_open_position_checkpoints(dsn):
                     if str(ckpt.get("condition_id")) in cids:
                         TradeStore.delete_open_position_checkpoint(
-                            db_path,
+                            dsn,
                             strategy_id=str(ckpt["strategy_id"]),
                             condition_id=str(ckpt["condition_id"]),
                         )
@@ -476,42 +497,62 @@ async def sweep_unclaimed_redeems(
     )
 
 
-def backup_sqlite_ledger(
-    db_path: str | Path,
+def backup_pg_ledger(
+    dsn: str | None = None,
     *,
     backup_dir: str | Path | None = None,
     retention_days: int = 7,
     now_utc: datetime | None = None,
 ) -> BackupResult:
-    """Create a consistent hot online SQLite backup and rotate snapshots older than retention."""
-    src = Path(db_path)
-    if not src.exists():
+    """Create a consistent ``pg_dump --format=custom`` snapshot and rotate old ones.
+
+    Degrades gracefully: a missing ``pg_dump`` binary, an unreachable server, or a
+    nonzero dump exit all produce ``BackupResult(ok=False, error=...)`` instead of
+    raising, so the daily maintenance report records the failure and continues.
+    """
+    import psycopg
+
+    resolved = resolve_dsn(dsn)
+    parts = psycopg.conninfo.conninfo_to_dict(resolved)
+    stem = parts.get("dbname") or "poly_mm"
+    ts = now_utc or datetime.now(UTC)
+    dst_dir = Path(backup_dir) if backup_dir is not None else Path("backups")
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    stamp = ts.strftime("%Y%m%d")
+    dst = dst_dir / f"{stem}-{stamp}.dump"
+    tmp_dst = dst_dir / f".{stem}-{stamp}.dump.tmp"
+
+    pg_dump_bin = shutil.which("pg_dump")
+    if pg_dump_bin is None:
+        logger.error("pg_dump binary not found; ledger backup skipped")
         return BackupResult(
             ok=False,
             backup_path=None,
             size_mb=0.0,
             rotated_count=0,
-            error=f"db not found: {src}",
+            error="pg_dump binary not found on PATH",
         )
-    ts = now_utc or datetime.now(UTC)
-    dst_dir = Path(backup_dir) if backup_dir is not None else (src.parent / "backups")
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    stamp = ts.strftime("%Y%m%d")
-    dst = dst_dir / f"{src.stem}-{stamp}.db"
-    tmp_dst = dst_dir / f".{src.stem}-{stamp}.db.tmp"
 
     try:
         if tmp_dst.exists():
             tmp_dst.unlink()
-        src_conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=10.0)
-        try:
-            dst_conn = sqlite3.connect(tmp_dst, timeout=10.0)
-            try:
-                src_conn.backup(dst_conn)
-            finally:
-                dst_conn.close()
-        finally:
-            src_conn.close()
+        proc = subprocess.run(
+            [pg_dump_bin, "--dbname", resolved, "--format", "custom", "--file", str(tmp_dst)],
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        if proc.returncode != 0:
+            tmp_dst.unlink(missing_ok=True)
+            err = (proc.stderr or proc.stdout or "pg_dump failed").strip()[-400:]
+            logger.error("pg_dump failed: %s", err)
+            return BackupResult(
+                ok=False,
+                backup_path=None,
+                size_mb=0.0,
+                rotated_count=0,
+                error=f"pg_dump exit {proc.returncode}: {err}",
+            )
         tmp_dst.replace(dst)
         size_mb = round(dst.stat().st_size / (1024.0 * 1024.0), 2)
 
@@ -519,7 +560,7 @@ def backup_sqlite_ledger(
         rotated = 0
         if retention_days > 0:
             cutoff_ts = ts.timestamp() - int(retention_days) * 86_400.0
-            for old in dst_dir.glob(f"{src.stem}-*.db"):
+            for old in dst_dir.glob(f"{stem}-*.dump"):
                 if old == dst:
                     continue
                 try:
@@ -536,8 +577,8 @@ def backup_sqlite_ledger(
             rotated_count=rotated,
         )
     except Exception as exc:
-        if tmp_dst.exists():
-            tmp_dst.unlink(missing_ok=True)
+        tmp_dst.unlink(missing_ok=True)
+        logger.error("ledger backup failed: %s", exc)
         return BackupResult(
             ok=False,
             backup_path=None,
@@ -547,17 +588,15 @@ def backup_sqlite_ledger(
         )
 
 
-def cleanup_stale_checkpoints(db_path: Path, *, max_age_hours: float = 24.0) -> int:
+def cleanup_stale_checkpoints(dsn: str | None, *, max_age_hours: float = 24.0) -> int:
     """Delete orphaned open_positions_checkpoint rows whose windows expired > max_age_hours ago."""
-    if not db_path.exists():
-        return 0
     cutoff_ns = int((time.time() - max(1.0, max_age_hours) * 3600.0) * 1_000_000_000)
     removed = 0
-    for ckpt in TradeStore.query_open_position_checkpoints(db_path):
+    for ckpt in TradeStore.query_open_position_checkpoints(dsn):
         win_end = int(ckpt.get("window_end_ns") or 0)
         if 0 < win_end < cutoff_ns:
             TradeStore.delete_open_position_checkpoint(
-                db_path,
+                dsn,
                 strategy_id=str(ckpt["strategy_id"]),
                 condition_id=str(ckpt["condition_id"]),
             )
@@ -568,7 +607,7 @@ def cleanup_stale_checkpoints(db_path: Path, *, max_age_hours: float = 24.0) -> 
 async def run_daily_maintenance(
     *,
     config: DailyMaintenanceConfig,
-    db_path: Path | None,
+    dsn: str | None,
     manifest_path: Path | None = None,
     service_name: str = "poly-mm.service",
     wallet_address: str | None = None,
@@ -594,7 +633,7 @@ async def run_daily_maintenance(
         sweep_res = await sweep_unclaimed_redeems(
             wallet_address=wallet_address,
             backend=relayer_backend,
-            db_path=db_path,
+            dsn=dsn,
             min_redeem_usdc=config.min_redeem_usdc,
             batch_size=config.redeem_batch_size,
             proxy_url=proxy_url,
@@ -634,14 +673,14 @@ async def run_daily_maintenance(
     stale_cleaned = 0
     archive_res: dict[str, Any] | None = None
     prune_res: dict[str, Any] | None = None
-    if db_path is not None and db_path.exists():
+    if dsn is not None:
         if not dry_run:
-            stale_cleaned = await asyncio.to_thread(cleanup_stale_checkpoints, db_path)
+            stale_cleaned = await asyncio.to_thread(cleanup_stale_checkpoints, dsn)
         if config.archive_cold_telemetry and not dry_run:
             try:
                 archive_res = await asyncio.to_thread(
                     TradeStore.archive_cold_telemetry,
-                    db_path,
+                    dsn,
                     market_tape_hot_days=config.market_tape_retention_days,
                     order_events_hot_days=config.order_events_retention_days,
                     wal_truncate=True,
@@ -652,7 +691,7 @@ async def run_daily_maintenance(
             try:
                 prune_res = await asyncio.to_thread(
                     TradeStore.prune_old_telemetry,
-                    db_path,
+                    dsn,
                     market_tape_days=config.market_tape_retention_days,
                     order_events_days=config.order_events_retention_days,
                     wal_truncate=True,
@@ -660,16 +699,16 @@ async def run_daily_maintenance(
             except Exception as exc:
                 errors.append(f"telemetry_prune_failed: {exc}")
 
-    # Step 4: Hot online SQLite backup & rotation
+    # Step 4: pg_dump ledger backup & rotation
     backup_res: BackupResult | None = None
-    if config.backup_sqlite and db_path is not None and db_path.exists() and not dry_run:
+    if config.backup_ledger and dsn is not None and not dry_run:
         backup_res = await asyncio.to_thread(
-            backup_sqlite_ledger,
-            db_path,
+            backup_pg_ledger,
+            dsn,
             retention_days=config.backup_retention_days,
         )
         if not backup_res.ok and backup_res.error:
-            errors.append(f"sqlite_backup_failed: {backup_res.error}")
+            errors.append(f"pg_backup_failed: {backup_res.error}")
 
     # Step 5: Environment health & latency audit
     env_audit: EnvironmentAuditReport | None = None
@@ -678,7 +717,7 @@ async def run_daily_maintenance(
             env_audit = await asyncio.to_thread(
                 evaluate_environment,
                 manifest_path=manifest_path,
-                db_path=db_path,
+                dsn=dsn,
                 service_name=service_name,
                 include_latency=True,
                 latency_samples=config.audit_latency_samples,
@@ -707,11 +746,11 @@ async def run_daily_maintenance(
         errors=errors,
     )
 
-    if db_path is not None and not dry_run:
+    if dsn is not None and not dry_run:
         try:
             await asyncio.to_thread(
                 TradeStore.record_maintenance_run,
-                db_path,
+                dsn,
                 report.to_dict(),
             )
         except Exception:
@@ -726,7 +765,7 @@ __all__ = [
     "DailyMaintenanceReport",
     "RedeemSweepResult",
     "RedeemablePosition",
-    "backup_sqlite_ledger",
+    "backup_pg_ledger",
     "cleanup_stale_checkpoints",
     "discover_unclaimed_positions",
     "fetch_redeemable_positions",

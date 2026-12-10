@@ -15,8 +15,8 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import random
-import sqlite3
 import statistics
 import sys
 from collections import defaultdict
@@ -25,19 +25,20 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import psycopg
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from poly_mm.config import StrategyParams, load_params  # noqa: E402
+from poly_mm.db import connect as pg_connect  # noqa: E402
+from poly_mm.db import resolve_dsn  # noqa: E402
 from poly_mm.sizing import BankrollTracker, compute_dynamic_sizing  # noqa: E402
 
 BJ_TZ = timezone(timedelta(hours=8))
-DEFAULT_SNAPSHOT_DB = Path(
-    "/Users/elysioneins/.gemini/antigravity-cli/brain/"
-    "7ff9596d-40d0-4f7a-b2a0-6f9e5de7e87a/scratch/live_trades_snapshot.db"
-)
+DEFAULT_SNAPSHOT_DSN = os.environ.get("PREDICT_SNAPSHOT_DSN") or resolve_dsn(None)
 DEFAULT_CANARY_CFG = REPO_ROOT / "config/research/btc_5m_v5_live_canary.json"
 
 
@@ -155,18 +156,14 @@ def _print_slice_table(title: str, groups: list[tuple[str, list[LiveTradeRecord]
 
 
 def audit_live_snapshot(
-    db_path: Path,
+    dsn: str | None,
 ) -> tuple[list[LiveTradeRecord], list[float], list[float], dict[str, Any]]:
-    """Run full empirical audit on live_trades_snapshot.db and return trade pools."""
-    if not db_path.exists():
-        msg = f"Snapshot DB not found: {db_path}"
-        raise FileNotFoundError(msg)
-
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
-    conn.row_factory = sqlite3.Row
+    """Run full empirical audit on the live snapshot ledger and return trade pools."""
+    conn = pg_connect(resolve_dsn(dsn))
+    conn.row_factory = psycopg.rows.dict_row
     try:
         print("=" * 96)
-        print(f"SECTION 1: FULL EMPIRICAL AUDIT OF LIVE SNAPSHOT ({db_path.name})")
+        print(f"SECTION 1: FULL EMPIRICAL AUDIT OF LIVE SNAPSHOT ({resolve_dsn(dsn)})")
         print("=" * 96)
 
         # 1A. Strategy-level overview
@@ -209,7 +206,7 @@ def audit_live_snapshot(
             )
 
         # Build enriched BTC 5m trade records (Legacy + POLY-MM-BTC5M)
-        fills_by_key: dict[tuple[str, str], list[sqlite3.Row]] = defaultdict(list)
+        fills_by_key: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
         for f in conn.execute(
             "SELECT * FROM fills WHERE mode='LIVE' AND symbol='BTC' AND interval_mins=5 ORDER BY id"
         ):
@@ -383,7 +380,7 @@ def audit_live_snapshot(
                 float(r["latency_ms"])
                 for r in conn.execute(
                     "SELECT latency_ms FROM order_events "
-                    "WHERE event_type = ? AND latency_ms IS NOT NULL",
+                    "WHERE event_type = %s AND latency_ms IS NOT NULL",
                     (et,),
                 )
             ]
@@ -1075,7 +1072,12 @@ def main() -> int:
             "BTC 5m v5-Chop live audit, realistic-latency ablation, and Monte Carlo compounding"
         )
     )
-    parser.add_argument("--db", type=Path, default=DEFAULT_SNAPSHOT_DB, help="Live snapshot DB")
+    parser.add_argument(
+        "--db",
+        type=str,
+        default=None,
+        help="Ledger DSN (default: PREDICT_SNAPSHOT_DSN / POLY_MM_PG_DSN / local dev PG)",
+    )
     parser.add_argument("--canary", type=Path, default=DEFAULT_CANARY_CFG, help="Canary JSON")
     parser.add_argument("--paths", type=int, default=5000, help="Monte Carlo paths (default 5000)")
     parser.add_argument("--skip-backtest", action="store_true", help="Skip 201-window OOS replay")
@@ -1090,7 +1092,7 @@ def main() -> int:
             "soft_sl_opp_price": 0.74,
         }
     )
-    _, live_clean_sh, live_adv_sh, _ = audit_live_snapshot(args.db)
+    _, live_clean_sh, live_adv_sh, _ = audit_live_snapshot(args.db or DEFAULT_SNAPSHOT_DSN)
     oos = {} if args.skip_backtest else run_oos_ablation(base_params)
     candidates = build_candidates(base_params, oos)
     print_sizing_ladders(candidates)

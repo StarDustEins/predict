@@ -17,8 +17,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import random
-import sqlite3
 import statistics
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -28,6 +28,8 @@ from typing import Any
 from poly_mm.chop_regime import ChopRegimeMonitor
 from poly_mm.config import StrategyParams, load_params
 from poly_mm.cross_asset import CrossAssetConfirmMonitor
+from poly_mm.db import connect as pg_connect
+from poly_mm.db import resolve_dsn
 from poly_mm.ma_regime import NS_PER_SEC, MultiTimeframeMAEngine, OHLCBar
 from poly_mm.pricing import (
     RollingSubsampledVolEstimator,
@@ -53,9 +55,10 @@ BJ_TZ = timezone(timedelta(hours=8))
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = REPO_ROOT / "config/btc_5m_compounding_ma_merge.json"
 DEFAULT_NOV29_KLINES_PATH = Path("/tmp/poly_mm_ma_klines_nov29.json")
-DEFAULT_SECONDARY_DBS = (
-    Path("/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/macmini-tonight-20261129T1710Z.sqlite3"),
-    Path("/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/macmini-overnight-20261130T0037Z.sqlite3"),
+# Live-series datasets are PG schemas now; provide one DSN per recorded series
+# via POLY_MM_LIVE_SERIES_DSNS (comma-separated). Empty -> recorded replay disabled.
+DEFAULT_SECONDARY_DSNS: tuple[str, ...] = tuple(
+    d for d in os.environ.get("POLY_MM_LIVE_SERIES_DSNS", "").split(",") if d.strip()
 )
 
 
@@ -95,7 +98,7 @@ class WindowOutcome:
 
 
 def load_recorded_dataset(
-    db_paths: tuple[Path, ...] = DEFAULT_SECONDARY_DBS,
+    dsns: tuple[str, ...] = DEFAULT_SECONDARY_DSNS,
 ) -> RecordedDataset:
     """Load unique resolved BTC 5m windows, 1s Polymarket L1 CLOB, and aligned BTC+ETH 1s spot."""
     win_meta: dict[str, tuple[int, int, Outcome]] = {}
@@ -103,11 +106,8 @@ def load_recorded_dataset(
     btc_1s: dict[int, tuple[float, float, float, float, float]] = {}
     eth_1s: dict[int, tuple[float, float, float, float, float]] = {}
 
-    for db in db_paths:
-        if not db.exists():
-            msg = f"Dataset sqlite not found: {db}"
-            raise FileNotFoundError(msg)
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    for dsn in dsns:
+        con = pg_connect(resolve_dsn(dsn))
         for slug, s_ep, e_ep, up_won in con.execute(
             "SELECT slug, start_epoch, end_epoch, up_won FROM windows "
             "WHERE symbol='BTC' AND horizon_min=5 AND up_won IS NOT NULL"
@@ -117,7 +117,7 @@ def load_recorded_dataset(
 
         for sym, target in (("BTCUSDT", btc_1s), ("ETHUSDT", eth_1s)):
             for (pl,) in con.execute(
-                "SELECT payload FROM feed_events WHERE kind='spot_1s' AND symbol=?",
+                "SELECT payload FROM feed_events WHERE kind='spot_1s' AND symbol=%s",
                 (sym,),
             ):
                 d = json.loads(pl)

@@ -29,7 +29,6 @@ import math
 import multiprocessing as mp
 import os
 import random
-import sqlite3
 import statistics
 from collections import defaultdict, deque
 from concurrent.futures import ProcessPoolExecutor
@@ -39,67 +38,31 @@ from itertools import product
 from pathlib import Path
 from typing import Literal
 
+from poly_mm.db import connect as pg_connect
+from poly_mm.db import resolve_dsn
+
 Outcome = Literal["Up", "Down"]
 FillMode = Literal["strict", "bid_clear"]
 EntryMode = Literal["maker", "taker", "hybrid_tiered", "hybrid_fallback"]
 SizingMode = Literal["flat", "equal_risk", "kelly_cap"]
 
-NOV_DB_PATHS: tuple[tuple[str, Path], ...] = (
-    (
-        "fresh_audit",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/research/"
-            "macmini-20261130-v316/fresh_audit.sqlite3"
-        ),
-    ),
-    (
-        "reactive_paper_slim",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/research/"
-            "macmini-20261130-non-almach/reactive_paper_slim.sqlite3"
-        ),
-    ),
-    (
-        "macmini-tonight",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-            "macmini-tonight-20261129T1710Z.sqlite3"
-        ),
-    ),
-    (
-        "macmini-overnight",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-            "macmini-overnight-20261130T0037Z.sqlite3"
-        ),
-    ),
-    (
-        "macmini-1218Z-tape",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-            "macmini-20261129T1218Z-tape.sqlite3"
-        ),
-    ),
-    (
-        "look-1128",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-            "look-20261128T111220Z.sqlite3"
-        ),
-    ),
-    (
-        "pareto-1128",
-        Path(
-            "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-            "pareto-20261128T094354Z.sqlite3"
-        ),
-    ),
-)
 
-GCP_DB_PATH = Path(
-    "/Users/elysioneins/.gemini/antigravity-cli/brain/"
-    "684707ea-c305-4eae-be5f-46432f759e02/scratch/gcp_live.db"
-)
+# Recorded live-series datasets are PG schemas now; provide ``label=dsn`` pairs via
+# POLY_MM_LIVE_SERIES_DSNS (comma-separated). Empty -> archives skipped.
+def _live_series_dsns() -> tuple[tuple[str, str], ...]:
+    out: list[tuple[str, str]] = []
+    for item in os.environ.get("POLY_MM_LIVE_SERIES_DSNS", "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        label, _, dsn = item.partition("=")
+        out.append((label.strip() or f"series{len(out)}", dsn.strip()))
+    return tuple(out)
+
+
+NOV_DSNS: tuple[tuple[str, str], ...] = _live_series_dsns()
+
+GCP_DSN = os.environ.get("PREDICT_SNAPSHOT_DSN") or resolve_dsn(None)
 
 SESSIONS: tuple[str, ...] = (
     "S1_Nov28_29AM",
@@ -448,16 +411,13 @@ def load_asset_windows(
     ] = {}
     counts_by_db: dict[str, int] = {}
 
-    for label, db_path in NOV_DB_PATHS:
-        if not db_path.exists():
-            counts_by_db[label] = 0
-            continue
-        con = sqlite3.connect(str(db_path))
+    for label, dsn in NOV_DSNS:
+        con = pg_connect(resolve_dsn(dsn))
         cur = con.cursor()
         wins: dict[str, tuple[int, Outcome]] = {}
         for slug, s_ep, up_won in cur.execute(
             "SELECT slug, start_epoch, up_won FROM windows "
-            "WHERE symbol=? AND horizon_min=15 AND up_won IS NOT NULL",
+            "WHERE symbol=%s AND horizon_min=15 AND up_won IS NOT NULL",
             (symbol,),
         ):
             wins[slug] = (int(s_ep), "Up" if int(up_won) == 1 else "Down")
@@ -465,7 +425,7 @@ def load_asset_windows(
         tmap: dict[str, list[tuple[float, float, float, float, float]]] = defaultdict(list)
         for slug, ts, yb, ya, nb, na in cur.execute(
             "SELECT slug, ts, yes_bid, yes_ask, no_bid, no_ask FROM decision_tape "
-            "WHERE symbol=? AND horizon_min=15 ORDER BY ts",
+            "WHERE symbol=%s AND horizon_min=15 ORDER BY ts",
             (symbol,),
         ):
             meta = wins.get(slug)
@@ -499,8 +459,8 @@ def load_asset_windows(
                 raw_by_ep[s_ep] = (slug, winner, label, tks)
         counts_by_db[label] = n_ok
 
-    if include_gcp and symbol == "BTC" and GCP_DB_PATH.exists():
-        con = sqlite3.connect(str(GCP_DB_PATH))
+    if include_gcp and symbol == "BTC":
+        con = pg_connect(resolve_dsn(GCP_DSN))
         cur = con.cursor()
         wr: dict[str, Outcome] = {}
         for cid, w in cur.execute(

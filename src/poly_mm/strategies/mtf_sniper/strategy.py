@@ -15,6 +15,7 @@ from poly_mm.strategies.base import BasePolymarketStrategy
 class MtfSniperStrategy(BasePolymarketStrategy):
     """Multi-timeframe trend & settlement-countdown directional sniper strategy."""
 
+    STRATEGY_VERSION: ClassVar[str] = "2.0.0"
     STRATEGY_TYPE: ClassVar[str] = "mtf_sniper"
     DEFAULT_LABEL: ClassVar[str] = "Sniper"
     REQUIRES_BINANCE_FEED: ClassVar[bool] = True

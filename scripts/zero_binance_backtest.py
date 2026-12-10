@@ -17,29 +17,28 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import sqlite3
+import os
 import statistics
 from collections import defaultdict, deque
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal
 
+from poly_mm.db import connect as pg_connect
+from poly_mm.db import resolve_dsn
+
 Outcome = Literal["Up", "Down"]
 FillMode = Literal["strict", "bid_clear"]
 CancelMode = Literal["sticky", "defensive", "hyper"]
 
-DEFAULT_NOV29_DB = Path(
-    "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-    "macmini-tonight-20261129T1710Z.sqlite3"
-)
-DEFAULT_NOV30_DB = Path(
-    "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-    "macmini-overnight-20261130T0037Z.sqlite3"
-)
-DEFAULT_DEC7_DB = Path(
-    "/Users/elysioneins/.gemini/antigravity-cli/brain/"
-    "7ff9596d-40d0-4f7a-b2a0-6f9e5de7e87a/scratch/morning_live.db"
-)
+# Live-series datasets are PG schemas now; provide DSNs via POLY_MM_LIVE_SERIES_DSNS
+# (comma-separated: nov29, nov30) and POLY_MM_DEC7_DSN. Empty/None -> dataset skipped.
+_LIVE_SERIES_DSNS: list[str] = [
+    d for d in os.environ.get("POLY_MM_LIVE_SERIES_DSNS", "").split(",") if d.strip()
+]
+DEFAULT_NOV29_DSN: str | None = _LIVE_SERIES_DSNS[0] if len(_LIVE_SERIES_DSNS) > 0 else None
+DEFAULT_NOV30_DSN: str | None = _LIVE_SERIES_DSNS[1] if len(_LIVE_SERIES_DSNS) > 1 else None
+DEFAULT_DEC7_DSN: str | None = os.environ.get("POLY_MM_DEC7_DSN") or None
 
 LATENCY_SWEEP: tuple[tuple[float, float], ...] = (
     (0.0, 0.0),
@@ -244,21 +243,21 @@ def _post_only_bid_peg(bid: float, ask: float, offset_ticks: int, tick: float) -
 
 def load_nov_windows(
     horizon_min: int,
-    nov29_path: Path | None = DEFAULT_NOV29_DB,
-    nov30_path: Path | None = DEFAULT_NOV30_DB,
+    nov29_dsn: str | None = DEFAULT_NOV29_DSN,
+    nov30_dsn: str | None = DEFAULT_NOV30_DSN,
     dataset_label: str = "nov29_30",
 ) -> list[MarketWindow]:
     """Load deduplicated Nov 29-30 1s Polymarket L1 windows (100% Zero-Binance)."""
     by_slug: dict[str, tuple[Outcome, float, list[Tick]]] = {}
-    for db_path in (nov29_path, nov30_path):
-        if db_path is None or not db_path.exists():
+    for dsn in (nov29_dsn, nov30_dsn):
+        if dsn is None:
             continue
-        con = sqlite3.connect(str(db_path))
+        con = pg_connect(resolve_dsn(dsn))
         cur = con.cursor()
         wins: dict[str, tuple[float, float, Outcome]] = {}
         for slug, start_ep, end_ep, up_won in cur.execute(
             "SELECT slug, start_epoch, end_epoch, up_won FROM windows "
-            "WHERE symbol='BTC' AND horizon_min=? AND up_won IS NOT NULL",
+            "WHERE symbol='BTC' AND horizon_min=%s AND up_won IS NOT NULL",
             (horizon_min,),
         ):
             wins[slug] = (float(start_ep), float(end_ep), "Up" if int(up_won) == 1 else "Down")
@@ -266,7 +265,7 @@ def load_nov_windows(
         ticks_by_slug: dict[str, list[Tick]] = defaultdict(list)
         for slug, ts, yb, ya, nb, na in cur.execute(
             "SELECT slug, ts, yes_bid, yes_ask, no_bid, no_ask FROM decision_tape "
-            "WHERE symbol='BTC' AND horizon_min=? ORDER BY ts",
+            "WHERE symbol='BTC' AND horizon_min=%s ORDER BY ts",
             (horizon_min,),
         ):
             meta = wins.get(slug)
@@ -318,17 +317,17 @@ def load_nov_windows(
 
 def load_dec7_windows(
     horizon_min: int,
-    dec7_path: Path = DEFAULT_DEC7_DB,
+    dec7_dsn: str | None = DEFAULT_DEC7_DSN,
 ) -> list[MarketWindow]:
-    """Load Dec 7 morning_live.db 1s Polymarket L1 windows (100% Zero-Binance)."""
-    if not dec7_path.exists():
+    """Load Dec 7 morning_live 1s Polymarket L1 windows (100% Zero-Binance)."""
+    if dec7_dsn is None:
         return []
-    con = sqlite3.connect(str(dec7_path))
+    con = pg_connect(resolve_dsn(dec7_dsn))
     cur = con.cursor()
     winners: dict[str, Outcome] = {}
     for cid, w in cur.execute(
         "SELECT DISTINCT condition_id, winner FROM window_results "
-        "WHERE symbol='BTC' AND interval_mins=? AND winner IN ('Up', 'Down')",
+        "WHERE symbol='BTC' AND interval_mins=%s AND winner IN ('Up', 'Down')",
         (horizon_min,),
     ):
         winners[cid] = "Up" if w == "Up" else "Down"
@@ -338,7 +337,7 @@ def load_dec7_windows(
     first_ts_by_cid: dict[str, int] = {}
     for cid, ts_ms, t_rel, ub, ua, db, da in cur.execute(
         "SELECT condition_id, ts_ms, t_rel, up_bid, up_ask, dn_bid, dn_ask "
-        "FROM market_tape WHERE symbol='BTC' AND interval_mins=? ORDER BY ts_ms",
+        "FROM market_tape WHERE symbol='BTC' AND interval_mins=%s ORDER BY ts_ms",
         (horizon_min,),
     ):
         if cid not in winners:

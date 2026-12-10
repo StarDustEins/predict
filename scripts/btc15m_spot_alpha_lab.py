@@ -21,7 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import sqlite3
+import os
 import statistics
 from collections import defaultdict, deque
 from dataclasses import asdict, dataclass, replace
@@ -33,43 +33,19 @@ import pyarrow.parquet as pq
 from scipy.special import erf
 from scipy.stats import t as student_t
 
+from poly_mm.db import connect as pg_connect
+from poly_mm.db import resolve_dsn
+
 Outcome = Literal["Up", "Down"]
 FillMode = Literal["strict", "bid_clear"]
 
-NOV_DBS: tuple[Path, ...] = (
-    Path(
-        "/Users/elysioneins/orca/workspaces/predict/predict/data/research/"
-        "macmini-20261130-v316/fresh_audit.sqlite3"
-    ),
-    Path(
-        "/Users/elysioneins/orca/workspaces/predict/predict/data/research/"
-        "macmini-20261130-non-almach/reactive_paper_slim.sqlite3"
-    ),
-    Path(
-        "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-        "macmini-tonight-20261129T1710Z.sqlite3"
-    ),
-    Path(
-        "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-        "macmini-overnight-20261130T0037Z.sqlite3"
-    ),
-    Path(
-        "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-        "macmini-20261129T1218Z-tape.sqlite3"
-    ),
-    Path(
-        "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-        "look-20261128T111220Z.sqlite3"
-    ),
-    Path(
-        "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-        "pareto-20261128T094354Z.sqlite3"
-    ),
+# Recorded live-series datasets are PG schemas now; provide one DSN per series via
+# POLY_MM_LIVE_SERIES_DSNS (comma-separated, any order). Empty -> archives skipped.
+NOV_DSNS: tuple[str, ...] = tuple(
+    d for d in os.environ.get("POLY_MM_LIVE_SERIES_DSNS", "").split(",") if d.strip()
 )
-GCP_LIVE_DB = Path(
-    "/Users/elysioneins/.gemini/antigravity-cli/brain/"
-    "684707ea-c305-4eae-be5f-46432f759e02/scratch/gcp_live.db"
-)
+
+GCP_LIVE_DSN = os.environ.get("PREDICT_SNAPSHOT_DSN") or resolve_dsn(None)
 BTC_1M_PARQUET = Path("/Users/elysioneins/orca/workspaces/predict/predict/data/btc_1m.parquet")
 
 LATENCY_SWEEP: tuple[tuple[float, float], ...] = (
@@ -334,11 +310,9 @@ def load_live_datasets() -> tuple[list[MarketWindow], list[MarketWindow], list[M
     max_pq = max(pq_close)
 
     # Deduplicate Nov 28-30 across all 7 SQLite DBs by start_epoch (richest stream >=30 ticks)
-    best_win: dict[int, tuple[int, Path, str, float, float, Outcome]] = {}
-    for db_path in NOV_DBS:
-        if not db_path.exists():
-            continue
-        con = sqlite3.connect(str(db_path))
+    best_win: dict[int, tuple[int, str, str, float, float, Outcome]] = {}
+    for dsn in NOV_DSNS:
+        con = pg_connect(resolve_dsn(dsn))
         for se, ee, slug, uw, cnt in con.execute(
             "SELECT w.start_epoch, w.end_epoch, w.slug, w.up_won, COUNT(d.ts) "
             "FROM windows w JOIN decision_tape d "
@@ -350,7 +324,7 @@ def load_live_datasets() -> tuple[list[MarketWindow], list[MarketWindow], list[M
             if se_i not in best_win or cnt > best_win[se_i][0]:
                 best_win[se_i] = (
                     int(cnt),
-                    db_path,
+                    dsn,
                     str(slug),
                     float(se),
                     float(ee),
@@ -358,7 +332,7 @@ def load_live_datasets() -> tuple[list[MarketWindow], list[MarketWindow], list[M
                 )
         con.close()
 
-    by_db: dict[Path, list[tuple[int, str, float, float, Outcome]]] = defaultdict(list)
+    by_db: dict[str, list[tuple[int, str, float, float, Outcome]]] = defaultdict(list)
     for se_i, info in best_win.items():
         by_db[info[1]].append((se_i, info[2], info[3], info[4], info[5]))
 
@@ -367,10 +341,10 @@ def load_live_datasets() -> tuple[list[MarketWindow], list[MarketWindow], list[M
     ] = []
     tape_1m_close: dict[int, float] = {}
 
-    for db_path, items in by_db.items():
-        con = sqlite3.connect(str(db_path))
+    for dsn, items in by_db.items():
+        con = pg_connect(resolve_dsn(dsn))
         slugs = {it[1]: it for it in items}
-        ph = ",".join("?" for _ in slugs)
+        ph = ",".join("%s" for _ in slugs)
         t_map: dict[str, list[tuple]] = defaultdict(list)
         for row in con.execute(
             f"SELECT slug, ts, spot_now, spot_open, yes_bid, yes_ask, no_bid, no_ask "
@@ -509,7 +483,7 @@ def load_live_datasets() -> tuple[list[MarketWindow], list[MarketWindow], list[M
         )
 
     # Dec 7 gcp_live.db (explicitly audit FULL_SPOT vs PARTIAL_SPOT vs BOOK_ONLY)
-    con = sqlite3.connect(str(GCP_LIVE_DB))
+    con = pg_connect(resolve_dsn(GCP_LIVE_DSN))
     winners = {
         c: ("Up" if w == "Up" else "Down")
         for c, w in con.execute(

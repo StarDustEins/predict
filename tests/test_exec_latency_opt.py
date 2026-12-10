@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import base64
 import gc
-import sqlite3
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -320,11 +318,11 @@ def test_pre_submit_guard_blocks_near_threshold_burst_and_rounding_cliff() -> No
 
 def test_requote_inflight_fill_after_fair_drop_records_adverse_and_telemetry(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    pg_dsn: str,
 ) -> None:
     """Reproduces BTC5M-258: requote cancel swept after p_fair drops below fill_px -> adverse=1."""
-    db_path = tmp_path / "lat_test.db"
-    store = TradeStore(db_path)
+    db_path = pg_dsn
+    store = TradeStore(pg_dsn)
     params = StrategyParams(record_market_tape=True, tg_notify_fills=False)
     engine, strat, ctx, up_inst, _dn_inst, submitted, _canceled = _build_registered_live_strategy(
         monkeypatch, params, strategy_id_str="BUY-ONLY-LAT-2"
@@ -379,16 +377,20 @@ def test_requote_inflight_fill_after_fair_drop_records_adverse_and_telemetry(
             )
         )
         store.flush()
-        conn = sqlite3.connect(db_path)
-        fill_row = conn.execute(
-            "SELECT adverse_inflight FROM fills WHERE order_id = ?", (cid,)
-        ).fetchone()
-        ev_row = conn.execute(
-            "SELECT adverse_inflight, reason FROM order_events "
-            "WHERE order_id = ? AND event_type = 'FILLED'",
-            (cid,),
-        ).fetchone()
-        conn.close()
+        from poly_mm import db as _db
+
+        conn = _db.connect(db_path)
+        try:
+            fill_row = conn.execute(
+                "SELECT adverse_inflight FROM fills WHERE order_id = %s", (cid,)
+            ).fetchone()
+            ev_row = conn.execute(
+                "SELECT adverse_inflight, reason FROM order_events "
+                "WHERE order_id = %s AND event_type = 'FILLED'",
+                (cid,),
+            ).fetchone()
+        finally:
+            conn.close()
         assert fill_row == (1,)
         assert ev_row == (1, "requote")
     finally:
@@ -398,11 +400,11 @@ def test_requote_inflight_fill_after_fair_drop_records_adverse_and_telemetry(
 
 def test_pre_accept_cancel_wait_persisted_on_cancel_sent_event(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    pg_dsn: str,
 ) -> None:
     """CANCEL_SENT flushed from CANCEL_QUEUED records exact pre-accept wait latency_ms."""
-    db_path = tmp_path / "cq_wait.db"
-    store = TradeStore(db_path)
+    db_path = pg_dsn
+    store = TradeStore(pg_dsn)
     params = StrategyParams(record_market_tape=True)
     engine, strat, ctx, up_inst, _dn_inst, submitted, _canceled = _build_registered_live_strategy(
         monkeypatch, params, strategy_id_str="BUY-ONLY-LAT-3"
@@ -434,12 +436,16 @@ def test_pre_accept_cancel_wait_persisted_on_cancel_sent_event(
             )
         )
         store.flush()
-        conn = sqlite3.connect(db_path)
-        rows = conn.execute(
-            "SELECT event_type, latency_ms FROM order_events WHERE order_id = ? ORDER BY id",
-            (cid,),
-        ).fetchall()
-        conn.close()
+        from poly_mm import db as _db
+
+        conn = _db.connect(db_path)
+        try:
+            rows = conn.execute(
+                "SELECT event_type, latency_ms FROM order_events WHERE order_id = %s ORDER BY id",
+                (cid,),
+            ).fetchall()
+        finally:
+            conn.close()
         by_type = dict(rows)
         assert by_type["ACCEPTED"] == pytest.approx(1100.0)
         assert by_type["CANCEL_SENT"] == pytest.approx(900.0)

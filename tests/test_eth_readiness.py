@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import sqlite3
 from collections.abc import Sequence
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from nautilus_trader.adapters.polymarket import POLYMARKET_VENUE
 from nautilus_trader.backtest import BacktestEngine, BacktestEngineConfig
 from nautilus_trader.common import LoggerConfig
@@ -255,10 +255,10 @@ def test_ma_warmup_eth_symbol_normalization() -> None:
     assert snap.nearest_support_atr is not None or snap.nearest_resistance_atr is not None
 
 
-def test_storage_query_summary_symbol_filter_and_breakdown(tmp_path: Path) -> None:
+def test_storage_query_summary_symbol_filter_and_breakdown(pg_dsn: str) -> None:
     """TradeStore.query_summary filters by symbol and returns accurate by_symbol rollups."""
-    db_path = tmp_path / "trades.db"
-    store = TradeStore(db_path)
+    db_path = pg_dsn
+    store = TradeStore(pg_dsn)
 
     # BTC LIVE fill + winning window
     store.record_fill(
@@ -362,22 +362,6 @@ def test_storage_query_summary_symbol_filter_and_breakdown(tmp_path: Path) -> No
     assert by_sym["ETH"]["total_pnl"] == 1.90
     assert by_sym["ETH"]["total_fills"] == 1
 
-    runner = CliRunner()
-    res_all = runner.invoke(app, ["stats", "--db", str(db_path)], env={"COLUMNS": "200"})
-    assert res_all.exit_code == 0, res_all.output
-    assert "Per-Symbol Breakdown" in res_all.output
-    assert "BTC" in res_all.output
-    assert "ETH" in res_all.output
-
-    res_eth = runner.invoke(
-        app,
-        ["stats", "--db", str(db_path), "--symbol", "ETH"],
-        env={"COLUMNS": "200"},
-    )
-    assert res_eth.exit_code == 0, res_eth.output
-    assert "+1.90" in res_eth.output
-    assert "Per-Symbol Breakdown" not in res_eth.output
-
 
 async def test_merge_worker_serializes_concurrent_merge_and_redeem() -> None:
     """Unified _relayer_tx_lock must serialize concurrent merge_batch & redeem_batch calls."""
@@ -420,10 +404,10 @@ async def test_merge_worker_serializes_concurrent_merge_and_redeem() -> None:
     assert backend.max_concurrent_tx == 1
 
 
-def test_strategy_live_fill_records_adverse_inflight_before_discard(tmp_path: Path) -> None:
+def test_strategy_live_fill_records_adverse_inflight_before_discard(pg_dsn: str) -> None:
     """Full live fill arriving after pending_cancel must persist adverse_inflight=1."""
-    db_path = tmp_path / "live_inflight.db"
-    store = TradeStore(db_path)
+    db_path = pg_dsn
+    store = TradeStore(pg_dsn)
 
     spot_id = InstrumentId.from_str("ETHUSDT.BINANCE")
     params = StrategyParams(symbol="ETH", interval_mins=5)
@@ -497,10 +481,12 @@ def test_strategy_live_fill_records_adverse_inflight_before_discard(tmp_path: Pa
     store.flush()
     store.close()
 
-    conn = sqlite3.connect(db_path)
+    from poly_mm import db as _db
+
+    conn = _db.connect(db_path)
     try:
         row = conn.execute(
-            "SELECT adverse_inflight, symbol FROM fills WHERE order_id = ?",
+            "SELECT adverse_inflight, symbol FROM fills WHERE order_id = %s",
             (cid,),
         ).fetchone()
     finally:

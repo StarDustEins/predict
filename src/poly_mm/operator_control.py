@@ -1,4 +1,4 @@
-"""Shared pause / resume / demote / promote / quota control for one SQLite risk row.
+"""Shared pause / resume / demote / promote / quota control for one PG risk row.
 
 The web API only writes ``strategy_risk_state``. The trading process applies
 pause and resume from that row inside the existing portfolio rebalance. Telegram
@@ -7,13 +7,14 @@ calls the same write, then applies the same in-process transition immediately.
 
 from __future__ import annotations
 
-import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
+import psycopg
+
+from poly_mm.db import connect as pg_connect
 from poly_mm.risk_allocator import BetSizeMode, PersistedRiskState, RiskTier
 from poly_mm.storage import TradeStore
 from poly_mm.telegram import format_operator_control_card
@@ -79,9 +80,9 @@ def _now_utc() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _connect_rw(db_path: str | Path) -> sqlite3.Connection:
-    TradeStore.ensure_risk_tables(db_path)
-    return sqlite3.connect(Path(db_path), timeout=5.0)
+def _connect_rw(dsn: str | None) -> psycopg.Connection:
+    TradeStore.ensure_risk_tables(dsn)
+    return pg_connect(dsn)
 
 
 def _is_blocked_tier(tier: str | None, manual_override: str | None) -> bool:
@@ -98,7 +99,7 @@ def _public_tier(state: Any | None, *, paused: bool) -> str:
 
 
 def persist_pause(
-    db_path: str | Path,
+    dsn: str | None,
     strategy_id: str,
     *,
     reason: str = _OPERATOR_PAUSE_REASON,
@@ -106,12 +107,10 @@ def persist_pause(
     """Set ``paused`` on the strategy's risk row without changing its tier."""
     now_utc = _now_utc()
     eff_reason = (reason or "").strip() or _OPERATOR_PAUSE_REASON
-    prev_map = (
-        TradeStore.query_strategy_risk_states(db_path) if Path(db_path).exists() else {}
-    )
+    prev_map = TradeStore.query_strategy_risk_states(dsn)
     prev = prev_map.get(strategy_id)
     already = bool(prev is not None and prev.paused)
-    conn = _connect_rw(db_path)
+    conn = _connect_rw(dsn)
     try:
         conn.execute(
             """
@@ -119,17 +118,16 @@ def persist_pause(
                 strategy_id, tier, allocated_budget_pct, bet_size_mode, risk_scale,
                 reason, updated_at_utc, demoted_at_utc, evaluation_epoch_utc,
                 manual_override, paused, control_only
-            ) VALUES (?, 'WARMUP', 0, 'PERCENTAGE', 1, ?, ?, NULL, NULL, NULL, 1, 1)
+            ) VALUES (%s, 'WARMUP', 0, 'PERCENTAGE', 1, %s, %s, NULL, NULL, NULL, 1, 1)
             ON CONFLICT(strategy_id) DO UPDATE SET
                 paused = 1,
                 updated_at_utc = excluded.updated_at_utc
             """,
             (strategy_id, f"operator_pause_hold:{eff_reason}", now_utc),
         )
-        conn.commit()
     finally:
         conn.close()
-    stored = TradeStore.query_strategy_risk_states(db_path).get(strategy_id)
+    stored = TradeStore.query_strategy_risk_states(dsn).get(strategy_id)
     paused = True
     demoted = _is_blocked_tier(
         None if stored is None or stored.control_only else stored.tier.value,
@@ -150,7 +148,7 @@ def persist_pause(
 
 
 def persist_resume(
-    db_path: str | Path,
+    dsn: str | None,
     strategy_id: str,
     *,
     reason: str = "operator_resume",
@@ -158,9 +156,7 @@ def persist_resume(
     """Clear ``paused`` on the same risk row. Does not change tier or FORCE_PAPER."""
     _ = reason
     now_utc = _now_utc()
-    prev_map = (
-        TradeStore.query_strategy_risk_states(db_path) if Path(db_path).exists() else {}
-    )
+    prev_map = TradeStore.query_strategy_risk_states(dsn)
     prev = prev_map.get(strategy_id)
     if prev is None or not prev.paused:
         return OperatorControlResult(
@@ -182,27 +178,26 @@ def persist_resume(
         None if prev.control_only else prev.tier.value,
         None if prev.control_only else prev.manual_override,
     )
-    conn = _connect_rw(db_path)
+    conn = _connect_rw(dsn)
     try:
         conn.execute(
             """
             UPDATE strategy_risk_state
-            SET paused = 0, updated_at_utc = ?
-            WHERE strategy_id = ?
+            SET paused = 0, updated_at_utc = %s
+            WHERE strategy_id = %s
             """,
             (now_utc, strategy_id),
         )
         conn.execute(
             """
             DELETE FROM strategy_risk_state
-            WHERE strategy_id = ? AND control_only = 1 AND paused = 0
+            WHERE strategy_id = %s AND control_only = 1 AND paused = 0
             """,
             (strategy_id,),
         )
-        conn.commit()
     finally:
         conn.close()
-    stored = TradeStore.query_strategy_risk_states(db_path).get(strategy_id)
+    stored = TradeStore.query_strategy_risk_states(dsn).get(strategy_id)
     return OperatorControlResult(
         ok=True,
         strategy_id=strategy_id,
@@ -218,7 +213,7 @@ def persist_resume(
 
 
 def persist_demote(
-    db_path: str | Path,
+    dsn: str | None,
     strategy_id: str,
     *,
     reason: str,
@@ -227,13 +222,11 @@ def persist_demote(
     """Write DEMOTED_PAPER + FORCE_PAPER on the shared risk row."""
     now_utc = _now_utc()
     eff_reason = (reason or "").strip() or "manual_demote_to_paper"
-    prev_map = (
-        TradeStore.query_strategy_risk_states(db_path) if Path(db_path).exists() else {}
-    )
+    prev_map = TradeStore.query_strategy_risk_states(dsn)
     prev = prev_map.get(strategy_id)
     real_prev = prev if prev is not None and not prev.control_only else None
     TradeStore.upsert_strategy_risk_state(
-        db_path,
+        dsn,
         PersistedRiskState(
             strategy_id=strategy_id,
             tier=RiskTier.DEMOTED_PAPER,
@@ -249,7 +242,7 @@ def persist_demote(
         ),
     )
     TradeStore.record_risk_tier_event(
-        db_path,
+        dsn,
         strategy_id=strategy_id,
         prev_tier=real_prev.tier.value if real_prev else None,
         new_tier=RiskTier.DEMOTED_PAPER.value,
@@ -258,7 +251,7 @@ def persist_demote(
         reason=eff_reason,
         wallet_equity_usdc=wallet_equity_usdc,
     )
-    stored = TradeStore.query_strategy_risk_states(db_path).get(strategy_id)
+    stored = TradeStore.query_strategy_risk_states(dsn).get(strategy_id)
     return OperatorControlResult(
         ok=True,
         strategy_id=strategy_id,
@@ -275,7 +268,7 @@ def persist_demote(
 
 
 def persist_promote(
-    db_path: str | Path,
+    dsn: str | None,
     strategy_id: str,
     *,
     reason: str,
@@ -285,9 +278,7 @@ def persist_promote(
 ) -> OperatorControlResult:
     """Write a SMALL_LOSS probation row, or refuse a manifest paper slot."""
     if str(manifest_mode).strip().lower() == "paper":
-        prev_map = (
-            TradeStore.query_strategy_risk_states(db_path) if Path(db_path).exists() else {}
-        )
+        prev_map = TradeStore.query_strategy_risk_states(dsn)
         prev = prev_map.get(strategy_id)
         return OperatorControlResult(
             ok=False,
@@ -305,13 +296,11 @@ def persist_promote(
     now_utc = _now_utc()
     eff_reason = (reason or "").strip() or "manual_promote_probation"
     min_pct = max(0.0, min(1.0, float(small_loss_min_pct)))
-    prev_map = (
-        TradeStore.query_strategy_risk_states(db_path) if Path(db_path).exists() else {}
-    )
+    prev_map = TradeStore.query_strategy_risk_states(dsn)
     prev = prev_map.get(strategy_id)
     real_prev = prev if prev is not None and not prev.control_only else None
     TradeStore.upsert_strategy_risk_state(
-        db_path,
+        dsn,
         PersistedRiskState(
             strategy_id=strategy_id,
             tier=RiskTier.SMALL_LOSS,
@@ -328,17 +317,16 @@ def persist_promote(
     )
     # SMALL_LOSS is not a demotion, so the upsert keeps an old pin. Probation
     # must start from the allocator floor, not the previous operator quota.
-    conn = _connect_rw(db_path)
+    conn = _connect_rw(dsn)
     try:
         conn.execute(
-            "UPDATE strategy_risk_state SET operator_quota_pct = NULL WHERE strategy_id = ?",
+            "UPDATE strategy_risk_state SET operator_quota_pct = NULL WHERE strategy_id = %s",
             (strategy_id,),
         )
-        conn.commit()
     finally:
         conn.close()
     TradeStore.record_risk_tier_event(
-        db_path,
+        dsn,
         strategy_id=strategy_id,
         prev_tier=real_prev.tier.value if real_prev else None,
         new_tier=RiskTier.SMALL_LOSS.value,
@@ -347,7 +335,7 @@ def persist_promote(
         reason=eff_reason,
         wallet_equity_usdc=wallet_equity_usdc,
     )
-    stored = TradeStore.query_strategy_risk_states(db_path).get(strategy_id)
+    stored = TradeStore.query_strategy_risk_states(dsn).get(strategy_id)
     return OperatorControlResult(
         ok=True,
         strategy_id=strategy_id,
@@ -641,7 +629,7 @@ def resolve_quota(
 
 
 def _write_operator_quota(
-    db_path: str | Path,
+    dsn: str | None,
     strategy_id: str,
     *,
     quota_pct: float | None,
@@ -653,21 +641,21 @@ def _write_operator_quota(
     The next rebalance upsert turns it into a real tier and keeps the pin.
     """
     now_utc = _now_utc()
-    conn = _connect_rw(db_path)
+    conn = _connect_rw(dsn)
     try:
         if quota_pct is None:
             conn.execute(
                 """
                 UPDATE strategy_risk_state
-                SET operator_quota_pct = NULL, updated_at_utc = ?
-                WHERE strategy_id = ?
+                SET operator_quota_pct = NULL, updated_at_utc = %s
+                WHERE strategy_id = %s
                 """,
                 (now_utc, strategy_id),
             )
             conn.execute(
                 """
                 DELETE FROM strategy_risk_state
-                WHERE strategy_id = ?
+                WHERE strategy_id = %s
                   AND control_only = 1
                   AND paused = 0
                   AND operator_quota_pct IS NULL
@@ -681,20 +669,19 @@ def _write_operator_quota(
                     strategy_id, tier, allocated_budget_pct, bet_size_mode, risk_scale,
                     reason, updated_at_utc, demoted_at_utc, evaluation_epoch_utc,
                     manual_override, paused, control_only, operator_quota_pct
-                ) VALUES (?, 'WARMUP', 0, 'PERCENTAGE', 1, ?, ?, NULL, NULL, NULL, 0, 1, ?)
+                ) VALUES (%s, 'WARMUP', 0, 'PERCENTAGE', 1, %s, %s, NULL, NULL, NULL, 0, 1, %s)
                 ON CONFLICT(strategy_id) DO UPDATE SET
                     operator_quota_pct = excluded.operator_quota_pct,
                     updated_at_utc = excluded.updated_at_utc
                 """,
                 (strategy_id, reason or "operator_quota", now_utc, float(quota_pct)),
             )
-        conn.commit()
     finally:
         conn.close()
 
 
 def persist_quota(
-    db_path: str | Path,
+    dsn: str | None,
     strategy_id: str,
     *,
     slots: Sequence[Any],
@@ -705,9 +692,7 @@ def persist_quota(
     cash_reserve_pct: float,
 ) -> OperatorControlResult:
     """Validate and store an operator quota pin on the shared risk row."""
-    states = (
-        TradeStore.query_strategy_risk_states(db_path) if Path(db_path).exists() else {}
-    )
+    states = TradeStore.query_strategy_risk_states(dsn)
     result = resolve_quota(
         strategy_id=strategy_id,
         slots=slots,
@@ -721,7 +706,7 @@ def persist_quota(
     if result.ok and result.changed:
         written = None if result.reason == "operator_quota_clear" else result.allocated_budget_pct
         _write_operator_quota(
-            db_path,
+            dsn,
             strategy_id,
             quota_pct=written,
             reason=result.reason,
@@ -830,7 +815,7 @@ def run_strategy_control(
     action: str,
     argument: str,
     slots: Sequence[Any],
-    db_path: str | Path | None,
+    dsn: str | None,
     global_drain: bool = False,
     paused_memory: dict[str, bool] | None = None,
     small_loss_min_pct: float = 0.06,
@@ -869,7 +854,7 @@ def run_strategy_control(
             message="清单里没有这个 strategy_id。",
             rejected=True,
         )
-    if db_path is None:
+    if dsn is None:
         return format_operator_control_card(
             strategy_id=sid,
             action=action,
@@ -881,11 +866,11 @@ def run_strategy_control(
 
     manifest_mode = _slot_manifest_mode(slot)
     if action == "pause":
-        result = persist_pause(db_path, sid)
+        result = persist_pause(dsn, sid)
         memory[sid] = True
         apply_operator_pause(slot.strategy)
     elif action == "resume":
-        result = persist_resume(db_path, sid)
+        result = persist_resume(dsn, sid)
         memory[sid] = False
         apply_operator_resume(
             slot.strategy,
@@ -894,7 +879,7 @@ def run_strategy_control(
         )
     elif action == "demote":
         result = persist_demote(
-            db_path,
+            dsn,
             sid,
             reason="manual_demote_to_paper",
             wallet_equity_usdc=wallet_equity_usdc,
@@ -904,7 +889,7 @@ def run_strategy_control(
             demote(reason=result.reason or "manual_demote_to_paper")
     elif action == "promote":
         result = persist_promote(
-            db_path,
+            dsn,
             sid,
             reason="manual_promote_probation",
             manifest_mode=manifest_mode,
@@ -931,7 +916,7 @@ def run_strategy_control(
                 rejected=True,
             )
         result = persist_quota(
-            db_path,
+            dsn,
             sid,
             slots=slots,
             manifest_mode=manifest_mode,

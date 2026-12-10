@@ -30,6 +30,7 @@ from nautilus_trader.model import (
 )
 from nautilus_trader.trading import ImportableStrategyConfig, Strategy
 
+from poly_mm.almach_btc5m import AlmachBtc5mStateMachine
 from poly_mm.backtest import (
     BINANCE_VENUE,
     NS_PER_MS,
@@ -40,19 +41,25 @@ from poly_mm.backtest import (
     _spot_quote,
 )
 from poly_mm.config import BuyOnlyMMConfig, StrategyParams, load_params
+from poly_mm.convex_reversal import ConvexReversalStateMachine
 from poly_mm.har_mr_1h import Btc1hHarMrStateMachine
 from poly_mm.paper import ShadowPaperBuyOnlyMMStrategy
 from poly_mm.preopen_mr_5m import PreOpenMr5mStateMachine
 from poly_mm.pure_mm import PurePolyStateMachine
+from poly_mm.regime_mm import RegimeAdaptiveMMStateMachine
 from poly_mm.sniper_state_machine import SniperWindowStateMachine
 from poly_mm.state_machine import WindowStateMachine
 from poly_mm.strategies import (
+    AlmachBtc5mStrategy,
     BasePolymarketStrategy,
+    ConvexAsk495Strategy,
+    ConvexReversalStrategy,
     FavoriteMMStrategy,
     HarMr1hStrategy,
     MtfSniperStrategy,
     PreOpenMr5mStrategy,
     PurePolyStrategy,
+    RegimeAdaptiveMMStrategy,
     StrategyRegistry,
     StrategySpec,
     TwapEndgameStrategy,
@@ -73,6 +80,10 @@ EXPECTED_STRATEGIES: tuple[tuple[str, type[BasePolymarketStrategy], type[Any], b
     ("btc_1h_har_mr", HarMr1hStrategy, Btc1hHarMrStateMachine, True),
     ("btc_5m_preopen_mr", PreOpenMr5mStrategy, PreOpenMr5mStateMachine, True),
     ("twap_endgame", TwapEndgameStrategy, TwapEndgameStateMachine, True),
+    ("almach_btc5m", AlmachBtc5mStrategy, AlmachBtc5mStateMachine, True),
+    ("convex_reversal", ConvexReversalStrategy, ConvexReversalStateMachine, True),
+    ("convex_ask495", ConvexAsk495Strategy, ConvexReversalStateMachine, True),
+    ("regime_mm", RegimeAdaptiveMMStrategy, RegimeAdaptiveMMStateMachine, True),
 )
 
 
@@ -105,12 +116,12 @@ def _make_config(
 # ======================================================================
 
 
-def test_default_registry_contains_all_six_strategies() -> None:
+def test_default_registry_contains_all_builtin_strategies() -> None:
     registry = default_registry()
     expected_types = [t for t, _, _, _ in EXPECTED_STRATEGIES]
     assert registry.list_types() == expected_types
-    assert len(registry) == 6
-    assert len(registry.list_specs()) == 6
+    assert len(registry) == len(expected_types)
+    assert len(registry.list_specs()) == len(expected_types)
 
     for strategy_type, expected_cls, _, requires_binance in EXPECTED_STRATEGIES:
         assert strategy_type in registry
@@ -153,7 +164,7 @@ def test_registered_strategy_live_instantiation_and_state_machine(
     expected_binance: bool,
 ) -> None:
     registry = default_registry()
-    interval_mins = 60 if strategy_type == "btc_1h_har_mr" else 5
+    interval_mins = {"btc_1h_har_mr": 60, "convex_ask495": 15}.get(strategy_type, 5)
     cfg = _make_config(strategy_type, interval_mins=interval_mins)
 
     strat = registry.create_strategy(cfg, mode="live")
@@ -236,7 +247,7 @@ def test_registered_strategy_shadow_paper_mode(
     expected_binance: bool,
 ) -> None:
     registry = default_registry()
-    interval_mins = 60 if strategy_type == "btc_1h_har_mr" else 5
+    interval_mins = {"btc_1h_har_mr": 60, "convex_ask495": 15}.get(strategy_type, 5)
     cfg = _make_config(strategy_type, interval_mins=interval_mins)
 
     strat = registry.create_strategy(cfg, mode="paper", virtual_bankroll_usdc=250.0)
@@ -374,7 +385,7 @@ def test_build_importable_config_resolvable_paths(
     _binance: bool,
 ) -> None:
     registry = default_registry()
-    interval_mins = 60 if strategy_type == "btc_1h_har_mr" else 5
+    interval_mins = {"btc_1h_har_mr": 60, "convex_ask495": 15}.get(strategy_type, 5)
     params = StrategyParams(
         symbol="BTC",
         interval_mins=interval_mins,

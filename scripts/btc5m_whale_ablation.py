@@ -31,7 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import sqlite3
+import os
 import statistics
 import subprocess
 import sys
@@ -49,6 +49,8 @@ if str(REPO_ROOT / "scripts") not in sys.path:
 import whale_fit_backtest as wfb  # noqa: E402
 
 from poly_mm.config import StrategyParams  # noqa: E402
+from poly_mm.db import connect as pg_connect  # noqa: E402
+from poly_mm.db import resolve_dsn  # noqa: E402
 from poly_mm.pricing import (  # noqa: E402
     RollingSubsampledVolEstimator,
     SpotTwapTracker,
@@ -75,18 +77,14 @@ DEFAULT_BINANCE_219_PATH = Path("/tmp/fp_backtest/binance_BTCUSDT_1s_full.json")
 DEFAULT_GAMMA_PATH = Path("/tmp/fp_w1/gamma_markets.json")
 DEFAULT_ACTIVITY_DIR = Path("/tmp/fp_w1")
 DEFAULT_ONCHAIN_DIR = Path("/tmp/fp_w2")
-DEFAULT_NOV29_DB = Path(
-    "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-    "macmini-tonight-20261129T1710Z.sqlite3"
-)
-DEFAULT_NOV30_DB = Path(
-    "/Users/elysioneins/orca/workspaces/predict/predict/data/live_series/"
-    "macmini-overnight-20261130T0037Z.sqlite3"
-)
-DEFAULT_DEC7_DB = Path(
-    "/Users/elysioneins/.gemini/antigravity-cli/brain/"
-    "7ff9596d-40d0-4f7a-b2a0-6f9e5de7e87a/scratch/morning_live.db"
-)
+# Recorded live-series datasets are PG schemas now. Provide DSNs via
+# POLY_MM_LIVE_SERIES_DSNS (comma-separated, order: nov29, nov30) and POLY_MM_DEC7_DSN.
+_LIVE_SERIES_DSNS: list[str] = [
+    d for d in os.environ.get("POLY_MM_LIVE_SERIES_DSNS", "").split(",") if d.strip()
+]
+DEFAULT_NOV29_DSN: str | None = _LIVE_SERIES_DSNS[0] if len(_LIVE_SERIES_DSNS) > 0 else None
+DEFAULT_NOV30_DSN: str | None = _LIVE_SERIES_DSNS[1] if len(_LIVE_SERIES_DSNS) > 1 else None
+DEFAULT_DEC7_DSN: str | None = os.environ.get("POLY_MM_DEC7_DSN") or None
 
 WHALE_PROXIES: dict[str, str] = {
     "mo-money": "0x32ed2e546b187ca15e2841edc82b22c713cf8ec3",
@@ -365,16 +363,18 @@ def load_219w_dataset(
 
 def load_201w_dataset(
     book_shift_sec: int = 2,
-    nov29_db: Path = DEFAULT_NOV29_DB,
-    nov30_db: Path = DEFAULT_NOV30_DB,
+    nov29_dsn: str | None = DEFAULT_NOV29_DSN,
+    nov30_dsn: str | None = DEFAULT_NOV30_DSN,
     include_l2_sizes: bool = False,
 ) -> tuple[list[UnifiedWindow], dict[int, tuple[float, float, int]]]:
     win_meta: dict[str, tuple[int, int, Outcome]] = {}
     ticks_by_slug: dict[str, dict[int, tuple[BookTop, BookTop]]] = {}
     btc_1s: dict[int, tuple[float, float, int]] = {}
 
-    for db in (nov29_db, nov30_db):
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    for dsn in (nov29_dsn, nov30_dsn):
+        if dsn is None:
+            continue
+        con = pg_connect(resolve_dsn(dsn))
         for slug, s_ep, e_ep, up_won in con.execute(
             "SELECT slug, start_epoch, end_epoch, up_won FROM windows "
             "WHERE symbol='BTC' AND horizon_min=5 AND up_won IS NOT NULL"
@@ -454,9 +454,11 @@ def load_201w_dataset(
 
 
 def load_dec7_74w_dataset(
-    dec7_db: Path = DEFAULT_DEC7_DB,
+    dec7_dsn: str | None = DEFAULT_DEC7_DSN,
 ) -> tuple[list[UnifiedWindow], dict[int, tuple[float, float, int]]]:
-    con = sqlite3.connect(f"file:{dec7_db}?mode=ro", uri=True)
+    if dec7_dsn is None:
+        return [], {}
+    con = pg_connect(resolve_dsn(dec7_dsn))
     winners: dict[str, Outcome] = {}
     for cid, w in con.execute(
         "SELECT DISTINCT condition_id, winner FROM window_results "
@@ -1587,8 +1589,10 @@ def run_l2_queue_and_upgrade_audit(
 
     # Load 15m book maps for cross-horizon alignment ablation
     m15_nov: dict[int, float] = {}
-    for db in (DEFAULT_NOV29_DB, DEFAULT_NOV30_DB):
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    for dsn in (DEFAULT_NOV29_DSN, DEFAULT_NOV30_DSN):
+        if dsn is None:
+            continue
+        con = pg_connect(resolve_dsn(dsn))
         for ts_f, yb, ya in con.execute(
             "SELECT ts, yes_bid, yes_ask FROM decision_tape WHERE symbol='BTC' AND horizon_min=15"
         ):
@@ -1596,13 +1600,15 @@ def run_l2_queue_and_upgrade_audit(
                 m15_nov[int(ts_f)] = 0.5 * (float(yb) + float(ya))
         con.close()
     m15_dec7: dict[int, float] = {}
-    con = sqlite3.connect(f"file:{DEFAULT_DEC7_DB}?mode=ro", uri=True)
-    for ts_ms, ub, ua in con.execute(
-        "SELECT ts_ms, up_bid, up_ask FROM market_tape WHERE symbol='BTC' AND interval_mins=15"
-    ):
-        if ub is not None and ua is not None:
-            m15_dec7[int(ts_ms // 1000)] = 0.5 * (float(ub) + float(ua))
-    con.close()
+    if DEFAULT_DEC7_DSN:
+        con = pg_connect(resolve_dsn(DEFAULT_DEC7_DSN))
+        for ts_ms, ub, ua in con.execute(
+            "SELECT ts_ms, up_bid, up_ask FROM market_tape "
+            "WHERE symbol='BTC' AND interval_mins=15"
+        ):
+            if ub is not None and ua is not None:
+                m15_dec7[int(ts_ms // 1000)] = 0.5 * (float(ub) + float(ua))
+        con.close()
 
     print("\n--- Pre-Submit Book-Native Upgrade Ablation (Sticky FIFO Preserved) ---")
     for pname in ("PurePoly_Sticky_70_92_1clip", "PurePoly_Canary_85_96_1clip"):

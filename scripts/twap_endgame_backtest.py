@@ -16,7 +16,7 @@ import argparse
 import bisect
 import json
 import math
-import sqlite3
+import os
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -25,6 +25,8 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
+from poly_mm.db import connect as pg_connect
+from poly_mm.db import resolve_dsn
 from poly_mm.pricing import (
     RollingSubsampledVolEstimator,
     SpotTwapTracker,
@@ -45,24 +47,22 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = Path("/Users/elysioneins/orca/workspaces/predict/predict/data")
 BTC_1M_PARQUET = DATA_DIR / "btc_1m.parquet"
 
-NOV_DB_PATHS: tuple[tuple[str, Path], ...] = (
-    ("look-20261128", DATA_DIR / "live_series/look-20261128T111220Z.sqlite3"),
-    ("pareto-20261128", DATA_DIR / "live_series/pareto-20261128T094354Z.sqlite3"),
-    ("tape-20261129T1218Z", DATA_DIR / "live_series/macmini-20261129T1218Z-tape.sqlite3"),
-    ("v41-inc-20261129T1424Z", DATA_DIR / "live_series/macmini-v41-inc-20261129T1424Z.sqlite3"),
-    ("tonight-20261129T1710Z", DATA_DIR / "live_series/macmini-tonight-20261129T1710Z.sqlite3"),
-    ("overnight-20261130T0037Z", DATA_DIR / "live_series/macmini-overnight-20261130T0037Z.sqlite3"),
-    (
-        "reactive_paper_slim",
-        DATA_DIR / "research/macmini-20261130-non-almach/reactive_paper_slim.sqlite3",
-    ),
-    ("fresh_audit", DATA_DIR / "research/macmini-20261130-v316/fresh_audit.sqlite3"),
-)
+# Live-series datasets are PG schemas now. Provide them via POLY_MM_LIVE_SERIES_DSNS
+# as comma-separated ``label=dsn`` pairs; Dec-7 snapshot via POLY_MM_DEC7_DSN.
+# Missing env vars -> the corresponding datasets are skipped.
+def _live_series_dsns() -> tuple[tuple[str, str], ...]:
+    out: list[tuple[str, str]] = []
+    for item in os.environ.get("POLY_MM_LIVE_SERIES_DSNS", "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        label, _, dsn = item.partition("=")
+        out.append((label.strip() or f"series{len(out)}", dsn.strip()))
+    return tuple(out)
 
-DEC7_DB_PATH = Path(
-    "/Users/elysioneins/.gemini/antigravity-cli/brain/"
-    "7ff9596d-40d0-4f7a-b2a0-6f9e5de7e87a/scratch/gcp_live_latest.db"
-)
+
+NOV_DSNS: tuple[tuple[str, str], ...] = _live_series_dsns()
+DEC7_DSN: str | None = os.environ.get("POLY_MM_DEC7_DSN") or None
 
 PURE_5M_CFG = REPO_ROOT / "config/research/btc_5m_pure_taker_canary.json"
 PURE_15M_CFG = REPO_ROOT / "config/research/btc_15m_pure_poly_live.json"
@@ -178,19 +178,17 @@ def load_real_windows(interval_mins: int) -> list[ReplayWindow]:
     best_by_epoch: dict[int, ReplayWindow] = {}
 
     # 1. Nov 28-30 live_series + research SQLite DBs
-    for db_name, db_path in NOV_DB_PATHS:
-        if not db_path.exists():
-            continue
-        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    for db_name, dsn in NOV_DSNS:
+        con = pg_connect(resolve_dsn(dsn))
         w_rows = con.execute(
             "SELECT slug, start_epoch, spot_open, up_won FROM windows "
-            "WHERE symbol='BTC' AND horizon_min=? AND up_won IS NOT NULL",
+            "WHERE symbol='BTC' AND horizon_min=%s AND up_won IS NOT NULL",
             (interval_mins,),
         ).fetchall()
         for slug, start_ep, w_so, up_won in w_rows:
             t_rows = con.execute(
                 "SELECT ts, yes_bid, yes_ask, no_bid, no_ask, spot_now, spot_open "
-                "FROM decision_tape WHERE slug=? ORDER BY ts",
+                "FROM decision_tape WHERE slug=%s ORDER BY ts",
                 (slug,),
             ).fetchall()
             if len(t_rows) < 20:
@@ -245,11 +243,11 @@ def load_real_windows(interval_mins: int) -> list[ReplayWindow]:
         con.close()
 
     # 2. Dec 7 gcp_live_latest.db (direct 1s spot + causal cross-strategy spot alignment)
-    if DEC7_DB_PATH.exists():
-        con = sqlite3.connect(f"file:{DEC7_DB_PATH}?mode=ro", uri=True)
+    if DEC7_DSN:
+        con = pg_connect(resolve_dsn(DEC7_DSN))
         wr_rows = con.execute(
             "SELECT condition_id, MAX(winner), MAX(spot_open) FROM window_results "
-            "WHERE symbol='BTC' AND interval_mins=? AND winner IN ('Up','Down') "
+            "WHERE symbol='BTC' AND interval_mins=%s AND winner IN ('Up','Down') "
             "GROUP BY condition_id",
             (interval_mins,),
         ).fetchall()
@@ -287,7 +285,7 @@ def load_real_windows(interval_mins: int) -> list[ReplayWindow]:
             cids = [
                 r[0]
                 for r in con.execute(
-                    "SELECT condition_id FROM market_tape WHERE strategy_id=? "
+                    "SELECT condition_id FROM market_tape WHERE strategy_id=%s "
                     "GROUP BY condition_id ORDER BY MIN(window_start_sec)",
                     (sid,),
                 ).fetchall()
@@ -299,7 +297,7 @@ def load_real_windows(interval_mins: int) -> list[ReplayWindow]:
                 rows = con.execute(
                     "SELECT ts_ms, window_start_sec, t_rel, up_bid, up_ask, dn_bid, dn_ask, "
                     "btc_mid, spot_open FROM market_tape "
-                    "WHERE strategy_id=? AND condition_id=? ORDER BY ts_ms",
+                    "WHERE strategy_id=%s AND condition_id=%s ORDER BY ts_ms",
                     (sid, cid),
                 ).fetchall()
                 if len(rows) < 20:

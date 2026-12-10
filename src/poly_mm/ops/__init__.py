@@ -25,7 +25,7 @@ from poly_mm.ops.maintenance import (
     DailyMaintenanceReport,
     RedeemablePosition,
     RedeemSweepResult,
-    backup_sqlite_ledger,
+    backup_pg_ledger,
     cleanup_stale_checkpoints,
     discover_unclaimed_positions,
     fetch_redeemable_positions,
@@ -33,6 +33,11 @@ from poly_mm.ops.maintenance import (
     run_daily_maintenance,
     seconds_until_next_run,
     sweep_unclaimed_redeems,
+)
+from poly_mm.ops.replay import (
+    SubModeReplayStats,
+    TapeReplayReport,
+    run_tape_replay,
 )
 
 __all__ = [
@@ -46,9 +51,11 @@ __all__ = [
     "RedeemSweepResult",
     "RedeemablePosition",
     "ServerHealthReport",
+    "SubModeReplayStats",
     "SystemdStatus",
+    "TapeReplayReport",
     "UpgradeResult",
-    "backup_sqlite_ledger",
+    "backup_pg_ledger",
     "cleanup_stale_checkpoints",
     "clear_drain_sentinel",
     "collect_server_health",
@@ -58,6 +65,7 @@ __all__ = [
     "resolve_wallet_address",
     "run_daily_maintenance",
     "run_network_latency_suite",
+    "run_tape_replay",
     "safe_upgrade_restart",
     "seconds_until_next_run",
     "set_drain_sentinel",

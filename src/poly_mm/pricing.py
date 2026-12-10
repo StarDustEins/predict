@@ -298,8 +298,17 @@ class SpotTwapTracker:
             self._samples.popleft()
 
     def interval_stats(self, start_ms: int, end_ms: int) -> tuple[float, float]:
-        """Return ``(weighted_price_sec_sum, covered_sec)`` over ``[start_ms, end_ms]``."""
-        if not self._samples or end_ms <= start_ms:
+        """Return ``(weighted_price_sec_sum, covered_sec)`` over ``[start_ms, end_ms]``.
+
+        Strictly causal: never extrapolates past ``self._last_ts_ms`` into future intervals
+        (e.g. when a future binary-option window is pre-registered 30–60 minutes early).
+        """
+        if not self._samples or self._last_ts_ms is None or end_ms <= start_ms:
+            return (0.0, 0.0)
+        if self._last_ts_ms <= start_ms:
+            return (0.0, 0.0)
+        eff_end_ms = min(end_ms, self._last_ts_ms)
+        if eff_end_ms <= start_ms:
             return (0.0, 0.0)
 
         cur_p: float | None = None
@@ -311,7 +320,7 @@ class SpotTwapTracker:
             if s_ts <= start_ms:
                 cur_p = s_px
                 continue
-            if s_ts >= end_ms:
+            if s_ts >= eff_end_ms:
                 break
             if cur_p is not None:
                 dt = s_ts - cur_t
@@ -321,8 +330,8 @@ class SpotTwapTracker:
             cur_t = s_ts
             cur_p = s_px
 
-        if cur_p is not None and end_ms > cur_t:
-            dt = end_ms - cur_t
+        if cur_p is not None and eff_end_ms > cur_t:
+            dt = eff_end_ms - cur_t
             weighted_sum += cur_p * (dt / 1000.0)
             covered_ms += dt
 
@@ -347,6 +356,8 @@ class SpotTwapTracker:
             else max(1, int(round(max(0.0, window_sec) * 1000.0)))
         )
         start_ms = target_end_ms - win_ms
+        if end_ms is not None and self._last_ts_ms < start_ms:
+            return None
         weighted_sum, covered_sec = self.interval_stats(start_ms, target_end_ms)
         if covered_sec > 0.0:
             return weighted_sum / covered_sec

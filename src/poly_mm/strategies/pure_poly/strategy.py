@@ -13,6 +13,7 @@ from poly_mm.strategies.base import BasePolymarketStrategy
 class PurePolyStrategy(BasePolymarketStrategy):
     """100% Polymarket-native orderbook strategy with zero external Binance feed."""
 
+    STRATEGY_VERSION: ClassVar[str] = "1.0.0"
     STRATEGY_TYPE: ClassVar[str] = "pure_poly"
     DEFAULT_LABEL: ClassVar[str] = "Pure-Poly"
     REQUIRES_BINANCE_FEED: ClassVar[bool] = False
