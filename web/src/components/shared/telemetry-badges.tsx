@@ -125,7 +125,7 @@ export function DataSourcePill({ source }: { source: DataSource }) {
     return (
       <div className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-mono font-medium text-emerald-700 dark:text-emerald-400">
         <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-telemetry-dot" />
-        LIVE SQLITE
+        实时 · SQLite
       </div>
     );
   }
@@ -133,14 +133,14 @@ export function DataSourcePill({ source }: { source: DataSource }) {
     return (
       <div className="inline-flex items-center gap-1.5 rounded-full border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-mono font-medium text-cyan-700 dark:text-cyan-300">
         <span className="h-1.5 w-1.5 rounded-full bg-cyan-500 animate-telemetry-dot" />
-        DEMO LEDGER
+        演示数据
       </div>
     );
   }
   return (
     <div className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-mono font-medium text-amber-700 dark:text-amber-400">
       <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-      OFFLINE PREVIEW
+      离线预览
     </div>
   );
 }

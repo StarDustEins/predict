@@ -17,6 +17,7 @@ import {
   ModeBadge,
   RiskTierBadge,
 } from "@/components/shared/telemetry-badges";
+import { StrategyBoard, ParticipationText } from "@/components/strategies/strategy-board";
 import { StrategyInspectorSheet } from "@/components/strategies/strategy-inspector-sheet";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -157,7 +158,7 @@ function StrategiesContent() {
               <Input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search strategy, class, market…"
+                placeholder="搜索策略、类别、市场…"
                 className="pl-8"
               />
             </div>
@@ -170,13 +171,13 @@ function StrategiesContent() {
             >
               <TabsList>
                 <TabsTrigger value="ALL">
-                  All ({data?.total ?? 0})
+                  全部 ({data?.total ?? 0})
                 </TabsTrigger>
                 <TabsTrigger value="LIVE">
-                  Live ({data?.live_count ?? 0})
+                  实盘 ({data?.live_count ?? 0})
                 </TabsTrigger>
                 <TabsTrigger value="PAPER">
-                  Paper ({data?.paper_count ?? 0})
+                  纸盘 ({data?.paper_count ?? 0})
                 </TabsTrigger>
               </TabsList>
             </Tabs>
@@ -195,26 +196,54 @@ function StrategiesContent() {
                 </span>
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="ALL">All Feeds</SelectItem>
-                <SelectItem value="ZERO_BINANCE">Zero-Binance</SelectItem>
-                <SelectItem value="BINANCE_BTC">Binance BTC</SelectItem>
+                <SelectItem value="ALL">全部数据源</SelectItem>
+                <SelectItem value="ZERO_BINANCE">零 Binance 依赖</SelectItem>
+                <SelectItem value="BINANCE_BTC">Binance BTC 行情</SelectItem>
               </SelectContent>
             </Select>
           </div>
 
           <div className="font-mono text-[11px] text-muted-foreground">
-            Showing <strong className="text-foreground">{filtered.length}</strong>{" "}
-            of {data?.total ?? 0} strategies
+            显示 <strong className="text-foreground">{filtered.length}</strong>{" "}
+            / {data?.total ?? 0} 个策略
           </div>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>策略运行</CardTitle>
+          <CardDescription>
+            出手率 = 有成交的结算窗 / 该策略当前模式下已结算的窗。没有结算记录时显示 —。标了「近期」的胜率和净盈亏只统计当前考核样本。
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          {loading ? (
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+              {Array.from({ length: 6 }).map((_, i) => (
+                <Skeleton key={i} className="h-40 w-full" />
+              ))}
+            </div>
+          ) : filtered.length === 0 ? (
+            <div className="py-8 text-center font-mono text-xs text-muted-foreground">
+              没有策略符合当前筛选条件
+            </div>
+          ) : (
+            <StrategyBoard
+              strategies={filtered}
+              selectedId={selectedId}
+              onSelect={openInspector}
+            />
+          )}
         </CardContent>
       </Card>
 
       {/* Fleet Table */}
       <Card>
         <CardHeader>
-          <CardTitle>Active &amp; Shadow Strategy Fleet</CardTitle>
+          <CardTitle>实盘与纸盘策略舰队</CardTitle>
           <CardDescription>
-            Select any row to open the Strategy Inspector drawer with equity curve, recent fills &amp; config parameters
+            点击任意行打开策略检视抽屉，查看权益曲线、近期成交与配置参数
           </CardDescription>
         </CardHeader>
         <CardContent className="px-0 pb-2">
@@ -226,23 +255,24 @@ function StrategiesContent() {
             </div>
           ) : filtered.length === 0 ? (
             <div className="px-5 py-12 text-center font-mono text-xs text-muted-foreground">
-              No strategies match the current filters
+              没有策略符合当前筛选条件
             </div>
           ) : (
             <Table>
               <TableHeader>
                 <TableRow className="hover:bg-transparent">
-                  <TableHead>Strategy</TableHead>
-                  <TableHead>Class</TableHead>
-                  <TableHead>Market</TableHead>
-                  <TableHead>Feed</TableHead>
-                  <TableHead className="w-[180px]">Dynamic Budget</TableHead>
-                  <TableHead>Risk Tier</TableHead>
-                  <TableHead className="text-right">W / L</TableHead>
+                  <TableHead>策略</TableHead>
+                  <TableHead>类别</TableHead>
+                  <TableHead>市场</TableHead>
+                  <TableHead>行情源</TableHead>
+                  <TableHead className="w-[180px]">动态预算</TableHead>
+                  <TableHead>风险等级</TableHead>
+                  <TableHead className="text-right">胜 / 负</TableHead>
+                  <TableHead className="text-right">出手率</TableHead>
                   <TableHead className="text-right">ROI</TableHead>
-                  <TableHead className="text-right">Rolling PnL</TableHead>
-                  <TableHead className="text-right">Drawdown</TableHead>
-                  <TableHead className="text-right">Net PnL</TableHead>
+                  <TableHead className="text-right">近期盈亏</TableHead>
+                  <TableHead className="text-right">回撤</TableHead>
+                  <TableHead className="text-right">净盈亏</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -304,6 +334,9 @@ function StrategiesContent() {
                     </TableCell>
                     <TableCell className="text-right font-mono text-xs tabular-nums text-muted-foreground whitespace-nowrap">
                       {formatInt(s.wins)}/{formatInt(s.losses)}
+                    </TableCell>
+                    <TableCell className="text-right font-mono text-xs text-foreground">
+                      <ParticipationText strategy={s} />
                     </TableCell>
                     <TableCell
                       className={`text-right font-mono text-xs tabular-nums ${pnlColorClass(s.roi_pct)}`}

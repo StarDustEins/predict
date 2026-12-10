@@ -43,6 +43,8 @@ export interface OverviewKpis {
   wallet_equity_usdc: number;
   allocated_pct: number;
   idle_cash_pct: number;
+  /** Traded windows / settled windows. Null when nothing has settled. */
+  participation_pct: number | null;
 }
 
 export interface EquityPoint {
@@ -74,6 +76,19 @@ export interface StrategySummary {
   losses: number;
   traded_windows: number;
   total_windows?: number;
+  /** Settled windows for this slot's current mode, including flats. */
+  settled_windows?: number;
+  /** Shots inside settled_windows. Absent on offline sample cards. */
+  participation_trades?: number;
+  /**
+   * 出手率. Null means no settled window yet.
+   * Undefined on offline sample cards, which derive it from traded/total.
+   */
+  participation_pct?: number | null;
+  in_position?: boolean;
+  /** Operator pause. New live builds stay stopped until resume. */
+  paused?: boolean;
+  last_settled_at_bj?: string;
   win_rate_pct: number;
   net_pnl: number;
   roi_pct: number;
@@ -201,8 +216,18 @@ export interface CheckpointsResponse {
 export interface RiskDecision {
   strategy_id: string;
   label?: string;
+  /** Effective execution mode (a demoted LIVE slot is displayed as PAPER). */
   mode: string;
+  /** Configured manifest slot mode (LIVE / PAPER), independent of demotion. */
+  slot_mode: string;
   tier: RiskTier;
+  previous_tier?: string | null;
+  demoted: boolean;
+  manual_override: "FORCE_PAPER" | "PROBATION" | string | null;
+  perf_score: number | null;
+  demoted_at_utc: string | null;
+  evaluation_epoch_utc: string | null;
+  trades?: number;
   wins: number;
   losses: number;
   net_pnl: number;
@@ -216,8 +241,8 @@ export interface RiskDecision {
   pool_usdc: number;
   bet_mode: string;
   reason: string;
-  can_demote?: boolean;
-  can_promote?: boolean;
+  can_demote: boolean;
+  can_promote: boolean;
 }
 
 export interface RiskEvent {
@@ -234,6 +259,11 @@ export interface RiskEvent {
 }
 
 export interface RiskConfig {
+  /** Backend fraction (0.30 = 30%) of wallet equity never allocated to live pools. */
+  cash_reserve_pct?: number;
+  /** true = tier upgrades / pool expansions only at the 06:00 daily maintenance ratchet. */
+  upgrades_only_at_daily_maintenance?: boolean;
+  rebalance_interval_sec?: number;
   rebalance_interval_min?: number;
   rebalance_schedule?: string;
   max_allocation_pct?: number;
@@ -246,9 +276,15 @@ export interface RiskConfig {
 export interface RiskResponse {
   data_source: DataSource;
   evaluated_at_utc: string;
-  wallet_equity_usdc: number;
+  wallet_equity_usdc: number | null;
   total_allocated_pct: number;
   idle_cash_pct: number;
+  /** Idle (unallocated) cash in USDC; null when wallet equity is unknown. */
+  idle_cash_usdc: number | null;
+  /** Normalized cash reserve floor in percent (30 = 30%); null when not configured. */
+  cash_reserve_pct: number | null;
+  /** Upgrade ratchet policy; null when not reported by the backend. */
+  upgrades_only_at_daily_maintenance: boolean | null;
   config: RiskConfig;
   decisions: RiskDecision[];
   events: RiskEvent[];
@@ -259,6 +295,7 @@ export interface RiskActionResponse {
   strategy_id: string;
   action: string;
   new_tier: RiskTier;
+  paused?: boolean;
   message: string;
   data_source: DataSource;
 }
@@ -283,6 +320,7 @@ export interface ServerInfo {
   nofile_soft?: number;
   nofile_hard?: number;
   open_fds?: number;
+  open_checkpoints?: number;
   sqlite?: {
     db_path: string;
     file_size_bytes: number;
@@ -298,6 +336,14 @@ export interface ServerInfo {
     pid?: number | null;
     memory_human?: string;
     started_at?: string;
+    available?: boolean;
+    n_restarts?: number;
+    recent_error_count?: number;
+    memory_mb?: number | null;
+    memory_high_mb?: number | null;
+    memory_max_mb?: number | null;
+    limit_nofile_soft?: number | null;
+    environment_file?: string | null;
   };
 }
 
@@ -337,6 +383,11 @@ export interface MaintenanceRun {
   status: "OK" | "FAIL" | string;
   duration_sec: number;
   redeemed_usdc: number;
+  redeemed_count?: number;
+  tape_pruned?: number;
+  wallet_before_usdc?: number | null;
+  wallet_after_usdc?: number | null;
+  backup_path?: string | null;
   env_grade?: string;
   env_score?: number;
   notes?: string;
@@ -354,7 +405,8 @@ export interface TearsheetReport {
 export interface OpsResponse {
   data_source: DataSource;
   server: ServerInfo;
-  latency: LatencyResponse;
+  /** null until the first live network probe has been recorded. */
+  latency: LatencyResponse | null;
   daily_maintenance_config: MaintenanceConfig;
   maintenance_runs: MaintenanceRun[];
   reports: TearsheetReport[];

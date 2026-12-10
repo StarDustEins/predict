@@ -33,6 +33,16 @@
   --surface-subtle: #f1f5f9;
   --chart-grid: rgba(15, 23, 42, 0.08);
   --chart-axis: #64748b;
+
+  /* Dataviz semantic + categorical palette (light) */
+  --chart-up: #059669;
+  --chart-down: #e11d48;
+  --chart-cat-1: #0891b2;
+  --chart-cat-2: #7c3aed;
+  --chart-cat-3: #d97706;
+  --chart-cat-4: #db2777;
+  --chart-cat-5: #0284c7;
+  --chart-cat-6: #65a30d;
 }
 
 .dark {
@@ -64,6 +74,16 @@
   --surface-subtle: #0a101b;
   --chart-grid: rgba(148, 163, 184, 0.1);
   --chart-axis: #64748b;
+
+  /* Dataviz semantic + categorical palette (dark) */
+  --chart-up: #34d399;
+  --chart-down: #fb7185;
+  --chart-cat-1: #22d3ee;
+  --chart-cat-2: #a78bfa;
+  --chart-cat-3: #fbbf24;
+  --chart-cat-4: #f472b6;
+  --chart-cat-5: #38bdf8;
+  --chart-cat-6: #a3e635;
 }
 
 @theme inline {
@@ -92,6 +112,14 @@
   --color-telemetry-rose: var(--telemetry-rose);
   --color-surface-elevated: var(--surface-elevated);
   --color-surface-subtle: var(--surface-subtle);
+  --color-chart-up: var(--chart-up);
+  --color-chart-down: var(--chart-down);
+  --color-chart-cat-1: var(--chart-cat-1);
+  --color-chart-cat-2: var(--chart-cat-2);
+  --color-chart-cat-3: var(--chart-cat-3);
+  --color-chart-cat-4: var(--chart-cat-4);
+  --color-chart-cat-5: var(--chart-cat-5);
+  --color-chart-cat-6: var(--chart-cat-6);
   --font-sans: var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif;
   --font-mono: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
   --radius-sm: calc(var(--radius) - 4px);

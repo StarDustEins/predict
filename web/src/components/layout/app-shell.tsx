@@ -15,6 +15,8 @@ import {
   RefreshCw,
   ShieldCheck,
   Sun,
+  TriangleAlert,
+  WifiOff,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useTerminal, type RefreshInterval } from "@/components/providers";
@@ -45,37 +47,37 @@ interface NavItem {
 const NAV_ITEMS: NavItem[] = [
   {
     href: "/",
-    label: "Overview",
-    title: "Quantitative Fleet Overview",
-    subtitle: "Cumulative PnL, capital recycling & live multi-strategy telemetry",
+    label: "总览",
+    title: "量化舰队总览",
+    subtitle: "累计盈亏、资金循环与多策略实时遥测",
     icon: LayoutDashboard,
   },
   {
     href: "/strategies",
-    label: "Strategies",
-    title: "Strategy Fleet Inspector",
-    subtitle: "Per-strategy performance, dynamic budgets, fills & parameter manifest",
+    label: "策略",
+    title: "策略舰队检视器",
+    subtitle: "单策略绩效、动态预算、成交明细与参数清单",
     icon: Layers,
   },
   {
     href: "/risk",
-    label: "Risk Engine",
-    title: "Dynamic Portfolio Risk Engine",
-    subtitle: "Adaptive weight rebalancing, tier transitions & operator controls",
+    label: "风险引擎",
+    title: "动态组合风险引擎",
+    subtitle: "自适应权重再平衡、等级迁移与操作员控制",
     icon: ShieldCheck,
   },
   {
     href: "/trades",
-    label: "Ledger",
-    title: "Execution Ledger & Checkpoints",
-    subtitle: "Settled windows, maker/taker fills & active inventory positions",
+    label: "台账",
+    title: "执行台账与检查点",
+    subtitle: "已结算窗口、Maker/Taker 成交与在途库存仓位",
     icon: ArrowLeftRight,
   },
   {
     href: "/ops",
-    label: "Operations",
-    title: "Infrastructure & Telemetry",
-    subtitle: "Host health, SQLite WAL integrity, endpoint latencies & daily maintenance",
+    label: "运维",
+    title: "基础设施与遥测",
+    subtitle: "主机健康、SQLite WAL 完整性、端点延迟与每日维护",
     icon: Activity,
   },
 ];
@@ -194,13 +196,76 @@ function SidebarContent({
         <div className="rounded-xl border border-border/80 bg-secondary/50 p-3">
           <div className="flex items-center gap-1.5 text-[11px] font-mono font-medium text-emerald-700 dark:text-emerald-400">
             <Lock className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-            <span>100% Buy-Only · 0 SELL</span>
+            <span>100% 只买不卖 · 0 卖出</span>
           </div>
           <p className="mt-1.5 truncate font-mono text-[10px] text-muted-foreground">
-            svc: {serviceName}
+            服务：{serviceName}
           </p>
         </div>
       </div>
+    </div>
+  );
+}
+
+function ApiStatusBanner({
+  offline,
+  apiError,
+  isRefreshing,
+  onRetry,
+}: {
+  offline: boolean;
+  apiError: string | null;
+  isRefreshing: boolean;
+  onRetry: () => void;
+}) {
+  const Icon = offline ? WifiOff : TriangleAlert;
+  const title = offline
+    ? "FastAPI 后端不可达 · 正在展示离线预览数据"
+    : "API 请求失败";
+  const detail = offline
+    ? `以下数据不是实时的，API 恢复连接前风险操作已禁用。${
+        apiError ? ` 最近错误：${apiError}` : ""
+      }`
+    : apiError ?? "";
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="mb-4 flex flex-col gap-2.5 rounded-lg border border-amber-500/30 bg-amber-500/[0.07] px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between"
+    >
+      <div className="flex min-w-0 items-start gap-2.5">
+        <Icon
+          className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400"
+          strokeWidth={1.75}
+        />
+        <div className="min-w-0">
+          <p className="text-xs font-medium text-amber-800 dark:text-amber-200">
+            {title}
+          </p>
+          {detail && (
+            <p
+              className="mt-0.5 line-clamp-2 break-words font-mono text-[11px] text-amber-700/90 dark:text-amber-300/75"
+              title={apiError ?? undefined}
+            >
+              {detail}
+            </p>
+          )}
+        </div>
+      </div>
+      <Button
+        variant="outline"
+        size="sm"
+        onClick={onRetry}
+        disabled={isRefreshing}
+        className="h-7 shrink-0 self-start border-amber-500/40 text-amber-800 hover:bg-amber-500/10 dark:text-amber-200 sm:self-center"
+      >
+        <RefreshCw
+          className={cn("h-3.5 w-3.5", isRefreshing && "animate-spin")}
+          strokeWidth={1.75}
+        />
+        {isRefreshing ? "重试中…" : "重试"}
+      </Button>
     </div>
   );
 }
@@ -216,6 +281,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     isRefreshing,
     triggerRefresh,
     lastUpdatedAt,
+    apiError,
   } = useTerminal();
 
   const [mobileOpen, setMobileOpen] = React.useState(false);
@@ -241,7 +307,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       <Sheet open={mobileOpen} onOpenChange={setMobileOpen}>
         <SheetContent side="left" className="p-0 w-64">
           <SheetHeader className="sr-only">
-            <SheetTitle>Navigation</SheetTitle>
+            <SheetTitle>导航</SheetTitle>
           </SheetHeader>
           <SidebarContent
             pathname={pathname}
@@ -261,7 +327,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 variant="ghost"
                 size="icon"
                 className="lg:hidden"
-                aria-label="Open navigation menu"
+                aria-label="打开导航菜单"
                 onClick={() => setMobileOpen(true)}
               >
                 <Menu className="h-4 w-4" strokeWidth={1.75} />
@@ -288,16 +354,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   }
                 >
                   <SelectTrigger
-                    aria-label="Auto-refresh interval"
+                    aria-label="自动刷新间隔"
                     className="h-8 w-[84px] font-mono text-[11px]"
                   >
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="off">Off</SelectItem>
-                    <SelectItem value="5">5s</SelectItem>
-                    <SelectItem value="15">15s</SelectItem>
-                    <SelectItem value="30">30s</SelectItem>
+                    <SelectItem value="off">关闭</SelectItem>
+                    <SelectItem value="5">5秒</SelectItem>
+                    <SelectItem value="15">15秒</SelectItem>
+                    <SelectItem value="30">30秒</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -307,7 +373,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   <Button
                     variant="outline"
                     size="icon"
-                    aria-label="Refresh telemetry"
+                    aria-label="刷新遥测数据"
                     onClick={triggerRefresh}
                     disabled={isRefreshing}
                   >
@@ -322,8 +388,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 </TooltipTrigger>
                 <TooltipContent>
                   {lastUpdatedAt
-                    ? `Refresh now · synced ${lastUpdatedAt}`
-                    : "Refresh now"}
+                    ? `立即刷新 · 上次同步 ${lastUpdatedAt}`
+                    : "立即刷新"}
                 </TooltipContent>
               </Tooltip>
 
@@ -332,7 +398,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   <Button
                     variant="outline"
                     size="icon"
-                    aria-label="Toggle color theme"
+                    aria-label="切换明暗主题"
                     onClick={() =>
                       setTheme(resolvedTheme === "light" ? "dark" : "light")
                     }
@@ -345,8 +411,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   </Button>
                 </TooltipTrigger>
                 <TooltipContent>
-                  Switch to{" "}
-                  {mounted && resolvedTheme === "light" ? "dark" : "light"} mode
+                  切换到{mounted && resolvedTheme === "light" ? "深色" : "浅色"}模式
                 </TooltipContent>
               </Tooltip>
             </div>
@@ -354,6 +419,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </header>
 
         <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-5 sm:px-6 sm:py-6">
+          {(dataSource === "offline" || apiError) && (
+            <ApiStatusBanner
+              offline={dataSource === "offline"}
+              apiError={apiError}
+              isRefreshing={isRefreshing}
+              onRetry={triggerRefresh}
+            />
+          )}
           {children}
         </main>
       </div>

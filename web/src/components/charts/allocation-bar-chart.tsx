@@ -13,6 +13,7 @@ import {
 } from "recharts";
 import type { RiskDecision } from "@/lib/types";
 import { formatPct } from "@/lib/format";
+import { useChartPalette } from "@/components/charts/chart-palette";
 
 interface AllocationRow {
   name: string;
@@ -62,6 +63,8 @@ export function AllocationBarChart({
   decisions,
   idleCashPct,
 }: AllocationBarChartProps) {
+  const palette = useChartPalette();
+
   const rows = React.useMemo<AllocationRow[]>(() => {
     const live = decisions.filter(
       (d) =>
@@ -79,7 +82,7 @@ export function AllocationBarChart({
         dynamic: d.dynamic_weight_pct,
       })),
       {
-        name: "Idle Cash",
+        name: "闲置资金",
         base: baseIdle,
         dynamic: idleCashPct,
       },
@@ -100,7 +103,7 @@ export function AllocationBarChart({
           <CartesianGrid
             strokeDasharray="3 3"
             horizontal={false}
-            stroke="var(--chart-grid)"
+            stroke={palette.grid}
           />
           <XAxis
             type="number"
@@ -109,7 +112,7 @@ export function AllocationBarChart({
             axisLine={false}
             tickFormatter={(v: number) => `${v}%`}
             tick={{
-              fill: "var(--chart-axis)",
+              fill: palette.axis,
               fontSize: 10,
               fontFamily: "var(--font-jetbrains-mono), monospace",
             }}
@@ -120,14 +123,11 @@ export function AllocationBarChart({
             width={132}
             tickLine={false}
             axisLine={false}
-            tick={{
-              fill: "var(--chart-axis)",
-              fontSize: 11,
-            }}
+            tick={{ fill: palette.axis, fontSize: 11 }}
           />
           <Tooltip
             content={<AllocationTooltip />}
-            cursor={{ fill: "rgba(148, 163, 184, 0.08)" }}
+            cursor={{ fill: palette.cursorFill }}
           />
           <Legend
             wrapperStyle={{
@@ -137,8 +137,8 @@ export function AllocationBarChart({
           />
           <Bar
             dataKey="base"
-            name="Base Weight %"
-            fill="#64748b"
+            name="基础权重 %"
+            fill={palette.neutral}
             fillOpacity={0.55}
             radius={[0, 4, 4, 0]}
             barSize={10}
@@ -146,8 +146,8 @@ export function AllocationBarChart({
           />
           <Bar
             dataKey="dynamic"
-            name="Dynamic Weight %"
-            fill="#22d3ee"
+            name="动态权重 %"
+            fill={palette.cyan}
             radius={[0, 4, 4, 0]}
             barSize={10}
             isAnimationActive={false}

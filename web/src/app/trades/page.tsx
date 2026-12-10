@@ -182,9 +182,9 @@ export default function TradesPage() {
               }}
             >
               <TabsList>
-                <TabsTrigger value="windows">Settled Windows</TabsTrigger>
-                <TabsTrigger value="fills">Execution Fills</TabsTrigger>
-                <TabsTrigger value="checkpoints">Open Checkpoints</TabsTrigger>
+                <TabsTrigger value="windows">已结算窗口</TabsTrigger>
+                <TabsTrigger value="fills">成交明细</TabsTrigger>
+                <TabsTrigger value="checkpoints">开放检查点</TabsTrigger>
               </TabsList>
             </Tabs>
 
@@ -198,13 +198,13 @@ export default function TradesPage() {
               >
                 <TabsList>
                   <TabsTrigger value="ALL" className="font-mono text-[11px]">
-                    ALL
+                    全部
                   </TabsTrigger>
                   <TabsTrigger value="LIVE" className="font-mono text-[11px]">
-                    LIVE
+                    实盘
                   </TabsTrigger>
                   <TabsTrigger value="PAPER" className="font-mono text-[11px]">
-                    PAPER
+                    纸盘
                   </TabsTrigger>
                 </TabsList>
               </Tabs>
@@ -217,10 +217,10 @@ export default function TradesPage() {
                 }}
               >
                 <SelectTrigger className="w-[172px]">
-                  <SelectValue placeholder="All Strategies" />
+                  <SelectValue placeholder="全部策略" />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="ALL">All Strategies</SelectItem>
+                  <SelectItem value="ALL">全部策略</SelectItem>
                   {strategies.map((s) => (
                     <SelectItem key={s.strategy_id} value={s.strategy_id}>
                       {s.label}
@@ -240,7 +240,7 @@ export default function TradesPage() {
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="ALL">ALL</SelectItem>
+                  <SelectItem value="ALL">全部</SelectItem>
                   <SelectItem value="BTC">BTC</SelectItem>
                   <SelectItem value="ETH">ETH</SelectItem>
                   <SelectItem value="SOL">SOL</SelectItem>
@@ -255,7 +255,7 @@ export default function TradesPage() {
                 <Input
                   value={queryInput}
                   onChange={(e) => setQueryInput(e.target.value)}
-                  placeholder="Condition ID or Order ID…"
+                  placeholder="条件 ID 或订单 ID…"
                   className="pl-8 font-mono text-[11px]"
                 />
               </div>
@@ -270,23 +270,23 @@ export default function TradesPage() {
           <div>
             <CardTitle>
               {tab === "windows"
-                ? "Settled Binary Windows"
+                ? "已结算二元窗口"
                 : tab === "fills"
-                  ? "CLOB Execution Fills (100% Buy-Only)"
-                  : "Live Open Inventory Checkpoints"}
+                  ? "CLOB 成交明细（100% 只买不卖）"
+                  : "在途库存检查点"}
             </CardTitle>
             <CardDescription>
               {tab === "windows"
-                ? "Resolved condition outcomes, merged inventory recycling & net window PnL"
+                ? "已决出的条件结果、合并库存回收与窗口净盈亏"
                 : tab === "fills"
-                  ? "Every filled Polymarket buy order with maker/taker liquidity attribution"
-                  : "Unsettled active windows with current Up/Down shares and pending relayer redemptions"}
+                  ? "每一笔已成交的 Polymarket 买单，含 Maker/Taker 流动性归属"
+                  : "未结算的活跃窗口，含当前 Up/Down 份额与待中继赎回"}
             </CardDescription>
           </div>
           <Badge variant="outline" className="font-mono text-[11px]">
             {tab === "checkpoints"
-              ? `${filteredCheckpoints.length} active`
-              : `${formatInt(total)} records`}
+              ? `${filteredCheckpoints.length} 个活跃`
+              : `${formatInt(total)} 条记录`}
           </Badge>
         </CardHeader>
 
@@ -300,21 +300,21 @@ export default function TradesPage() {
           ) : tab === "windows" ? (
             !tradesData || tradesData.windows.length === 0 ? (
               <div className="px-5 py-12 text-center font-mono text-xs text-muted-foreground">
-                No settled windows match the active filters
+                没有符合当前筛选条件的已结算窗口
               </div>
             ) : (
               <Table>
                 <TableHeader>
                   <TableRow className="hover:bg-transparent">
-                    <TableHead>Time (BJ)</TableHead>
-                    <TableHead>Strategy</TableHead>
-                    <TableHead>Symbol</TableHead>
-                    <TableHead>Condition ID</TableHead>
-                    <TableHead>Winner</TableHead>
-                    <TableHead className="text-right">UP / DN Sh</TableHead>
-                    <TableHead className="text-right">Merged</TableHead>
-                    <TableHead className="text-right">Cost</TableHead>
-                    <TableHead className="text-right">Net PnL</TableHead>
+                    <TableHead>时间（北京）</TableHead>
+                    <TableHead>策略</TableHead>
+                    <TableHead>币种</TableHead>
+                    <TableHead>条件 ID</TableHead>
+                    <TableHead>赢家</TableHead>
+                    <TableHead className="text-right">UP / DN 份额</TableHead>
+                    <TableHead className="text-right">合并</TableHead>
+                    <TableHead className="text-right">成本</TableHead>
+                    <TableHead className="text-right">净盈亏</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -369,21 +369,21 @@ export default function TradesPage() {
           ) : tab === "fills" ? (
             !tradesData || tradesData.fills.length === 0 ? (
               <div className="px-5 py-12 text-center font-mono text-xs text-muted-foreground">
-                No execution fills match the active filters
+                没有符合当前筛选条件的成交明细
               </div>
             ) : (
               <Table>
                 <TableHeader>
                   <TableRow className="hover:bg-transparent">
-                    <TableHead>Time (BJ)</TableHead>
-                    <TableHead>Strategy</TableHead>
-                    <TableHead>Order / Condition</TableHead>
-                    <TableHead>Side</TableHead>
-                    <TableHead>Outcome</TableHead>
-                    <TableHead>Liquidity</TableHead>
-                    <TableHead className="text-right">Price</TableHead>
-                    <TableHead className="text-right">Shares</TableHead>
-                    <TableHead className="text-right">Notional</TableHead>
+                    <TableHead>时间（北京）</TableHead>
+                    <TableHead>策略</TableHead>
+                    <TableHead>订单 / 条件</TableHead>
+                    <TableHead>方向</TableHead>
+                    <TableHead>结果</TableHead>
+                    <TableHead>流动性</TableHead>
+                    <TableHead className="text-right">价格</TableHead>
+                    <TableHead className="text-right">份额</TableHead>
+                    <TableHead className="text-right">名义金额</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -435,20 +435,20 @@ export default function TradesPage() {
             )
           ) : filteredCheckpoints.length === 0 ? (
             <div className="px-5 py-12 text-center font-mono text-xs text-muted-foreground">
-              No open inventory checkpoints match the active filters
+              没有符合当前筛选条件的开放检查点
             </div>
           ) : (
             <Table>
               <TableHeader>
                 <TableRow className="hover:bg-transparent">
-                  <TableHead>Strategy</TableHead>
-                  <TableHead>Symbol</TableHead>
-                  <TableHead>Condition ID</TableHead>
-                  <TableHead className="text-right">UP Shares</TableHead>
-                  <TableHead className="text-right">DN Shares</TableHead>
-                  <TableHead className="text-right">Merged</TableHead>
-                  <TableHead className="text-right">VWAP (UP / DN)</TableHead>
-                  <TableHead className="text-right">Pending Redeem</TableHead>
+                  <TableHead>策略</TableHead>
+                  <TableHead>币种</TableHead>
+                  <TableHead>条件 ID</TableHead>
+                  <TableHead className="text-right">UP 份额</TableHead>
+                  <TableHead className="text-right">DN 份额</TableHead>
+                  <TableHead className="text-right">合并</TableHead>
+                  <TableHead className="text-right">VWAP（UP / DN）</TableHead>
+                  <TableHead className="text-right">待赎回</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -497,7 +497,7 @@ export default function TradesPage() {
         {tab !== "checkpoints" && (
           <div className="flex items-center justify-between border-t border-border px-5 py-3">
             <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
-              Showing {pageStart}–{pageEnd} of {formatInt(total)}
+              第 {pageStart}–{pageEnd} 条，共 {formatInt(total)} 条
             </span>
             <div className="flex items-center gap-2">
               <Button
@@ -507,7 +507,7 @@ export default function TradesPage() {
                 onClick={() => setOffset((o) => Math.max(0, o - PAGE_SIZE))}
               >
                 <ChevronLeft className="h-3.5 w-3.5" strokeWidth={1.75} />
-                Previous
+                上一页
               </Button>
               <Button
                 variant="outline"
@@ -515,7 +515,7 @@ export default function TradesPage() {
                 disabled={offset + PAGE_SIZE >= total || loading}
                 onClick={() => setOffset((o) => o + PAGE_SIZE)}
               >
-                Next
+                下一页
                 <ChevronRight className="h-3.5 w-3.5" strokeWidth={1.75} />
               </Button>
             </div>

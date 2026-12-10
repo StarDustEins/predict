@@ -8,7 +8,6 @@ import type {
   ModeFilter,
   OpsResponse,
   OverviewResponse,
-  RiskActionResponse,
   RiskDecision,
   RiskEvent,
   RiskResponse,
@@ -771,6 +770,10 @@ export function getFallbackOverview(mode: ModeFilter = "ALL"): OverviewResponse 
   const wins = filteredStrategies.reduce((acc, s) => acc + s.wins, 0);
   const losses = filteredStrategies.reduce((acc, s) => acc + s.losses, 0);
   const tradedWindows = wins + losses;
+  const settledWindows = filteredStrategies.reduce(
+    (acc, s) => acc + (s.total_windows ?? s.traded_windows),
+    0
+  );
   const allocatedPct = liveStrategies.reduce(
     (acc, s) => acc + s.dynamic_weight_pct,
     0
@@ -808,10 +811,7 @@ export function getFallbackOverview(mode: ModeFilter = "ALL"): OverviewResponse 
       roi_pct: mode === "PAPER" ? 10.7 : mode === "LIVE" ? 11.4 : 11.0,
       win_rate_pct: tradedWindows > 0 ? Number(((wins / tradedWindows) * 100).toFixed(1)) : 0,
       profit_factor: mode === "PAPER" ? 2.14 : 2.48,
-      total_windows: filteredStrategies.reduce(
-        (acc, s) => acc + (s.total_windows ?? s.traded_windows),
-        0
-      ),
+      total_windows: settledWindows,
       traded_windows: tradedWindows,
       wins,
       losses,
@@ -834,6 +834,10 @@ export function getFallbackOverview(mode: ModeFilter = "ALL"): OverviewResponse 
       wallet_equity_usdc: 10000.0,
       allocated_pct: Number(allocatedPct.toFixed(1)),
       idle_cash_pct: Number(Math.max(0, 100 - allocatedPct).toFixed(1)),
+      participation_pct:
+        settledWindows > 0
+          ? Number(((tradedWindows / settledWindows) * 100).toFixed(2))
+          : null,
     },
     equity_curve: equityCurve,
     strategies,
@@ -969,35 +973,55 @@ export function getFallbackRisk(): RiskResponse {
   const live = offlineStrategies.filter((s) => s.mode === "LIVE");
   const allocated = live.reduce((acc, s) => acc + s.dynamic_weight_pct, 0);
 
-  const decisions: RiskDecision[] = offlineStrategies.map((s) => ({
-    strategy_id: s.strategy_id,
-    label: s.label,
-    mode: s.mode,
-    tier: s.risk_tier,
-    wins: s.wins,
-    losses: s.losses,
-    net_pnl: s.net_pnl,
-    roi_pct: s.roi_pct,
-    rolling_pnl: s.rolling_pnl ?? 0,
-    rolling_roi_pct: s.rolling_roi_pct ?? 0,
-    drawdown: s.drawdown ?? 0,
-    consecutive_losses: s.consecutive_losses ?? 0,
-    base_weight_pct: s.base_weight_pct,
-    dynamic_weight_pct: s.dynamic_weight_pct,
-    pool_usdc: s.pool_usdc,
-    bet_mode: s.bet_mode ?? (s.mode === "PAPER" ? "PAPER_ONLY" : "PERCENTAGE (1.00x)"),
-    reason: s.reason ?? "Active portfolio allocation",
-    can_demote: s.mode === "LIVE" && s.risk_tier !== "DEMOTED_PAPER",
-    can_promote: s.risk_tier === "DEMOTED_PAPER",
-  }));
+  const decisions: RiskDecision[] = offlineStrategies.map((s) => {
+    const slotMode = s.mode.toUpperCase();
+    const demoted = s.risk_tier === "DEMOTED_PAPER";
+    return {
+      strategy_id: s.strategy_id,
+      label: s.label,
+      mode: demoted ? "PAPER" : slotMode,
+      slot_mode: slotMode,
+      tier: s.risk_tier,
+      previous_tier: null,
+      demoted,
+      manual_override: null,
+      perf_score: null,
+      demoted_at_utc: null,
+      evaluation_epoch_utc: null,
+      wins: s.wins,
+      losses: s.losses,
+      net_pnl: s.net_pnl,
+      roi_pct: s.roi_pct,
+      rolling_pnl: s.rolling_pnl ?? 0,
+      rolling_roi_pct: s.rolling_roi_pct ?? 0,
+      drawdown: s.drawdown ?? 0,
+      consecutive_losses: s.consecutive_losses ?? 0,
+      base_weight_pct: s.base_weight_pct,
+      dynamic_weight_pct: s.dynamic_weight_pct,
+      pool_usdc: s.pool_usdc,
+      bet_mode:
+        s.bet_mode ?? (slotMode === "PAPER" ? "PAPER_ONLY" : "PERCENTAGE (1.00x)"),
+      reason: s.reason ?? "Active portfolio allocation",
+      can_demote: slotMode === "LIVE" && !demoted,
+      can_promote: demoted,
+    };
+  });
+
+  const walletEquity = 10000.0;
+  const idleCashPct = Number(Math.max(0, 100 - allocated).toFixed(1));
 
   return {
     data_source: "offline",
     evaluated_at_utc: new Date().toISOString(),
-    wallet_equity_usdc: 10000.0,
+    wallet_equity_usdc: walletEquity,
     total_allocated_pct: Number(allocated.toFixed(1)),
-    idle_cash_pct: Number(Math.max(0, 100 - allocated).toFixed(1)),
+    idle_cash_pct: idleCashPct,
+    idle_cash_usdc: Number(((walletEquity * idleCashPct) / 100).toFixed(2)),
+    cash_reserve_pct: 30,
+    upgrades_only_at_daily_maintenance: true,
     config: {
+      cash_reserve_pct: 0.3,
+      upgrades_only_at_daily_maintenance: true,
       rebalance_interval_min: 15,
       rebalance_schedule: "Every 15m + 06:00 BJ",
       max_allocation_pct: 90.0,
@@ -1007,61 +1031,6 @@ export function getFallbackRisk(): RiskResponse {
     },
     decisions,
     events: [...offlineRiskEvents],
-  };
-}
-
-export function applyFallbackRiskAction(
-  strategyId: string,
-  action: "demote" | "promote",
-  reason?: string
-): RiskActionResponse {
-  const target = offlineStrategies.find((s) => s.strategy_id === strategyId);
-  const nowStr = new Date().toLocaleTimeString("en-GB", {
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  });
-
-  if (target) {
-    const prevTier = target.risk_tier;
-    if (action === "demote") {
-      target.risk_tier = "DEMOTED_PAPER";
-      target.dynamic_weight_pct = 0;
-      target.pool_usdc = 0;
-      target.bet_mode = "PAPER_ONLY";
-      target.reason = reason?.trim() || "Manual operator demotion (offline preview)";
-    } else {
-      target.risk_tier = "WARMUP";
-      target.dynamic_weight_pct = Math.max(4.0, Number((target.base_weight_pct * 0.5).toFixed(1)));
-      target.pool_usdc = Number(((10000 * target.dynamic_weight_pct) / 100).toFixed(2));
-      target.bet_mode = "MIN_FLOOR";
-      target.reason = reason?.trim() || "Promoted to probation (offline preview)";
-    }
-
-    offlineRiskEvents.unshift({
-      event_id: Date.now(),
-      ts_utc: new Date().toISOString(),
-      ts_bj: `Today ${nowStr}`,
-      strategy_id: target.strategy_id,
-      strategy_label: target.label,
-      prev_tier: prevTier,
-      new_tier: target.risk_tier,
-      dynamic_weight_pct: target.dynamic_weight_pct,
-      reason: target.reason,
-      actor: "operator",
-    });
-  }
-
-  return {
-    ok: true,
-    strategy_id: strategyId,
-    action,
-    new_tier: action === "demote" ? "DEMOTED_PAPER" : "WARMUP",
-    message:
-      action === "demote"
-        ? `Demoted ${strategyId} to paper mode (offline preview)`
-        : `Promoted ${strategyId} to probation warmup (offline preview)`,
-    data_source: "offline",
   };
 }
 
@@ -1144,6 +1113,7 @@ export function getFallbackOps(): OpsResponse {
       nofile_soft: 65536,
       nofile_hard: 65536,
       open_fds: 412,
+      open_checkpoints: 2,
       sqlite: {
         db_path: "data/poly_mm_ledger.sqlite3",
         file_size_bytes: 48_758_784,
@@ -1159,6 +1129,12 @@ export function getFallbackOps(): OpsResponse {
         pid: 18492,
         memory_human: "612.4M",
         started_at: "2026-11-23 06:00:12 BJ",
+        available: true,
+        n_restarts: 0,
+        recent_error_count: 0,
+        memory_mb: 612.4,
+        memory_high_mb: 1536,
+        memory_max_mb: 2048,
       },
     },
     latency: getFallbackLatency(),
@@ -1178,6 +1154,10 @@ export function getFallbackOps(): OpsResponse {
         status: "OK",
         duration_sec: 14.2,
         redeemed_usdc: 184.5,
+        redeemed_count: 3,
+        tape_pruned: 21900,
+        wallet_before_usdc: 9815.5,
+        wallet_after_usdc: 10000.0,
         env_grade: "A+",
         env_score: 98,
       },
@@ -1188,6 +1168,10 @@ export function getFallbackOps(): OpsResponse {
         status: "OK",
         duration_sec: 12.8,
         redeemed_usdc: 142.0,
+        redeemed_count: 2,
+        tape_pruned: 20650,
+        wallet_before_usdc: 9673.5,
+        wallet_after_usdc: 9815.5,
         env_grade: "A+",
         env_score: 98,
       },
@@ -1198,6 +1182,10 @@ export function getFallbackOps(): OpsResponse {
         status: "OK",
         duration_sec: 16.4,
         redeemed_usdc: 219.75,
+        redeemed_count: 4,
+        tape_pruned: 19400,
+        wallet_before_usdc: 9453.75,
+        wallet_after_usdc: 9673.5,
         env_grade: "A",
         env_score: 95,
       },
@@ -1208,6 +1196,10 @@ export function getFallbackOps(): OpsResponse {
         status: "OK",
         duration_sec: 11.9,
         redeemed_usdc: 64.0,
+        redeemed_count: 1,
+        tape_pruned: 18400,
+        wallet_before_usdc: 9389.75,
+        wallet_after_usdc: 9453.75,
         env_grade: "A+",
         env_score: 97,
       },

@@ -35,7 +35,7 @@ export function SheetContent({
       >
         {children}
         <DialogPrimitive.Close
-          aria-label="Close panel"
+          aria-label="关闭面板"
           className="absolute top-4 right-4 rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
         >
           <X className="h-4 w-4" strokeWidth={1.75} />

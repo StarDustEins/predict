@@ -17,9 +17,9 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "poly-mm v1.0 · NautilusTrader 2.0 Quantitative Terminal",
+  title: "poly-mm 量化终端 · Polymarket 做市监控",
   description:
-    "Multi-strategy Polymarket quantitative market-making & risk telemetry console",
+    "多策略 Polymarket 量化做市与风险遥测控制台",
 };
 
 export default function RootLayout({
@@ -29,7 +29,7 @@ export default function RootLayout({
 }>) {
   return (
     <html
-      lang="en"
+      lang="zh-CN"
       suppressHydrationWarning
       className={`${inter.variable} ${jetbrainsMono.variable}`}
     >

@@ -1,0 +1,2 @@
+# Temporary stash used by scripts/build-static.mjs while exporting web/out/
+.static-export-stash/

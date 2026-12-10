@@ -5,6 +5,7 @@ import {
   Area,
   AreaChart,
   CartesianGrid,
+  Line,
   ReferenceLine,
   ResponsiveContainer,
   Tooltip,
@@ -13,15 +14,22 @@ import {
 } from "recharts";
 import type { EquityPoint } from "@/lib/types";
 import { formatUsd, pnlColorClass } from "@/lib/format";
+import { useChartPalette } from "@/components/charts/chart-palette";
 
 interface EquityCurveChartProps {
   data: EquityPoint[];
   height?: number;
   compact?: boolean;
   accent?: "cyan" | "emerald" | "rose";
+  /**
+   * 在 ALL 模式下叠加实盘 / 纸盘两条累计盈亏细线，
+   * 主面积序列保持为合并累计盈亏。
+   */
+  split?: boolean;
 }
 
 interface TooltipPayloadItem {
+  dataKey?: string | number;
   payload: EquityPoint;
 }
 
@@ -38,23 +46,23 @@ function CustomEquityTooltip({
   return (
     <div className="rounded-xl border border-border bg-popover/95 px-3 py-2.5 text-xs shadow-xl backdrop-blur-md">
       <div className="mb-1.5 font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-        {pt.ts_bj || pt.label} BJ
+        {pt.ts_bj || pt.label}（北京）
       </div>
       <div className="space-y-1 font-mono tabular-nums">
         <div className="flex items-center justify-between gap-5">
-          <span className="text-muted-foreground">Cumulative</span>
+          <span className="text-muted-foreground">累计盈亏</span>
           <span className={`font-semibold ${pnlColorClass(pt.cumulative_pnl)}`}>
             {formatUsd(pt.cumulative_pnl, { signed: true })}
           </span>
         </div>
         <div className="flex items-center justify-between gap-5">
-          <span className="text-muted-foreground">Window PnL</span>
+          <span className="text-muted-foreground">本窗盈亏</span>
           <span className={pnlColorClass(pt.window_pnl)}>
             {formatUsd(pt.window_pnl, { signed: true })}
           </span>
         </div>
         <div className="flex items-center justify-between gap-5">
-          <span className="text-muted-foreground">Drawdown</span>
+          <span className="text-muted-foreground">回撤</span>
           <span className={pt.drawdown < 0 ? "text-rose-500 dark:text-rose-400" : "text-muted-foreground"}>
             {formatUsd(pt.drawdown)}
           </span>
@@ -69,7 +77,9 @@ export function EquityCurveChart({
   height = 280,
   compact = false,
   accent,
+  split = false,
 }: EquityCurveChartProps) {
+  const palette = useChartPalette();
   const gradientId = React.useId().replace(/:/g, "");
 
   const latest = data.length > 0 ? data[data.length - 1].cumulative_pnl : 0;
@@ -78,10 +88,10 @@ export function EquityCurveChart({
 
   const strokeColor =
     resolvedAccent === "emerald"
-      ? "#10b981"
+      ? palette.up
       : resolvedAccent === "rose"
-        ? "#f43f5e"
-        : "#22d3ee";
+        ? palette.down
+        : palette.cyan;
 
   if (!data || data.length === 0) {
     return (
@@ -89,7 +99,7 @@ export function EquityCurveChart({
         style={{ height }}
         className="flex items-center justify-center rounded-lg border border-dashed border-border/80 bg-muted/20 text-xs text-muted-foreground font-mono"
       >
-        No settled equity observations yet
+        暂无已结算的权益观测点
       </div>
     );
   }
@@ -115,7 +125,7 @@ export function EquityCurveChart({
           <CartesianGrid
             strokeDasharray="3 3"
             vertical={false}
-            stroke="var(--chart-grid)"
+            stroke={palette.grid}
           />
           <XAxis
             dataKey="label"
@@ -123,7 +133,7 @@ export function EquityCurveChart({
             axisLine={false}
             minTickGap={compact ? 36 : 28}
             tick={{
-              fill: "var(--chart-axis)",
+              fill: palette.axis,
               fontSize: 10,
               fontFamily: "var(--font-jetbrains-mono), monospace",
             }}
@@ -134,21 +144,49 @@ export function EquityCurveChart({
             width={compact ? 52 : 62}
             tickFormatter={(v: number) => formatUsd(v, { compact: true })}
             tick={{
-              fill: "var(--chart-axis)",
+              fill: palette.axis,
               fontSize: 10,
               fontFamily: "var(--font-jetbrains-mono), monospace",
             }}
           />
           <ReferenceLine
             y={0}
-            stroke="var(--chart-axis)"
+            stroke={palette.axis}
             strokeOpacity={0.35}
             strokeDasharray="2 2"
           />
-          <Tooltip content={<CustomEquityTooltip />} />
+          <Tooltip
+            content={<CustomEquityTooltip />}
+            cursor={{ stroke: palette.axis, strokeOpacity: 0.3 }}
+          />
+          {split && (
+            <>
+              <Line
+                type="monotone"
+                dataKey="live_pnl"
+                name="实盘"
+                stroke={palette.cyan}
+                strokeWidth={1.2}
+                strokeDasharray="4 3"
+                dot={false}
+                isAnimationActive={false}
+              />
+              <Line
+                type="monotone"
+                dataKey="paper_pnl"
+                name="纸盘"
+                stroke={palette.categories[1]}
+                strokeWidth={1.2}
+                strokeDasharray="2 3"
+                dot={false}
+                isAnimationActive={false}
+              />
+            </>
+          )}
           <Area
             type="monotone"
             dataKey="cumulative_pnl"
+            name="累计盈亏"
             stroke={strokeColor}
             strokeWidth={1.75}
             fill={`url(#${gradientId})`}

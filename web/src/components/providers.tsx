@@ -4,6 +4,7 @@ import * as React from "react";
 import { ThemeProvider } from "next-themes";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Toaster } from "@/components/ui/sonner";
+import { subscribeApiStatus } from "@/lib/api";
 import type { DataSource } from "@/lib/types";
 
 export type RefreshInterval = "off" | "5" | "15" | "30";
@@ -21,6 +22,9 @@ interface TerminalContextValue {
   triggerRefresh: () => void;
   lastUpdatedAt: string | null;
   markUpdated: () => void;
+  /** Last API/network error surfaced to the operator (null when healthy). */
+  apiError: string | null;
+  setApiError: (error: string | null) => void;
 }
 
 const TerminalContext = React.createContext<TerminalContextValue | null>(null);
@@ -41,6 +45,21 @@ export function Providers({ children }: { children: React.ReactNode }) {
   const [refreshTick, setRefreshTick] = React.useState<number>(0);
   const [isRefreshing, setIsRefreshing] = React.useState<boolean>(false);
   const [lastUpdatedAt, setLastUpdatedAt] = React.useState<string | null>(null);
+  const [apiError, setApiError] = React.useState<string | null>(null);
+
+  // Every read in lib/api reports connectivity: a fallback to offline preview
+  // data raises the shell warning banner, the next successful read clears it.
+  React.useEffect(() => {
+    return subscribeApiStatus((event) => {
+      if (event.kind === "online") {
+        setApiError(null);
+        setDataSource(event.dataSource);
+      } else {
+        setApiError(event.error);
+        setDataSource("offline");
+      }
+    });
+  }, []);
 
   const triggerRefresh = React.useCallback(() => {
     setRefreshTick((t) => t + 1);
@@ -82,6 +101,8 @@ export function Providers({ children }: { children: React.ReactNode }) {
       triggerRefresh,
       lastUpdatedAt,
       markUpdated,
+      apiError,
+      setApiError,
     }),
     [
       dataSource,
@@ -92,6 +113,7 @@ export function Providers({ children }: { children: React.ReactNode }) {
       triggerRefresh,
       lastUpdatedAt,
       markUpdated,
+      apiError,
     ]
   );
 

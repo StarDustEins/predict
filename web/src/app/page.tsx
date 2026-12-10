@@ -7,13 +7,13 @@ import {
   ArrowUpRight,
   Cpu,
   Layers,
-  Lock,
-  Recycle,
+  PiggyBank,
   Target,
+  TrendingDown,
   TrendingUp,
 } from "lucide-react";
 import { fetchOverview } from "@/lib/api";
-import type { ModeFilter, OverviewResponse } from "@/lib/types";
+import type { EquityPoint, ModeFilter, OverviewResponse } from "@/lib/types";
 import {
   formatInt,
   formatPct,
@@ -25,12 +25,21 @@ import {
 } from "@/lib/format";
 import { useTerminal } from "@/components/providers";
 import { EquityCurveChart } from "@/components/charts/equity-curve-chart";
+import { DrawdownChart } from "@/components/charts/drawdown-chart";
+import { StrategyPnlBarChart } from "@/components/charts/strategy-pnl-bar-chart";
+import { AllocationDonutChart } from "@/components/charts/allocation-donut-chart";
+import { StatTile } from "@/components/charts/stat-tile";
+import {
+  ParticipationText,
+  StrategyBoard,
+} from "@/components/strategies/strategy-board";
 import {
   FeedBadge,
   ModeBadge,
   OutcomeBadge,
   RiskTierBadge,
 } from "@/components/shared/telemetry-badges";
+import { CollapsibleCard } from "@/components/shared/collapsible-card";
 import { Badge } from "@/components/ui/badge";
 import {
   Card,
@@ -50,6 +59,26 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+
+/** ts_bj 兼容 "2026-12-07 08:00:00"（实时）与 "12-07 08:00"（预览）两种格式。 */
+function dayKeyOf(tsBj: string | undefined): string {
+  if (!tsBj) return "";
+  const m = tsBj.match(/^(?:\d{4}-)?(\d{2}-\d{2})/);
+  return m ? m[1] : "";
+}
+
+/** 将权益序列按北京日期分桶（key 为 "MM-DD"）。 */
+function groupByBjDay(curve: EquityPoint[]): Map<string, EquityPoint[]> {
+  const buckets = new Map<string, EquityPoint[]>();
+  for (const pt of curve) {
+    const key = dayKeyOf(pt.ts_bj);
+    if (!key) continue;
+    const bucket = buckets.get(key);
+    if (bucket) bucket.push(pt);
+    else buckets.set(key, [pt]);
+  }
+  return buckets;
+}
 
 export default function OverviewPage() {
   const router = useRouter();
@@ -89,270 +118,311 @@ export default function OverviewPage() {
   }, [mode, refreshTick, setDataSource, setServiceName, setIsRefreshing, markUpdated]);
 
   const kpis = data?.kpis;
+  const curve = React.useMemo(
+    () => data?.equity_curve ?? [],
+    [data]
+  );
+
+  /** 最近一个北京交易日（曲线内）的盈亏汇总，作为「当日盈亏」。 */
+  const dayStats = React.useMemo(() => {
+    if (curve.length === 0) return null;
+    const buckets = groupByBjDay(curve);
+    const lastKey = dayKeyOf(curve[curve.length - 1].ts_bj);
+    const pts = buckets.get(lastKey);
+    if (!pts || pts.length === 0) return null;
+    const pnl = pts.reduce((acc, p) => acc + p.window_pnl, 0);
+    const wins = pts.filter((p) => p.window_pnl > 0).length;
+    const losses = pts.filter((p) => p.window_pnl < 0).length;
+    return { key: lastKey, pnl, wins, losses, count: pts.length };
+  }, [curve]);
+
+  const maxDrawdown = React.useMemo(
+    () => curve.reduce((m, p) => Math.min(m, p.drawdown), 0),
+    [curve]
+  );
+  const currentDrawdown = curve.length > 0 ? curve[curve.length - 1].drawdown : 0;
 
   return (
     <div className="space-y-5">
-      {/* Top KPI Strip (4 Precision Cards) */}
+      {/* 顶部 KPI 统计卡片行 */}
       <section
-        aria-label="Key performance metrics"
-        className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4"
+        aria-label="关键绩效指标"
+        className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6"
       >
-        {/* KPI 1: Cumulative Net PnL */}
-        <Card className="relative overflow-hidden">
-          <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
-            <CardDescription className="text-[11px] font-medium uppercase tracking-wider">
-              Cumulative Net PnL
-            </CardDescription>
-            <TrendingUp
-              className="h-4 w-4 text-primary"
-              strokeWidth={1.75}
-            />
-          </CardHeader>
-          <CardContent>
-            {loading || !kpis ? (
-              <div className="space-y-2">
-                <Skeleton className="h-7 w-28" />
-                <Skeleton className="h-4 w-44" />
-              </div>
-            ) : (
-              <>
-                <div className="flex items-baseline gap-2">
-                  <span
-                    className={`font-mono text-2xl font-semibold tracking-tight tabular-nums ${pnlColorClass(kpis.net_pnl)}`}
-                  >
-                    {formatUsd(kpis.net_pnl, { signed: true })}
-                  </span>
-                  <Badge
-                    variant={kpis.roi_pct >= 0 ? "emerald" : "rose"}
-                    className="font-mono text-[10px]"
-                  >
-                    {formatPct(kpis.roi_pct, { signed: true })} ROI
-                  </Badge>
-                </div>
-                <div className="mt-2.5 flex items-center gap-3 font-mono text-[11px] tabular-nums text-muted-foreground">
-                  <span>
-                    Live{" "}
-                    <strong className={pnlColorClass(kpis.live_net_pnl)}>
-                      {formatUsd(kpis.live_net_pnl, { signed: true })}
-                    </strong>
-                  </span>
-                  <span className="text-border">·</span>
-                  <span>
-                    Paper{" "}
-                    <strong className={pnlColorClass(kpis.paper_net_pnl)}>
-                      {formatUsd(kpis.paper_net_pnl, { signed: true })}
-                    </strong>
-                  </span>
-                </div>
-              </>
-            )}
-          </CardContent>
-        </Card>
+        <StatTile
+          label="总权益"
+          icon={PiggyBank}
+          loading={loading || !kpis}
+          spark={curve.length > 1 ? curve.map((p) => p.cumulative_pnl + (kpis?.wallet_equity_usdc ?? 0) - (curve[curve.length - 1]?.cumulative_pnl ?? 0)) : undefined}
+          sparkColor="var(--chart-cat-1)"
+          sub={
+            kpis
+              ? `已分配 ${formatPct(kpis.allocated_pct)} · 闲置 ${formatPct(kpis.idle_cash_pct)}`
+              : undefined
+          }
+        >
+          {kpis ? formatUsd(kpis.wallet_equity_usdc, { decimals: 0 }) : "—"}
+        </StatTile>
 
-        {/* KPI 2: Win Rate & Execution */}
-        <Card>
-          <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
-            <CardDescription className="text-[11px] font-medium uppercase tracking-wider">
-              Win Rate &amp; Execution
-            </CardDescription>
-            <Target className="h-4 w-4 text-primary" strokeWidth={1.75} />
-          </CardHeader>
-          <CardContent>
-            {loading || !kpis ? (
-              <div className="space-y-2">
-                <Skeleton className="h-7 w-24" />
-                <Skeleton className="h-4 w-44" />
-              </div>
-            ) : (
-              <>
-                <div className="flex items-baseline gap-2">
-                  <span className="font-mono text-2xl font-semibold tracking-tight tabular-nums text-foreground">
-                    {formatPct(kpis.win_rate_pct)}
-                  </span>
-                  <span className="font-mono text-xs tabular-nums text-muted-foreground">
-                    {formatInt(kpis.wins)}W / {formatInt(kpis.losses)}L
-                  </span>
-                </div>
-                <div className="mt-2.5 flex items-center gap-3 font-mono text-[11px] tabular-nums text-muted-foreground">
-                  <span>
-                    PF{" "}
-                    <strong className="text-foreground">
-                      {kpis.profit_factor !== null
-                        ? kpis.profit_factor.toFixed(2)
-                        : "—"}
-                    </strong>
-                  </span>
-                  <span className="text-border">·</span>
-                  <span>
-                    Maker{" "}
-                    <strong className="text-cyan-700 dark:text-cyan-300">
-                      {formatPct(kpis.maker_ratio_pct)}
-                    </strong>
-                  </span>
-                </div>
-              </>
-            )}
-          </CardContent>
-        </Card>
+        <StatTile
+          label="累计净盈亏"
+          icon={kpis && kpis.net_pnl < 0 ? TrendingDown : TrendingUp}
+          loading={loading || !kpis}
+          spark={curve.length > 1 ? curve.map((p) => p.cumulative_pnl) : undefined}
+          sub={
+            kpis ? (
+              <span className={pnlColorClass(kpis.roi_pct)}>
+                ROI {formatPct(kpis.roi_pct, { signed: true })}
+                {" · "}实盘 {formatUsd(kpis.live_net_pnl, { signed: true })}
+              </span>
+            ) : undefined
+          }
+        >
+          {kpis ? (
+            <span className={pnlColorClass(kpis.net_pnl)}>
+              {formatUsd(kpis.net_pnl, { signed: true })}
+            </span>
+          ) : (
+            "—"
+          )}
+        </StatTile>
 
-        {/* KPI 3: Capital & Recycling */}
-        <Card>
-          <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
-            <CardDescription className="text-[11px] font-medium uppercase tracking-wider">
-              Capital &amp; Recycling
-            </CardDescription>
-            <Recycle className="h-4 w-4 text-primary" strokeWidth={1.75} />
-          </CardHeader>
-          <CardContent>
-            {loading || !kpis ? (
-              <div className="space-y-2">
-                <Skeleton className="h-7 w-28" />
-                <Skeleton className="h-4 w-44" />
-              </div>
-            ) : (
-              <>
-                <div className="flex items-baseline gap-2">
-                  <span className="font-mono text-2xl font-semibold tracking-tight tabular-nums text-foreground">
-                    {formatPct(kpis.allocated_pct)}
-                  </span>
-                  <span className="font-mono text-xs tabular-nums text-muted-foreground">
-                    / {formatUsd(kpis.wallet_equity_usdc, { decimals: 0 })}
-                  </span>
-                </div>
-                <div className="mt-2.5 flex items-center justify-between font-mono text-[11px] tabular-nums text-muted-foreground">
-                  <span>
-                    Merged{" "}
-                    <strong className="text-emerald-700 dark:text-emerald-400">
-                      {formatShares(kpis.merged_shares, 0)} sh
-                    </strong>
-                  </span>
-                  <span>Idle {formatPct(kpis.idle_cash_pct)}</span>
-                </div>
-              </>
-            )}
-          </CardContent>
-        </Card>
+        <StatTile
+          label="当日盈亏"
+          icon={Target}
+          loading={loading}
+          sub={
+            dayStats
+              ? `${dayStats.count} 窗 · ${dayStats.wins}胜 / ${dayStats.losses}负`
+              : "尚无结算"
+          }
+        >
+          {dayStats ? (
+            <span className={pnlColorClass(dayStats.pnl)}>
+              {formatUsd(dayStats.pnl, { signed: true })}
+            </span>
+          ) : (
+            "—"
+          )}
+        </StatTile>
 
-        {/* KPI 4: Active Fleet */}
-        <Card>
-          <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
-            <CardDescription className="text-[11px] font-medium uppercase tracking-wider">
-              Active Fleet
-            </CardDescription>
-            <Cpu className="h-4 w-4 text-primary" strokeWidth={1.75} />
-          </CardHeader>
-          <CardContent>
-            {loading || !kpis ? (
-              <div className="space-y-2">
-                <Skeleton className="h-7 w-28" />
-                <Skeleton className="h-4 w-44" />
-              </div>
-            ) : (
-              <>
-                <div className="flex items-baseline gap-2">
-                  <span className="font-mono text-2xl font-semibold tracking-tight tabular-nums text-foreground">
-                    {formatInt(kpis.live_strategy_count)} Live
-                  </span>
-                  <span className="font-mono text-xs tabular-nums text-muted-foreground">
-                    / {formatInt(kpis.paper_strategy_count)} Paper
-                  </span>
-                </div>
-                <div className="mt-2.5 flex items-center justify-between font-mono text-[11px] tabular-nums text-muted-foreground">
-                  <span>
-                    Checkpoints{" "}
-                    <strong className="text-foreground">
-                      {formatInt(kpis.open_checkpoints)}
-                    </strong>
-                  </span>
-                  <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
-                    <Lock className="h-3 w-3" strokeWidth={1.75} />
-                    Buy-Only
-                  </span>
-                </div>
-              </>
-            )}
-          </CardContent>
-        </Card>
+        <StatTile
+          label="胜率"
+          icon={Target}
+          loading={loading || !kpis}
+          sub={
+            kpis
+              ? `${formatInt(kpis.wins)}胜 / ${formatInt(kpis.losses)}负 · PF ${
+                  kpis.profit_factor !== null ? kpis.profit_factor.toFixed(2) : "—"
+                }`
+              : undefined
+          }
+        >
+          {kpis ? formatPct(kpis.win_rate_pct) : "—"}
+        </StatTile>
+
+        <StatTile
+          label="最大回撤"
+          icon={TrendingDown}
+          loading={loading}
+          sub={`当前回撤 ${formatUsd(currentDrawdown)}`}
+        >
+          <span className="text-rose-600 dark:text-rose-400">
+            {curve.length > 0 ? formatUsd(maxDrawdown) : "—"}
+          </span>
+        </StatTile>
+
+        <StatTile
+          label="运行策略"
+          icon={Cpu}
+          loading={loading || !kpis}
+          sub={kpis ? `${formatInt(kpis.open_checkpoints)} 个开放检查点` : undefined}
+        >
+          {kpis ? (
+            <>
+              {formatInt(kpis.live_strategy_count)}
+              <span className="ml-1 text-xs font-normal text-muted-foreground">
+                实盘 / {formatInt(kpis.paper_strategy_count)} 纸盘
+              </span>
+            </>
+          ) : (
+            "—"
+          )}
+        </StatTile>
       </section>
 
-      {/* Primary Visual: Cumulative Equity Curve */}
-      <Card>
-        <CardHeader className="flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <CardTitle>Cumulative Equity Curve</CardTitle>
+      {/* 权益曲线 + 资金分配 */}
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-3">
+        <Card className="xl:col-span-2">
+          <CardHeader className="flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <CardTitle>累计权益曲线</CardTitle>
+              <CardDescription>
+                Polymarket 二元窗口已实现盈亏轨迹（北京时间）
+                {mode === "ALL" && " · 虚线为实盘 / 纸盘拆分"}
+              </CardDescription>
+            </div>
+            <Tabs
+              value={mode}
+              onValueChange={(v) => setMode(v as ModeFilter)}
+            >
+              <TabsList>
+                <TabsTrigger value="ALL" className="font-mono text-[11px]">
+                  全部
+                </TabsTrigger>
+                <TabsTrigger value="LIVE" className="font-mono text-[11px]">
+                  实盘
+                </TabsTrigger>
+                <TabsTrigger value="PAPER" className="font-mono text-[11px]">
+                  纸盘
+                </TabsTrigger>
+              </TabsList>
+            </Tabs>
+          </CardHeader>
+          <CardContent>
+            {loading || !data ? (
+              <Skeleton className="h-[300px] w-full rounded-lg" />
+            ) : (
+              <EquityCurveChart
+                data={data.equity_curve}
+                height={300}
+                accent={mode === "PAPER" ? "cyan" : undefined}
+                split={mode === "ALL"}
+              />
+            )}
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>资金分配</CardTitle>
             <CardDescription>
-              Realized settled PnL trajectory across Polymarket binary windows (BJ time)
+              各策略资金池占比与闲置 USDC 储备
             </CardDescription>
-          </div>
-          <Tabs
-            value={mode}
-            onValueChange={(v) => setMode(v as ModeFilter)}
-          >
-            <TabsList>
-              <TabsTrigger value="ALL" className="font-mono text-[11px]">
-                ALL
-              </TabsTrigger>
-              <TabsTrigger value="LIVE" className="font-mono text-[11px]">
-                LIVE
-              </TabsTrigger>
-              <TabsTrigger value="PAPER" className="font-mono text-[11px]">
-                PAPER
-              </TabsTrigger>
-            </TabsList>
-          </Tabs>
-        </CardHeader>
-        <CardContent>
-          {loading || !data ? (
-            <Skeleton className="h-[280px] w-full rounded-lg" />
+          </CardHeader>
+          <CardContent>
+            {loading || !data ? (
+              <Skeleton className="h-[260px] w-full rounded-lg" />
+            ) : (
+              <AllocationDonutChart
+                strategies={data.strategies}
+                walletEquityUsdc={kpis?.wallet_equity_usdc ?? null}
+                idleCashPct={kpis?.idle_cash_pct ?? 0}
+                height={280}
+              />
+            )}
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* 策略盈亏对比 + 回撤曲线 */}
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-3">
+        <Card className="xl:col-span-2">
+          <CardHeader className="flex-row items-center justify-between">
+            <div>
+              <CardTitle>策略盈亏对比</CardTitle>
+              <CardDescription>
+                按净盈亏排序，绿色盈利 / 红色亏损（前 12 个策略）
+              </CardDescription>
+            </div>
+            <Link
+              href="/strategies"
+              className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline cursor-pointer"
+            >
+              全部策略
+              <ArrowUpRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+            </Link>
+          </CardHeader>
+          <CardContent>
+            {loading || !data ? (
+              <Skeleton className="h-[300px] w-full rounded-lg" />
+            ) : (
+              <StrategyPnlBarChart strategies={data.strategies} height={300} />
+            )}
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>回撤曲线</CardTitle>
+            <CardDescription>
+              权益高点以来的逐点回撤深度
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            {loading || !data ? (
+              <Skeleton className="h-[300px] w-full rounded-lg" />
+            ) : (
+              <DrawdownChart data={data.equity_curve} height={300} />
+            )}
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* 策略运行卡片墙（明细，默认折叠） */}
+      <CollapsibleCard
+        title="策略运行"
+        description="实盘和纸盘分开。出手率按当前模式的全部结算窗计算。胜率标了「近期」时，只覆盖当前考核样本。"
+      >
+        {loading || !data ? (
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+              {Array.from({ length: 6 }).map((_, i) => (
+                <Skeleton key={i} className="h-40 w-full" />
+              ))}
+            </div>
+          ) : data.strategies.length === 0 ? (
+            <div className="py-8 text-center font-mono text-xs text-muted-foreground">
+              当前筛选下没有策略
+            </div>
           ) : (
-            <EquityCurveChart
-              data={data.equity_curve}
-              height={280}
-              accent={mode === "PAPER" ? "cyan" : undefined}
+            <StrategyBoard
+              strategies={data.strategies}
+              onSelect={(id) =>
+                router.push(`/strategies?selected=${encodeURIComponent(id)}`)
+              }
             />
           )}
-        </CardContent>
-      </Card>
+      </CollapsibleCard>
 
-      {/* Strategy Fleet Matrix */}
-      <Card>
-        <CardHeader className="flex-row items-center justify-between">
-          <div>
-            <CardTitle className="flex items-center gap-2">
-              <Layers className="h-4 w-4 text-primary" strokeWidth={1.75} />
-              Strategy Fleet Matrix
-            </CardTitle>
-            <CardDescription>
-              Click any strategy row to open full telemetry, fills &amp; parameter manifest
-            </CardDescription>
-          </div>
+      {/* 策略矩阵表（明细，默认折叠） */}
+      <CollapsibleCard
+        titleIcon={<Layers className="h-4 w-4 text-primary" strokeWidth={1.75} />}
+        title="策略矩阵"
+        description="点击任意策略行查看完整遥测、成交与参数清单"
+        contentClassName="px-0 pb-2"
+        headerExtra={
           <Link
             href="/strategies"
             className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline cursor-pointer"
           >
-            Inspect all
+            查看全部
             <ArrowUpRight className="h-3.5 w-3.5" strokeWidth={1.75} />
           </Link>
-        </CardHeader>
-        <CardContent className="px-0 pb-2">
-          {loading || !data ? (
+        }
+      >
+        {loading || !data ? (
             <div className="space-y-2 px-5 pb-4">
               {Array.from({ length: 5 }).map((_, i) => (
                 <Skeleton key={i} className="h-9 w-full" />
               ))}
             </div>
+          ) : data.strategies.length === 0 ? (
+            <div className="px-5 py-8 text-center font-mono text-xs text-muted-foreground">
+              当前筛选下没有策略
+            </div>
           ) : (
             <Table>
               <TableHeader>
                 <TableRow className="hover:bg-transparent">
-                  <TableHead>Strategy</TableHead>
-                  <TableHead>Market</TableHead>
-                  <TableHead>Mode</TableHead>
-                  <TableHead>Feed</TableHead>
-                  <TableHead>Risk Tier</TableHead>
-                  <TableHead className="w-[170px]">Dynamic Alloc</TableHead>
-                  <TableHead className="text-right">W / L</TableHead>
-                  <TableHead className="text-right">Net PnL</TableHead>
+                  <TableHead>策略</TableHead>
+                  <TableHead>市场</TableHead>
+                  <TableHead>模式</TableHead>
+                  <TableHead>行情源</TableHead>
+                  <TableHead>风险等级</TableHead>
+                  <TableHead className="w-[170px]">动态分配</TableHead>
+                  <TableHead className="text-right">胜 / 负</TableHead>
+                  <TableHead className="text-right">出手率</TableHead>
+                  <TableHead className="text-right">净盈亏</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -409,6 +479,9 @@ export default function OverviewPage() {
                     <TableCell className="text-right font-mono text-xs tabular-nums text-muted-foreground">
                       {formatInt(s.wins)}/{formatInt(s.losses)}
                     </TableCell>
+                    <TableCell className="text-right font-mono text-xs text-foreground">
+                      <ParticipationText strategy={s} />
+                    </TableCell>
                     <TableCell
                       className={`text-right font-mono text-xs font-semibold tabular-nums ${pnlColorClass(s.net_pnl)}`}
                     >
@@ -419,30 +492,26 @@ export default function OverviewPage() {
               </TableBody>
             </Table>
           )}
-        </CardContent>
-      </Card>
+      </CollapsibleCard>
 
-      {/* Bottom Split Row: Recent Settled Windows + Live Open Checkpoints */}
+      {/* 底部双栏：最近结算窗口 + 开放检查点（明细，默认折叠） */}
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
-        {/* Recent Settled Windows */}
-        <Card>
-          <CardHeader className="flex-row items-center justify-between">
-            <div>
-              <CardTitle>Recent Settled Windows</CardTitle>
-              <CardDescription>
-                Latest resolved binary outcomes and net realized PnL
-              </CardDescription>
-            </div>
+        {/* 最近结算窗口 */}
+        <CollapsibleCard
+          title="最近结算窗口"
+          description="最新决出的二元结果与已实现净盈亏"
+          contentClassName="px-0 pb-2"
+          headerExtra={
             <Link
               href="/trades"
               className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline cursor-pointer"
             >
-              Full ledger
+              完整台账
               <ArrowUpRight className="h-3.5 w-3.5" strokeWidth={1.75} />
             </Link>
-          </CardHeader>
-          <CardContent className="px-0 pb-2">
-            {loading || !data ? (
+          }
+        >
+          {loading || !data ? (
               <div className="space-y-2 px-5 pb-4">
                 {Array.from({ length: 4 }).map((_, i) => (
                   <Skeleton key={i} className="h-8 w-full" />
@@ -450,17 +519,17 @@ export default function OverviewPage() {
               </div>
             ) : data.recent_windows.length === 0 ? (
               <div className="px-5 py-8 text-center font-mono text-xs text-muted-foreground">
-                No settled windows for {mode} filter
+                当前模式下没有已结算窗口
               </div>
             ) : (
               <Table>
                 <TableHeader>
                   <TableRow className="hover:bg-transparent">
-                    <TableHead>Time (BJ)</TableHead>
-                    <TableHead>Strategy</TableHead>
-                    <TableHead>Winner</TableHead>
-                    <TableHead className="text-right">Cost</TableHead>
-                    <TableHead className="text-right">Net PnL</TableHead>
+                    <TableHead>时间（北京）</TableHead>
+                    <TableHead>策略</TableHead>
+                    <TableHead>赢家</TableHead>
+                    <TableHead className="text-right">成本</TableHead>
+                    <TableHead className="text-right">净盈亏</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -493,24 +562,20 @@ export default function OverviewPage() {
                 </TableBody>
               </Table>
             )}
-          </CardContent>
-        </Card>
+        </CollapsibleCard>
 
-        {/* Live Open Checkpoints */}
-        <Card>
-          <CardHeader className="flex-row items-center justify-between">
-            <div>
-              <CardTitle>Live Open Checkpoints</CardTitle>
-              <CardDescription>
-                In-flight binary inventory, merged pairs &amp; pending relayer redemptions
-              </CardDescription>
-            </div>
+        {/* 开放检查点 */}
+        <CollapsibleCard
+          title="开放检查点"
+          description="在途二元库存、合并份额对 & 待赎回余额"
+          contentClassName="px-0 pb-2"
+          headerExtra={
             <Badge variant="cyan" className="font-mono text-[10px]">
-              {data ? `${data.open_checkpoints.length} ACTIVE` : "—"}
+              {data ? `${data.open_checkpoints.length} 个活跃` : "—"}
             </Badge>
-          </CardHeader>
-          <CardContent className="px-0 pb-2">
-            {loading || !data ? (
+          }
+        >
+          {loading || !data ? (
               <div className="space-y-2 px-5 pb-4">
                 {Array.from({ length: 3 }).map((_, i) => (
                   <Skeleton key={i} className="h-10 w-full" />
@@ -518,17 +583,17 @@ export default function OverviewPage() {
               </div>
             ) : data.open_checkpoints.length === 0 ? (
               <div className="px-5 py-8 text-center font-mono text-xs text-muted-foreground">
-                No active in-flight inventory checkpoints
+                当前没有在途库存检查点
               </div>
             ) : (
               <Table>
                 <TableHeader>
                   <TableRow className="hover:bg-transparent">
-                    <TableHead>Strategy</TableHead>
-                    <TableHead className="text-right">UP / DN Sh</TableHead>
-                    <TableHead className="text-right">Merged</TableHead>
-                    <TableHead className="text-right">VWAP (U/D)</TableHead>
-                    <TableHead className="text-right">Pending Redeem</TableHead>
+                    <TableHead>策略</TableHead>
+                    <TableHead className="text-right">UP / DN 份额</TableHead>
+                    <TableHead className="text-right">合并</TableHead>
+                    <TableHead className="text-right">VWAP（U/D）</TableHead>
+                    <TableHead className="text-right">待赎回</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -567,8 +632,7 @@ export default function OverviewPage() {
                 </TableBody>
               </Table>
             )}
-          </CardContent>
-        </Card>
+        </CollapsibleCard>
       </div>
     </div>
   );
