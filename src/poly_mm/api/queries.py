@@ -1459,15 +1459,27 @@ class ConsoleBackend:
             raise KeyError(strategy_id)
 
         source = self.data_source()
+        # Attribute windows strictly by the slot's mode: a hot-demoted strategy
+        # shares one strategy_id across LIVE and PAPER rows, and paper PnL must
+        # never leak into a live slot's detail curve (or vice versa).
+        target_mode = slot.mode.upper()
         if source == "demo":
             demo = self._get_demo_dataset()
             all_windows = demo.windows
-            strat_windows = [w for w in demo.windows if w.strategy_id == strategy_id]
+            strat_windows = [
+                w
+                for w in demo.windows
+                if w.strategy_id == strategy_id and w.mode == target_mode
+            ]
             strat_fills = [f for f in demo.fills if f.strategy_id == strategy_id]
             recent_fills = list(reversed(strat_fills[-50:]))
         else:
             all_windows = self._query_windows_pg()
-            strat_windows = [w for w in all_windows if w.strategy_id == strategy_id]
+            strat_windows = [
+                w
+                for w in all_windows
+                if w.strategy_id == strategy_id and w.mode == target_mode
+            ]
             recent_fills = self._query_fills_pg(
                 strategy_id=strategy_id, limit=50, descending=True
             )

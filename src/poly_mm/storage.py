@@ -288,17 +288,21 @@ def _try_connect(dsn: str | None) -> psycopg.Connection | None:
 
     Phase-1 defect fix: the schema is ensured on the read connection so a
     fresh/empty database behaves like a missing SQLite file did (reads
-    return empty results instead of raising ``UndefinedTable``).
+    return empty results instead of raising ``UndefinedTable``). The ensure
+    runs at most once per process per DSN (see :func:`db.ensure_schema_once`)
+    because the DDL batch takes ACCESS EXCLUSIVE locks and must never run on
+    every hot read.
     """
+    resolved = db.resolve_dsn(dsn)
     try:
-        conn = db.connect(dsn)
+        conn = db.connect(resolved)
     except psycopg.Error as exc:
-        logger.warning("PG connect failed (%s): %s", _redacted_dsn(db.resolve_dsn(dsn)), exc)
+        logger.warning("PG connect failed (%s): %s", _redacted_dsn(resolved), exc)
         return None
     try:
-        db.ensure_schema(conn)
+        db.ensure_schema_once(resolved, conn)
     except psycopg.Error as exc:
-        logger.warning("PG ensure_schema failed (%s): %s", _redacted_dsn(db.resolve_dsn(dsn)), exc)
+        logger.warning("PG ensure_schema failed (%s): %s", _redacted_dsn(resolved), exc)
         conn.close()
         return None
     return conn
@@ -820,14 +824,25 @@ class TradeStore:
     # -- background writer ----------------------------------------------------
 
     def _open_writer_conn(self) -> psycopg.Connection:
+        # Ensure the schema on a dedicated autocommit connection: DDL must not
+        # run inside the writer's explicit transaction — one tolerated error
+        # (e.g. hypertable creation on a restricted search_path) would abort
+        # the transaction and silently roll back the entire batch on commit.
+        try:
+            with db.connect(self._dsn) as ensure_conn:
+                db.ensure_schema_once(self._dsn, ensure_conn)
+        except psycopg.Error as exc:
+            logger.warning(
+                "PG writer schema ensure failed (%s): %s",
+                _redacted_dsn(self._dsn),
+                exc,
+            )
         conn = psycopg.connect(
             self._dsn,
             autocommit=False,
             keepalives=1,
             connect_timeout=5,
         )
-        db.ensure_schema(conn)
-        conn.commit()
         return conn
 
     @staticmethod
@@ -1281,7 +1296,7 @@ class TradeStore:
         """Idempotently ensure risk state and event tables exist for ``dsn``."""
         conn = db.connect(dsn)
         try:
-            db.ensure_schema(conn)
+            db.ensure_schema_once(dsn, conn)
         finally:
             conn.close()
 
@@ -1352,7 +1367,7 @@ class TradeStore:
             raise TypeError("upsert_strategy_risk_state() missing required argument: 'state'")
         conn = db.connect(dsn)
         try:
-            db.ensure_schema(conn)
+            db.ensure_schema_once(dsn, conn)
             conn.execute(
                 """
                 INSERT INTO strategy_risk_state (
@@ -1422,7 +1437,7 @@ class TradeStore:
         """Append an immutable audit record to ``risk_tier_events``."""
         conn = db.connect(dsn)
         try:
-            db.ensure_schema(conn)
+            db.ensure_schema_once(dsn, conn)
             now = datetime.now(UTC)
             ts_utc = now.isoformat()
             ts_bj = now.astimezone(_BJ_TZ).strftime("%Y-%m-%d %H:%M:%S")
@@ -1633,7 +1648,7 @@ class TradeStore:
         """Atomically persist an active live window position for zero-loss restarts."""
         conn = db.connect(dsn)
         try:
-            db.ensure_schema(conn)
+            db.ensure_schema_once(dsn, conn)
             now_utc = datetime.now(UTC).isoformat()
             conn.execute(
                 """
@@ -1756,7 +1771,7 @@ class TradeStore:
         """
         conn = db.connect(dsn)
         try:
-            db.ensure_schema(conn)
+            db.ensure_schema_once(dsn, conn)
             now_ms = int(time.time() * 1000)
             tape_cutoff_ms = now_ms - max(1, int(market_tape_days)) * 86_400_000
             oe_cutoff_ms = now_ms - max(1, int(order_events_days)) * 86_400_000
@@ -1802,7 +1817,7 @@ class TradeStore:
         """
         conn = db.connect(dsn)
         try:
-            db.ensure_schema(conn)
+            db.ensure_schema_once(dsn, conn)
             conn.execute(_COLD_SCHEMA_SQL)
 
             now_ms = int(time.time() * 1000)
@@ -1899,7 +1914,7 @@ class TradeStore:
 
         conn = db.connect(dsn)
         try:
-            db.ensure_schema(conn)
+            db.ensure_schema_once(dsn, conn)
             report = report_dict if report_dict is not None else {}
             now = datetime.now(UTC)
             ts_utc = now.isoformat()

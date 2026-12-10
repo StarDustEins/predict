@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 
 import psycopg
 
@@ -378,51 +379,108 @@ _INDEX_STATEMENTS: tuple[str, ...] = (
 )
 
 _TIMESCALE_EXTENSION_SQL = "CREATE EXTENSION IF NOT EXISTS timescaledb"
-_CREATE_HYPERTABLE_SQL = (
-    "SELECT create_hypertable('market_tape', 'ts', if_not_exists => TRUE)"
-)
 
 
-def _timescale_available(conn: psycopg.Connection) -> bool:
+def _timescale_schema(conn: psycopg.Connection) -> str | None:
+    """Namespace the timescaledb extension is installed in (None if absent)."""
     try:
         row = conn.execute(
-            "SELECT 1 FROM pg_extension WHERE extname = 'timescaledb'"
+            "SELECT n.nspname AS nspname FROM pg_extension e "
+            "JOIN pg_namespace n ON n.oid = e.extnamespace "
+            "WHERE e.extname = 'timescaledb'"
         ).fetchone()
-        return row is not None
-    except psycopg.Error as exc:  # pragma: no cover - defensive
-        logger.info("timescaledb extension check failed: %s", exc)
-        return False
+        if row is None:
+            return None
+        return str(row["nspname"] if isinstance(row, dict) else row[0])
+    except psycopg.Error:  # pragma: no cover - defensive
+        return None
 
 
-def ensure_schema(conn: psycopg.Connection) -> None:
+def ensure_schema(conn: psycopg.Connection) -> bool:
     """Idempotently create all ledger tables, indexes, and the tape hypertable.
 
     Safe to run on every process start and concurrently from several
     processes: every statement is ``IF NOT EXISTS`` (or extension-guarded).
     ``conn`` should be an autocommit connection (see :func:`connect`); each
     statement runs in its own implicit transaction.
+
+    DDL runs under a 3s ``lock_timeout``: ``ALTER TABLE``/``CREATE INDEX``
+    take ACCESS EXCLUSIVE / SHARE locks even when the object already exists,
+    and an unrestricted wait behind a stray idle transaction would not only
+    stall this process but also queue-block every writer on the table.
+    Lock timeouts are tolerated per statement (logged, retried by a later
+    call); hard errors still propagate.
+
+    Returns ``True`` when every statement completed, ``False`` when at least
+    one statement hit a lock timeout and a later call should re-run.
     """
+    complete = True
+    conn.execute("SET lock_timeout TO '3s'")
     try:
-        conn.execute(_TIMESCALE_EXTENSION_SQL)
-    except psycopg.Error as exc:
-        logger.info("timescaledb extension unavailable (%s); plain PG tables", exc)
-
-    for statement in _SCHEMA_STATEMENTS:
-        conn.execute(statement)
-    for statement in _UNIQUE_INDEX_STATEMENTS:
-        conn.execute(statement)
-    for statement in _INDEX_STATEMENTS:
-        conn.execute(statement)
-
-    if _timescale_available(conn):
         try:
-            conn.execute(_CREATE_HYPERTABLE_SQL)
+            conn.execute(_TIMESCALE_EXTENSION_SQL)
         except psycopg.Error as exc:
-            logger.info("create_hypertable skipped (%s); market_tape stays plain", exc)
-    else:  # pragma: no cover - depends on server image
-        logger.info(
-            "timescaledb extension not present; market_tape created as a plain table"
-        )
+            logger.info("timescaledb extension unavailable (%s); plain PG tables", exc)
+
+        for statement in (*_SCHEMA_STATEMENTS, *_UNIQUE_INDEX_STATEMENTS, *_INDEX_STATEMENTS):
+            try:
+                conn.execute(statement)
+            except psycopg.errors.LockNotAvailable:
+                complete = False
+                logger.warning(
+                    "schema DDL lock-timeout, will retry on a later connection: %s",
+                    " ".join(statement.split()[:4]),
+                )
+
+        ts_schema = _timescale_schema(conn)
+        if ts_schema is not None:
+            try:
+                # Qualify the function with the extension's own namespace: a
+                # connection with a restricted search_path (per-test schemas)
+                # otherwise errors with UndefinedFunction and, in a
+                # non-autocommit transaction, aborts the whole DDL batch.
+                conn.execute(
+                    f"SELECT {ts_schema}.create_hypertable("
+                    "'market_tape', 'ts', if_not_exists => TRUE)"
+                )
+            except psycopg.errors.LockNotAvailable:
+                complete = False
+                logger.warning("create_hypertable lock-timeout; retrying later")
+            except psycopg.Error as exc:
+                logger.info("create_hypertable skipped (%s); market_tape stays plain", exc)
+        else:  # pragma: no cover - depends on server image
+            logger.info(
+                "timescaledb extension not present; market_tape created as a plain table"
+            )
+        return complete
+    finally:
+        try:
+            conn.execute("RESET lock_timeout")
+        except psycopg.Error:  # noqa: BLE001 - aborted txn would mask the real error
+            pass
+
+
+_SCHEMA_GUARD_LOCK = threading.Lock()
+_ENSURED_DSNS: set[str] = set()
+
+
+def ensure_schema_once(dsn: str | None, conn: psycopg.Connection) -> bool:
+    """Run :func:`ensure_schema` at most once per process per resolved DSN.
+
+    Read paths call this instead of :func:`ensure_schema` directly so a hot
+    read connection never re-runs the DDL batch (dozens of ACCESS EXCLUSIVE
+    ``ALTER``/``CREATE INDEX`` statements) on every query. The DSN is only
+    marked ensured when the DDL batch completed without lock timeouts; a
+    later connection then retries. Thread-safe.
+    """
+    resolved = resolve_dsn(dsn)
+    with _SCHEMA_GUARD_LOCK:
+        if resolved in _ENSURED_DSNS:
+            return True
+        if ensure_schema(conn):
+            _ENSURED_DSNS.add(resolved)
+            return True
+        return False
 
 
 __all__ = [
@@ -430,5 +488,6 @@ __all__ = [
     "ENV_DSN",
     "connect",
     "ensure_schema",
+    "ensure_schema_once",
     "resolve_dsn",
 ]
