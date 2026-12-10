@@ -1278,3 +1278,103 @@ def test_pause_placeholder_does_not_pin_warmup_tier() -> None:
         allow_upgrades=False,
     )
     assert held.decisions["POLY-HAR-BTC60M"].tier == RiskTier.WARMUP
+
+
+def test_session_stats_scope_matches_tg_card(pg_dsn: str) -> None:
+    """Web session_* stats must follow the persisted service-boot marker (TG card scope)."""
+    from datetime import UTC, datetime, timedelta
+
+    from poly_mm.db import record_service_kv, service_boot_key
+
+    _populate_test_db(pg_dsn)
+    svc = "poly-mm-btc-hybrid"
+
+    # Boot marker one hour in the past -> every seeded window is in-session.
+    past = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    record_service_kv(pg_dsn, service_boot_key(svc), past)
+
+    app = create_app(
+        manifest_path=DEFAULT_MANIFEST,
+        pg_dsn=pg_dsn,
+        wallet_equity_usdc=1000.0,
+        demo_fallback=True,
+    )
+    client = TestClient(app)
+
+    strat = client.get("/api/strategies").json()
+    assert strat["session_started_at_utc"] == past
+    by_id = {s["strategy_id"]: s for s in strat["strategies"]}
+    pure = by_id["POLY-PURE-BTC15M"]
+    # TG card scope: every settled window of the strategy since boot, any mode.
+    assert pure["session_trades"] == 2
+    assert pure["session_wins"] == 1
+    assert pure["session_losses"] == 1
+    assert abs(pure["session_net_pnl"] - 12.0) < 1e-4
+    har = by_id["POLY-HAR-BTC60M"]
+    assert har["session_trades"] == 1
+    assert abs(har["session_net_pnl"] - 10.0) < 1e-4
+
+    ov = client.get("/api/overview?mode=ALL").json()
+    k = ov["kpis"]
+    assert k["session_started_at_utc"] == past
+    assert abs(k["session_live_net_pnl"] - 22.0) < 1e-4
+    assert abs(k["session_paper_net_pnl"] - 5.6) < 1e-4
+
+    # Boot marker after all seeded windows -> session scope is empty.
+    future = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    record_service_kv(pg_dsn, service_boot_key(svc), future)
+    app2 = create_app(
+        manifest_path=DEFAULT_MANIFEST,
+        pg_dsn=pg_dsn,
+        wallet_equity_usdc=1000.0,
+        demo_fallback=True,
+    )
+    client2 = TestClient(app2)
+    strat2 = client2.get("/api/strategies").json()
+    assert strat2["session_started_at_utc"] == future
+    by_id2 = {s["strategy_id"]: s for s in strat2["strategies"]}
+    assert by_id2["POLY-PURE-BTC15M"]["session_trades"] == 0
+    assert by_id2["POLY-PURE-BTC15M"]["session_net_pnl"] == 0.0
+    ov2 = client2.get("/api/overview?mode=ALL").json()
+    assert ov2["kpis"]["session_live_net_pnl"] == 0.0
+    assert ov2["kpis"]["session_paper_net_pnl"] == 0.0
+
+
+def test_strategies_endpoint_reports_demoted_live_slot_as_paper(pg_dsn: str) -> None:
+    """Demoted live slots must surface as mode=paper (same attribution as TG)."""
+    from datetime import UTC, datetime
+
+    _populate_test_db(pg_dsn)
+    now = datetime.now(UTC).isoformat()
+    TradeStore.upsert_strategy_risk_state(
+        pg_dsn,
+        PersistedRiskState(
+            strategy_id="POLY-HAR-BTC60M",
+            tier=RiskTier.DEMOTED_PAPER,
+            allocated_budget_pct=0.0,
+            bet_size_mode=BetSizeMode.PAPER_ONLY,
+            risk_scale=0.0,
+            reason="circuit breaker demotion",
+            updated_at_utc=now,
+            demoted_at_utc=now,
+            evaluation_epoch_utc=now,
+        ),
+    )
+
+    app = create_app(
+        manifest_path=DEFAULT_MANIFEST,
+        pg_dsn=pg_dsn,
+        wallet_equity_usdc=1000.0,
+        demo_fallback=True,
+    )
+    client = TestClient(app)
+    strat = client.get("/api/strategies").json()
+    by_id = {s["strategy_id"]: s for s in strat["strategies"]}
+    row = by_id["POLY-HAR-BTC60M"]
+    assert row["mode"] == "paper"
+    assert row["tier"] == "DEMOTED_PAPER"
+    assert row["demoted_to_paper"] is True
+    # LIVE tab must exclude the demoted strategy.
+    ov = client.get("/api/overview?mode=LIVE").json()
+    live_ids = {s["strategy_id"] for s in ov["strategies"]}
+    assert "POLY-HAR-BTC60M" not in live_ids

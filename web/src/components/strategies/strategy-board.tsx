@@ -135,26 +135,38 @@ function StrategyCard({
           </div>
           <div className="font-mono text-[10px] text-muted-foreground">
             {formatInt(strategy.wins)}W / {formatInt(strategy.losses)}L
-            {strategy.participation_trades !== undefined &&
-            strategy.traded_windows !== strategy.participation_trades
-              ? " · 近期"
+            {strategy.session_wins !== undefined &&
+            strategy.session_losses !== undefined &&
+            (strategy.session_wins > 0 || strategy.session_losses > 0)
+              ? ` · 本轮 ${formatInt(strategy.session_wins)}W/${formatInt(strategy.session_losses)}L`
               : ""}
           </div>
         </div>
         <div>
           <div className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
-            净盈亏
+            {strategy.session_net_pnl !== undefined ? "本轮盈亏" : "净盈亏"}
           </div>
           <div
             className={cn(
               "mt-1 font-mono text-lg font-semibold tabular-nums",
-              pnlColorClass(strategy.net_pnl)
+              pnlColorClass(
+                strategy.session_net_pnl !== undefined
+                  ? strategy.session_net_pnl
+                  : strategy.net_pnl
+              )
             )}
           >
-            {formatUsd(strategy.net_pnl, { signed: true, decimals: 2 })}
+            {formatUsd(
+              strategy.session_net_pnl !== undefined
+                ? strategy.session_net_pnl
+                : strategy.net_pnl,
+              { signed: true, decimals: 2 }
+            )}
           </div>
           <div className={cn("font-mono text-[10px]", pnlColorClass(strategy.roi_pct))}>
-            ROI {formatPct(strategy.roi_pct, { signed: true, decimals: 1 })}
+            {strategy.session_net_pnl !== undefined
+              ? `累计 ${formatUsd(strategy.net_pnl, { signed: true, decimals: 2 })}`
+              : `ROI ${formatPct(strategy.roi_pct, { signed: true, decimals: 1 })}`}
           </div>
         </div>
       </div>

@@ -29,6 +29,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+from datetime import UTC, datetime
 
 import psycopg
 
@@ -358,6 +359,13 @@ CREATE TABLE IF NOT EXISTS strategy_config_deployments (
     "ALTER TABLE fills ADD COLUMN IF NOT EXISTS spot_lag_ms DOUBLE PRECISION",
     "ALTER TABLE fills ADD COLUMN IF NOT EXISTS entry_regime TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE fills ADD COLUMN IF NOT EXISTS exec_channel TEXT NOT NULL DEFAULT ''",
+    """
+CREATE TABLE IF NOT EXISTS service_kv (
+    k TEXT PRIMARY KEY,
+    v TEXT NOT NULL,
+    updated_at_utc TEXT NOT NULL
+)
+""",
 )
 
 # Window-results uniqueness (SQLite used UNIQUE(mode, strategy_id, condition_id)
@@ -499,11 +507,70 @@ def ensure_schema_once(dsn: str | None, conn: psycopg.Connection) -> bool:
         return False
 
 
+# ---------------------------------------------------------------------------
+# Tiny key-value store for cross-process runtime markers (e.g. service boot
+# timestamps) so read-only surfaces (web console) can scope "current session"
+# stats exactly like the Telegram card does (in-memory counters since boot).
+# ---------------------------------------------------------------------------
+
+SERVICE_BOOT_KEY_PREFIX = "service_boot:"
+
+
+def record_service_kv(dsn: str | None, key: str, value: str) -> None:
+    """Upsert a key-value marker. Never raises on failure (best-effort)."""
+    try:
+        with connect(dsn) as conn:
+            conn.execute(
+                """
+INSERT INTO service_kv (k, v, updated_at_utc)
+VALUES (%s, %s, %s)
+ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, updated_at_utc = EXCLUDED.updated_at_utc
+""",
+                (key, value, datetime.now(UTC).isoformat()),
+            )
+    except Exception:  # noqa: BLE001 - marker must never break the caller
+        logger.exception("record_service_kv failed for key=%s", key)
+
+
+def read_service_kv(dsn: str | None, key: str) -> str | None:
+    """Read a marker value, or ``None`` when absent/unreachable."""
+    try:
+        with connect(dsn) as conn:
+            row = conn.execute(
+                "SELECT v FROM service_kv WHERE k = %s",
+                (key,),
+            ).fetchone()
+        return str(row[0]) if row is not None else None
+    except Exception:  # noqa: BLE001 - unreadable marker is not fatal
+        logger.debug("read_service_kv failed for key=%s", key, exc_info=True)
+        return None
+
+
+def service_boot_key(service_name: str) -> str:
+    return f"{SERVICE_BOOT_KEY_PREFIX}{service_name}"
+
+
+def record_service_boot(dsn: str | None, service_name: str) -> None:
+    """Persist this service's boot time so web/TG surfaces share one scope."""
+    record_service_kv(dsn, service_boot_key(service_name), datetime.now(UTC).isoformat())
+
+
+def read_service_boot(dsn: str | None, service_name: str) -> str | None:
+    """Latest persisted boot time for ``service_name`` (ISO UTC), or ``None``."""
+    return read_service_kv(dsn, service_boot_key(service_name))
+
+
 __all__ = [
     "DEFAULT_DSN",
     "ENV_DSN",
+    "SERVICE_BOOT_KEY_PREFIX",
     "connect",
     "ensure_schema",
     "ensure_schema_once",
+    "read_service_boot",
+    "read_service_kv",
+    "record_service_boot",
+    "record_service_kv",
     "resolve_dsn",
+    "service_boot_key",
 ]

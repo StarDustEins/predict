@@ -277,6 +277,14 @@ function adaptStrategy(raw: RawRecord): StrategySummary {
     merged_shares: asNum(raw.merged_shares, 0),
     total_volume:
       raw.total_volume !== undefined ? asNum(raw.total_volume, 0) : undefined,
+    session_trades:
+      raw.session_trades !== undefined ? asNum(raw.session_trades, 0) : undefined,
+    session_wins:
+      raw.session_wins !== undefined ? asNum(raw.session_wins, 0) : undefined,
+    session_losses:
+      raw.session_losses !== undefined ? asNum(raw.session_losses, 0) : undefined,
+    session_net_pnl:
+      raw.session_net_pnl !== undefined ? asNum(raw.session_net_pnl, 0) : undefined,
     maker_ratio_pct:
       raw.maker_ratio_pct !== undefined
         ? asNum(raw.maker_ratio_pct, 0)
@@ -812,6 +820,9 @@ export async function fetchOverview(
           wallet_equity_usdc: asNum(kpis.wallet_equity_usdc, 0),
           allocated_pct: asNum(kpis.allocated_pct, 0),
           idle_cash_pct: asNum(kpis.idle_cash_pct, 0),
+          session_started_at_utc: asStr(kpis.session_started_at_utc),
+          session_live_net_pnl: asNum(kpis.session_live_net_pnl, 0),
+          session_paper_net_pnl: asNum(kpis.session_paper_net_pnl, 0),
           participation_pct:
             kpis.participation_pct !== undefined
               ? asOptNum(kpis.participation_pct)
@@ -854,6 +865,7 @@ export async function fetchStrategies(): Promise<StrategiesResponse> {
       total: asNum(raw.total, strategies.length),
       live_count: asNum(raw.live_count, 0),
       paper_count: asNum(raw.paper_count, 0),
+      session_started_at_utc: asStr(raw.session_started_at_utc),
       strategies,
     };
   }, getFallbackStrategies);

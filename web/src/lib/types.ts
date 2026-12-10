@@ -45,6 +45,10 @@ export interface OverviewKpis {
   idle_cash_pct: number;
   /** Traded windows / settled windows. Null when nothing has settled. */
   participation_pct: number | null;
+  /** 本轮（自服务启动）盈亏，与 TG 周期汇总卡同口径。 */
+  session_started_at_utc: string;
+  session_live_net_pnl: number;
+  session_paper_net_pnl: number;
 }
 
 export interface EquityPoint {
@@ -99,6 +103,11 @@ export interface StrategySummary {
   consecutive_losses?: number;
   merged_shares?: number;
   total_volume?: number;
+  /** 本轮（自服务启动） settled 窗口数 / 胜 / 负 / 净利润。与 TG 汇总卡同口径。 */
+  session_trades?: number;
+  session_wins?: number;
+  session_losses?: number;
+  session_net_pnl?: number;
   maker_ratio_pct?: number;
   bet_mode?: string;
   reason?: string;
@@ -186,6 +195,8 @@ export interface StrategiesResponse {
   live_count: number;
   paper_count: number;
   strategies: StrategySummary[];
+  /** 服务启动时间（ISO UTC），session_* 统计的时间原点。 */
+  session_started_at_utc?: string;
 }
 
 export interface StrategyDetailResponse {

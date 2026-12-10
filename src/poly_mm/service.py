@@ -32,7 +32,7 @@ from rich.table import Table
 
 from poly_mm.chop_regime import ChopRegimeMonitor
 from poly_mm.config import BuyOnlyMMConfig, StrategyParams, load_params
-from poly_mm.db import resolve_dsn
+from poly_mm.db import record_service_boot, resolve_dsn
 from poly_mm.intel import MarketIntelConfig, MarketIntelHub
 from poly_mm.ma_regime import ALL_TIMEFRAMES, MultiTimeframeMAEngine
 from poly_mm.ma_warmup import (
@@ -2157,6 +2157,12 @@ class MultiStrategyRuntime:
             msg = "MultiStrategyRuntime.node has already been closed"
             raise RuntimeError(msg)
         self.started_monotonic = time.monotonic()
+        # Persist boot time so the web console can scope "current session" stats
+        # to the same window the Telegram summary card covers (in-memory counters
+        # since boot). Best-effort: a failed marker write never blocks startup.
+        if not self.dry_run:
+            with contextlib.suppress(Exception):
+                record_service_boot(self._effective_dsn(), self.service_name)
         if self.use_binance_feed:
             await self.warmup.warmup_async(
                 proxy_url=self.credentials.binance_proxy_url,

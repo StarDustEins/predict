@@ -45,7 +45,7 @@ from poly_mm.api.schemas import (
 )
 from poly_mm.config import StrategyParams, load_params
 from poly_mm.db import connect as pg_connect
-from poly_mm.db import resolve_dsn
+from poly_mm.db import read_service_boot, resolve_dsn
 from poly_mm.operator_control import (
     describe_demote,
     describe_paper_promote,
@@ -480,6 +480,32 @@ def _build_equity_curve(windows: list[WindowResultRow]) -> list[EquityPoint]:
     return points
 
 
+def _session_stats(
+    windows: list[WindowResultRow],
+    *,
+    strategy_id: str,
+    since_utc: str | None,
+) -> tuple[int, int, int, float]:
+    """Current-session (since service boot) stats across ALL modes for a strategy.
+
+    Mirrors the Telegram summary card scope: the daemon's in-memory counters
+    accumulate every settled window of the strategy since boot, regardless of
+    LIVE/PAPER attribution changes mid-session (e.g. demotion).
+    """
+    if not since_utc:
+        return 0, 0, 0, 0.0
+    rows = [
+        w
+        for w in windows
+        if w.strategy_id == strategy_id
+        and _window_was_traded(w)
+        and w.settled_at_utc >= since_utc
+    ]
+    wins = sum(1 for w in rows if w.net_pnl > 1e-6)
+    losses = sum(1 for w in rows if w.net_pnl < -1e-6)
+    return len(rows), wins, losses, round(sum(w.net_pnl for w in rows), 4)
+
+
 class ConsoleBackend:
     """Unified read/write data layer for the Poly-MM v1.0 FastAPI console."""
 
@@ -509,6 +535,17 @@ class ConsoleBackend:
         self._demo_risk_overrides: dict[str, PersistedRiskState] = {}
         self._demo_risk_events: list[RiskEventRow] = []
         self._demo_paused: dict[str, bool] = {}
+        self._session_start_utc: str | None | bool = False  # False = unresolved
+
+    def _session_start(self, source: DataSource) -> str | None:
+        """Persisted service-boot marker (ISO UTC), shared with the TG card scope."""
+        if self._session_start_utc is not False:
+            return self._session_start_utc  # type: ignore[return-value]
+        start: str | None = None
+        if source != "demo":
+            start = read_service_boot(self.pg_dsn, self.manifest.service_name)
+        self._session_start_utc = start
+        return start
 
     def _resolve_slots(self) -> list[_ResolvedSlot]:
         all_slots = list(self.manifest.strategies)
@@ -1253,6 +1290,7 @@ class ConsoleBackend:
         *,
         plan: PortfolioAllocationPlan,
         all_windows: list[WindowResultRow],
+        session_start_utc: str | None = None,
     ) -> list[StrategySummary]:
         merged_by_key: dict[tuple[str, str], float] = {}
         for w in all_windows:
@@ -1270,15 +1308,29 @@ class ConsoleBackend:
             activity_fields = _strategy_activity_fields(
                 activity, open_keys, s.strategy_id, s.mode
             )
+            s_trades, s_wins, s_losses, s_pnl = _session_stats(
+                all_windows,
+                strategy_id=s.strategy_id,
+                since_utc=session_start_utc,
+            )
+            session_fields = {
+                "session_trades": s_trades,
+                "session_wins": s_wins,
+                "session_losses": s_losses,
+                "session_net_pnl": s_pnl,
+            }
             if s.mode == "live" and s.strategy_id in plan.decisions:
                 dec = plan.decisions[s.strategy_id]
                 m = dec.metrics
+                # Effective mode mirrors the Telegram card: demoted live slots
+                # are reported as PAPER so paper PnL never mixes into live stats.
+                eff_mode: str = "paper" if dec.demoted_to_paper else s.mode
                 summaries.append(
                     StrategySummary(
                         strategy_id=s.strategy_id,
                         label=s.label,
                         strategy_type=s.strategy_type,
-                        mode=s.mode,
+                        mode=eff_mode,
                         enabled=s.enabled,
                         symbol=s.symbol,
                         interval_mins=s.interval_mins,
@@ -1310,6 +1362,7 @@ class ConsoleBackend:
                         reason=dec.reason,
                         demoted_to_paper=dec.demoted_to_paper,
                         paused=pause_flags.get(s.strategy_id, False),
+                        **session_fields,
                         **activity_fields,
                     )
                 )
@@ -1358,6 +1411,7 @@ class ConsoleBackend:
                         reason="paper_shadow_strategy" if s.mode == "paper" else "disabled",
                         demoted_to_paper=False,
                         paused=pause_flags.get(s.strategy_id, False),
+                        **session_fields,
                         **activity_fields,
                     )
                 )
@@ -1392,7 +1446,10 @@ class ConsoleBackend:
         checkpoints = self._load_checkpoints(source)
 
         plan = self._evaluate_risk_plan(source=source, all_windows=all_windows)
-        all_strategies = self._build_strategy_summaries(plan=plan, all_windows=all_windows)
+        session_start = self._session_start(source)
+        all_strategies = self._build_strategy_summaries(
+            plan=plan, all_windows=all_windows, session_start_utc=session_start
+        )
 
         live_net_pnl = sum(w.net_pnl for w in all_windows if w.mode == "LIVE")
         paper_net_pnl = sum(w.net_pnl for w in all_windows if w.mode == "PAPER")
@@ -1473,6 +1530,27 @@ class ConsoleBackend:
             allocated_pct=round(plan.total_allocated_pct * 100.0, 2),
             idle_cash_pct=round(plan.idle_cash_pct * 100.0, 2),
             participation_pct=participation_pct,
+            session_started_at_utc=session_start or "",
+            session_live_net_pnl=round(
+                sum(
+                    w.net_pnl
+                    for w in all_windows
+                    if session_start
+                    and w.settled_at_utc >= session_start
+                    and w.mode == "LIVE"
+                ),
+                4,
+            ),
+            session_paper_net_pnl=round(
+                sum(
+                    w.net_pnl
+                    for w in all_windows
+                    if session_start
+                    and w.settled_at_utc >= session_start
+                    and w.mode == "PAPER"
+                ),
+                4,
+            ),
         )
 
         equity_curve = _build_equity_curve(filtered_windows)
@@ -1498,7 +1576,10 @@ class ConsoleBackend:
             else self._query_windows_pg()
         )
         plan = self._evaluate_risk_plan(source=source, all_windows=all_windows)
-        strategies = self._build_strategy_summaries(plan=plan, all_windows=all_windows)
+        session_start = self._session_start(source)
+        strategies = self._build_strategy_summaries(
+            plan=plan, all_windows=all_windows, session_start_utc=session_start
+        )
         live_count = sum(1 for s in strategies if s.mode == "live")
         paper_count = sum(1 for s in strategies if s.mode == "paper")
         return StrategiesListResponse(
@@ -1508,6 +1589,7 @@ class ConsoleBackend:
             live_count=live_count,
             paper_count=paper_count,
             strategies=strategies,
+            session_started_at_utc=session_start or "",
         )
 
     def get_strategy_detail(self, strategy_id: str) -> StrategyDetailResponse:
@@ -1542,7 +1624,11 @@ class ConsoleBackend:
             )
 
         plan = self._evaluate_risk_plan(source=source, all_windows=all_windows)
-        summaries = self._build_strategy_summaries(plan=plan, all_windows=all_windows)
+        summaries = self._build_strategy_summaries(
+            plan=plan,
+            all_windows=all_windows,
+            session_start_utc=self._session_start(source),
+        )
         summary = next(s for s in summaries if s.strategy_id == strategy_id)
 
         return StrategyDetailResponse(

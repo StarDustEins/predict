@@ -244,6 +244,9 @@ function StrategiesContent() {
           <CardTitle>实盘与纸盘策略舰队</CardTitle>
           <CardDescription>
             点击任意行打开策略检视抽屉，查看权益曲线、近期成交与配置参数
+            {data?.session_started_at_utc
+              ? ` · 本轮自启动 ${new Date(data.session_started_at_utc).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", timeZone: "Asia/Shanghai" })}（与 TG 汇总同口径）`
+              : ""}
           </CardDescription>
         </CardHeader>
         <CardContent className="px-0 pb-2">

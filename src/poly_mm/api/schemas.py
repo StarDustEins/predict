@@ -48,6 +48,11 @@ class OverviewKpis(BaseModel):
     idle_cash_pct: float
     # Traded windows / settled windows. None when no window has been recorded.
     participation_pct: float | None = None
+    # Current-session (since service boot) aggregates, scoped exactly like the
+    # Telegram periodic summary card so web and TG report the same numbers.
+    session_started_at_utc: str = ""
+    session_live_net_pnl: float = 0.0
+    session_paper_net_pnl: float = 0.0
 
 
 class EquityPoint(BaseModel):
@@ -101,6 +106,13 @@ class StrategySummary(BaseModel):
     participation_pct: float | None = None
     in_position: bool = False
     last_settled_at_bj: str = ""
+    # Current-session stats (since the service boot marker), matching the TG
+    # summary card scope: settled windows across ALL modes for this strategy
+    # since service start, regardless of the risk-evaluation epoch above.
+    session_trades: int = 0
+    session_wins: int = 0
+    session_losses: int = 0
+    session_net_pnl: float = 0.0
 
 
 class WindowResultRow(BaseModel):
@@ -242,6 +254,8 @@ class StrategiesListResponse(BaseModel):
     live_count: int
     paper_count: int
     strategies: list[StrategySummary]
+    # Persisted service-boot marker backing the per-strategy session_* stats.
+    session_started_at_utc: str = ""
 
 
 class StrategyDetailResponse(BaseModel):

@@ -4,6 +4,7 @@ import * as React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
+  Activity,
   ArrowUpRight,
   Cpu,
   Layers,
@@ -65,6 +66,18 @@ function dayKeyOf(tsBj: string | undefined): string {
   if (!tsBj) return "";
   const m = tsBj.match(/^(?:\d{4}-)?(\d{2}-\d{2})/);
   return m ? m[1] : "";
+}
+
+/** 服务启动时间（ISO UTC）→ 北京时间 "HH:MM"。 */
+function sessionStartLabel(isoUtc: string): string {
+  const d = new Date(isoUtc);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleTimeString("zh-CN", {
+    hour12: false,
+    hour: "2-digit",
+    minute: "2-digit",
+    timeZone: "Asia/Shanghai",
+  });
 }
 
 /** 将权益序列按北京日期分桶（key 为 "MM-DD"）。 */
@@ -148,7 +161,7 @@ export default function OverviewPage() {
       {/* 顶部 KPI 统计卡片行 */}
       <section
         aria-label="关键绩效指标"
-        className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6"
+        className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-7"
       >
         <StatTile
           label="总权益"
@@ -182,6 +195,42 @@ export default function OverviewPage() {
           {kpis ? (
             <span className={pnlColorClass(kpis.net_pnl)}>
               {formatUsd(kpis.net_pnl, { signed: true })}
+            </span>
+          ) : (
+            "—"
+          )}
+        </StatTile>
+
+        <StatTile
+          label="本轮盈亏"
+          icon={Activity}
+          loading={loading || !kpis}
+          sub={
+            kpis && kpis.session_started_at_utc
+              ? `自启动 ${sessionStartLabel(kpis.session_started_at_utc)} · 纸盘 ${formatUsd(kpis.session_paper_net_pnl, { signed: true })}`
+              : kpis
+                ? "本轮统计不可用"
+                : undefined
+          }
+        >
+          {kpis ? (
+            <span
+              className={pnlColorClass(
+                mode === "PAPER"
+                  ? kpis.session_paper_net_pnl
+                  : mode === "ALL"
+                    ? kpis.session_live_net_pnl + kpis.session_paper_net_pnl
+                    : kpis.session_live_net_pnl
+              )}
+            >
+              {formatUsd(
+                mode === "PAPER"
+                  ? kpis.session_paper_net_pnl
+                  : mode === "ALL"
+                    ? kpis.session_live_net_pnl + kpis.session_paper_net_pnl
+                    : kpis.session_live_net_pnl,
+                { signed: true }
+              )}
             </span>
           ) : (
             "—"

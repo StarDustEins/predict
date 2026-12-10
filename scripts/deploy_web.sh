@@ -7,7 +7,8 @@
 #   ./scripts/deploy_web.sh --host gcp-eu6   # Override SSH target host
 #
 # Scope & safety:
-# - ONLY syncs src/poly_mm/api/ and web/out/ into /opt/poly-mm/app/ (owned polymm:polymm).
+# - ONLY syncs src/poly_mm/api/, src/poly_mm/db.py (hard dependency of api/),
+#   and web/out/ into /opt/poly-mm/app/ (owned polymm:polymm).
 # - ONLY restarts poly-mm-web.service. The live trading daemon poly-mm.service is never
 #   touched; its MainPID is recorded before/after and the script fails loudly if it changed.
 # - Remote web/out is replaced atomically (staged dir + rename), with a tarball backup of the
@@ -51,10 +52,13 @@ for page in index.html strategies/index.html risk/index.html trades/index.html o
 done
 
 STAGE_TAR="/tmp/poly-mm-web-stage-$$.tar.gz"
-echo "==> [2/4] Streaming src/poly_mm/api + web/out to ${HOST}:${STAGE_TAR}..."
+echo "==> [2/4] Streaming src/poly_mm/api + src/poly_mm/db.py + web/out to ${HOST}:${STAGE_TAR}..."
+# db.py is the schema/DSM source of truth and a hard dependency of api/ (service_kv
+# boot markers, session stats); it is synced alongside api/ so the web process
+# never imports a stale db layer. The live daemon is NOT restarted by this script.
 COPYFILE_DISABLE=1 tar --no-xattrs -czf - \
   --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' \
-  src/poly_mm/api web/out | ssh "$HOST" "cat > '${STAGE_TAR}'"
+  src/poly_mm/api src/poly_mm/db.py web/out | ssh "$HOST" "cat > '${STAGE_TAR}'"
 
 echo "==> [3/4] Installing files and restarting ${WEB_UNIT} (poly-mm.service untouched)..."
 ssh "$HOST" bash -s -- "$REMOTE_APP" "$STAGE_TAR" "$WEB_UNIT" <<'REMOTE_EOF'
@@ -70,6 +74,7 @@ TS="$(date -u +%Y%m%dT%H%M%SZ)"
 BACKUP="/tmp/poly-mm-web-rollback-${TS}.tar.gz"
 BACKUP_PATHS=()
 [[ -d "$APP_DIR/src/poly_mm/api" ]] && BACKUP_PATHS+=(src/poly_mm/api)
+[[ -f "$APP_DIR/src/poly_mm/db.py" ]] && BACKUP_PATHS+=(src/poly_mm/db.py)
 [[ -d "$APP_DIR/web/out" ]] && BACKUP_PATHS+=(web/out)
 if [[ ${#BACKUP_PATHS[@]} -gt 0 ]]; then
   sudo tar -czf "$BACKUP" -C "$APP_DIR" "${BACKUP_PATHS[@]}"
@@ -83,6 +88,8 @@ rm -f "$STAGE_TAR"
 # api/: overwrite files in place (python package, tiny).
 sudo mkdir -p "$APP_DIR/src/poly_mm/api"
 sudo cp -R "$STAGE_DIR/src/poly_mm/api/." "$APP_DIR/src/poly_mm/api/"
+# db.py: synced alongside api/ (schema source of truth; see staging step above).
+sudo cp "$STAGE_DIR/src/poly_mm/db.py" "$APP_DIR/src/poly_mm/db.py"
 # web/out: atomic directory swap so stale hashed chunks don't accumulate.
 sudo mkdir -p "$APP_DIR/web"
 sudo rm -rf "$APP_DIR/web/out.new" "$APP_DIR/web/out.old"
@@ -92,7 +99,7 @@ if [[ -d "$APP_DIR/web/out" ]]; then
 fi
 sudo mv "$APP_DIR/web/out.new" "$APP_DIR/web/out"
 sudo rm -rf "$APP_DIR/web/out.old" "$STAGE_DIR"
-sudo chown -R polymm:polymm "$APP_DIR/src/poly_mm/api" "$APP_DIR/web"
+sudo chown -R polymm:polymm "$APP_DIR/src/poly_mm/api" "$APP_DIR/src/poly_mm/db.py" "$APP_DIR/web"
 
 sudo systemctl restart "$WEB_UNIT"
 

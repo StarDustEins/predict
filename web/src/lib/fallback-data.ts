@@ -838,6 +838,9 @@ export function getFallbackOverview(mode: ModeFilter = "ALL"): OverviewResponse 
         settledWindows > 0
           ? Number(((tradedWindows / settledWindows) * 100).toFixed(2))
           : null,
+      session_started_at_utc: "",
+      session_live_net_pnl: 0,
+      session_paper_net_pnl: 0,
     },
     equity_curve: equityCurve,
     strategies,
