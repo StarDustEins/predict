@@ -1,4 +1,5 @@
 import {
+  getFallbackBtcKlines,
   getFallbackCheckpoints,
   getFallbackHealth,
   getFallbackLatency,
@@ -10,6 +11,7 @@ import {
   getFallbackTrades,
 } from "./fallback-data";
 import type {
+  BtcKlinesResponse,
   CheckpointRecord,
   CheckpointsResponse,
   DataSource,
@@ -363,6 +365,7 @@ function adaptFill(raw: RawRecord): FillRecord {
     condition_id: asStr(raw.condition_id),
     side: asStr(raw.side, "BUY").toUpperCase(),
     outcome: normalizeOutcome(raw.outcome),
+    intent: asStr(raw.intent) || undefined,
     liquidity: asStr(raw.liquidity, "MAKER").toUpperCase(),
     price: asNum(raw.price, 0),
     shares: raw.qty !== undefined ? asNum(raw.qty, 0) : asNum(raw.shares, 0),
@@ -372,6 +375,7 @@ function adaptFill(raw: RawRecord): FillRecord {
         : asNum(raw.notional_usdc, 0),
     fee_usdc:
       raw.fee !== undefined ? asNum(raw.fee, 0) : asNum(raw.fee_usdc, 0),
+    spot_mid: asOptNum(raw.spot_mid),
   };
 }
 
@@ -1188,5 +1192,42 @@ export async function runLatencyProbe(): Promise<{
         })),
       },
     };
+  }
+}
+
+/**
+ * BTC spot klines for the overview price chart. Served by FastAPI from
+ * Binance REST (server-side, avoids browser geo-blocks); falls back to a
+ * deterministic offline preview series when the API is unreachable. This
+ * read intentionally does not drive the global online/offline status —
+ * the overview payload owns that signal.
+ */
+export async function fetchBtcKlines(
+  interval = "1m",
+  limit = 240
+): Promise<BtcKlinesResponse> {
+  try {
+    const qs = new URLSearchParams({ symbol: "BTCUSDT", interval, limit: String(limit) });
+    const raw = await fetchJson<RawRecord>(`/api/market/klines?${qs.toString()}`);
+    const points = (Array.isArray(raw.points) ? (raw.points as RawRecord[]) : [])
+      .map((p) => ({
+        t: asNum(p.t, 0),
+        o: asNum(p.o, 0),
+        h: asNum(p.h, 0),
+        l: asNum(p.l, 0),
+        c: asNum(p.c, 0),
+        v: asNum(p.v, 0),
+      }))
+      .filter((p) => p.t > 0 && p.c > 0)
+      .sort((a, b) => a.t - b.t);
+    if (points.length === 0) return getFallbackBtcKlines(interval, limit);
+    return {
+      symbol: asStr(raw.symbol, "BTCUSDT"),
+      interval: asStr(raw.interval, interval),
+      data_source: asStr(raw.data_source, "binance"),
+      points,
+    };
+  } catch {
+    return getFallbackBtcKlines(interval, limit);
   }
 }

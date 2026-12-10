@@ -1,8 +1,10 @@
 import type {
   CheckpointRecord,
   CheckpointsResponse,
+  BtcKlinesResponse,
   EquityPoint,
   FillRecord,
+  KlinePoint,
   HealthResponse,
   LatencyResponse,
   ModeFilter,
@@ -1230,4 +1232,39 @@ export function getFallbackOps(): OpsResponse {
       },
     ],
   };
+}
+
+/** Deterministic pseudo 1m series for offline preview (seeded LCG walk). */
+export function getFallbackBtcKlines(
+  interval = "1m",
+  limit = 240,
+  endPrice = 48400
+): BtcKlinesResponse {
+  const stepMs = 60_000;
+  const endT = Math.floor(Date.now() / stepMs) * stepMs;
+  let seed = 20261210;
+  const next = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 0xffffffff - 0.5;
+  };
+  const closes: number[] = [];
+  let price = endPrice;
+  for (let i = 0; i < limit; i++) {
+    closes.push(price);
+    price = Math.max(1000, price * (1 + next() * 0.0012));
+  }
+  closes.reverse();
+  const points: KlinePoint[] = closes.map((c, i) => {
+    const o = i === 0 ? c : closes[i - 1];
+    const spread = Math.abs(c - o) * 0.4 + endPrice * 0.0004;
+    return {
+      t: endT - (limit - 1 - i) * stepMs,
+      o,
+      h: Math.max(o, c) + spread * 0.5,
+      l: Math.min(o, c) - spread * 0.5,
+      c,
+      v: 12 + Math.abs(next()) * 40,
+    };
+  });
+  return { symbol: "BTCUSDT", interval, data_source: "offline", points };
 }

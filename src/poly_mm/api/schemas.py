@@ -283,6 +283,25 @@ class CheckpointsResponse(BaseModel):
     checkpoints: list[CheckpointRow]
 
 
+class KlinePoint(BaseModel):
+    """One Binance OHLCV candle (``t`` = open time, epoch milliseconds UTC)."""
+
+    t: int
+    o: float
+    h: float
+    l: float
+    c: float
+    v: float
+
+
+class BtcKlinesResponse(BaseModel):
+    symbol: str
+    interval: str
+    # "binance" when served live from Binance REST; "unavailable" when empty.
+    data_source: str
+    points: list[KlinePoint]
+
+
 class RiskDecisionRow(BaseModel):
     strategy_id: str
     label: str

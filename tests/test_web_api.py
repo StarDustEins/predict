@@ -1378,3 +1378,41 @@ def test_strategies_endpoint_reports_demoted_live_slot_as_paper(pg_dsn: str) -> 
     ov = client.get("/api/overview?mode=LIVE").json()
     live_ids = {s["strategy_id"] for s in ov["strategies"]}
     assert "POLY-HAR-BTC60M" not in live_ids
+
+
+def test_market_klines_endpoint_parses_binance_rows(monkeypatch) -> None:
+    """Overview BTC chart endpoint: Binance rows -> typed kline points."""
+    import json as _json
+
+    import poly_mm.api.queries as queries_module
+    from poly_mm.api.schemas import BtcKlinesResponse, KlinePoint
+
+    rows = [
+        [1796890080000, "100.0", "110.0", "95.0", "105.0", "12.5", 0, "0", "0", "0", "0", "0"],
+        [1796890140000, "105.0", "112.0", "101.0", "108.0", "9.0", 0, "0", "0", "0", "0", "0"],
+    ]
+
+    class _FakeResp:
+        def read(self) -> bytes:
+            return _json.dumps(rows).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(
+        queries_module.urllib.request, "urlopen", lambda req, timeout=8: _FakeResp()
+    )
+    queries_module._KLINE_CACHE.clear()
+
+    out = queries_module.fetch_btc_klines("BTCUSDT", "1m", 240)
+    assert isinstance(out, BtcKlinesResponse)
+    assert out.data_source == "binance"
+    assert out.points[0] == KlinePoint(
+        t=1796890080000, o=100.0, h=110.0, l=95.0, c=105.0, v=12.5
+    )
+    # Unknown interval normalizes to 1m instead of erroring.
+    queries_module._KLINE_CACHE.clear()
+    assert queries_module.fetch_btc_klines("BTCUSDT", "bogus", 5).interval == "1m"

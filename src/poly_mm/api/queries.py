@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import importlib.metadata
+import json
 import random
 import threading
+import time
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -20,8 +24,10 @@ from poly_mm.api.schemas import (
     EquityPoint,
     ExecutionDiagnosticsResponse,
     ExecutionDiagnosticsRow,
+    BtcKlinesResponse,
     FillRow,
     HealthResponse,
+    KlinePoint,
     MaintenanceRunRow,
     ModeFilter,
     NetworkLatencySnapshot,
@@ -504,6 +510,71 @@ def _session_stats(
     wins = sum(1 for w in rows if w.net_pnl > 1e-6)
     losses = sum(1 for w in rows if w.net_pnl < -1e-6)
     return len(rows), wins, losses, round(sum(w.net_pnl for w in rows), 4)
+
+
+_BINANCE_KLINE_HOSTS = ("https://api.binance.com", "https://data-api.binance.vision")
+_KLINE_CACHE: dict[tuple[str, str, int], tuple[float, BtcKlinesResponse]] = {}
+_KLINE_CACHE_TTL_SEC = 20.0
+_KLINE_CACHE_LOCK = threading.Lock()
+
+
+def fetch_btc_klines(
+    symbol: str = "BTCUSDT",
+    interval: str = "1m",
+    limit: int = 240,
+) -> BtcKlinesResponse:
+    """Fetch recent Binance spot klines server-side (overview BTC chart).
+
+    The console server runs outside Binance's geo-block, so this avoids the
+    browser-side 451 failure. Falls back to the public vision host, caches
+    for ``_KLINE_CACHE_TTL_SEC``, and returns an empty ``unavailable``
+    payload instead of raising so the UI can render its empty state.
+    """
+    symbol = (symbol or "BTCUSDT").upper()
+    interval = interval if interval in {"1m", "3m", "5m", "15m", "1h"} else "1m"
+    limit = max(1, min(int(limit), 1000))
+    key = (symbol, interval, limit)
+    now = time.monotonic()
+    with _KLINE_CACHE_LOCK:
+        cached = _KLINE_CACHE.get(key)
+        if cached is not None and now - cached[0] < _KLINE_CACHE_TTL_SEC:
+            return cached[1]
+
+    qs = urllib.parse.urlencode(
+        {"symbol": symbol, "interval": interval, "limit": limit}
+    )
+    points: list[KlinePoint] = []
+    for host in _BINANCE_KLINE_HOSTS:
+        try:
+            req = urllib.request.Request(
+                f"{host}/api/v3/klines?{qs}",
+                headers={"User-Agent": "poly-mm-console/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+            points = [
+                KlinePoint(
+                    t=int(row[0]),
+                    o=float(row[1]),
+                    h=float(row[2]),
+                    l=float(row[3]),
+                    c=float(row[4]),
+                    v=float(row[5]),
+                )
+                for row in raw
+            ]
+            break
+        except Exception:
+            points = []
+    result = BtcKlinesResponse(
+        symbol=symbol,
+        interval=interval,
+        data_source="binance" if points else "unavailable",
+        points=points,
+    )
+    with _KLINE_CACHE_LOCK:
+        _KLINE_CACHE[key] = (now, result)
+    return result
 
 
 class ConsoleBackend:

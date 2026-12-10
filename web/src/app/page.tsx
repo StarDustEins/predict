@@ -6,15 +6,23 @@ import { useRouter } from "next/navigation";
 import {
   Activity,
   ArrowUpRight,
+  Check,
   Cpu,
   Layers,
   PiggyBank,
+  RotateCcw,
   Target,
   TrendingDown,
   TrendingUp,
 } from "lucide-react";
-import { fetchOverview } from "@/lib/api";
-import type { EquityPoint, ModeFilter, OverviewResponse } from "@/lib/types";
+import { fetchBtcKlines, fetchOverview, fetchTrades } from "@/lib/api";
+import type {
+  EquityPoint,
+  FillRecord,
+  KlinePoint,
+  ModeFilter,
+  OverviewResponse,
+} from "@/lib/types";
 import {
   formatInt,
   formatPct,
@@ -26,6 +34,11 @@ import {
 } from "@/lib/format";
 import { useTerminal } from "@/components/providers";
 import { EquityCurveChart } from "@/components/charts/equity-curve-chart";
+import {
+  BtcPriceChart,
+  type BtcActionPoint,
+} from "@/components/charts/btc-price-chart";
+import { useChartPalette } from "@/components/charts/chart-palette";
 import { DrawdownChart } from "@/components/charts/drawdown-chart";
 import { StrategyPnlBarChart } from "@/components/charts/strategy-pnl-bar-chart";
 import { AllocationDonutChart } from "@/components/charts/allocation-donut-chart";
@@ -80,6 +93,23 @@ function sessionStartLabel(isoUtc: string): string {
   });
 }
 
+/** 取不晚于 ts 的最后一根 K 线收盘价（成交点纵轴回退值）。 */
+function closeAtOrBefore(klines: KlinePoint[], ts: number): number | null {
+  let lo = 0;
+  let hi = klines.length - 1;
+  let best: number | null = null;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (klines[mid].t <= ts) {
+      best = klines[mid].c;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
 /** 将权益序列按北京日期分桶（key 为 "MM-DD"）。 */
 function groupByBjDay(curve: EquityPoint[]): Map<string, EquityPoint[]> {
   const buckets = new Map<string, EquityPoint[]>();
@@ -130,6 +160,110 @@ export default function OverviewPage() {
       active = false;
     };
   }, [mode, refreshTick, setDataSource, setServiceName, setIsRefreshing, markUpdated]);
+
+  // BTC 走势图：K 线 + 成交标注。筛选集为空 = 全部策略显示。
+  const palette = useChartPalette();
+  const [chartHours, setChartHours] = React.useState<number>(4);
+  const [klines, setKlines] = React.useState<KlinePoint[]>([]);
+  const [chartFills, setChartFills] = React.useState<FillRecord[]>([]);
+  const [selectedStrategies, setSelectedStrategies] =
+    React.useState<ReadonlySet<string>>(new Set());
+
+  React.useEffect(() => {
+    let active = true;
+    fetchBtcKlines("1m", chartHours * 60).then((res) => {
+      if (active) setKlines(res.points);
+    });
+    fetchTrades({ tab: "fills", mode, limit: 500 })
+      .then((res) => {
+        if (active) setChartFills(res.fills);
+      })
+      .catch(() => {
+        if (active) setChartFills([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [mode, refreshTick, chartHours]);
+
+  const strategyColorById = React.useMemo(() => {
+    const map = new Map<string, string>();
+    (data?.strategies ?? []).forEach((s, i) => {
+      map.set(s.strategy_id, palette.categories[i % palette.categories.length]);
+    });
+    return map;
+  }, [data, palette]);
+
+  const chartRange = React.useMemo(() => {
+    if (klines.length === 0) return null;
+    return {
+      t0: klines[0].t,
+      t1: klines[klines.length - 1].t + 60_000,
+    };
+  }, [klines]);
+
+  const fillsByStrategy = React.useMemo(() => {
+    const counts = new Map<string, number>();
+    if (!chartRange) return counts;
+    for (const f of chartFills) {
+      const ts = f.ts_utc ? Date.parse(f.ts_utc) : Number.NaN;
+      if (Number.isNaN(ts) || ts < chartRange.t0 || ts > chartRange.t1) continue;
+      counts.set(f.strategy_id, (counts.get(f.strategy_id) ?? 0) + 1);
+    }
+    return counts;
+  }, [chartFills, chartRange]);
+
+  const chartActions = React.useMemo<BtcActionPoint[]>(() => {
+    if (!chartRange) return [];
+    const labelById = new Map(
+      (data?.strategies ?? []).map((s) => [s.strategy_id, s.label])
+    );
+    const out: BtcActionPoint[] = [];
+    for (const f of chartFills) {
+      if (
+        selectedStrategies.size > 0 &&
+        !selectedStrategies.has(f.strategy_id)
+      ) {
+        continue;
+      }
+      const ts = f.ts_utc ? Date.parse(f.ts_utc) : Number.NaN;
+      if (Number.isNaN(ts) || ts < chartRange.t0 || ts > chartRange.t1) continue;
+      const price =
+        f.spot_mid ?? closeAtOrBefore(klines, ts) ?? klines[klines.length - 1].c;
+      out.push({
+        ts,
+        price,
+        strategyId: f.strategy_id,
+        strategyLabel:
+          f.strategy_label || labelById.get(f.strategy_id) || f.strategy_id,
+        outcome: f.outcome,
+        intent: f.intent || "BUILD",
+        liquidity: f.liquidity,
+        fillPrice: f.price,
+        shares: f.shares,
+        color: strategyColorById.get(f.strategy_id) ?? palette.neutral,
+      });
+    }
+    out.sort((a, b) => a.ts - b.ts);
+    return out;
+  }, [
+    chartFills,
+    chartRange,
+    data,
+    klines,
+    palette,
+    selectedStrategies,
+    strategyColorById,
+  ]);
+
+  const toggleStrategyFilter = React.useCallback((id: string) => {
+    setSelectedStrategies((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
 
   const kpis = data?.kpis;
   const curve = React.useMemo(
@@ -300,6 +434,122 @@ export default function OverviewPage() {
           )}
         </StatTile>
       </section>
+
+      {/* BTC 走势 + 策略下单标注（右栏列表点击筛选） */}
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-4">
+        <Card className="xl:col-span-3">
+          <CardHeader className="flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <CardTitle>BTC 走势与策略行动</CardTitle>
+              <CardDescription>
+                Binance 现货 1m 收盘 · 圆点为成交时刻现货中价（悬停看明细）·
+                标注跟随当前模式：{mode === "ALL" ? "全部" : mode === "PAPER" ? "纸盘" : "实盘"}
+              </CardDescription>
+            </div>
+            <Tabs
+              value={String(chartHours)}
+              onValueChange={(v) => setChartHours(Number(v))}
+            >
+              <TabsList>
+                <TabsTrigger value="1" className="font-mono text-[11px]">
+                  近1h
+                </TabsTrigger>
+                <TabsTrigger value="4" className="font-mono text-[11px]">
+                  近4h
+                </TabsTrigger>
+                <TabsTrigger value="6" className="font-mono text-[11px]">
+                  近6h
+                </TabsTrigger>
+              </TabsList>
+            </Tabs>
+          </CardHeader>
+          <CardContent>
+            {klines.length === 0 ? (
+              <Skeleton className="h-[340px] w-full rounded-lg" />
+            ) : (
+              <BtcPriceChart klines={klines} actions={chartActions} height={340} />
+            )}
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <div className="flex items-center justify-between gap-2">
+              <CardTitle>策略列表</CardTitle>
+              {selectedStrategies.size > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedStrategies(new Set())}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline cursor-pointer"
+                >
+                  <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
+                  全部显示
+                </button>
+              )}
+            </div>
+            <CardDescription>
+              点击切换该策略的下单标注（可多选；未选 = 全部显示）
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            {loading || !data ? (
+              <div className="space-y-2">
+                {Array.from({ length: 5 }).map((_, i) => (
+                  <Skeleton key={i} className="h-11 w-full rounded-lg" />
+                ))}
+              </div>
+            ) : data.strategies.length === 0 ? (
+              <div className="py-8 text-center font-mono text-xs text-muted-foreground">
+                当前模式下没有策略
+              </div>
+            ) : (
+              <div className="max-h-[400px] space-y-1.5 overflow-y-auto pr-1">
+                {data.strategies.map((s) => {
+                  const active =
+                    selectedStrategies.size === 0 ||
+                    selectedStrategies.has(s.strategy_id);
+                  const count = fillsByStrategy.get(s.strategy_id) ?? 0;
+                  return (
+                    <button
+                      key={s.strategy_id}
+                      type="button"
+                      onClick={() => toggleStrategyFilter(s.strategy_id)}
+                      aria-pressed={active}
+                      className={`flex w-full items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition cursor-pointer ${
+                        active
+                          ? "border-primary/40 bg-primary/5"
+                          : "border-border/60 opacity-55 hover:opacity-90"
+                      }`}
+                    >
+                      <span
+                        className="h-2.5 w-2.5 shrink-0 rounded-full"
+                        style={{
+                          backgroundColor:
+                            strategyColorById.get(s.strategy_id) ?? palette.neutral,
+                        }}
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-xs font-medium text-foreground">
+                          {s.label}
+                        </span>
+                        <span className="block truncate font-mono text-[10px] text-muted-foreground">
+                          {s.strategy_id} · {s.market || `${s.symbol} ${s.timeframe}`}
+                        </span>
+                      </span>
+                      <Badge variant="outline" className="shrink-0 font-mono text-[10px] tabular-nums">
+                        {formatInt(count)} 笔
+                      </Badge>
+                      {active && (
+                        <Check className="h-3.5 w-3.5 shrink-0 text-primary" strokeWidth={2} />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      </div>
 
       {/* 权益曲线 + 资金分配 */}
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-3">

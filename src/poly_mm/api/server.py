@@ -23,8 +23,10 @@ from poly_mm.api.queries import (
     DEFAULT_REPORTS_DIR,
     ConsoleBackend,
     _pkg_version,
+    fetch_btc_klines,
 )
 from poly_mm.api.schemas import (
+    BtcKlinesResponse,
     CheckpointsResponse,
     HealthResponse,
     ModeFilter,
@@ -279,6 +281,14 @@ def create_app(
     @app.get("/api/checkpoints", response_model=CheckpointsResponse, tags=["checkpoints"])
     def api_checkpoints() -> CheckpointsResponse:
         return backend.get_checkpoints()
+
+    @app.get("/api/market/klines", response_model=BtcKlinesResponse, tags=["market"])
+    def api_market_klines(
+        symbol: Annotated[str, Query(description="Binance symbol, e.g. BTCUSDT")] = "BTCUSDT",
+        interval: Annotated[str, Query(description="Candle interval: 1m/3m/5m/15m/1h")] = "1m",
+        limit: Annotated[int, Query(ge=1, le=1000)] = 240,
+    ) -> BtcKlinesResponse:
+        return fetch_btc_klines(symbol=symbol, interval=interval, limit=limit)
 
     @app.get("/api/risk", response_model=RiskResponse, tags=["risk"])
     def api_risk() -> RiskResponse:

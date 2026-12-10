@@ -150,11 +150,32 @@ export interface FillRecord {
   condition_id: string;
   side: string;
   outcome: "UP" | "DN" | "DOWN" | string;
+  /** BUILD / TP_LOCK / SOFT_SL / HARD_SL 等下单意图（后端 fills.intent）。 */
+  intent?: string;
   liquidity: "MAKER" | "TAKER" | string;
   price: number;
   shares: number;
   notional_usdc: number;
   fee_usdc?: number;
+  /** 成交时 Binance 现货中价（走势图标注纵轴优先取此值）。 */
+  spot_mid?: number | null;
+}
+
+export interface KlinePoint {
+  /** 开盘时间，epoch 毫秒（UTC）。 */
+  t: number;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+  v: number;
+}
+
+export interface BtcKlinesResponse {
+  symbol: string;
+  interval: string;
+  data_source: string;
+  points: KlinePoint[];
 }
 
 export interface CheckpointRecord {
