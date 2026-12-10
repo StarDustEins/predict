@@ -16,7 +16,7 @@ import type { KlinePoint } from "@/lib/types";
 import { formatPrice, formatShares } from "@/lib/format";
 import { useChartPalette } from "@/components/charts/chart-palette";
 
-/** One strategy order action pinned to the BTC price chart. */
+/** One strategy order (fill) pinned to the BTC price chart. */
 export interface BtcActionPoint {
   /** Fill timestamp, epoch ms (UTC). */
   ts: number;
@@ -32,15 +32,10 @@ export interface BtcActionPoint {
   shares: number;
   /** Strategy colour assigned by the parent (filter list dot). */
   color: string;
-}
-
-type ActionCategory = "build" | "tp" | "sl";
-
-function actionCategory(intent: string): ActionCategory {
-  const u = (intent || "").toUpperCase();
-  if (u.includes("TP")) return "tp";
-  if (u.includes("SL")) return "sl";
-  return "build";
+  /** Settled window winner (UP/DN) for this fill's condition, if settled. */
+  windowWinner?: string;
+  /** Settled window net PnL (USDC) for this fill's condition, if settled. */
+  windowPnl?: number | null;
 }
 
 function formatBjTime(ts: number): string {
@@ -81,40 +76,6 @@ function circleShape(props: {
   );
 }
 
-function diamondShape(props: {
-  cx?: number;
-  cy?: number;
-  payload?: ChartActionDatum;
-}) {
-  const { cx = 0, cy = 0, payload } = props;
-  const r = 5;
-  return (
-    <path
-      d={`M ${cx} ${cy - r} L ${cx + r} ${cy} L ${cx} ${cy + r} L ${cx - r} ${cy} Z`}
-      fill={payload?.color ?? "#94a3b8"}
-      stroke="var(--card)"
-      strokeWidth={1.2}
-    />
-  );
-}
-
-function triangleShape(props: {
-  cx?: number;
-  cy?: number;
-  payload?: ChartActionDatum;
-}) {
-  const { cx = 0, cy = 0, payload } = props;
-  const r = 5;
-  return (
-    <path
-      d={`M ${cx} ${cy - r} L ${cx + r} ${cy + r * 0.8} L ${cx - r} ${cy + r * 0.8} Z`}
-      fill={payload?.color ?? "#94a3b8"}
-      stroke="var(--card)"
-      strokeWidth={1.2}
-    />
-  );
-}
-
 interface TooltipEntry {
   payload?: ChartActionDatum & Partial<KlinePoint>;
 }
@@ -127,68 +88,61 @@ function ChartTooltip({
   payload?: TooltipEntry[];
 }) {
   if (!active || !payload || payload.length === 0) return null;
+  // Only order-action hover shows anything (the result); hovering the
+  // price line itself intentionally renders nothing.
   const action = payload.find((p) => p.payload?.strategyId)?.payload;
-  if (action) {
-    const isUp = action.outcome.toUpperCase() === "UP";
-    return (
-      <div className="max-w-[260px] rounded-xl border border-border bg-popover/95 px-3 py-2.5 text-xs shadow-xl backdrop-blur-md">
-        <div className="mb-1.5 flex items-center gap-1.5">
+  if (!action) return null;
+  const isUp = action.outcome.toUpperCase() === "UP";
+  const settled = Boolean(action.windowWinner);
+  const boughtRight =
+    settled &&
+    action.outcome.toUpperCase() === (action.windowWinner ?? "").toUpperCase();
+  return (
+    <div className="max-w-[260px] rounded-xl border border-border bg-popover/95 px-3 py-2.5 text-xs shadow-xl backdrop-blur-md">
+      <div className="mb-1.5 flex items-center gap-1.5">
+        <span
+          className="inline-block h-2 w-2 rounded-full"
+          style={{ backgroundColor: action.color }}
+        />
+        <span className="font-medium text-foreground">
+          {action.strategyLabel}
+        </span>
+      </div>
+      <div className="space-y-1 font-mono tabular-nums">
+        <div className="flex items-center justify-between gap-5">
+          <span className="text-muted-foreground">下单（北京）</span>
+          <span className="text-foreground">{formatBjFull(action.ts)}</span>
+        </div>
+        <div className="flex items-center justify-between gap-5">
+          <span className="text-muted-foreground">买入</span>
           <span
-            className="inline-block h-2 w-2 rounded-full"
-            style={{ backgroundColor: action.color }}
-          />
-          <span className="font-medium text-foreground">
-            {action.strategyLabel}
+            className={
+              isUp
+                ? "text-emerald-600 dark:text-emerald-400"
+                : "text-rose-600 dark:text-rose-400"
+            }
+          >
+            {action.outcome} @{formatPrice(action.fillPrice)} ×{" "}
+            {formatShares(action.shares, 1)}
           </span>
         </div>
-        <div className="space-y-1 font-mono tabular-nums">
-          <div className="flex items-center justify-between gap-5">
-            <span className="text-muted-foreground">时间（北京）</span>
-            <span className="text-foreground">{formatBjFull(action.ts)}</span>
-          </div>
-          <div className="flex items-center justify-between gap-5">
-            <span className="text-muted-foreground">方向 / 意图</span>
-            <span
-              className={
-                isUp
-                  ? "text-emerald-600 dark:text-emerald-400"
-                  : "text-rose-600 dark:text-rose-400"
-              }
-            >
-              {action.outcome} · {action.intent || "BUILD"}
+        {settled ? (
+          <div className="flex items-center justify-between gap-5 border-t border-border/60 pt-1">
+            <span className="text-muted-foreground">结果</span>
+            <span>
+              赢家 {action.windowWinner}
+              {action.windowPnl !== null && action.windowPnl !== undefined
+                ? ` · 本窗 ${action.windowPnl >= 0 ? "+" : ""}$${action.windowPnl.toFixed(2)}`
+                : ""}
+              {` · ${boughtRight ? "买对" : "买错"}`}
             </span>
           </div>
-          <div className="flex items-center justify-between gap-5">
-            <span className="text-muted-foreground">成交价 / 股数</span>
-            <span className="text-foreground">
-              {formatPrice(action.fillPrice)} · {formatShares(action.shares, 1)}
-            </span>
+        ) : (
+          <div className="flex items-center justify-between gap-5 border-t border-border/60 pt-1">
+            <span className="text-muted-foreground">结果</span>
+            <span className="text-muted-foreground">未结算</span>
           </div>
-          <div className="flex items-center justify-between gap-5">
-            <span className="text-muted-foreground">现货中价</span>
-            <span className="text-foreground">{formatPrice(action.price)}</span>
-          </div>
-          <div className="text-muted-foreground">{action.liquidity}</div>
-        </div>
-      </div>
-    );
-  }
-  const candle = payload[0]?.payload as Partial<KlinePoint> | undefined;
-  if (!candle || candle.t === undefined) return null;
-  return (
-    <div className="rounded-xl border border-border bg-popover/95 px-3 py-2.5 text-xs shadow-xl backdrop-blur-md">
-      <div className="mb-1.5 font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-        {formatBjFull(candle.t)}（北京）
-      </div>
-      <div className="grid grid-cols-2 gap-x-4 gap-y-1 font-mono tabular-nums">
-        <span className="text-muted-foreground">开</span>
-        <span className="text-right text-foreground">{formatPrice(candle.o)}</span>
-        <span className="text-muted-foreground">高</span>
-        <span className="text-right text-foreground">{formatPrice(candle.h)}</span>
-        <span className="text-muted-foreground">低</span>
-        <span className="text-right text-foreground">{formatPrice(candle.l)}</span>
-        <span className="text-muted-foreground">收</span>
-        <span className="text-right text-foreground">{formatPrice(candle.c)}</span>
+        )}
       </div>
     </div>
   );
@@ -204,17 +158,12 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
   const palette = useChartPalette();
   const gradientId = React.useId().replace(/:/g, "");
 
-  const { build, tp, sl, lines5m, lines15m } = React.useMemo(() => {
-    const build: ChartActionDatum[] = [];
-    const tp: ChartActionDatum[] = [];
-    const sl: ChartActionDatum[] = [];
-    for (const a of actions) {
-      const datum: ChartActionDatum = { ...a, t: a.ts, c: a.price };
-      const cat = actionCategory(a.intent);
-      if (cat === "tp") tp.push(datum);
-      else if (cat === "sl") sl.push(datum);
-      else build.push(datum);
-    }
+  const { points, lines5m, lines15m } = React.useMemo(() => {
+    const points: ChartActionDatum[] = actions.map((a) => ({
+      ...a,
+      t: a.ts,
+      c: a.price,
+    }));
     const lines5m: number[] = [];
     const lines15m: number[] = [];
     if (klines.length > 0) {
@@ -226,7 +175,7 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
         else lines5m.push(t);
       }
     }
-    return { build, tp, sl, lines5m, lines15m };
+    return { points, lines5m, lines15m };
   }, [actions, klines]);
 
   if (!klines || klines.length === 0) {
@@ -334,21 +283,13 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
               }}
               isAnimationActive={false}
             />
-            <Scatter data={build} isAnimationActive={false} shape={circleShape} />
-            <Scatter data={tp} isAnimationActive={false} shape={diamondShape} />
-            <Scatter data={sl} isAnimationActive={false} shape={triangleShape} />
+            <Scatter data={points} isAnimationActive={false} shape={circleShape} />
           </ComposedChart>
         </ResponsiveContainer>
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
         <span>
-          <span className="text-foreground">●</span> 建仓 BUILD
-        </span>
-        <span>
-          <span className="text-foreground">◆</span> 止盈锁 TP_LOCK
-        </span>
-        <span>
-          <span className="text-foreground">▲</span> 止损 SOFT/HARD_SL
+          <span className="text-foreground">●</span> 下单（策略色）· 悬停看结果
         </span>
         <span className="inline-flex items-center gap-1">
           <span className="inline-block h-0 w-4 border-t border-dashed border-muted-foreground/50" />

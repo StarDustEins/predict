@@ -22,6 +22,7 @@ import type {
   KlinePoint,
   ModeFilter,
   OverviewResponse,
+  WindowRecord,
 } from "@/lib/types";
 import {
   formatInt,
@@ -166,6 +167,7 @@ export default function OverviewPage() {
   const [chartHours, setChartHours] = React.useState<number>(4);
   const [klines, setKlines] = React.useState<KlinePoint[]>([]);
   const [chartFills, setChartFills] = React.useState<FillRecord[]>([]);
+  const [chartWindows, setChartWindows] = React.useState<WindowRecord[]>([]);
   const [selectedStrategies, setSelectedStrategies] =
     React.useState<ReadonlySet<string>>(new Set());
 
@@ -180,6 +182,13 @@ export default function OverviewPage() {
       })
       .catch(() => {
         if (active) setChartFills([]);
+      });
+    fetchTrades({ tab: "windows", mode, limit: 500 })
+      .then((res) => {
+        if (active) setChartWindows(res.windows);
+      })
+      .catch(() => {
+        if (active) setChartWindows([]);
       });
     return () => {
       active = false;
@@ -218,6 +227,12 @@ export default function OverviewPage() {
     const labelById = new Map(
       (data?.strategies ?? []).map((s) => [s.strategy_id, s.label])
     );
+    const resultByFillKey = new Map(
+      chartWindows.map((w) => [
+        `${w.strategy_id}|${w.condition_id}`,
+        w,
+      ])
+    );
     const out: BtcActionPoint[] = [];
     for (const f of chartFills) {
       if (
@@ -230,6 +245,7 @@ export default function OverviewPage() {
       if (Number.isNaN(ts) || ts < chartRange.t0 || ts > chartRange.t1) continue;
       const price =
         f.spot_mid ?? closeAtOrBefore(klines, ts) ?? klines[klines.length - 1].c;
+      const win = resultByFillKey.get(`${f.strategy_id}|${f.condition_id}`);
       out.push({
         ts,
         price,
@@ -242,6 +258,8 @@ export default function OverviewPage() {
         fillPrice: f.price,
         shares: f.shares,
         color: strategyColorById.get(f.strategy_id) ?? palette.neutral,
+        windowWinner: win?.winner || undefined,
+        windowPnl: win ? win.net_pnl : null,
       });
     }
     out.sort((a, b) => a.ts - b.ts);
@@ -249,6 +267,7 @@ export default function OverviewPage() {
   }, [
     chartFills,
     chartRange,
+    chartWindows,
     data,
     klines,
     palette,
@@ -442,7 +461,7 @@ export default function OverviewPage() {
             <div>
               <CardTitle>BTC 走势与策略行动</CardTitle>
               <CardDescription>
-                Binance 现货 1m 收盘 · 圆点为成交时刻现货中价（悬停看明细）·
+                Binance 现货 1m 收盘 · 圆点为策略下单（策略色，悬停看结果）·
                 标注跟随当前模式：{mode === "ALL" ? "全部" : mode === "PAPER" ? "纸盘" : "实盘"}
               </CardDescription>
             </div>
