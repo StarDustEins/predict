@@ -8,12 +8,11 @@ import {
   ReferenceLine,
   ResponsiveContainer,
   Scatter,
-  Tooltip,
   XAxis,
   YAxis,
 } from "recharts";
 import type { KlinePoint } from "@/lib/types";
-import { formatPrice, formatShares } from "@/lib/format";
+import { formatPrice, formatShares, pnlColorClass } from "@/lib/format";
 import { useChartPalette } from "@/components/charts/chart-palette";
 
 /** One strategy order (fill) pinned to the BTC price chart. */
@@ -70,35 +69,41 @@ function circleShape(props: {
       cy={cy}
       r={4}
       fill={payload?.color ?? "#94a3b8"}
+      fillOpacity={0.92}
       stroke="var(--card)"
       strokeWidth={1.2}
     />
   );
 }
 
-interface TooltipEntry {
-  payload?: ChartActionDatum & Partial<KlinePoint>;
+/** Nearest action by timestamp (actions are sorted ascending by ts). */
+function nearestAction(
+  actions: BtcActionPoint[],
+  ts: number
+): BtcActionPoint | null {
+  if (actions.length === 0) return null;
+  let lo = 0;
+  let hi = actions.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (actions[mid].ts < ts) lo = mid + 1;
+    else hi = mid;
+  }
+  const right = actions[lo];
+  const left = actions[lo - 1];
+  if (!left) return right;
+  if (!right) return left;
+  return ts - left.ts <= right.ts - ts ? left : right;
 }
 
-function ChartTooltip({
-  active,
-  payload,
-}: {
-  active?: boolean;
-  payload?: TooltipEntry[];
-}) {
-  if (!active || !payload || payload.length === 0) return null;
-  // Only order-action hover shows anything (the result); hovering the
-  // price line itself intentionally renders nothing.
-  const action = payload.find((p) => p.payload?.strategyId)?.payload;
-  if (!action) return null;
+function ActionTooltip({ action }: { action: BtcActionPoint }) {
   const isUp = action.outcome.toUpperCase() === "UP";
   const settled = Boolean(action.windowWinner);
   const boughtRight =
     settled &&
     action.outcome.toUpperCase() === (action.windowWinner ?? "").toUpperCase();
   return (
-    <div className="max-w-[260px] rounded-xl border border-border bg-popover/95 px-3 py-2.5 text-xs shadow-xl backdrop-blur-md">
+    <div className="w-[268px] rounded-xl border border-border bg-popover/95 px-3 py-2.5 text-xs shadow-xl backdrop-blur-md">
       <div className="mb-1.5 flex items-center gap-1.5">
         <span
           className="inline-block h-2 w-2 rounded-full"
@@ -129,11 +134,15 @@ function ChartTooltip({
         {settled ? (
           <div className="flex items-center justify-between gap-5 border-t border-border/60 pt-1">
             <span className="text-muted-foreground">结果</span>
-            <span>
+            <span className="whitespace-nowrap">
               赢家 {action.windowWinner}
-              {action.windowPnl !== null && action.windowPnl !== undefined
-                ? ` · 本窗 ${action.windowPnl >= 0 ? "+" : ""}$${action.windowPnl.toFixed(2)}`
-                : ""}
+              {action.windowPnl !== null && action.windowPnl !== undefined ? (
+                <span className={pnlColorClass(action.windowPnl)}>
+                  {" "}
+                  · 本窗 {action.windowPnl >= 0 ? "+" : ""}$
+                  {action.windowPnl.toFixed(2)}
+                </span>
+              ) : null}
               {` · ${boughtRight ? "买对" : "买错"}`}
             </span>
           </div>
@@ -154,11 +163,20 @@ export interface BtcPriceChartProps {
   height?: number;
 }
 
+/** Hover association window: show nearest order within ±2 minutes. */
+const HOVER_WINDOW_MS = 120_000;
+
 export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartProps) {
   const palette = useChartPalette();
   const gradientId = React.useId().replace(/:/g, "");
+  const wrapRef = React.useRef<HTMLDivElement | null>(null);
+  const [hovered, setHovered] = React.useState<{
+    action: BtcActionPoint;
+    x: number;
+    y: number;
+  } | null>(null);
 
-  const { points, lines5m, lines15m } = React.useMemo(() => {
+  const { points, lines5m, lines15m, yDomain } = React.useMemo(() => {
     const points: ChartActionDatum[] = actions.map((a) => ({
       ...a,
       t: a.ts,
@@ -166,6 +184,8 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
     }));
     const lines5m: number[] = [];
     const lines15m: number[] = [];
+    let yMin = Number.POSITIVE_INFINITY;
+    let yMax = Number.NEGATIVE_INFINITY;
     if (klines.length > 0) {
       const t0 = klines[0].t;
       const t1 = klines[klines.length - 1].t;
@@ -174,9 +194,41 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
         if (t % (15 * 60 * 1000) === 0) lines15m.push(t);
         else lines5m.push(t);
       }
+      for (const k of klines) {
+        if (k.l < yMin) yMin = k.l;
+        if (k.h > yMax) yMax = k.h;
+      }
     }
-    return { points, lines5m, lines15m };
+    const span = yMax > yMin ? yMax - yMin : 1;
+    const yDomain: [number, number] = [
+      Math.floor(yMin - span * 0.08),
+      Math.ceil(yMax + span * 0.08),
+    ];
+    return { points, lines5m, lines15m, yDomain };
   }, [actions, klines]);
+
+  const handleMouseMove = React.useCallback(
+    (state: {
+      activeLabel?: unknown;
+      activeCoordinate?: { x: number; y: number };
+    }) => {
+      const t = Number(state?.activeLabel);
+      const coord = state?.activeCoordinate;
+      if (!Number.isFinite(t) || !coord) {
+        setHovered(null);
+        return;
+      }
+      const nearest = nearestAction(actions, t);
+      if (!nearest || Math.abs(nearest.ts - t) > HOVER_WINDOW_MS) {
+        setHovered(null);
+        return;
+      }
+      setHovered({ action: nearest, x: coord.x, y: coord.y });
+    },
+    [actions]
+  );
+
+  const handleMouseLeave = React.useCallback(() => setHovered(null), []);
 
   if (!klines || klines.length === 0) {
     return (
@@ -192,14 +244,24 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
   const lastClose = klines[klines.length - 1].c;
   const firstClose = klines[0].c;
   const strokeColor = lastClose >= firstClose ? palette.up : palette.down;
+  const wrapWidth = wrapRef.current?.clientWidth ?? 0;
+  const tipLeft = hovered
+    ? Math.max(124, Math.min(hovered.x, Math.max(124, wrapWidth - 124)))
+    : 0;
 
   return (
     <div>
-      <div style={{ width: "100%", height }}>
+      <div
+        ref={wrapRef}
+        className="relative"
+        style={{ width: "100%", height }}
+        onMouseLeave={handleMouseLeave}
+      >
         <ResponsiveContainer width="100%" height="100%">
           <ComposedChart
             data={klines}
             margin={{ top: 10, right: 14, left: 0, bottom: 0 }}
+            onMouseMove={handleMouseMove}
           >
             <defs>
               <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
@@ -231,10 +293,7 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
             <YAxis
               dataKey="c"
               type="number"
-              domain={[
-                (dataMin: number) => Math.floor(dataMin * 0.9993),
-                (dataMax: number) => Math.ceil(dataMax * 1.0007),
-              ]}
+              domain={yDomain}
               orientation="right"
               tickLine={false}
               axisLine={false}
@@ -264,10 +323,6 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
                 strokeDasharray="6 3"
               />
             ))}
-            <Tooltip
-              content={<ChartTooltip />}
-              cursor={{ stroke: palette.axis, strokeOpacity: 0.3 }}
-            />
             <Area
               type="monotone"
               dataKey="c"
@@ -275,21 +330,28 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
               strokeWidth={1.75}
               fill={`url(#${gradientId})`}
               dot={false}
-              activeDot={{
-                r: 3.5,
-                strokeWidth: 1.5,
-                stroke: strokeColor,
-                fill: "var(--card)",
-              }}
+              activeDot={false}
               isAnimationActive={false}
             />
             <Scatter data={points} isAnimationActive={false} shape={circleShape} />
           </ComposedChart>
         </ResponsiveContainer>
+        {hovered && (
+          <div
+            className="pointer-events-none absolute z-10"
+            style={{
+              left: tipLeft,
+              top: Math.max(0, hovered.y - 12),
+              transform: "translate(-50%, -100%)",
+            }}
+          >
+            <ActionTooltip action={hovered.action} />
+          </div>
+        )}
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
         <span>
-          <span className="text-foreground">●</span> 下单（策略色）· 悬停看结果
+          <span className="text-foreground">●</span> 下单（策略色，每策略每窗口第一笔）· 悬停看结果
         </span>
         <span className="inline-flex items-center gap-1">
           <span className="inline-block h-0 w-4 border-t border-dashed border-muted-foreground/50" />

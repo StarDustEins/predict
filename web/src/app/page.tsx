@@ -15,13 +15,19 @@ import {
   TrendingDown,
   TrendingUp,
 } from "lucide-react";
-import { fetchBtcKlines, fetchOverview, fetchTrades } from "@/lib/api";
+import {
+  fetchBtcKlines,
+  fetchOverview,
+  fetchStrategies,
+  fetchTrades,
+} from "@/lib/api";
 import type {
   EquityPoint,
   FillRecord,
   KlinePoint,
   ModeFilter,
   OverviewResponse,
+  StrategySummary,
   WindowRecord,
 } from "@/lib/types";
 import {
@@ -162,12 +168,16 @@ export default function OverviewPage() {
     };
   }, [mode, refreshTick, setDataSource, setServiceName, setIsRefreshing, markUpdated]);
 
-  // BTC 走势图：K 线 + 成交标注。筛选集为空 = 全部策略显示。
+  // BTC 走势图：K 线 + 成交标注。图表数据独立于总览模式页签，始终含
+  // 实盘 + 纸盘全部策略；筛选集为空 = 全部策略显示。
   const palette = useChartPalette();
   const [chartHours, setChartHours] = React.useState<number>(4);
   const [klines, setKlines] = React.useState<KlinePoint[]>([]);
   const [chartFills, setChartFills] = React.useState<FillRecord[]>([]);
   const [chartWindows, setChartWindows] = React.useState<WindowRecord[]>([]);
+  const [chartStrategies, setChartStrategies] = React.useState<StrategySummary[]>(
+    []
+  );
   const [selectedStrategies, setSelectedStrategies] =
     React.useState<ReadonlySet<string>>(new Set());
 
@@ -176,32 +186,47 @@ export default function OverviewPage() {
     fetchBtcKlines("1m", chartHours * 60).then((res) => {
       if (active) setKlines(res.points);
     });
-    fetchTrades({ tab: "fills", mode, limit: 500 })
+    fetchTrades({ tab: "fills", mode: "ALL", limit: 500 })
       .then((res) => {
         if (active) setChartFills(res.fills);
       })
       .catch(() => {
         if (active) setChartFills([]);
       });
-    fetchTrades({ tab: "windows", mode, limit: 500 })
+    fetchTrades({ tab: "windows", mode: "ALL", limit: 500 })
       .then((res) => {
         if (active) setChartWindows(res.windows);
       })
       .catch(() => {
         if (active) setChartWindows([]);
       });
+    fetchStrategies()
+      .then((res) => {
+        if (active) setChartStrategies(res.strategies);
+      })
+      .catch(() => {
+        if (active) setChartStrategies([]);
+      });
     return () => {
       active = false;
     };
-  }, [mode, refreshTick, chartHours]);
+  }, [refreshTick, chartHours]);
+
+  const chartStrategyList = React.useMemo(
+    () =>
+      chartStrategies.length > 0
+        ? chartStrategies
+        : (data?.strategies ?? []),
+    [chartStrategies, data]
+  );
 
   const strategyColorById = React.useMemo(() => {
     const map = new Map<string, string>();
-    (data?.strategies ?? []).forEach((s, i) => {
+    chartStrategyList.forEach((s, i) => {
       map.set(s.strategy_id, palette.categories[i % palette.categories.length]);
     });
     return map;
-  }, [data, palette]);
+  }, [chartStrategyList, palette]);
 
   const chartRange = React.useMemo(() => {
     if (klines.length === 0) return null;
@@ -211,30 +236,49 @@ export default function OverviewPage() {
     };
   }, [klines]);
 
+  // Aggregate to one annotation per (strategy, window): the first order.
+  // Raw fill-level dots for every add/hedge overwhelm the chart.
+  const aggregatedFills = React.useMemo(() => {
+    if (!chartRange) return [] as FillRecord[];
+    const sorted = [...chartFills]
+      .map((f) => ({ f, ts: f.ts_utc ? Date.parse(f.ts_utc) : Number.NaN }))
+      .filter(
+        (x) =>
+          !Number.isNaN(x.ts) &&
+          x.ts >= chartRange.t0 &&
+          x.ts <= chartRange.t1 &&
+          x.f.symbol.toUpperCase().startsWith("BTC")
+      )
+      .sort((a, b) => a.ts - b.ts);
+    const seen = new Set<string>();
+    const out: FillRecord[] = [];
+    for (const { f } of sorted) {
+      const key = `${f.strategy_id}|${f.condition_id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(f);
+    }
+    return out;
+  }, [chartFills, chartRange]);
+
   const fillsByStrategy = React.useMemo(() => {
     const counts = new Map<string, number>();
-    if (!chartRange) return counts;
-    for (const f of chartFills) {
-      const ts = f.ts_utc ? Date.parse(f.ts_utc) : Number.NaN;
-      if (Number.isNaN(ts) || ts < chartRange.t0 || ts > chartRange.t1) continue;
+    for (const f of aggregatedFills) {
       counts.set(f.strategy_id, (counts.get(f.strategy_id) ?? 0) + 1);
     }
     return counts;
-  }, [chartFills, chartRange]);
+  }, [aggregatedFills]);
 
   const chartActions = React.useMemo<BtcActionPoint[]>(() => {
-    if (!chartRange) return [];
+    if (!chartRange || klines.length === 0) return [];
     const labelById = new Map(
-      (data?.strategies ?? []).map((s) => [s.strategy_id, s.label])
+      chartStrategyList.map((s) => [s.strategy_id, s.label])
     );
     const resultByFillKey = new Map(
-      chartWindows.map((w) => [
-        `${w.strategy_id}|${w.condition_id}`,
-        w,
-      ])
+      chartWindows.map((w) => [`${w.strategy_id}|${w.condition_id}`, w])
     );
     const out: BtcActionPoint[] = [];
-    for (const f of chartFills) {
+    for (const f of aggregatedFills) {
       if (
         selectedStrategies.size > 0 &&
         !selectedStrategies.has(f.strategy_id)
@@ -242,7 +286,7 @@ export default function OverviewPage() {
         continue;
       }
       const ts = f.ts_utc ? Date.parse(f.ts_utc) : Number.NaN;
-      if (Number.isNaN(ts) || ts < chartRange.t0 || ts > chartRange.t1) continue;
+      if (Number.isNaN(ts)) continue;
       const price =
         f.spot_mid ?? closeAtOrBefore(klines, ts) ?? klines[klines.length - 1].c;
       const win = resultByFillKey.get(`${f.strategy_id}|${f.condition_id}`);
@@ -265,10 +309,10 @@ export default function OverviewPage() {
     out.sort((a, b) => a.ts - b.ts);
     return out;
   }, [
-    chartFills,
+    aggregatedFills,
     chartRange,
+    chartStrategyList,
     chartWindows,
-    data,
     klines,
     palette,
     selectedStrategies,
@@ -461,8 +505,7 @@ export default function OverviewPage() {
             <div>
               <CardTitle>BTC 走势与策略行动</CardTitle>
               <CardDescription>
-                Binance 现货 1m 收盘 · 圆点为策略下单（策略色，悬停看结果）·
-                标注跟随当前模式：{mode === "ALL" ? "全部" : mode === "PAPER" ? "纸盘" : "实盘"}
+                Binance 现货 1m 收盘 · 圆点为策略下单（策略色，含实盘 + 纸盘，悬停看结果）
               </CardDescription>
             </div>
             <Tabs
@@ -511,19 +554,15 @@ export default function OverviewPage() {
             </CardDescription>
           </CardHeader>
           <CardContent>
-            {loading || !data ? (
+            {chartStrategyList.length === 0 ? (
               <div className="space-y-2">
                 {Array.from({ length: 5 }).map((_, i) => (
                   <Skeleton key={i} className="h-11 w-full rounded-lg" />
                 ))}
               </div>
-            ) : data.strategies.length === 0 ? (
-              <div className="py-8 text-center font-mono text-xs text-muted-foreground">
-                当前模式下没有策略
-              </div>
             ) : (
               <div className="max-h-[400px] space-y-1.5 overflow-y-auto pr-1">
-                {data.strategies.map((s) => {
+                {chartStrategyList.map((s) => {
                   const active =
                     selectedStrategies.size === 0 ||
                     selectedStrategies.has(s.strategy_id);
@@ -552,7 +591,7 @@ export default function OverviewPage() {
                           {s.label}
                         </span>
                         <span className="block truncate font-mono text-[10px] text-muted-foreground">
-                          {s.strategy_id} · {s.market || `${s.symbol} ${s.timeframe}`}
+                          {s.strategy_id} · {s.mode} · {s.market || `${s.symbol} ${s.timeframe}`}
                         </span>
                       </span>
                       <Badge variant="outline" className="shrink-0 font-mono text-[10px] tabular-nums">
