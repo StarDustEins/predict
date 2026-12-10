@@ -86,6 +86,18 @@ function dayKeyOf(tsBj: string | undefined): string {
   return m ? m[1] : "";
 }
 
+type ChartRangeKey = "1h" | "6h" | "24h" | "3d";
+
+const CHART_PRESETS: Record<
+  ChartRangeKey,
+  { interval: string; limit: number; candleMs: number; tradesLimit: number }
+> = {
+  "1h": { interval: "1m", limit: 60, candleMs: 60_000, tradesLimit: 500 },
+  "6h": { interval: "1m", limit: 360, candleMs: 60_000, tradesLimit: 1000 },
+  "24h": { interval: "5m", limit: 288, candleMs: 300_000, tradesLimit: 2500 },
+  "3d": { interval: "15m", limit: 288, candleMs: 900_000, tradesLimit: 5000 },
+};
+
 /** 取不晚于 ts 的最后一根 K 线收盘价（成交点纵轴回退值）。 */
 function closeAtOrBefore(klines: KlinePoint[], ts: number): number | null {
   let lo = 0;
@@ -172,7 +184,7 @@ export default function OverviewPage() {
   // BTC 走势图：K 线 + 成交标注。图表数据独立于总览模式页签，始终含
   // 实盘 + 纸盘全部策略；筛选集为空 = 全部策略显示。
   const palette = useChartPalette();
-  const [chartHours, setChartHours] = React.useState<number>(4);
+  const [chartRangeKey, setChartRangeKey] = React.useState<ChartRangeKey>("6h");
   const [klines, setKlines] = React.useState<KlinePoint[]>([]);
   const [chartFills, setChartFills] = React.useState<FillRecord[]>([]);
   const [chartWindows, setChartWindows] = React.useState<WindowRecord[]>([]);
@@ -182,17 +194,18 @@ export default function OverviewPage() {
 
   React.useEffect(() => {
     let active = true;
-    fetchBtcKlines("1m", chartHours * 60).then((res) => {
+    const preset = CHART_PRESETS[chartRangeKey];
+    fetchBtcKlines(preset.interval, preset.limit).then((res) => {
       if (active) setKlines(res.points);
     });
-    fetchTrades({ tab: "fills", mode: "ALL", limit: 500 })
+    fetchTrades({ tab: "fills", mode: "ALL", limit: preset.tradesLimit })
       .then((res) => {
         if (active) setChartFills(res.fills);
       })
       .catch(() => {
         if (active) setChartFills([]);
       });
-    fetchTrades({ tab: "windows", mode: "ALL", limit: 500 })
+    fetchTrades({ tab: "windows", mode: "ALL", limit: preset.tradesLimit })
       .then((res) => {
         if (active) setChartWindows(res.windows);
       })
@@ -209,7 +222,7 @@ export default function OverviewPage() {
     return () => {
       active = false;
     };
-  }, [refreshTick, chartHours]);
+  }, [refreshTick, chartRangeKey]);
 
   const chartStrategyList = React.useMemo(
     () =>
@@ -229,11 +242,12 @@ export default function OverviewPage() {
 
   const chartRange = React.useMemo(() => {
     if (klines.length === 0) return null;
+    const preset = CHART_PRESETS[chartRangeKey];
     return {
       t0: klines[0].t,
-      t1: klines[klines.length - 1].t + 60_000,
+      t1: klines[klines.length - 1].t + preset.candleMs,
     };
-  }, [klines]);
+  }, [klines, chartRangeKey]);
 
   // Aggregate to one annotation per (strategy, window): the first order.
   // Raw fill-level dots for every add/hedge overwhelm the chart. Fills whose
@@ -501,22 +515,25 @@ export default function OverviewPage() {
             <div>
               <CardTitle>BTC 走势与策略行动</CardTitle>
               <CardDescription>
-                Binance 现货 1m 收盘 · 圆点为策略下单（策略色，含实盘 + 纸盘，悬停看结果）
+                Binance 现货 {CHART_PRESETS[chartRangeKey].interval} 收盘 · 圆点为策略下单（策略色，含实盘 + 纸盘，悬停看结果）
               </CardDescription>
             </div>
             <Tabs
-              value={String(chartHours)}
-              onValueChange={(v) => setChartHours(Number(v))}
+              value={chartRangeKey}
+              onValueChange={(v) => setChartRangeKey(v as ChartRangeKey)}
             >
               <TabsList>
-                <TabsTrigger value="1" className="font-mono text-[11px]">
-                  近1h
+                <TabsTrigger value="1h" className="font-mono text-[11px]">
+                  1h
                 </TabsTrigger>
-                <TabsTrigger value="4" className="font-mono text-[11px]">
-                  近4h
+                <TabsTrigger value="6h" className="font-mono text-[11px]">
+                  6h
                 </TabsTrigger>
-                <TabsTrigger value="6" className="font-mono text-[11px]">
-                  近6h
+                <TabsTrigger value="24h" className="font-mono text-[11px]">
+                  24h
+                </TabsTrigger>
+                <TabsTrigger value="3d" className="font-mono text-[11px]">
+                  3d
                 </TabsTrigger>
               </TabsList>
             </Tabs>

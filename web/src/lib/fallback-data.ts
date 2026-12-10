@@ -1247,7 +1247,14 @@ export function getFallbackBtcKlines(
   limit = 240,
   endPrice = 48400
 ): BtcKlinesResponse {
-  const stepMs = 60_000;
+  const stepByInterval: Record<string, number> = {
+    "1m": 60_000,
+    "3m": 180_000,
+    "5m": 300_000,
+    "15m": 900_000,
+    "1h": 3_600_000,
+  };
+  const stepMs = stepByInterval[interval] ?? 60_000;
   const endT = Math.floor(Date.now() / stepMs) * stepMs;
   let seed = 20261210;
   const next = () => {

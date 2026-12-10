@@ -272,7 +272,7 @@ def create_app(
         strategy_id: Annotated[str, Query(description="Filter by strategy_id")] = "",
         symbol: Annotated[str, Query(description="Filter by symbol (e.g. BTC)")] = "",
         q: Annotated[str, Query(description="Free-text search query")] = "",
-        limit: Annotated[int, Query(ge=1, le=500)] = 50,
+        limit: Annotated[int, Query(ge=1, le=5000)] = 50,
         offset: Annotated[int, Query(ge=0)] = 0,
     ) -> TradesResponse:
         return backend.get_trades(

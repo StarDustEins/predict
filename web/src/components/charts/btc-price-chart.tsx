@@ -38,13 +38,13 @@ export interface BtcActionPoint {
   windowPnl?: number | null;
 }
 
-function formatBjTime(ts: number): string {
-  return new Date(ts).toLocaleTimeString("zh-CN", {
-    hour12: false,
-    hour: "2-digit",
-    minute: "2-digit",
-    timeZone: "Asia/Shanghai",
-  });
+function formatBjTime(ts: number, showDate = false): string {
+  const d = new Date(ts + 8 * 3600 * 1000);
+  const pad = (v: number) => String(v).padStart(2, "0");
+  if (showDate) {
+    return `${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+  }
+  return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
 }
 
 function formatBjFull(ts: number): string {
@@ -202,9 +202,6 @@ export interface BtcPriceChartProps {
   height?: number;
 }
 
-/** Hover association window: show nearest order within ±2 minutes. */
-const HOVER_WINDOW_MS = 120_000;
-
 export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartProps) {
   const palette = useChartPalette();
   const gradientId = React.useId().replace(/:/g, "");
@@ -228,24 +225,68 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
     );
   }, []);
 
-  const { points, lines5m, lines15m, yDomain } = React.useMemo(() => {
-    const lines5m: number[] = [];
-    const lines15m: number[] = [];
+  const {
+    points,
+    linesMinor,
+    linesMajor,
+    minorLabel,
+    majorLabel,
+    yDomain,
+    hoverWindowMs,
+    showDateAxis,
+  } = React.useMemo(() => {
+    const linesMinor: number[] = [];
+    const linesMajor: number[] = [];
     let yMin = Number.POSITIVE_INFINITY;
     let yMax = Number.NEGATIVE_INFINITY;
+    let stepMs = 60_000;
+    let spanMs = 0;
     if (klines.length > 0) {
       const t0 = klines[0].t;
       const t1 = klines[klines.length - 1].t;
-      const step = 5 * 60 * 1000;
-      for (let t = Math.ceil(t0 / step) * step; t <= t1; t += step) {
-        if (t % (15 * 60 * 1000) === 0) lines15m.push(t);
-        else lines5m.push(t);
+      spanMs = t1 - t0;
+      if (klines.length >= 2) {
+        stepMs = Math.max(60_000, klines[1].t - klines[0].t);
+      }
+      if (spanMs <= 7 * 3_600_000) {
+        // <= 6h: 5m minor + 15m major
+        const step = 5 * 60_000;
+        for (let t = Math.ceil(t0 / step) * step; t <= t1; t += step) {
+          if (t % (15 * 60_000) === 0) linesMajor.push(t);
+          else linesMinor.push(t);
+        }
+      } else if (spanMs <= 26 * 3_600_000) {
+        // ~24h: 15m minor + 1h major
+        const step = 15 * 60_000;
+        for (let t = Math.ceil(t0 / step) * step; t <= t1; t += step) {
+          if (t % 3_600_000 === 0) linesMajor.push(t);
+          else linesMinor.push(t);
+        }
+      } else {
+        // ~3d: 1h minor + 4h major
+        const step = 3_600_000;
+        for (let t = Math.ceil(t0 / step) * step; t <= t1; t += step) {
+          if (t % (4 * 3_600_000) === 0) linesMajor.push(t);
+          else linesMinor.push(t);
+        }
       }
       for (const k of klines) {
         if (k.l < yMin) yMin = k.l;
         if (k.h > yMax) yMax = k.h;
       }
     }
+    const minorLabel =
+      spanMs <= 7 * 3_600_000
+        ? "5m 窗口界线"
+        : spanMs <= 26 * 3_600_000
+          ? "15m 窗口界线"
+          : "1h 界线";
+    const majorLabel =
+      spanMs <= 7 * 3_600_000
+        ? "15m 窗口界线"
+        : spanMs <= 26 * 3_600_000
+          ? "1h 界线"
+          : "4h 界线";
     const span = yMax > yMin ? yMax - yMin : 1;
     const yDomain: [number, number] = [
       Math.floor(yMin - span * 0.08),
@@ -259,7 +300,18 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
       t: a.ts,
       c: axisValue,
     }));
-    return { points, lines5m, lines15m, yDomain, axisValue };
+    const hoverWindowMs = Math.max(120_000, stepMs * 1.5);
+    const showDateAxis = spanMs > 26 * 3_600_000;
+    return {
+      points,
+      linesMinor,
+      linesMajor,
+      minorLabel,
+      majorLabel,
+      yDomain,
+      hoverWindowMs,
+      showDateAxis,
+    };
   }, [actions, klines]);
 
   const handleMouseMove = React.useCallback(
@@ -274,13 +326,13 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
         return;
       }
       const nearest = nearestAction(actions, t);
-      if (!nearest || Math.abs(nearest.ts - t) > HOVER_WINDOW_MS) {
+      if (!nearest || Math.abs(nearest.ts - t) > hoverWindowMs) {
         setHovered(null);
         return;
       }
       setHovered({ action: nearest, x: coord.x, y: coord.y });
     },
-    [actions]
+    [actions, hoverWindowMs]
   );
 
   const handleMouseLeave = React.useCallback(() => setHovered(null), []);
@@ -338,7 +390,7 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
               tickLine={false}
               axisLine={false}
               minTickGap={48}
-              tickFormatter={(v: number) => formatBjTime(v)}
+              tickFormatter={(v: number) => formatBjTime(v, showDateAxis)}
               tick={{
                 fill: palette.axis,
                 fontSize: 10,
@@ -360,18 +412,18 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
                 fontFamily: "var(--font-jetbrains-mono), monospace",
               }}
             />
-            {lines5m.map((t) => (
+            {linesMinor.map((t) => (
               <ReferenceLine
-                key={`w5-${t}`}
+                key={`wmin-${t}`}
                 x={t}
                 stroke={palette.axis}
                 strokeOpacity={0.22}
                 strokeDasharray="2 4"
               />
             ))}
-            {lines15m.map((t) => (
+            {linesMajor.map((t) => (
               <ReferenceLine
-                key={`w15-${t}`}
+                key={`wmaj-${t}`}
                 x={t}
                 stroke={palette.axis}
                 strokeOpacity={0.55}
@@ -447,11 +499,11 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
         </span>
         <span className="inline-flex items-center gap-1">
           <span className="inline-block h-0 w-4 border-t border-dashed border-muted-foreground/50" />
-          5m 窗口界线
+          {minorLabel}
         </span>
         <span className="inline-flex items-center gap-1">
           <span className="inline-block h-0 w-4 border-t-2 border-dashed border-muted-foreground/70" />
-          15m 窗口界线
+          {majorLabel}
         </span>
         <span className="ml-auto font-mono tabular-nums">
           {actions.length} 笔标注
