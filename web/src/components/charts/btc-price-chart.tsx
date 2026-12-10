@@ -5,6 +5,7 @@ import {
   Area,
   CartesianGrid,
   ComposedChart,
+  Customized,
   ReferenceLine,
   ResponsiveContainer,
   Scatter,
@@ -55,6 +56,44 @@ function formatBjFull(ts: number): string {
 interface ChartActionDatum extends BtcActionPoint {
   t: number;
   c: number;
+}
+
+interface PlotOffset {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Captures the chart plot-area offset from recharts (via Customized) so the
+ * order stems can be drawn in an SVG overlay aligned to the price scale.
+ * Reports only when the geometry actually changes (avoids render loops).
+ */
+function MetricsCapture(
+  props: Record<string, unknown> & {
+    offset?: PlotOffset;
+    onOffset?: (o: PlotOffset) => void;
+  }
+) {
+  const { offset, onOffset } = props;
+  const lastRef = React.useRef<PlotOffset | null>(null);
+  React.useEffect(() => {
+    if (!offset || !onOffset) return;
+    const prev = lastRef.current;
+    if (
+      prev &&
+      prev.left === offset.left &&
+      prev.top === offset.top &&
+      prev.width === offset.width &&
+      prev.height === offset.height
+    ) {
+      return;
+    }
+    lastRef.current = offset;
+    onOffset(offset);
+  });
+  return null;
 }
 
 function circleShape(props: {
@@ -176,12 +215,20 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
     y: number;
   } | null>(null);
 
+  const [plotOffset, setPlotOffset] = React.useState<PlotOffset | null>(null);
+  const handlePlotOffset = React.useCallback((o: PlotOffset) => {
+    setPlotOffset((prev) =>
+      prev &&
+      prev.left === o.left &&
+      prev.top === o.top &&
+      prev.width === o.width &&
+      prev.height === o.height
+        ? prev
+        : o
+    );
+  }, []);
+
   const { points, lines5m, lines15m, yDomain } = React.useMemo(() => {
-    const points: ChartActionDatum[] = actions.map((a) => ({
-      ...a,
-      t: a.ts,
-      c: a.price,
-    }));
     const lines5m: number[] = [];
     const lines15m: number[] = [];
     let yMin = Number.POSITIVE_INFINITY;
@@ -204,7 +251,15 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
       Math.floor(yMin - span * 0.08),
       Math.ceil(yMax + span * 0.08),
     ];
-    return { points, lines5m, lines15m, yDomain };
+    // Order dots sit on the x-axis (bottom of plot); the dashed stem drawn
+    // by the overlay connects the axis dot up to the order-time spot price.
+    const axisValue = yDomain[0] + (yDomain[1] - yDomain[0]) * 0.015;
+    const points: ChartActionDatum[] = actions.map((a) => ({
+      ...a,
+      t: a.ts,
+      c: axisValue,
+    }));
+    return { points, lines5m, lines15m, yDomain, axisValue };
   }, [actions, klines]);
 
   const handleMouseMove = React.useCallback(
@@ -334,8 +389,40 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
               isAnimationActive={false}
             />
             <Scatter data={points} isAnimationActive={false} shape={circleShape} />
+            <Customized component={MetricsCapture} onOffset={handlePlotOffset} />
           </ComposedChart>
         </ResponsiveContainer>
+        {plotOffset && (
+          <svg
+            className="pointer-events-none absolute inset-0 h-full w-full"
+            aria-hidden="true"
+          >
+            {actions.map((a) => {
+              const t0 = klines[0].t;
+              const t1 = klines[klines.length - 1].t;
+              if (t1 <= t0) return null;
+              const x = plotOffset.left + ((a.ts - t0) / (t1 - t0)) * plotOffset.width;
+              const yPrice =
+                plotOffset.top +
+                (1 - (a.price - yDomain[0]) / (yDomain[1] - yDomain[0])) *
+                  plotOffset.height;
+              const yAxis = plotOffset.top + plotOffset.height;
+              return (
+                <line
+                  key={`${a.strategyId}-${a.ts}`}
+                  x1={x}
+                  y1={yPrice}
+                  x2={x}
+                  y2={yAxis}
+                  stroke={a.color}
+                  strokeOpacity={0.45}
+                  strokeWidth={1}
+                  strokeDasharray="3 3"
+                />
+              );
+            })}
+          </svg>
+        )}
         {hovered && (
           <div
             className="pointer-events-none absolute z-10"
@@ -351,7 +438,7 @@ export function BtcPriceChart({ klines, actions, height = 340 }: BtcPriceChartPr
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
         <span>
-          <span className="text-foreground">●</span> 下单（策略色，每策略每窗口第一笔）· 悬停看结果
+          <span className="text-foreground">●</span> 下单（策略色，轴上圆点 + 虚线到当时价格）· 悬停看结果
         </span>
         <span className="inline-flex items-center gap-1">
           <span className="inline-block h-0 w-4 border-t border-dashed border-muted-foreground/50" />

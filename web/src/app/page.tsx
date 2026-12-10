@@ -237,9 +237,15 @@ export default function OverviewPage() {
   }, [klines]);
 
   // Aggregate to one annotation per (strategy, window): the first order.
-  // Raw fill-level dots for every add/hedge overwhelm the chart.
+  // Raw fill-level dots for every add/hedge overwhelm the chart. Fills whose
+  // strategy is not in the chart roster (empty/test rows) are dropped — they
+  // rendered as un-attributed gray dots.
   const aggregatedFills = React.useMemo(() => {
     if (!chartRange) return [] as FillRecord[];
+    const knownStrategy =
+      strategyColorById.size > 0
+        ? (id: string) => strategyColorById.has(id)
+        : () => true;
     const sorted = [...chartFills]
       .map((f) => ({ f, ts: f.ts_utc ? Date.parse(f.ts_utc) : Number.NaN }))
       .filter(
@@ -247,7 +253,8 @@ export default function OverviewPage() {
           !Number.isNaN(x.ts) &&
           x.ts >= chartRange.t0 &&
           x.ts <= chartRange.t1 &&
-          x.f.symbol.toUpperCase().startsWith("BTC")
+          x.f.symbol.toUpperCase().startsWith("BTC") &&
+          knownStrategy(x.f.strategy_id)
       )
       .sort((a, b) => a.ts - b.ts);
     const seen = new Set<string>();
@@ -259,7 +266,7 @@ export default function OverviewPage() {
       out.push(f);
     }
     return out;
-  }, [chartFills, chartRange]);
+  }, [chartFills, chartRange, strategyColorById]);
 
   const fillsByStrategy = React.useMemo(() => {
     const counts = new Map<string, number>();
