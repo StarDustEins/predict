@@ -1596,7 +1596,16 @@ def _run_window(
         initial_peak_equity_usdc=bankroll_peak_equity_usdc,
         strategy_id=StrategyId(f"POLY-MM-{window.window_idx:03d}"),
     )
-    strategy = BuyOnlyFavoriteMMStrategy(cfg)
+    if params.strategy_type == "convex_ask495":
+        from poly_mm.strategies.convex_reversal.ask495 import ConvexAsk495Strategy
+
+        strategy = ConvexAsk495Strategy(cfg)
+    elif params.strategy_type == "apex_alpha":
+        from poly_mm.strategies.apex_alpha.strategy import ApexAlphaStrategy
+
+        strategy = ApexAlphaStrategy(cfg)
+    else:
+        strategy = BuyOnlyFavoriteMMStrategy(cfg)
     strategy_ref.append(strategy)
     engine.add_strategy(strategy)
 

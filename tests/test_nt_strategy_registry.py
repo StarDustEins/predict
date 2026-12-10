@@ -31,6 +31,7 @@ from nautilus_trader.model import (
 from nautilus_trader.trading import ImportableStrategyConfig, Strategy
 
 from poly_mm.almach_btc5m import AlmachBtc5mStateMachine
+from poly_mm.apex_alpha import ApexAlphaStateMachine
 from poly_mm.backtest import (
     BINANCE_VENUE,
     NS_PER_MS,
@@ -47,10 +48,12 @@ from poly_mm.paper import ShadowPaperBuyOnlyMMStrategy
 from poly_mm.preopen_mr_5m import PreOpenMr5mStateMachine
 from poly_mm.pure_mm import PurePolyStateMachine
 from poly_mm.regime_mm import RegimeAdaptiveMMStateMachine
+from poly_mm.regime_mm_v2 import RegimeAdaptiveMMV2StateMachine
 from poly_mm.sniper_state_machine import SniperWindowStateMachine
 from poly_mm.state_machine import WindowStateMachine
 from poly_mm.strategies import (
     AlmachBtc5mStrategy,
+    ApexAlphaStrategy,
     BasePolymarketStrategy,
     ConvexAsk495Strategy,
     ConvexReversalStrategy,
@@ -60,6 +63,7 @@ from poly_mm.strategies import (
     PreOpenMr5mStrategy,
     PurePolyStrategy,
     RegimeAdaptiveMMStrategy,
+    RegimeAdaptiveMMV2Strategy,
     StrategyRegistry,
     StrategySpec,
     TwapEndgameStrategy,
@@ -84,6 +88,8 @@ EXPECTED_STRATEGIES: tuple[tuple[str, type[BasePolymarketStrategy], type[Any], b
     ("convex_reversal", ConvexReversalStrategy, ConvexReversalStateMachine, True),
     ("convex_ask495", ConvexAsk495Strategy, ConvexReversalStateMachine, True),
     ("regime_mm", RegimeAdaptiveMMStrategy, RegimeAdaptiveMMStateMachine, True),
+    ("apex_alpha", ApexAlphaStrategy, ApexAlphaStateMachine, True),
+    ("regime_mm_v2", RegimeAdaptiveMMV2Strategy, RegimeAdaptiveMMV2StateMachine, True),
 )
 
 
@@ -164,7 +170,9 @@ def test_registered_strategy_live_instantiation_and_state_machine(
     expected_binance: bool,
 ) -> None:
     registry = default_registry()
-    interval_mins = {"btc_1h_har_mr": 60, "convex_ask495": 15}.get(strategy_type, 5)
+    interval_mins = {"btc_1h_har_mr": 60, "convex_ask495": 15, "apex_alpha": 15}.get(
+        strategy_type, 5
+    )
     cfg = _make_config(strategy_type, interval_mins=interval_mins)
 
     strat = registry.create_strategy(cfg, mode="live")
@@ -190,6 +198,30 @@ def test_registered_strategy_live_instantiation_and_state_machine(
     assert meta["interval_mins"] == interval_mins
     assert meta["use_binance_feed"] is expected_binance
     assert meta["label"] == expected_cls.DEFAULT_LABEL
+
+
+def test_convex_ask495_strategy_enforces_its_code_level_entry_cap() -> None:
+    config = _make_config(
+        "convex_reversal",
+        interval_mins=15,
+        params=StrategyParams(
+            symbol="BTC",
+            interval_mins=15,
+            strategy_type="convex_reversal",
+            entry_min_price=0.18,
+            entry_max_price=0.45,
+            convex_reversal={"entry_max_price": 0.45},
+        ),
+    )
+    strategy = ConvexAsk495Strategy(config)
+    start_ns = 1_735_689_600 * NS_PER_SEC
+    sm = strategy._create_state_machine(
+        condition_id="ask495-code-cap",
+        window_start_ns=start_ns,
+        window_end_ns=start_ns + 15 * 60 * NS_PER_SEC,
+    )
+
+    assert sm.params.entry_max_price == pytest.approx(0.495)
 
 
 def test_state_machine_factory_injection_override_is_honored() -> None:
@@ -247,7 +279,9 @@ def test_registered_strategy_shadow_paper_mode(
     expected_binance: bool,
 ) -> None:
     registry = default_registry()
-    interval_mins = {"btc_1h_har_mr": 60, "convex_ask495": 15}.get(strategy_type, 5)
+    interval_mins = {"btc_1h_har_mr": 60, "convex_ask495": 15, "apex_alpha": 15}.get(
+        strategy_type, 5
+    )
     cfg = _make_config(strategy_type, interval_mins=interval_mins)
 
     strat = registry.create_strategy(cfg, mode="paper", virtual_bankroll_usdc=250.0)
@@ -385,7 +419,9 @@ def test_build_importable_config_resolvable_paths(
     _binance: bool,
 ) -> None:
     registry = default_registry()
-    interval_mins = {"btc_1h_har_mr": 60, "convex_ask495": 15}.get(strategy_type, 5)
+    interval_mins = {"btc_1h_har_mr": 60, "convex_ask495": 15, "apex_alpha": 15}.get(
+        strategy_type, 5
+    )
     params = StrategyParams(
         symbol="BTC",
         interval_mins=interval_mins,

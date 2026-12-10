@@ -530,7 +530,7 @@ def test_ops_cli_guardrails_fingerprints_promo_check_and_replay(
     )
     assert res_fp.exit_code == 0, res_fp.output
     fp_rows = json.loads(res_fp.output)
-    assert len(fp_rows) == 16
+    assert len(fp_rows) == 20
 
     res_pc = runner.invoke(
         app,
@@ -1140,6 +1140,293 @@ def test_on_position_closed_reconciles_corrupted_live_window_settlement(
     assert (w, lo) == (0, 2)
     assert db_pnl == pytest.approx(-5.2274, abs=1e-4)
     store.close()
+
+
+def test_live_taker_refuses_visible_dust_ask() -> None:
+    """A live BUY whose ask is already under 0.40 must not be submitted."""
+    from poly_mm.state_machine import PlaceTakerBuy
+    from poly_mm.strategy import BuyOnlyFavoriteMMStrategy
+
+    p = load_params(RESEARCH_DIR / "btc_5m_regime_mm_live.json")
+    cfg = BuyOnlyMMConfig(
+        spot_instrument_id=InstrumentId.from_str("BTCUSDT.BINANCE"),
+        params=p,
+        strategy_id=StrategyId("INV-DUST-01"),
+    )
+    strat = BuyOnlyFavoriteMMStrategy(cfg, use_binance_feed=True)
+    start_ns = 1_796_706_000 * _NS_PER_SEC
+    sm = strat._create_state_machine(
+        condition_id="0xdust",
+        window_start_ns=start_ns,
+        window_end_ns=start_ns + 300 * _NS_PER_SEC,
+    )
+    ctx = _WindowContext(
+        condition_id="0xdust",
+        up_instrument_id=InstrumentId.from_str("0xdust-up.POLYMARKET"),
+        down_instrument_id=InstrumentId.from_str("0xdust-dn.POLYMARKET"),
+        sm=sm,
+        book_up=BookTop(bid=0.01, ask=0.02, bid_size=500.0, ask_size=500.0),
+        book_dn=BookTop(bid=0.97, ask=0.99, bid_size=10.0, ask_size=10.0),
+    )
+    action = PlaceTakerBuy(outcome="Up", shares=5.0, max_price=0.55, intent=OrderIntent.BUILD)
+    assert strat._live_taker_blocked_by_dust_ask(ctx, action) is True
+    assert sm.blocked_by_reason.get("dust_ask") == 1
+
+    ctx.book_up = BookTop(bid=0.50, ask=0.40, bid_size=10.0, ask_size=10.0)
+    assert strat._live_taker_blocked_by_dust_ask(ctx, action) is False
+    ctx.book_up = None
+    assert strat._live_taker_blocked_by_dust_ask(ctx, action) is False
+
+
+def test_shadow_twap_settlement_is_provisional_until_contract_close() -> None:
+    """Shadow paper books TWAP off the decision counters and keeps contract grades on them."""
+    from poly_mm.config import StrategyParams
+
+    p = StrategyParams(symbol="BTC", interval_mins=5, twap_window_sec=0)
+    cfg = BuyOnlyMMConfig(
+        spot_instrument_id=InstrumentId.from_str("BTCUSDT.BINANCE"),
+        params=p,
+        strategy_id=StrategyId("INV-PROV-01"),
+    )
+    shadow = ShadowPaperBuyOnlyMMStrategy(cfg, use_binance_feed=True)
+    start_ns = 1_796_706_000 * _NS_PER_SEC
+    end_ns = start_ns + 300 * _NS_PER_SEC
+
+    def _ctx(cid: str, *, winner: str | None = None) -> _WindowContext:
+        sm = shadow._create_state_machine(
+            condition_id=cid,
+            window_start_ns=start_ns,
+            window_end_ns=end_ns,
+        )
+        sm.spot_open = 100.0
+        sm.up_shares = 5.0
+        sm.taker_fills = 1
+        return _WindowContext(
+            condition_id=cid,
+            up_instrument_id=InstrumentId.from_str(f"{cid}-up.POLYMARKET"),
+            down_instrument_id=InstrumentId.from_str(f"{cid}-dn.POLYMARKET"),
+            sm=sm,
+            book_up=BookTop(bid=0.55, ask=0.57, bid_size=20.0, ask_size=20.0),
+            book_dn=BookTop(bid=0.43, ask=0.45, bid_size=20.0, ask_size=20.0),
+            resolved_winner=winner,  # type: ignore[arg-type]
+        )
+
+    shadow._last_spot_mid = 110.0
+    twap_ctx = _ctx("0xtwap")
+    shadow._shadow_window_cost["0xtwap"] = 2.5
+    shadow._settle_window(twap_ctx, end_ns)
+    assert shadow._live_wins == 0
+    assert shadow._live_cumulative_pnl == pytest.approx(0.0)
+    assert shadow._shadow_volume_usdc == pytest.approx(0.0)
+    assert shadow._provisional_wins == 1
+    assert shadow._provisional_losses == 0
+    assert shadow._provisional_pnl == pytest.approx(2.5)
+    assert shadow._provisional_volume_usdc == pytest.approx(2.5)
+
+    confirmed = _ctx("0xclose", winner="Up")
+    shadow._shadow_window_cost["0xclose"] = 2.5
+    shadow._settle_window(confirmed, end_ns)
+    assert shadow._live_wins == 1
+    assert shadow._live_cumulative_pnl == pytest.approx(2.5)
+    assert shadow._shadow_volume_usdc == pytest.approx(2.5)
+    assert shadow._provisional_wins == 1
+    assert shadow._provisional_pnl == pytest.approx(2.5)
+
+
+def test_on_instrument_close_moves_paper_twap_into_confirmed_counters(pg_dsn: str) -> None:
+    """A later contract close rewrites a paper TWAP win into the confirmed loss."""
+    from nautilus_trader.model import InstrumentClose, InstrumentCloseType, Price
+
+    from poly_mm.storage import TradeStore
+
+    store = TradeStore(pg_dsn)
+    sid = "POLY-PAPER-RECON-5M"
+    cid = "0xpaperreconcile"
+    store.record_window_result(
+        mode="PAPER",
+        symbol="BTC",
+        interval_mins=5,
+        condition_id=cid,
+        winner="Down",
+        resolution_source="twap_close",
+        side_traded="Down",
+        spot_open=100.0,
+        spot_close=99.0,
+        up_shares=0.0,
+        dn_shares=5.0,
+        merged_shares=0.0,
+        total_cost=2.5,
+        total_fees=0.0,
+        payout=5.0,
+        net_pnl=2.5,
+        cumulative_pnl=2.5,
+        maker_fills=0,
+        taker_fills=1,
+        flips=0,
+        strategy_id=sid,
+    )
+    store.flush(timeout_sec=5.0)
+    p = load_params(RESEARCH_DIR / "btc_5m_regime_mm_live.json")
+    cfg = BuyOnlyMMConfig(
+        spot_instrument_id=InstrumentId.from_str("BTCUSDT.BINANCE"),
+        params=p,
+        store=store,
+        strategy_id=StrategyId(sid),
+    )
+    shadow = ShadowPaperBuyOnlyMMStrategy(cfg, use_binance_feed=True)
+    assert shadow._live_wins == 0
+    assert shadow._provisional_wins == 1
+    assert shadow._provisional_pnl == pytest.approx(2.5)
+    assert shadow._provisional_volume_usdc == pytest.approx(2.5)
+    assert shadow._shadow_volume_usdc == pytest.approx(0.0)
+
+    dn_inst = InstrumentId.from_str(f"{cid}-831731.POLYMARKET")
+    shadow._settled_inst_map[dn_inst] = (cid, "Down")
+    shadow.on_instrument_close(
+        InstrumentClose(
+            instrument_id=dn_inst,
+            close_price=Price.from_str("0.00"),
+            close_type=InstrumentCloseType.SETTLEMENT,
+            ts_event=1,
+            ts_init=1,
+        )
+    )
+    assert shadow._provisional_wins == 0
+    assert shadow._provisional_losses == 0
+    assert shadow._provisional_pnl == pytest.approx(0.0)
+    assert shadow._provisional_volume_usdc == pytest.approx(0.0)
+    assert shadow._live_wins == 0
+    assert shadow._live_losses == 1
+    assert shadow._live_cumulative_pnl == pytest.approx(-2.5)
+    assert shadow._shadow_volume_usdc == pytest.approx(2.5)
+
+    confirmed = TradeStore.query_target_stats(
+        pg_dsn,
+        mode="PAPER",
+        symbol="BTC",
+        interval_mins=5,
+        strategy_id=sid,
+        exclude_provisional=True,
+    )
+    provisional = TradeStore.query_target_stats(
+        pg_dsn,
+        mode="PAPER",
+        symbol="BTC",
+        interval_mins=5,
+        strategy_id=sid,
+        only_provisional=True,
+    )
+    assert confirmed[0:2] == (0, 1)
+    assert confirmed[2] == pytest.approx(-2.5)
+    assert provisional == (0, 0, 0.0)
+    store.close()
+
+
+def test_wall_clock_feed_silence_blocks_live_builds() -> None:
+    """Wall-clock feed silence MUST block BUILD even if the last recorded lag was small."""
+    import time
+
+    from nautilus_trader.model import InstrumentId
+
+    from poly_mm.strategy import BuyOnlyFavoriteMMStrategy, _WindowContext
+
+    p = load_params(RESEARCH_DIR / "btc_5m_regime_mm_live.json")
+    cfg = BuyOnlyMMConfig(
+        spot_instrument_id=InstrumentId.from_str("BTCUSDT.BINANCE"),
+        params=p,
+        strategy_id=StrategyId("INV-SIL-01"),
+    )
+    strat = BuyOnlyFavoriteMMStrategy(cfg, use_binance_feed=True)
+    strat._is_live_clock = lambda: True  # type: ignore[method-assign]
+    start_ns = 1_796_706_000 * _NS_PER_SEC
+    sm = strat._create_state_machine(
+        condition_id="0xsilence",
+        window_start_ns=start_ns,
+        window_end_ns=start_ns + 300 * _NS_PER_SEC,
+    )
+    ctx = _WindowContext(
+        condition_id="0xsilence",
+        up_instrument_id=InstrumentId.from_str("0xsilence-up.POLYMARKET"),
+        down_instrument_id=InstrumentId.from_str("0xsilence-dn.POLYMARKET"),
+        sm=sm,
+    )
+    now_wall = time.time_ns()
+    strat._last_spot_lag_ms = 25.0
+    ctx.last_poly_lag_ms = 25.0
+    # Spot WS went silent for 5s while last_spot_lag_ms stayed at 25ms -> MUST block
+    strat._last_spot_wall_ns = now_wall - 5 * _NS_PER_SEC
+    ctx.last_poly_wall_ns = now_wall - 200_000_000
+    assert strat._check_build_circuit_breakers(ctx, 2.50) is False
+    assert sm.blocked_by_reason.get("event_loop_lag", 0) == 1
+
+    # Fresh spot + silent Polymarket WS for 12s -> MUST block
+    strat._last_spot_wall_ns = now_wall - 200_000_000
+    ctx.last_poly_wall_ns = now_wall - 12 * _NS_PER_SEC
+    assert strat._check_build_circuit_breakers(ctx, 2.50) is False
+    assert sm.blocked_by_reason.get("event_loop_lag", 0) == 2
+
+    # Both fresh -> allowed
+    strat._last_spot_wall_ns = now_wall - 100_000_000
+    ctx.last_poly_wall_ns = now_wall - 500_000_000
+    assert strat._check_build_circuit_breakers(ctx, 2.50) is True
+
+
+def test_shadow_paper_taker_waits_for_fresh_poly_quote_and_rejects_repriced_book() -> None:
+    """Shadow taker with fresh-quote guard must not fill on stale pre-submit ask."""
+    from nautilus_trader.model import InstrumentId
+
+    from poly_mm.state_machine import PlaceTakerBuy
+    from poly_mm.strategy import _WindowContext
+
+    p = load_params(RESEARCH_DIR / "btc_5m_regime_mm_paper.json")
+    cfg = BuyOnlyMMConfig(
+        spot_instrument_id=InstrumentId.from_str("BTCUSDT.BINANCE"),
+        params=p,
+        strategy_id=StrategyId("INV-SHDW-FRESH"),
+    )
+    shadow = ShadowPaperBuyOnlyMMStrategy(
+        cfg,
+        taker_latency_ms=400,
+        use_binance_feed=True,
+        require_fresh_poly_quote_for_taker=True,
+        taker_fresh_quote_timeout_ms=1500,
+    )
+    start_ns = 1_796_706_000 * _NS_PER_SEC
+    sm = shadow._create_state_machine(
+        condition_id="0xfresh",
+        window_start_ns=start_ns,
+        window_end_ns=start_ns + 300 * _NS_PER_SEC,
+    )
+    t0 = start_ns + 30 * _NS_PER_SEC
+    ctx = _WindowContext(
+        condition_id="0xfresh",
+        up_instrument_id=InstrumentId.from_str("0xfresh-up.POLYMARKET"),
+        down_instrument_id=InstrumentId.from_str("0xfresh-dn.POLYMARKET"),
+        sm=sm,
+        book_up=BookTop(bid=0.53, ask=0.54, bid_size=50.0, ask_size=50.0),
+        book_dn=BookTop(bid=0.46, ask=0.47, bid_size=50.0, ask_size=50.0),
+        last_poly_quote_ns=t0,
+        last_poly_price_change_ns=t0,
+    )
+    shadow._windows["0xfresh"] = ctx
+
+    action = PlaceTakerBuy(outcome="Up", shares=5.0, max_price=0.56, intent=OrderIntent.BUILD)
+    shadow._execute_actions(ctx, [action], t0)
+    assert len(shadow._shadow_orders) == 1
+
+    # At +450ms (past 400ms latency), book has NOT pushed a new quote yet -> MUST NOT fill
+    shadow._step_shadow_orders(t0 + 450_000_000)
+    assert len(shadow._shadow_orders) == 1
+    assert sm.taker_fills == 0
+
+    # At +600ms, real Polymarket WS pushes repriced ask 0.61 (> limit 0.56) -> MUST reject as FAK!
+    ctx.book_up = BookTop(bid=0.60, ask=0.61, bid_size=50.0, ask_size=50.0)
+    ctx.last_poly_quote_ns = t0 + 600_000_000
+    shadow._step_shadow_orders(t0 + 600_000_000)
+    assert len(shadow._shadow_orders) == 0
+    assert sm.taker_fills == 0
+    assert shadow._shadow_fak_rejects == 1
+
 
 
 

@@ -1,0 +1,45 @@
+[Unit]
+Description=Polymarket Buy-Only Favorite MM (BTC 5m Buffett-Kelly Compounding MA+Merge Live)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=polymm
+Group=polymm
+WorkingDirectory=/opt/poly-mm/app
+Environment=HOME=/opt/poly-mm
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/etc/poly-mm/live.env
+ExecStart=/opt/poly-mm/app/.venv/bin/poly-mm live --config config/btc_5m_compounding_ma_merge.json --backend auto --db-path /var/lib/poly-mm/trades.db --log-level INFO
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=25
+KillSignal=SIGTERM
+
+# Security & filesystem isolation
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/poly-mm
+UMask=0077
+
+# Resource guard
+MemoryHigh=600M
+MemoryMax=900M
+OOMScoreAdjust=200
+CPUQuota=180%
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=poly-mm
+
+[Install]
+WantedBy=multi-user.target

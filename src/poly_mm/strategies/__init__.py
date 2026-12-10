@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from poly_mm.strategies.almach_btc5m import AlmachBtc5mStrategy
+from poly_mm.strategies.apex_alpha import ApexAlphaStrategy, PaperApexAlphaStrategy
 from poly_mm.strategies.base import BasePolymarketStrategy, PolyStrategyBase
 from poly_mm.strategies.convex_reversal import ConvexAsk495Strategy, ConvexReversalStrategy
 from poly_mm.strategies.favorite_mm import FavoriteMMStrategy
@@ -24,6 +25,7 @@ from poly_mm.strategies.protocols import (
 )
 from poly_mm.strategies.pure_poly import PurePolyStrategy
 from poly_mm.strategies.regime_mm import RegimeAdaptiveMMStrategy
+from poly_mm.strategies.regime_mm_v2 import RegimeAdaptiveMMV2Strategy
 from poly_mm.strategies.registry import (
     ProtocolComplianceReport,
     StrategyRegistry,
@@ -36,6 +38,7 @@ from poly_mm.strategies.twap_endgame import TwapEndgameStrategy
 
 __all__ = [
     "AlmachBtc5mStrategy",
+    "ApexAlphaStrategy",
     "BacktestableProtocol",
     "BasePolymarketStrategy",
     "ConvexAsk495Strategy",
@@ -45,12 +48,14 @@ __all__ = [
     "LifecycleTransitionProtocol",
     "LifecycleTransitionResult",
     "MtfSniperStrategy",
+    "PaperApexAlphaStrategy",
     "PolyStrategyBase",
     "PolyStrategyProtocol",
     "PreOpenMr5mStrategy",
     "ProtocolComplianceReport",
     "PurePolyStrategy",
     "RegimeAdaptiveMMStrategy",
+    "RegimeAdaptiveMMV2Strategy",
     "RiskManagedProtocol",
     "STRATEGY_PROTOCOLS",
     "StorageProtocol",

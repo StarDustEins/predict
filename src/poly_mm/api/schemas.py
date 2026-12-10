@@ -150,6 +150,52 @@ class FillRow(BaseModel):
     fee: float
     adverse_inflight: bool
     spot_mid: float | None = None
+    signal_ask: float | None = None
+    limit_price: float | None = None
+    slippage_cents: float | None = None
+    submit_to_fill_ms: float | None = None
+    book_age_ms: float | None = None
+    spot_lag_ms: float | None = None
+    entry_regime: str = ""
+    exec_channel: str = ""
+
+
+class RegimeExecutionStats(BaseModel):
+    fills_count: int
+    avg_slippage_cents: float | None = None
+    avg_submit_to_fill_ms: float | None = None
+    adverse_inflight_count: int = 0
+
+
+class ExecutionDiagnosticsRow(BaseModel):
+    mode: str
+    strategy_id: str
+    exec_channel: str
+    fills_count: int
+    avg_submit_to_fill_ms: float | None = None
+    p95_submit_to_fill_ms: float | None = None
+    avg_slippage_cents: float | None = None
+    p95_slippage_cents: float | None = None
+    avg_book_age_ms: float | None = None
+    avg_spot_lag_ms: float | None = None
+    adverse_inflight_count: int = 0
+    windows: int = 0
+    wins: int = 0
+    losses: int = 0
+    win_rate: float = 0.0
+    total_cost: float = 0.0
+    net_pnl: float = 0.0
+    roi_pct: float = 0.0
+    by_regime: dict[str, RegimeExecutionStats] = Field(default_factory=dict)
+
+
+class ExecutionDiagnosticsResponse(BaseModel):
+    data_source: DataSource
+    generated_at_utc: str
+    strategy_id: str | None = None
+    mode: str | None = None
+    since_hours: float | None = None
+    rows: list[ExecutionDiagnosticsRow]
 
 
 class CheckpointRow(BaseModel):

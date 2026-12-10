@@ -244,6 +244,7 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                 mode="PAPER",
                 symbol=self.params.symbol,
                 interval_mins=self.params.interval_mins,
+                strategy_id=str(self.strategy_id),
             )
             self.ledger.winning_windows = w
             self.ledger.losing_windows = lo
@@ -290,6 +291,11 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
             paper_equity = min(paper_equity, max(0.0, eff_budget + self.ledger.realized_pnl))
             paper_free = min(paper_free, avail)
         return (paper_equity, paper_free)
+
+    def _sizing_peak_equity_usdc(self, current_equity: float) -> float:
+        ledger_peak = self._paper_initial_bankroll_usdc + self.ledger.peak_pnl
+        tracker_peak = self._bankroll_tracker.peak_equity_usdc or 0.0
+        return max(ledger_peak, tracker_peak, current_equity)
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -454,6 +460,7 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
         adverse_inflight = self._is_adverse_inflight_fill(cid)
         order_meta = self._order_to_window.get(cid)
         inst_meta = self._inst_to_window.get(event.instrument_id)
+        exec_meta = self._order_exec_meta.get(cid)
 
         if event.order_side == OrderSide.SELL:
             self.ledger.sell_orders_submitted += 1
@@ -510,7 +517,10 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
             },
         )
         if self._store is not None:
-            self._store.record_fill(
+            self._record_fill_with_exec_meta(
+                exec_channel="SANDBOX_PAPER",
+                exec_meta=exec_meta,
+                ts_ns=ts_ns,
                 mode="PAPER",
                 symbol=self.params.symbol,
                 interval_mins=self.params.interval_mins,
@@ -525,6 +535,7 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                 fee=fee,
                 adverse_inflight=adverse_inflight,
                 spot_mid=self._last_spot_mid,
+                strategy_id=str(self.strategy_id),
                 config_fingerprint=self._config_fingerprint,
                 sub_mode=str(
                     getattr(self._windows[cond_id].sm, "window_mode", "")
@@ -586,6 +597,7 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                                     condition_id=pm.condition_id,
                                     event_type="MERGE",
                                     amount_usdc=actual,
+                                    strategy_id=str(self.strategy_id),
                                 )
                 else:
                     still_merges.append(pm)
@@ -734,6 +746,7 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                 maker_fills=sm.maker_fills,
                 taker_fills=sm.taker_fills,
                 flips=sm.flips,
+                strategy_id=str(self.strategy_id),
                 config_fingerprint=self._config_fingerprint,
                 sub_mode=str(getattr(sm, "window_mode", "") or ""),
             )
@@ -863,6 +876,8 @@ class _ShadowOrder:
     last_seen_bid_size: float = 0.0
     cross_ticks: int = 0
     last_cross_ts_ns: int = 0
+    submit_poly_quote_ns: int = 0
+    max_fresh_wait_ts_ns: int = 0
 
 
 @dataclass(slots=True)
@@ -907,6 +922,8 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
         strict_maker_cross: bool = True,
         maker_min_cross_ticks: int = 2,
         maker_queue_ahead_ratio: float = 0.5,
+        require_fresh_poly_quote_for_taker: bool = False,
+        taker_fresh_quote_timeout_ms: int = 1500,
     ) -> None:
         super().__init__(
             config,
@@ -921,11 +938,21 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
         self._strict_maker_cross: bool = bool(strict_maker_cross)
         self._maker_min_cross_ticks: int = max(1, int(maker_min_cross_ticks))
         self._maker_queue_ahead_ratio: float = max(0.0, min(1.0, float(maker_queue_ahead_ratio)))
+        self._require_fresh_poly_quote_for_taker: bool = bool(
+            require_fresh_poly_quote_for_taker
+        )
+        self._taker_fresh_quote_timeout_ns: int = (
+            max(0, int(taker_fresh_quote_timeout_ms)) * _NS_PER_MS
+        )
         self._shadow_adverse_fills: int = 0
         self._shadow_fak_rejects: int = 0
         self._shadow_fak_depth_rejects: int = 0
         self._shadow_stale_book_rejects: int = 0
         self._shadow_partial_taker_fills: int = 0
+        self._shadow_fill_latency_ms_sum: float = 0.0
+        self._shadow_slippage_cents_sum: float = 0.0
+        self._shadow_fill_telemetry_count: int = 0
+        self._shadow_slippage_telemetry_count: int = 0
 
         self._shadow_orders: dict[str, _ShadowOrder] = {}
         self._shadow_merges: list[_PendingMerge] = []
@@ -942,8 +969,10 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
         self._shadow_settled_cids: set[str] = set()
         self._shadow_order_seq: int = 0
         self._shadow_volume_usdc: float = 0.0
+        self._shadow_peak_equity_usdc: float = self._virtual_bankroll_usdc
 
-        # Restore persisted PAPER history isolated to this strategy_id
+        # Confirmed paper history feeds the decision headline. Binance TWAP grades
+        # stay on the provisional counters until the contract rewrites them.
         if self._store is not None and hasattr(self._store, "query_target_stats"):
             w, lo, pnl = self._store.query_target_stats(
                 self._store.dsn,
@@ -951,10 +980,22 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                 symbol=self.params.symbol,
                 interval_mins=self.params.interval_mins,
                 strategy_id=str(self.strategy_id),
+                exclude_provisional=True,
             )
             self._live_wins = w
             self._live_losses = lo
             self._live_cumulative_pnl = pnl
+            pw, plo, ppnl = self._store.query_target_stats(
+                self._store.dsn,
+                mode="PAPER",
+                symbol=self.params.symbol,
+                interval_mins=self.params.interval_mins,
+                strategy_id=str(self.strategy_id),
+                only_provisional=True,
+            )
+            self._provisional_wins = pw
+            self._provisional_losses = plo
+            self._provisional_pnl = ppnl
             if hasattr(self._store, "query_target_volume"):
                 self._shadow_volume_usdc = self._store.query_target_volume(
                     self._store.dsn,
@@ -962,6 +1003,15 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                     symbol=self.params.symbol,
                     interval_mins=self.params.interval_mins,
                     strategy_id=str(self.strategy_id),
+                    exclude_provisional=True,
+                )
+                self._provisional_volume_usdc = self._store.query_target_volume(
+                    self._store.dsn,
+                    mode="PAPER",
+                    symbol=self.params.symbol,
+                    interval_mins=self.params.interval_mins,
+                    strategy_id=str(self.strategy_id),
+                    only_provisional=True,
                 )
 
     # ------------------------------------------------------------------
@@ -1036,7 +1086,16 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
             merged = ctx.sm.merged_shares if ctx is not None else 0.0
             open_inv += max(0.0, spent - merged)
         resting = sum(o.limit_price * o.qty for o in self._shadow_orders.values())
-        return (max(0.0, free + resting + open_inv), free)
+        eq = max(0.0, free + resting + open_inv)
+        if eq > self._shadow_peak_equity_usdc:
+            self._shadow_peak_equity_usdc = eq
+        return (eq, free)
+
+    def _sizing_peak_equity_usdc(self, current_equity: float) -> float:
+        if current_equity > self._shadow_peak_equity_usdc:
+            self._shadow_peak_equity_usdc = current_equity
+        tracker_peak = self._bankroll_tracker.peak_equity_usdc or 0.0
+        return max(self._shadow_peak_equity_usdc, tracker_peak, current_equity)
 
     # ------------------------------------------------------------------
     # Lifecycle & Timers
@@ -1168,6 +1227,16 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
             if self._shadow_markout_5s_count > 0
             else None
         )
+        avg_fill_latency_ms = (
+            self._shadow_fill_latency_ms_sum / self._shadow_fill_telemetry_count
+            if self._shadow_fill_telemetry_count > 0
+            else None
+        )
+        avg_slippage_cents = (
+            self._shadow_slippage_cents_sum / self._shadow_slippage_telemetry_count
+            if self._shadow_slippage_telemetry_count > 0
+            else None
+        )
         return {
             "markout_5s_count": self._shadow_markout_5s_count,
             "markout_5s_negative_count": self._shadow_markout_5s_negative_count,
@@ -1179,6 +1248,8 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
             "stale_book_rejects": self._shadow_stale_book_rejects,
             "partial_taker_fills": self._shadow_partial_taker_fills,
             "adverse_fills": self._shadow_adverse_fills,
+            "avg_fill_latency_ms": avg_fill_latency_ms,
+            "avg_slippage_cents": avg_slippage_cents,
         }
 
     def format_live_heartbeat_line(self, now_ns: int) -> str:
@@ -1234,7 +1305,7 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                     ctx.sm._record_blocked("below_min_order_size")
                     continue
                 if action.intent == OrderIntent.BUILD and not self._check_build_circuit_breakers(
-                    ctx, action.price * action.size + 0.05
+                    ctx, action.price * action.size + 0.05, ts_ns=ts_ns
                 ):
                     continue
                 if action.intent != OrderIntent.SOFT_SL and ts_ns < ctx.reject_backoff_until_ns:
@@ -1248,6 +1319,13 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                 cid = self._next_shadow_cid()
                 self._order_to_window[cid] = (ctx.condition_id, action.intent)
                 self._order_outcome_map[cid] = action.outcome
+                self._capture_order_exec_meta(
+                    cid,
+                    ctx=ctx,
+                    outcome=action.outcome,
+                    limit_price=submit_price,
+                    ts_ns=ts_ns,
+                )
                 ctx.sm.on_order_acked(
                     client_order_id=cid,
                     outcome=action.outcome,
@@ -1282,14 +1360,31 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                     * (1.0 - action.max_price)
                 )
                 if action.intent == OrderIntent.BUILD and not self._check_build_circuit_breakers(
-                    ctx, action.max_price * action.shares + est_fee + 0.05
+                    ctx, action.max_price * action.shares + est_fee + 0.05, ts_ns=ts_ns
                 ):
+                    continue
+                if action.intent == OrderIntent.BUILD and ts_ns < ctx.reject_backoff_until_ns:
+                    ctx.sm._record_blocked("reject_backoff")
+                    continue
+                if (
+                    action.intent in (OrderIntent.HARD_SL, OrderIntent.TP_LOCK)
+                    and ts_ns < ctx.taker_sl_backoff_until_ns
+                ):
+                    ctx.sm._record_blocked("taker_sl_reject_backoff")
                     continue
                 cid = self._next_shadow_cid()
                 self._order_to_window[cid] = (ctx.condition_id, action.intent)
                 self._order_outcome_map[cid] = action.outcome
+                self._capture_order_exec_meta(
+                    cid,
+                    ctx=ctx,
+                    outcome=action.outcome,
+                    limit_price=action.max_price,
+                    ts_ns=ts_ns,
+                )
                 ctx.sm.on_taker_submitted(cid, ts_ns, shares=action.shares, intent=action.intent)
                 self._orders_submitted += 1
+                ready_ts_ns = ts_ns + self._taker_latency_ns
                 self._shadow_orders[cid] = _ShadowOrder(
                     client_order_id=cid,
                     condition_id=ctx.condition_id,
@@ -1298,7 +1393,9 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                     is_taker=True,
                     limit_price=action.max_price,
                     qty=action.shares,
-                    ready_ts_ns=ts_ns + self._taker_latency_ns,
+                    ready_ts_ns=ready_ts_ns,
+                    submit_poly_quote_ns=ctx.last_poly_quote_ns,
+                    max_fresh_wait_ts_ns=ready_ts_ns + self._taker_fresh_quote_timeout_ns,
                 )
                 if self.params.dynamic_sizing_enabled and action.intent == OrderIntent.BUILD:
                     ctx.sm.freeze_sizing()
@@ -1389,6 +1486,13 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
             if order.is_taker:
                 if now_ns < order.ready_ts_ns:
                     continue
+                if (
+                    self._require_fresh_poly_quote_for_taker
+                    and order.submit_poly_quote_ns > 0
+                    and ctx.last_poly_quote_ns <= order.submit_poly_quote_ns
+                    and now_ns < order.max_fresh_wait_ts_ns
+                ):
+                    continue
                 to_remove.append(cid)
                 price_ok = (
                     stale_reason is None
@@ -1438,6 +1542,17 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                         )
                     else:
                         ctx.sm.on_order_canceled(cid)
+                    if order.intent == OrderIntent.BUILD and stale_reason is None:
+                        idx = min(
+                            ctx.consecutive_build_fak_rejects,
+                            len(self._BUILD_FAK_BACKOFF_MS) - 1,
+                        )
+                        ctx.consecutive_build_fak_rejects += 1
+                        backoff_ns = int(self._BUILD_FAK_BACKOFF_MS[idx]) * _NS_PER_MS
+                        ctx.reject_backoff_until_ns = max(
+                            ctx.reject_backoff_until_ns,
+                            now_ns + backoff_ns,
+                        )
                 continue
 
             # Resting Maker order (P0 parity: reject Post-Only crossing bid on arrival!)
@@ -1577,6 +1692,7 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
             self._shadow_orders.pop(cid, None)
             self._order_to_window.pop(cid, None)
             self._order_outcome_map.pop(cid, None)
+            self._order_exec_meta.pop(cid, None)
 
         # Trigger immediate post-fill checks (e.g. RequestMerge after TP_LOCK fill)
         for cond_id in dict.fromkeys(followup_cids):
@@ -1614,6 +1730,25 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
     ) -> None:
         cid = order.client_order_id
         qty = float(fill_qty) if fill_qty is not None else order.qty
+        exec_meta = self._order_exec_meta.pop(cid, None)
+        ctx.consecutive_po_rejects = 0
+        ctx.consecutive_tp_min_size_rejects = 0
+        ctx.consecutive_taker_sl_rejects = 0
+        ctx.consecutive_build_fak_rejects = 0
+        ctx.taker_sl_backoff_until_ns = 0
+        telemetry = self._extract_fill_exec_telemetry(
+            exec_meta,
+            fill_px=fill_px,
+            ts_ns=ts_ns,
+        )
+        submit_to_fill_ms = telemetry.get("submit_to_fill_ms")
+        slippage_cents = telemetry.get("slippage_cents")
+        if submit_to_fill_ms is not None:
+            self._shadow_fill_latency_ms_sum += float(submit_to_fill_ms)
+            self._shadow_fill_telemetry_count += 1
+        if slippage_cents is not None:
+            self._shadow_slippage_cents_sum += float(slippage_cents)
+            self._shadow_slippage_telemetry_count += 1
         self._shadow_window_cost[ctx.condition_id] = (
             self._shadow_window_cost.get(ctx.condition_id, 0.0) + qty * fill_px + fee
         )
@@ -1645,7 +1780,10 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
             order_closed=True,
         )
         if self._store is not None:
-            self._store.record_fill(
+            self._record_fill_with_exec_meta(
+                exec_channel="SHADOW_PAPER",
+                exec_meta=exec_meta,
+                ts_ns=ts_ns,
                 mode="PAPER",
                 symbol=self.params.symbol,
                 interval_mins=self.params.interval_mins,
@@ -1694,6 +1832,7 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
             if order.condition_id == cid:
                 self._shadow_orders.pop(oid, None)
                 self._pending_cancel_cids.discard(oid)
+                self._order_exec_meta.pop(oid, None)
         self._shadow_merges = [m for m in self._shadow_merges if m.condition_id != cid]
         self._shadow_pending_markouts = [
             m for m in self._shadow_pending_markouts if m.condition_id != cid
@@ -1730,12 +1869,21 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                 )
 
             if total_cost > 0.0 or sm.maker_fills + sm.taker_fills > 0:
-                self._shadow_volume_usdc += total_cost
-                if net_pnl > 1e-6:
-                    self._live_wins += 1
-                elif net_pnl < -1e-6:
-                    self._live_losses += 1
-                self._live_cumulative_pnl += net_pnl
+                provisional = resolution_source == "twap_close"
+                if provisional:
+                    self._provisional_volume_usdc += total_cost
+                    if net_pnl > 1e-6:
+                        self._provisional_wins += 1
+                    elif net_pnl < -1e-6:
+                        self._provisional_losses += 1
+                    self._provisional_pnl += net_pnl
+                else:
+                    self._shadow_volume_usdc += total_cost
+                    if net_pnl > 1e-6:
+                        self._live_wins += 1
+                    elif net_pnl < -1e-6:
+                        self._live_losses += 1
+                    self._live_cumulative_pnl += net_pnl
 
         if self._store is not None:
             self._store.record_window_result(
@@ -1755,7 +1903,7 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                 total_fees=sm.total_fees,
                 payout=payout,
                 net_pnl=net_pnl,
-                cumulative_pnl=self._live_cumulative_pnl,
+                cumulative_pnl=self._live_cumulative_pnl + self._provisional_pnl,
                 maker_fills=sm.maker_fills,
                 taker_fills=sm.taker_fills,
                 flips=sm.flips,

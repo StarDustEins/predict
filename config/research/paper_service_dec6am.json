@@ -1,0 +1,24 @@
+{
+  "service_name": "poly-mm-paper-dec6am",
+  "mode": "paper",
+  "use_binance_feed": true,
+  "backend": "dry-run",
+  "pg_dsn": null,
+  "base_latency_ms": 400,
+  "cancel_latency_ms": 550,
+  "market_intel": {
+    "enabled": true,
+    "symbol": "BTC"
+  },
+  "daily_maintenance": {
+    "enabled": false
+  },
+  "strategies": [
+    {
+      "id": "POLY-PAPER-DEC6AM-BTC5M",
+      "label": "Classic-Dec6AM-BTC5m",
+      "config": "btc_5m_classic_dec6_paper.json",
+      "mode": "paper"
+    }
+  ]
+}

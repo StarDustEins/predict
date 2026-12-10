@@ -231,6 +231,44 @@ def effective_taker_price(price: float, theta: float) -> float:
     return min(0.999, price + fee_per_share)
 
 
+def compute_ev_capped_taker_limit(
+    best_ask: float,
+    fair_prob: float,
+    min_ev: float,
+    slip_cap: float,
+    max_price: float,
+    taker_fee_theta: float,
+    tick: float = 0.01,
+) -> float:
+    """Compute EV-capped taker limit price stepping upward from ``best_ask`` by ``tick``.
+
+    Steps from ``best_ask`` up to ``min(0.99, max_price, round_up_tick(best_ask + slip_cap))``,
+    requiring every candidate step to satisfy:
+    ``cand + taker_fee_theta * cand * (1 - cand) <= fair_prob - min_ev + 1e-9``.
+    Returns ``0.0`` when even ``best_ask`` fails the EV or price cap constraint.
+    """
+    if best_ask <= 0.0 or best_ask >= 1.0 or tick <= 0.0 or max_price <= 0.0:
+        return 0.0
+    eff_theta = max(0.0, float(taker_fee_theta))
+    raw_cap = min(0.99, max_price, round_up_tick(best_ask + max(0.0, slip_cap), tick))
+    if raw_cap < best_ask - 1e-9:
+        return 0.0
+    ev_limit = fair_prob - min_ev + 1e-9
+    if best_ask + eff_theta * best_ask * (1.0 - best_ask) > ev_limit:
+        return 0.0
+    ev_cap = min(raw_cap, round(best_ask, 4))
+    max_steps = max(0, int(round((raw_cap - best_ask) / tick)))
+    for step in range(1, max_steps + 1):
+        cand = round(best_ask + step * tick, 4)
+        if cand > raw_cap + 1e-9:
+            break
+        if cand + eff_theta * cand * (1.0 - cand) <= ev_limit:
+            ev_cap = cand
+        else:
+            break
+    return round(min(raw_cap, ev_cap), 4)
+
+
 def round_down_tick(price: float, tick: float = 0.01) -> float:
     """Round price down to nearest tick increment using Decimal arithmetic."""
     d_price = Decimal(f"{price:.10f}")

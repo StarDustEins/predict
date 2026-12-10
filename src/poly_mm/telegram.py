@@ -840,6 +840,65 @@ def _aggregate_wl(items: Sequence[Mapping[str, Any]]) -> tuple[int, int, float, 
     return wins, losses, pnl, vol
 
 
+_PROVISIONAL_KEYS = (
+    "provisional_wins",
+    "provisional_losses",
+    "provisional_pnl",
+    "provisional_volume_usdc",
+)
+
+
+def _item_has_provisional(item: Mapping[str, Any]) -> bool:
+    return any(key in item for key in _PROVISIONAL_KEYS)
+
+
+def _aggregate_provisional(
+    items: Sequence[Mapping[str, Any]],
+) -> tuple[int, int, float, float] | None:
+    """Sum unconfirmed TWAP fields. ``None`` when no item carries those keys."""
+    if not any(_item_has_provisional(item) for item in items):
+        return None
+    wins = sum(int(item.get("provisional_wins") or 0) for item in items)
+    losses = sum(int(item.get("provisional_losses") or 0) for item in items)
+    pnl = sum(float(item.get("provisional_pnl") or 0.0) for item in items)
+    vol = sum(float(item.get("provisional_volume_usdc") or 0.0) for item in items)
+    return wins, losses, pnl, vol
+
+
+def _provisional_total_suffix(items: Sequence[Mapping[str, Any]]) -> str:
+    agg = _aggregate_provisional(items)
+    if agg is None:
+        return ""
+    wins, losses, pnl, _vol = agg
+    if wins + losses <= 0 and abs(pnl) < 0.005:
+        return ""
+    suffix = f" · 未确认 TWAP {_fmt_signed_usdc(pnl)}"
+    if wins + losses > 0:
+        suffix += f" · {_fmt_wl_badge(wins, losses)}"
+    return suffix
+
+
+def _format_provisional_clause(item: Mapping[str, Any]) -> str | None:
+    """Second scorecard line for Binance TWAP grades that the contract has not confirmed."""
+    if not _item_has_provisional(item):
+        return None
+    wins = int(item.get("provisional_wins") or 0)
+    losses = int(item.get("provisional_losses") or 0)
+    raw_pnl = item.get("provisional_pnl")
+    pnl = float(raw_pnl) if raw_pnl is not None else 0.0
+    raw_vol = item.get("provisional_volume_usdc")
+    vol = float(raw_vol) if raw_vol is not None else 0.0
+    if wins + losses <= 0 and abs(pnl) < 0.005 and vol <= 0.0:
+        return None
+    parts = [f"未确认 TWAP {_fmt_signed_usdc(pnl)}"]
+    if wins + losses > 0:
+        parts.append(_fmt_wl_badge(wins, losses))
+    if vol > 0.0:
+        roi = pnl / vol * 100.0
+        parts.append(f"投入 ${vol:.2f} ({roi:+.1f}%)")
+    return " · ".join(parts)
+
+
 def _fmt_wl_badge(wins: int, losses: int) -> str:
     total = wins + losses
     if total <= 0:
@@ -920,8 +979,15 @@ def _format_strategy_summary_line(
         if vol is not None and float(vol) > 0.0 and pnl is not None:
             roi = float(pnl) / float(vol) * 100.0
             metric_parts.append(f"投入 ${float(vol):.2f} ({roi:+.1f}%)")
-        detail = " · ".join(metric_parts) if metric_parts else "待成交"
-        return f"{badge} {dot} {mode_tag}{head}\n   {detail}"
+        provisional = _format_provisional_clause(item)
+        if not metric_parts and provisional is not None:
+            detail = "合约未确认"
+        else:
+            detail = " · ".join(metric_parts) if metric_parts else "待成交"
+        text = f"{badge} {dot} {mode_tag}{head}\n   {detail}"
+        if provisional is not None:
+            text += f"\n   {provisional}"
+        return text
 
     parts: list[str] = [head]
     if has_pnl and pnl is not None:
@@ -1067,6 +1133,7 @@ def format_service_lifecycle_alert(
             lines.append(
                 f"💼 纸盘合计 {_fmt_signed_usdc(ppnl)} · "
                 f"{_fmt_wl_badge(pw, pl)}{p_bar}{p_delta_sfx}"
+                f"{_provisional_total_suffix(paper_items)}"
             )
         for idx, item in enumerate(paper_items, start=1):
             lines.append(
@@ -1119,6 +1186,7 @@ def format_paper_monitors_card(
         tot_line += f" · 投入 ${pvol:.2f} ({ppnl / pvol * 100.0:+.1f}%)"
     if (pw + pl) > 0:
         tot_line += f" {_fmt_bar(pw / (pw + pl), width=5)}"
+    tot_line += _provisional_total_suffix(paper_strategies)
     lines.append(tot_line)
     lines.append("")
     for idx, item in enumerate(paper_strategies, start=1):

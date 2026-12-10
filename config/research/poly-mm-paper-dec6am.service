@@ -1,0 +1,17 @@
+[Unit]
+Description=Classic Dec6AM BTC5m favorite-mm paper trading service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=polymm
+Group=polymm
+EnvironmentFile=/etc/poly-mm/pg.env
+StateDirectory=poly-mm-paper-dec6am
+WorkingDirectory=/var/lib/poly-mm-paper-dec6am
+ExecStart=/opt/poly-mm/app/.venv/bin/poly-mm service --manifest /etc/poly-mm-paper-dec6am/paper_service_dec6am.json --base-latency-ms 400 --cancel-latency-ms 550 --no-tg
+Restart=on-failure
+RestartSec=15s
+
+[Install]
+WantedBy=multi-user.target

@@ -216,7 +216,11 @@ class StrategyRegistry:
                 if spec.strategy_type in _BUILTIN_PARAM_STRATEGY_TYPES
                 else "favorite_mm"
             )
-            interval_mins = {"btc_1h_har_mr": 60, "convex_ask495": 15}.get(param_type, 5)
+            interval_mins = {
+                "btc_1h_har_mr": 60,
+                "convex_ask495": 15,
+                "apex_alpha": 15,
+            }.get(param_type, 5)
             audit_params = StrategyParams(
                 symbol="BTC",
                 interval_mins=interval_mins,
@@ -387,6 +391,7 @@ _DEFAULT_REGISTRY: StrategyRegistry | None = None
 
 def _populate_builtin_strategies(registry: StrategyRegistry) -> StrategyRegistry:
     from poly_mm.strategies.almach_btc5m.strategy import AlmachBtc5mStrategy
+    from poly_mm.strategies.apex_alpha.strategy import ApexAlphaStrategy
     from poly_mm.strategies.convex_reversal.ask495 import ConvexAsk495Strategy
     from poly_mm.strategies.convex_reversal.strategy import ConvexReversalStrategy
     from poly_mm.strategies.favorite_mm.strategy import FavoriteMMStrategy
@@ -395,6 +400,7 @@ def _populate_builtin_strategies(registry: StrategyRegistry) -> StrategyRegistry
     from poly_mm.strategies.preopen_mr_5m.strategy import PreOpenMr5mStrategy
     from poly_mm.strategies.pure_poly.strategy import PurePolyStrategy
     from poly_mm.strategies.regime_mm.strategy import RegimeAdaptiveMMStrategy
+    from poly_mm.strategies.regime_mm_v2.strategy import RegimeAdaptiveMMV2Strategy
     from poly_mm.strategies.twap_endgame.strategy import TwapEndgameStrategy
 
     builtins: tuple[tuple[type[BasePolymarketStrategy], str], ...] = (
@@ -434,6 +440,14 @@ def _populate_builtin_strategies(registry: StrategyRegistry) -> StrategyRegistry
         (
             RegimeAdaptiveMMStrategy,
             "Causal 3-state regime-adaptive fair-value & pre-open 60s TWAP engine.",
+        ),
+        (
+            ApexAlphaStrategy,
+            "Multi-sleeve calibrated-Kelly hold-to-settlement flagship strategy (RV60+DVOL t12).",
+        ),
+        (
+            RegimeAdaptiveMMV2Strategy,
+            "Causal 3-state regime-adaptive fair-value & pre-open 60s TWAP v2 engine.",
         ),
     )
     for cls, desc in builtins:

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -183,6 +184,95 @@ def classify_config_change(
     if all(_is_key_change_risk_tightening(k, old_flat.get(k), new_flat.get(k)) for k in changed):
         return ("risk_tightening", changed)
     return ("structural", changed)
+
+
+_VERSIONED_CANDIDATE_ID_RE = re.compile(r"(?:^|[-_])[vV](\d+)(?:$|[-_])")
+
+
+def is_versioned_candidate_id(strategy_id: str) -> bool:
+    """Return ``True`` when ``strategy_id`` has a versioned token (e.g. ``-V2``, ``_v3``)."""
+    sid = str(strategy_id or "").strip()
+    if not sid:
+        return False
+    return any(int(m.group(1)) >= 2 for m in _VERSIONED_CANDIDATE_ID_RE.finditer(sid))
+
+
+@dataclass(frozen=True, slots=True)
+class ImmutabilityViolation:
+    """Violation emitted when an existing strategy is mutated in-place or bypasses paper."""
+
+    strategy_id: str
+    change_kind: str
+    changed_keys: list[str]
+    message: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def verify_existing_strategies_immutable(
+    baseline_slots: dict[str, dict[str, Any]],
+    candidate_slots: list[tuple[str, str, StrategyParams | dict[str, Any]]],
+    *,
+    allow_risk_tightening: bool = True,
+) -> list[ImmutabilityViolation]:
+    """Verify existing strategies are immutable and new versions incubate in Shadow Paper first.
+
+    Rules:
+    1. If ``strategy_id`` exists in ``baseline_slots`` and undergoes a structural change (or a
+       risk-tightening change when ``allow_risk_tightening=False``), emit an
+       :class:`ImmutabilityViolation` regardless of whether target ``mode`` is ``"live"`` or
+       ``"paper"``.
+    2. A brand-new ``strategy_id`` (such as ``POLY-PAPER-RGMM5M-V2``) in ``mode="paper"`` passes.
+    3. A brand-new ``strategy_id`` in ``mode="live"`` absent from ``baseline_slots`` is flagged as
+       a violation because new versions must run and pass verification in Shadow Paper first.
+    """
+    violations: list[ImmutabilityViolation] = []
+    for sid, raw_mode, raw_params in candidate_slots:
+        mode_norm = str(raw_mode or "").strip().lower()
+        if mode_norm not in ("live", "paper"):
+            msg = f"Unsupported slot mode {raw_mode!r} for {sid}; expected 'live' or 'paper'"
+            raise ValueError(msg)
+
+        canon = canonical_trading_params(raw_params)
+        if sid in baseline_slots:
+            kind, changed = classify_config_change(
+                baseline_slots[sid],
+                canon,
+                is_table_empty=False,
+            )
+            if kind == "unchanged":
+                continue
+            if kind == "risk_tightening" and allow_risk_tightening:
+                continue
+            violations.append(
+                ImmutabilityViolation(
+                    strategy_id=sid,
+                    change_kind=kind,
+                    changed_keys=changed,
+                    message=(
+                        f"禁止原地修改现有策略 {sid} (mode={mode_norm}, kind={kind}, "
+                        f"changed={','.join(changed[:5])})；请复制并新建 -V2/-V3 纸盘版本验证。"
+                    ),
+                )
+            )
+            continue
+
+        if mode_norm == "paper":
+            continue
+
+        violations.append(
+            ImmutabilityViolation(
+                strategy_id=sid,
+                change_kind="unincubated_live",
+                changed_keys=["<new_live_strategy>"],
+                message=(
+                    f"禁止未经过纸盘验证直接将新策略 {sid} 部署到 live；"
+                    "请先复制并新建 -V2/-V3 纸盘版本在 mode='paper' 运行验证达标后再晋级实盘。"
+                ),
+            )
+        )
+    return violations
 
 
 @dataclass(frozen=True, slots=True)

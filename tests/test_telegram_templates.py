@@ -577,6 +577,55 @@ def test_paper_status_help_cards_and_command_poller_auth() -> None:
     assert poller._offset == 14
 
 
+def test_summary_line_keeps_twap_out_of_the_decision_headline() -> None:
+    """Binance TWAP grades stay visible and out of the headline ROI."""
+    unconfirmed = tg._format_strategy_summary_line(
+        {
+            "label": "Regime-MM-5m",
+            "symbol": "BTC",
+            "interval_mins": 5,
+            "mode": "PAPER",
+            "wins": 0,
+            "losses": 0,
+            "pnl": 0.0,
+            "provisional_wins": 63,
+            "provisional_losses": 33,
+            "provisional_pnl": 43.67,
+            "provisional_volume_usdc": 271.33,
+        },
+        index=1,
+        multiline=True,
+    )
+    headline, provisional = unconfirmed.split("\n")[1:]
+    assert headline.strip() == "合约未确认"
+    assert "▮" not in provisional
+    assert provisional.strip() == (
+        "未确认 TWAP +$43.67 · 63W/33L (66%) · 投入 $271.33 (+16.1%)"
+    )
+
+    mixed = tg._format_strategy_summary_line(
+        {
+            "label": "Regime-MM-5m",
+            "symbol": "BTC",
+            "interval_mins": 5,
+            "mode": "PAPER",
+            "wins": 2,
+            "losses": 1,
+            "pnl": 1.20,
+            "volume_usdc": 8.0,
+            "provisional_wins": 62,
+            "provisional_losses": 32,
+            "provisional_pnl": 44.46,
+        },
+        index=1,
+        multiline=True,
+    )
+    detail = mixed.split("\n")[1].strip()
+    assert detail == "+$1.20 · 2W/1L (67%) ▮▮▮▯▯ · 投入 $8.00 (+15.0%)"
+    assert "未确认 TWAP +$44.46 · 62W/32L (66%)" in mixed
+    assert "▮" not in mixed.split("未确认 TWAP", 1)[1]
+
+
 def test_telegram_notifier_retries_transient_connection_reset() -> None:
     notifier = tg.TelegramNotifier(
         bot_token="123:test",

@@ -61,6 +61,7 @@ from poly_mm.state_machine import (
     WindowPhase,
     WindowStateMachine,
 )
+from poly_mm.storage import PROVISIONAL_RESOLUTION_SOURCE
 from poly_mm.telegram import (
     format_circuit_breaker_alert,
     format_fill_alert,
@@ -104,9 +105,55 @@ class _WindowContext:
     consecutive_build_fak_rejects: int = 0
     canonical_spot_open: float | None = None
     last_poly_quote_ns: int = 0
+    last_poly_wall_ns: int = 0
     last_poly_price_change_ns: int = 0
     last_poly_lag_ms: float = 0.0
     last_poly_eval_ns: int = 0
+
+
+MECHANISM_BLOCK_REASONS: frozenset[str] = frozenset(
+    {
+        "event_loop_lag",
+        "dust_ask",
+        "stale_frozen_book",
+        "complement_desync",
+        "spot_stale",
+        "reject_backoff",
+        "fak_backoff",
+        "taker_sl_reject_backoff",
+        "wide_spread",
+        "below_min_order_size",
+        "invalid_book",
+        "shadow_stale_book",
+        "shadow_frozen_book",
+        "draining_upgrade",
+    }
+)
+
+_EXEC_META_KEYS: tuple[str, ...] = (
+    "signal_ask",
+    "limit_price",
+    "slippage_cents",
+    "submit_to_fill_ms",
+    "book_age_ms",
+    "spot_lag_ms",
+    "entry_regime",
+    "exec_channel",
+)
+
+
+def classify_blocked_reasons(
+    blocked_by_reason: dict[str, int],
+) -> dict[str, dict[str, int]]:
+    """Split ``blocked_by_reason`` counts into ``mechanism`` vs ``strategy`` buckets."""
+    mechanism: dict[str, int] = {}
+    strategy: dict[str, int] = {}
+    for reason, count in blocked_by_reason.items():
+        if reason in MECHANISM_BLOCK_REASONS:
+            mechanism[reason] = count
+        else:
+            strategy[reason] = count
+    return {"mechanism": mechanism, "strategy": strategy}
 
 
 class BuyOnlyFavoriteMMStrategy(Strategy):
@@ -118,13 +165,32 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
     quotes and never submits SELL orders.
     """
 
+    MECHANISM_BLOCK_REASONS: frozenset[str] = MECHANISM_BLOCK_REASONS
     _is_paper_strategy: bool = False
     _is_registered_live_strategy: bool = False
-    # Hard event-loop lag circuit breaker for live/paper LiveClock BUILD entries
-    _MAX_LIVE_QUOTE_LAG_MS: float = 3000.0
+    # Hard event-loop lag & feed-silence circuit breakers for live/paper LiveClock BUILD entries
+    _MAX_LIVE_QUOTE_LAG_MS: float = 1500.0
+    _MAX_LIVE_SPOT_SILENCE_MS: float = 3000.0
+    _MAX_LIVE_POLY_SILENCE_MS: float = 10000.0
+    # Unified live/paper book hygiene guardrails (overridable by concrete subclasses)
+    _MAX_BOOK_FROZEN_SEC: float = 30.0
+    _REJECT_COMPLEMENT_DESYNC: bool = True
+    _COMPLEMENT_DESYNC_THR: float = 0.02
+    # Unified exponential backoff ladder for BUILD FAK no-match rejections (ms)
+    _BUILD_FAK_BACKOFF_MS: tuple[int, ...] = (500, 1000, 2000, 4000, 8000)
     # LiveClock Binance spot hot-path throttle (prevents 200Hz x N CPU saturation)
     _LIVE_SPOT_THROTTLE_IDLE_NS: int = 100_000_000  # 10 Hz when no order is resting
     _LIVE_SPOT_THROTTLE_RESTING_NS: int = 25_000_000  # 40 Hz for fast Cancel-on-Move
+    # A BUY limit IOC is collateral-sized. An ask already under this floor fills
+    # far more shares than the strategy clip. Refuse it before submit.
+    _DUST_ASK_FLOOR: float = 0.40
+
+    @staticmethod
+    def classify_blocked_reasons(
+        blocked_by_reason: dict[str, int],
+    ) -> dict[str, dict[str, int]]:
+        """Split ``blocked_by_reason`` counts into ``mechanism`` vs ``strategy`` buckets."""
+        return classify_blocked_reasons(blocked_by_reason)
 
     def _is_live_strategy(self) -> bool:
         """Return ``True`` for live strategy instances (including registered NT subclasses)."""
@@ -222,6 +288,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             "btc_5m_preopen_mr",
             "convex_reversal",
             "regime_mm",
+            "apex_alpha",
         ) or (
             self.params.strategy_type == "almach_btc5m"
             and (
@@ -246,6 +313,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self._last_eth_dispatch_ns: int = 0
         self._last_spot_lag_ms: float = 0.0
         self._last_poly_lag_ms: float = 0.0
+        self._last_spot_wall_ns: int = 0
         self._last_lag_block_log_ns: int = 0
         self._order_to_window: dict[str, tuple[str, OrderIntent]] = {}
         self._pending_cancel_cids: set[str] = set()
@@ -260,6 +328,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self._order_cancel_ts_ms: dict[str, int] = {}
         self._order_cancel_queued_ts_ms: dict[str, int] = {}
         self._order_outcome_map: dict[str, str] = {}
+        self._order_exec_meta: dict[str, dict[str, Any]] = {}
+        self._record_fill_sig_cache: tuple[Any, bool, frozenset[str]] | None = None
         self._last_tape_ts_ms: dict[str, int] = {}
         self._monotonic_ts_ns: int = 0
         self._orders_submitted: int = 0
@@ -287,6 +357,11 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self._live_losses: int = 0
         self._live_cumulative_pnl: float = 0.0
         self._live_epoch_pnl: float = 0.0
+        # Paper TWAP grades stay out of the decision headline until the contract confirms them.
+        self._provisional_wins: int = 0
+        self._provisional_losses: int = 0
+        self._provisional_pnl: float = 0.0
+        self._provisional_volume_usdc: float = 0.0
         self._bankroll_tracker = BankrollTracker(
             initial_equity_usdc=config.initial_equity_usdc,
             initial_peak_equity_usdc=config.initial_peak_equity_usdc,
@@ -459,6 +534,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             self._order_cancel_ts_ms.pop(cid, None)
             self._order_cancel_queued_ts_ms.pop(cid, None)
             self._order_outcome_map.pop(cid, None)
+            self._order_exec_meta.pop(cid, None)
         self._last_tape_ts_ms.pop(condition_id, None)
 
     def _prune_pending_instruments(self, now_ns: int) -> None:
@@ -1193,6 +1269,13 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         equity = free_cash + locked + open_inv + pending_redeem + sibling_locked
         return (equity, free_cash)
 
+    def _sizing_peak_equity_usdc(self, current_equity: float) -> float:
+        """Return high-water-mark equity for calibrated Kelly + CPPI drawdown braking."""
+        peak = self._bankroll_tracker.peak_equity_usdc
+        if peak is None or peak < current_equity:
+            return current_equity
+        return float(peak)
+
     def _refresh_window_sizing(
         self,
         ctx: _WindowContext,
@@ -1735,6 +1818,102 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             f"{sess_str}{chop_str}{eth_str}{top_block}{ma_str}{sz_str}{tier_str}"
         )
 
+    def _shift_wl_pnl(
+        self,
+        *,
+        wins_attr: str,
+        losses_attr: str,
+        pnl_attr: str,
+        old_pnl: float,
+        new_pnl: float,
+        epoch_attr: str | None = None,
+    ) -> None:
+        """Move one settled outcome from ``old_pnl`` to ``new_pnl`` on a counter bucket."""
+        was_win = old_pnl > 1e-6
+        was_loss = old_pnl < -1e-6
+        is_win = new_pnl > 1e-6
+        is_loss = new_pnl < -1e-6
+        wins = int(getattr(self, wins_attr))
+        losses = int(getattr(self, losses_attr))
+        if was_win and not is_win:
+            wins = max(0, wins - 1)
+        elif not was_win and is_win:
+            wins += 1
+        if was_loss and not is_loss:
+            losses = max(0, losses - 1)
+        elif not was_loss and is_loss:
+            losses += 1
+        setattr(self, wins_attr, wins)
+        setattr(self, losses_attr, losses)
+        setattr(self, pnl_attr, float(getattr(self, pnl_attr)) + (new_pnl - old_pnl))
+        if epoch_attr is not None:
+            setattr(self, epoch_attr, float(getattr(self, epoch_attr)) + (new_pnl - old_pnl))
+
+    def _apply_reconciled_settlement(self, mode: str, res: dict[str, Any]) -> None:
+        """Apply one reconcile result to the counters that own that mode."""
+        old_pnl = float(res["old_net_pnl"])
+        new_pnl = float(res["new_net_pnl"])
+        old_source = str(res.get("old_source") or "")
+        new_source = str(res.get("new_source") or "")
+        changed = bool(res.get("changed"))
+        promoted = (
+            mode == "PAPER"
+            and old_source == PROVISIONAL_RESOLUTION_SOURCE
+            and new_source != PROVISIONAL_RESOLUTION_SOURCE
+        )
+        if not changed and not promoted:
+            return
+        shadow = bool(getattr(self, "_is_paper_strategy", False)) and hasattr(
+            self, "_shadow_volume_usdc"
+        )
+        if mode == "PAPER" and shadow and promoted:
+            self._shift_wl_pnl(
+                wins_attr="_provisional_wins",
+                losses_attr="_provisional_losses",
+                pnl_attr="_provisional_pnl",
+                old_pnl=old_pnl,
+                new_pnl=0.0,
+            )
+            self._shift_wl_pnl(
+                wins_attr="_live_wins",
+                losses_attr="_live_losses",
+                pnl_attr="_live_cumulative_pnl",
+                old_pnl=0.0,
+                new_pnl=new_pnl,
+                epoch_attr="_live_epoch_pnl",
+            )
+            cost = float(res.get("total_cost") or 0.0)
+            if cost > 0.0:
+                self._provisional_volume_usdc = max(0.0, self._provisional_volume_usdc - cost)
+                self._shadow_volume_usdc += cost
+        elif mode == "PAPER" and self._demoted_to_paper and not shadow:
+            if changed:
+                self._shift_wl_pnl(
+                    wins_attr="_demoted_paper_wins",
+                    losses_attr="_demoted_paper_losses",
+                    pnl_attr="_demoted_paper_pnl",
+                    old_pnl=old_pnl,
+                    new_pnl=new_pnl,
+                )
+        elif changed:
+            self._shift_wl_pnl(
+                wins_attr="_live_wins",
+                losses_attr="_live_losses",
+                pnl_attr="_live_cumulative_pnl",
+                old_pnl=old_pnl,
+                new_pnl=new_pnl,
+                epoch_attr="_live_epoch_pnl",
+            )
+        self.log.warning(
+            f"[ONCHAIN_SETTLEMENT_RECONCILED] mode={mode} cid={str(res.get('row_id'))} "
+            f"source {old_source}->{new_source} "
+            f"winner {res.get('old_winner')}->{res.get('new_winner')} "
+            f"net_pnl {old_pnl:+.2f}->{new_pnl:+.2f} "
+            f"confirmed={self._live_cumulative_pnl:+.2f} "
+            f"W/L={self._live_wins}/{self._live_losses} "
+            f"provisional={self._provisional_pnl:+.2f}"
+        )
+
     def _reconcile_onchain_winner(
         self,
         condition_id: str,
@@ -1742,60 +1921,76 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         *,
         source: str,
     ) -> None:
-        """Reconcile a window's outcome & live PnL stats against official on-chain settlement."""
+        """Rewrite a preliminary grade when the Polymarket contract resolves.
+
+        Live rows already sit in the decision counters, so a correction is a delta.
+        Shadow-paper ``twap_close`` rows sit in the provisional counters and move
+        into the decision counters once the contract confirms them, even when the
+        winner does not change.
+        """
         ctx = self._windows.get(condition_id)
         if ctx is not None:
             ctx.resolved_winner = winner
-        if (
-            not self._is_live_strategy()
-            or self._store is None
-            or not hasattr(self._store, "reconcile_live_window_settlement")
-        ):
+        if self._store is None or not hasattr(self._store, "reconcile_live_window_settlement"):
+            return
+        modes: list[str] = []
+        if self._is_live_strategy():
+            modes.append("LIVE")
+        if getattr(self, "_is_paper_strategy", False) or self._demoted_to_paper:
+            modes.append("PAPER")
+        if not modes:
             return
         if hasattr(self._store, "flush"):
             try:
                 self._store.flush(timeout_sec=1.0)
             except Exception:
                 pass
-        try:
-            res = self._store.reconcile_live_window_settlement(
-                self._store.dsn,
-                strategy_id=str(self.strategy_id),
-                condition_id=condition_id,
-                winner=winner,
-                resolution_source=source,
-                mode="LIVE",
-            )
-        except Exception as exc:
-            self.log.warning(
-                f"[ONCHAIN_RECONCILE_ERR] cid={condition_id[:12]} err={exc}"
-            )
-            return
-        if not res or not res.get("changed"):
-            return
-        old_pnl = float(res["old_net_pnl"])
-        new_pnl = float(res["new_net_pnl"])
-        delta = float(res["delta_pnl"])
-        self._live_cumulative_pnl += delta
-        self._live_epoch_pnl += delta
-        was_win = old_pnl > 1e-6
-        was_loss = old_pnl < -1e-6
-        is_win = new_pnl > 1e-6
-        is_loss = new_pnl < -1e-6
-        if was_win and not is_win:
-            self._live_wins = max(0, self._live_wins - 1)
-        elif not was_win and is_win:
-            self._live_wins += 1
-        if was_loss and not is_loss:
-            self._live_losses = max(0, self._live_losses - 1)
-        elif not was_loss and is_loss:
-            self._live_losses += 1
+        for mode in modes:
+            try:
+                res = self._store.reconcile_live_window_settlement(
+                    self._store.dsn,
+                    strategy_id=str(self.strategy_id),
+                    condition_id=condition_id,
+                    winner=winner,
+                    resolution_source=source,
+                    mode=mode,
+                )
+            except Exception as exc:
+                self.log.warning(
+                    f"[ONCHAIN_RECONCILE_ERR] mode={mode} cid={condition_id[:12]} err={exc}"
+                )
+                continue
+            if not res:
+                continue
+            self._apply_reconciled_settlement(mode, res)
+
+    def _effective_dust_ask_floor(self, ctx: _WindowContext) -> float:
+        """Return dust-ask guardrail honoring legitimate underdog entry_min_price (>= 0.14)."""
+        sm_params = getattr(ctx.sm, "params", None)
+        sm_floor = getattr(sm_params, "entry_min_price", None)
+        if sm_floor is not None and float(sm_floor) > 0.0:
+            return max(0.14, min(self._DUST_ASK_FLOOR, float(sm_floor)))
+        cfg_floor = float(getattr(self.params, "entry_min_price", 0.0) or 0.0)
+        if cfg_floor > 0.0:
+            return max(0.14, min(self._DUST_ASK_FLOOR, cfg_floor))
+        return self._DUST_ASK_FLOOR
+
+    def _live_taker_blocked_by_dust_ask(self, ctx: _WindowContext, action: PlaceTakerBuy) -> bool:
+        """Refuse a live BUY whose visible ask is already a dust print."""
+        book = ctx.book_up if action.outcome == "Up" else ctx.book_dn
+        if book is None:
+            return False
+        ask = float(book.ask)
+        floor = self._effective_dust_ask_floor(ctx)
+        if ask >= floor:
+            return False
+        ctx.sm._record_blocked("dust_ask")
         self.log.warning(
-            f"[ONCHAIN_SETTLEMENT_RECONCILED] cid={condition_id[:12]} source={source} "
-            f"winner {res['old_winner']}->{winner} "
-            f"net_pnl {old_pnl:+.2f}->{new_pnl:+.2f} (delta={delta:+.2f}) "
-            f"cum={self._live_cumulative_pnl:+.2f} W/L={self._live_wins}/{self._live_losses}"
+            f"[DUST_ASK_BLOCKED] cid={ctx.condition_id[:12]} outcome={action.outcome} "
+            f"ask={ask:.4f} floor={floor:.4f} limit={float(action.max_price):.4f} "
+            f"shares={float(action.shares):.2f}"
         )
+        return True
 
     def on_instrument_close(self, close: InstrumentClose) -> None:
         """Consume native Polymarket resolution events (``resolve_poll_enabled=True``)."""
@@ -2073,6 +2268,31 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 har_tracker=self._har_mr_tracker,
             )
 
+        if self.params.strategy_type == "apex_alpha":
+            from poly_mm.apex_alpha import ApexAlphaParams, ApexAlphaStateMachine
+
+            dur_sec = max(60.0, float(self.params.interval_mins) * 60.0)
+            ap_overrides: dict[str, Any] = {
+                "interval_mins": self.params.interval_mins,
+                "entry_start_sec": round(min(45.0, 0.15 * dur_sec), 2),
+                "entry_cutoff_sec": round(min(90.0, 0.15 * dur_sec), 2),
+                "taker_fee_theta": self.params.taker_fee_theta,
+                "taker_slip_cap": self.params.taker_slip_cap,
+                "min_order_shares": max(1.0, self.params.min_order_shares or 5.0),
+                "default_equity_usdc": self.params.paper_initial_bankroll_usdc,
+                "min_merge_shares": max(1.0, self.params.min_merge_shares),
+            }
+            if self.params.apex_alpha:
+                ap_overrides.update(self.params.apex_alpha)
+            ap_params = ApexAlphaParams(**ap_overrides)
+            return ApexAlphaStateMachine(  # type: ignore[return-value]
+                condition_id=condition_id,
+                window_start_ns=window_start_ns,
+                window_end_ns=window_end_ns,
+                params=ap_params,
+                har_tracker=self._har_mr_tracker,
+            )
+
         if self.params.strategy_type == "regime_mm":
             from poly_mm.regime_mm import RegimeAdaptiveMMParams, RegimeAdaptiveMMStateMachine
 
@@ -2187,7 +2407,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 clean_anchor = from_window_start_twap or (lag_sec <= max_lag_sec + 1e-9)
                 sm.set_spot_open(resolved_anchor, clean=clean_anchor)
             elif (
-                self.params.execution_family in ("btc_1h_har_mr", "convex_reversal", "regime_mm")
+                self.params.execution_family
+                in ("btc_1h_har_mr", "convex_reversal", "regime_mm", "apex_alpha")
                 and "clean" in inspect.signature(sm.set_spot_open).parameters
             ):
                 # Never inject dirty mid-window fallback; rely on exact bar/TWAP seeding
@@ -2344,8 +2565,14 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             if mid <= 0.0:
                 return
             if self._is_live_clock():
+                wall_now_ns = time.time_ns()
+                self._last_spot_wall_ns = wall_now_ns
                 ref_ts_ns = quote.ts_init if quote.ts_init > 0 else quote.ts_event
-                lag_ns = max(ts_ns - ref_ts_ns, ts_ns - quote.ts_event)
+                lag_ns = max(
+                    ts_ns - ref_ts_ns,
+                    ts_ns - quote.ts_event,
+                    wall_now_ns - ref_ts_ns,
+                )
                 self._last_spot_lag_ms = max(0.0, lag_ns / 1_000_000.0)
                 has_resting = any(
                     c.sm.active_order is not None for c in self._windows.values()
@@ -2453,10 +2680,16 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         else:
             ctx.book_dn = top
         ctx.last_poly_quote_ns = ts_ns
-        if self._is_live_clock() and quote.ts_init > 0:
-            poly_lag_ms = max(0.0, (ts_ns - quote.ts_init) / 1_000_000.0)
-            ctx.last_poly_lag_ms = poly_lag_ms
-            self._last_poly_lag_ms = poly_lag_ms
+        if self._is_live_clock():
+            wall_now_ns = time.time_ns()
+            ctx.last_poly_wall_ns = wall_now_ns
+            if quote.ts_init > 0:
+                poly_lag_ms = max(
+                    0.0,
+                    max(ts_ns - quote.ts_init, wall_now_ns - quote.ts_init) / 1_000_000.0,
+                )
+                ctx.last_poly_lag_ms = poly_lag_ms
+                self._last_poly_lag_ms = poly_lag_ms
         if (
             prev_top is None
             or abs(prev_top.bid - top.bid) > 1e-9
@@ -2508,6 +2741,12 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             ctx.last_poly_eval_ns = ts_ns
             if self.params.dynamic_sizing_enabled and not sm.sizing_frozen:
                 self._refresh_window_sizing(ctx, ts_ns)
+            set_bankroll = getattr(sm, "set_bankroll_context", None)
+            if callable(set_bankroll):
+                bal = self._sizing_balances()
+                if bal is not None:
+                    eq_usdc, free_usdc = bal
+                    set_bankroll(eq_usdc, free_usdc, self._sizing_peak_equity_usdc(eq_usdc))
             if self._intel_hub is not None:
                 set_intel = getattr(sm, "set_intel_snapshot", None)
                 if callable(set_intel):
@@ -2718,8 +2957,201 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         if self.config.merge_callback is not None:
             self.config.merge_callback(condition_id, matched_shares)
 
-    def _check_build_circuit_breakers(self, ctx: _WindowContext, required_usdc: float) -> bool:
-        """Check BUILD-only loss, drawdown, reserve, and free-cash guards.
+    def _capture_order_exec_meta(
+        self,
+        cid: str,
+        *,
+        ctx: _WindowContext,
+        outcome: Outcome,
+        limit_price: float,
+        ts_ns: int,
+    ) -> dict[str, Any]:
+        """Snapshot signal-time book, lag, and regime context for post-fill telemetry."""
+        book = ctx.book_up if outcome == "Up" else ctx.book_dn
+        signal_ask = float(book.ask) if (book is not None and book.ask > 0.0) else None
+        book_age_ms = (
+            max(0.0, (ts_ns - ctx.last_poly_quote_ns) / 1_000_000.0)
+            if ctx.last_poly_quote_ns > 0
+            else None
+        )
+        spot_lag_ms = float(self._last_spot_lag_ms) if self._use_binance_feed else None
+        entry_regime = str(
+            getattr(ctx.sm, "entry_regime", None)
+            or getattr(ctx.sm, "current_regime", "")
+            or ""
+        )
+        meta: dict[str, Any] = {
+            "submit_ts_ns": int(ts_ns),
+            "submit_wall_ms": time.time() * 1000.0,
+            "signal_ask": signal_ask,
+            "limit_price": float(limit_price),
+            "book_age_ms": book_age_ms,
+            "spot_lag_ms": spot_lag_ms,
+            "entry_regime": entry_regime,
+        }
+        self._order_exec_meta[cid] = meta
+        return meta
+
+    @staticmethod
+    def _extract_fill_exec_telemetry(
+        meta: dict[str, Any] | None,
+        *,
+        fill_px: float,
+        ts_ns: int,
+    ) -> dict[str, Any]:
+        """Compute fill latency and slippage telemetry from an order's submit snapshot."""
+        if meta is None:
+            return {
+                "signal_ask": None,
+                "limit_price": None,
+                "slippage_cents": None,
+                "submit_to_fill_ms": None,
+                "book_age_ms": None,
+                "spot_lag_ms": None,
+                "entry_regime": "",
+            }
+        submit_ts_ns = meta.get("submit_ts_ns")
+        submit_wall_ms = meta.get("submit_wall_ms")
+        if submit_ts_ns is not None and int(submit_ts_ns) > 0 and ts_ns >= int(submit_ts_ns):
+            submit_to_fill_ms: float | None = (ts_ns - int(submit_ts_ns)) / 1_000_000.0
+        elif submit_wall_ms is not None:
+            submit_to_fill_ms = max(0.0, time.time() * 1000.0 - float(submit_wall_ms))
+        else:
+            submit_to_fill_ms = None
+        signal_ask = meta.get("signal_ask")
+        slippage_cents = (
+            (float(fill_px) - float(signal_ask)) * 100.0
+            if signal_ask is not None
+            else None
+        )
+        return {
+            "signal_ask": signal_ask,
+            "limit_price": meta.get("limit_price"),
+            "slippage_cents": slippage_cents,
+            "submit_to_fill_ms": submit_to_fill_ms,
+            "book_age_ms": meta.get("book_age_ms"),
+            "spot_lag_ms": meta.get("spot_lag_ms"),
+            "entry_regime": str(meta.get("entry_regime") or ""),
+        }
+
+    def _store_record_fill_supported_kwargs(self) -> tuple[bool, frozenset[str]]:
+        """Inspect and cache whether ``self._store.record_fill`` accepts exec telemetry kwargs."""
+        store = self._store
+        if store is None:
+            return (False, frozenset())
+        fn = getattr(store, "record_fill", None)
+        if fn is None:
+            return (False, frozenset())
+        cache_key = getattr(fn, "__func__", fn)
+        cached = self._record_fill_sig_cache
+        if cached is not None and cached[0] is cache_key:
+            return (cached[1], cached[2])
+        try:
+            params = inspect.signature(fn).parameters
+            has_varkw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            supported = frozenset(k for k in _EXEC_META_KEYS if k in params)
+        except (TypeError, ValueError):
+            has_varkw = False
+            supported = frozenset()
+        self._record_fill_sig_cache = (cache_key, has_varkw, supported)
+        return (has_varkw, supported)
+
+    def _record_fill_with_exec_meta(
+        self,
+        *,
+        exec_channel: str,
+        exec_meta: dict[str, Any] | None,
+        ts_ns: int,
+        mode: str,
+        symbol: str,
+        interval_mins: int,
+        condition_id: str,
+        order_id: str,
+        outcome: str,
+        side: str,
+        intent: str,
+        liquidity: str,
+        qty: float,
+        price: float,
+        fee: float,
+        adverse_inflight: bool,
+        spot_mid: float | None,
+        strategy_id: str,
+        config_fingerprint: str,
+        sub_mode: str,
+    ) -> bool:
+        """Persist a fill to ``self._store``, forwarding supported execution telemetry kwargs."""
+        if self._store is None:
+            return False
+        telemetry = self._extract_fill_exec_telemetry(
+            exec_meta,
+            fill_px=price,
+            ts_ns=ts_ns,
+        )
+        telemetry["exec_channel"] = exec_channel
+        has_varkw, supported = self._store_record_fill_supported_kwargs()
+        extra_kwargs = (
+            telemetry
+            if has_varkw
+            else {k: v for k, v in telemetry.items() if k in supported}
+        )
+        return bool(
+            self._store.record_fill(
+                mode=mode,
+                symbol=symbol,
+                interval_mins=interval_mins,
+                condition_id=condition_id,
+                order_id=order_id,
+                outcome=outcome,
+                side=side,
+                intent=intent,
+                liquidity=liquidity,
+                qty=qty,
+                price=price,
+                fee=fee,
+                adverse_inflight=adverse_inflight,
+                spot_mid=spot_mid,
+                strategy_id=strategy_id,
+                config_fingerprint=config_fingerprint,
+                sub_mode=sub_mode,
+                **extra_kwargs,
+            )
+        )
+
+    def _check_book_hygiene(self, ctx: _WindowContext, ts_ns: int | None = None) -> bool:
+        """Enforce unified live/paper Polymarket orderbook hygiene before BUILD submission."""
+        eff_ts_ns = ts_ns if ts_ns is not None else (self._now_ns() or ctx.last_poly_quote_ns)
+        if (
+            self._is_live_clock()
+            and self._MAX_BOOK_FROZEN_SEC > 0.0
+            and ctx.last_poly_price_change_ns > 0
+            and eff_ts_ns > ctx.sm.window_start_ns + 15_000_000_000
+            and (eff_ts_ns - ctx.last_poly_price_change_ns) / 1e9 >= self._MAX_BOOK_FROZEN_SEC
+        ):
+            ctx.sm._record_blocked("stale_frozen_book")
+            return False
+        if (
+            self._is_live_clock()
+            and self._REJECT_COMPLEMENT_DESYNC
+            and ctx.book_up is not None
+            and ctx.book_dn is not None
+            and ctx.book_up.bid > 0.0
+            and ctx.book_dn.ask > 0.0
+            and abs(ctx.book_up.bid + ctx.book_dn.ask - 1.0) >= self._COMPLEMENT_DESYNC_THR - 1e-9
+        ):
+            ctx.sm._record_blocked("complement_desync")
+            return False
+        return True
+
+    def _check_build_circuit_breakers(
+        self,
+        ctx: _WindowContext,
+        required_usdc: float,
+        ts_ns: int | None = None,
+    ) -> bool:
+        """Check BUILD-only loss, drawdown, reserve, book hygiene, and free-cash guards.
 
         Returns True when the BUILD order is allowed to proceed, or False after
         recording the block reason and sending any throttled live TG alert.
@@ -2729,9 +3161,24 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             ctx.sm._record_blocked("draining_upgrade")
             return False
         if self._is_live_clock():
+            wall_now_ns = time.time_ns()
             spot_lag = self._last_spot_lag_ms if self._use_binance_feed else 0.0
+            spot_silence = (
+                max(0.0, (wall_now_ns - self._last_spot_wall_ns) / 1_000_000.0)
+                if (self._use_binance_feed and self._last_spot_wall_ns > 0)
+                else 0.0
+            )
+            poly_silence = (
+                max(0.0, (wall_now_ns - ctx.last_poly_wall_ns) / 1_000_000.0)
+                if ctx.last_poly_wall_ns > 0
+                else 0.0
+            )
             max_lag = max(spot_lag, ctx.last_poly_lag_ms)
-            if max_lag > self._MAX_LIVE_QUOTE_LAG_MS:
+            if (
+                max_lag > self._MAX_LIVE_QUOTE_LAG_MS
+                or spot_silence > self._MAX_LIVE_SPOT_SILENCE_MS
+                or poly_silence > self._MAX_LIVE_POLY_SILENCE_MS
+            ):
                 ctx.sm._record_blocked("event_loop_lag")
                 now_ns = self._now_ns()
                 if now_ns - self._last_lag_block_log_ns >= 10_000_000_000:
@@ -2739,10 +3186,13 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     self.log.error(
                         f"[EVENT_LOOP_LAG_BLOCK] sid={self.strategy_id} "
                         f"lag={max_lag:.0f}ms (spot={spot_lag:.0f}ms "
-                        f"poly={ctx.last_poly_lag_ms:.0f}ms) "
+                        f"poly={ctx.last_poly_lag_ms:.0f}ms "
+                        f"spot_sil={spot_silence:.0f}ms poly_sil={poly_silence:.0f}ms) "
                         f"> {self._MAX_LIVE_QUOTE_LAG_MS:.0f}ms; blocking BUILD order"
                     )
                 return False
+        if not self._check_book_hygiene(ctx, ts_ns=ts_ns):
+            return False
         strat_label = self._tg_strategy_label()
         strat_id = str(self.strategy_id)
         avail_budget = self.strategy_available_budget_usdc()
@@ -3059,7 +3509,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     ctx.sm._record_blocked("below_min_order_size")
                     continue
                 if action.intent == OrderIntent.BUILD and not self._check_build_circuit_breakers(
-                    ctx, action.price * action.size + 0.05
+                    ctx, action.price * action.size + 0.05, ts_ns=ts_ns
                 ):
                     if (
                         self._demoted_to_paper
@@ -3111,6 +3561,13 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 self._order_submit_ts_ms[cid] = ts_ns // 1_000_000
                 self._order_outcome_map[cid] = action.outcome
                 self._unaccepted_cids.add(cid)
+                self._capture_order_exec_meta(
+                    cid,
+                    ctx=ctx,
+                    outcome=action.outcome,
+                    limit_price=px.as_double(),
+                    ts_ns=ts_ns,
+                )
                 ctx.sm.on_order_acked(
                     client_order_id=cid,
                     outcome=action.outcome,
@@ -3145,7 +3602,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     action.max_price, self.params.taker_fee_theta
                 )
                 if action.intent == OrderIntent.BUILD and not self._check_build_circuit_breakers(
-                    ctx, eff_taker_px * action.shares + 0.05
+                    ctx, eff_taker_px * action.shares + 0.05, ts_ns=ts_ns
                 ):
                     if (
                         self._demoted_to_paper
@@ -3165,6 +3622,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 ):
                     ctx.sm._record_blocked("taker_sl_reject_backoff")
                     continue
+                if self._is_live_strategy() and self._live_taker_blocked_by_dust_ask(ctx, action):
+                    continue
                 inst_id = (
                     ctx.up_instrument_id if action.outcome == "Up" else ctx.down_instrument_id
                 )
@@ -3183,6 +3642,13 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 self._order_to_window[cid] = (ctx.condition_id, action.intent)
                 self._order_submit_ts_ms[cid] = ts_ns // 1_000_000
                 self._order_outcome_map[cid] = action.outcome
+                self._capture_order_exec_meta(
+                    cid,
+                    ctx=ctx,
+                    outcome=action.outcome,
+                    limit_price=px.as_double(),
+                    ts_ns=ts_ns,
+                )
                 ctx.sm.on_taker_submitted(cid, ts_ns, shares=qty.as_double(), intent=action.intent)
                 self._orders_submitted += 1
                 self._record_order_event(
@@ -3228,10 +3694,24 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 ):
                     ctx.sm._record_blocked("below_min_order_size")
                     continue
+                if action.intent == OrderIntent.BUILD and not self._check_book_hygiene(
+                    ctx, ts_ns=ts_ns
+                ):
+                    continue
+                if action.intent != OrderIntent.SOFT_SL and ts_ns < ctx.reject_backoff_until_ns:
+                    ctx.sm._record_blocked("reject_backoff")
+                    continue
                 self._demoted_order_seq += 1
                 cid = f"DEMP-{self.strategy_id.value}-{self._demoted_order_seq}"
                 self._order_to_window[cid] = (ctx.condition_id, action.intent)
                 self._order_outcome_map[cid] = action.outcome
+                self._capture_order_exec_meta(
+                    cid,
+                    ctx=ctx,
+                    outcome=action.outcome,
+                    limit_price=action.price,
+                    ts_ns=ts_ns,
+                )
                 ctx.sm.on_order_acked(
                     client_order_id=cid,
                     outcome=action.outcome,
@@ -3260,12 +3740,27 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 ):
                     ctx.sm._record_blocked("below_min_order_size")
                     continue
+                if action.intent == OrderIntent.BUILD and not self._check_book_hygiene(
+                    ctx, ts_ns=ts_ns
+                ):
+                    continue
+                if action.intent == OrderIntent.BUILD and ts_ns < ctx.reject_backoff_until_ns:
+                    ctx.sm._record_blocked("reject_backoff")
+                    continue
                 self._demoted_order_seq += 1
                 cid = f"DEMP-{self.strategy_id.value}-{self._demoted_order_seq}"
                 self._order_to_window[cid] = (ctx.condition_id, action.intent)
                 self._order_outcome_map[cid] = action.outcome
+                self._capture_order_exec_meta(
+                    cid,
+                    ctx=ctx,
+                    outcome=action.outcome,
+                    limit_price=action.max_price,
+                    ts_ns=ts_ns,
+                )
                 ctx.sm.on_taker_submitted(cid, ts_ns, shares=action.shares, intent=action.intent)
                 self._orders_submitted += 1
+                ready_ts_ns = ts_ns + 400_000_000
                 self._demoted_shadow_orders[cid] = {
                     "cid": cid,
                     "condition_id": ctx.condition_id,
@@ -3274,7 +3769,9 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     "is_taker": True,
                     "limit_price": action.max_price,
                     "qty": action.shares,
-                    "ready_ts_ns": ts_ns + 200_000_000,
+                    "ready_ts_ns": ready_ts_ns,
+                    "submit_poly_quote_ns": ctx.last_poly_quote_ns,
+                    "max_fresh_wait_ts_ns": ready_ts_ns + 1_500_000_000,
                     "accepted": False,
                     "cancel_at_ns": None,
                 }
@@ -3317,6 +3814,14 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             if rec["is_taker"]:
                 if now_ns < rec["ready_ts_ns"]:
                     continue
+                submit_q_ns = int(rec.get("submit_poly_quote_ns", 0) or 0)
+                max_wait_ns = int(rec.get("max_fresh_wait_ts_ns", 0) or 0)
+                if (
+                    submit_q_ns > 0
+                    and ctx.last_poly_quote_ns <= submit_q_ns
+                    and now_ns < max_wait_ns
+                ):
+                    continue
                 to_remove.append(cid)
                 if book is not None and 0.0 < book.ask <= rec["limit_price"] + 1e-9:
                     fill_px = book.ask
@@ -3338,6 +3843,17 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                         )
                     else:
                         ctx.sm.on_order_canceled(cid)
+                    if rec["intent"] == OrderIntent.BUILD:
+                        idx = min(
+                            ctx.consecutive_build_fak_rejects,
+                            len(self._BUILD_FAK_BACKOFF_MS) - 1,
+                        )
+                        ctx.consecutive_build_fak_rejects += 1
+                        backoff_ns = int(self._BUILD_FAK_BACKOFF_MS[idx]) * 1_000_000
+                        ctx.reject_backoff_until_ns = max(
+                            ctx.reject_backoff_until_ns,
+                            now_ns + backoff_ns,
+                        )
                 continue
             if not rec["accepted"] and now_ns >= rec["ready_ts_ns"]:
                 if book is not None and 0.0 < book.ask <= rec["limit_price"] + 1e-9:
@@ -3377,6 +3893,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
 
         for cid in to_remove:
             self._demoted_shadow_orders.pop(cid, None)
+            self._order_exec_meta.pop(cid, None)
 
         for cond_id in dict.fromkeys(followup_cids):
             ctx = self._windows.get(cond_id)
@@ -3396,6 +3913,12 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         adverse: bool,
     ) -> None:
         cid = rec["cid"]
+        exec_meta = self._order_exec_meta.pop(cid, None)
+        ctx.consecutive_po_rejects = 0
+        ctx.consecutive_tp_min_size_rejects = 0
+        ctx.consecutive_taker_sl_rejects = 0
+        ctx.consecutive_build_fak_rejects = 0
+        ctx.taker_sl_backoff_until_ns = 0
         self._demoted_window_cost[ctx.condition_id] = (
             self._demoted_window_cost.get(ctx.condition_id, 0.0) + rec["qty"] * fill_px + fee
         )
@@ -3413,7 +3936,10 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             order_closed=True,
         )
         if self._store is not None:
-            self._store.record_fill(
+            self._record_fill_with_exec_meta(
+                exec_channel="DEMOTED_PAPER",
+                exec_meta=exec_meta,
+                ts_ns=ts_ns,
                 mode="PAPER",
                 symbol=self.params.symbol,
                 interval_mins=self.params.interval_mins,
@@ -3443,6 +3969,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             if rec["condition_id"] == cid:
                 self._demoted_shadow_orders.pop(oid, None)
                 self._pending_cancel_cids.discard(oid)
+                self._order_exec_meta.pop(oid, None)
         self._demoted_shadow_merges = [m for m in self._demoted_shadow_merges if m[0] != cid]
         sm = ctx.sm
         total_cost = self._demoted_window_cost.pop(cid, 0.0)
@@ -3592,6 +4119,18 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             if actions:
                 self._execute_actions(ctx, actions, ts_ns)
 
+    def _cached_order_qty(self, client_order_id: ClientOrderId) -> float | None:
+        try:
+            order = self.cache.order(client_order_id)
+        except Exception:
+            return None
+        if order is None:
+            return None
+        qty = getattr(order, "quantity", None)
+        if qty is None or not hasattr(qty, "as_double"):
+            return None
+        return float(qty.as_double())
+
     def _is_order_closed(self, client_order_id: ClientOrderId) -> bool:
         try:
             order = self.cache.order(client_order_id)
@@ -3663,10 +4202,16 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         cancel_reason = self._cancel_reasons.get(cid)
 
         # Clean order tracking once active or in-flight taker order is fully filled
-        if (
+        is_order_done = (
             (ctx.sm.active_order is None or ctx.sm.active_order.client_order_id != cid)
             and getattr(ctx.sm, "_pending_taker_sl_id", None) != cid
-        ):
+        )
+        exec_meta = (
+            self._order_exec_meta.pop(cid, None)
+            if is_order_done
+            else self._order_exec_meta.get(cid)
+        )
+        if is_order_done:
             self._order_to_window.pop(cid, None)
             self._pending_cancel_cids.discard(cid)
             self._cancel_reasons.pop(cid, None)
@@ -3679,6 +4224,13 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             self._order_outcome_map.pop(cid, None)
 
         if self._is_live_strategy():
+            if px_val < self._DUST_ASK_FLOOR and qty_val > 0.0:
+                submitted = self._cached_order_qty(event.client_order_id)
+                if submitted is not None and qty_val > 2.0 * submitted:
+                    self.log.warning(
+                        f"[DUST_FILL] cid={cond_id[:12]} px={px_val:.4f} "
+                        f"filled={qty_val:.2f} submitted={submitted:.2f}"
+                    )
             self._record_order_event(
                 ctx=ctx,
                 condition_id=cond_id,
@@ -3698,7 +4250,10 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             )
             self._live_window_side.setdefault(cond_id, outcome)
             if self._store is not None:
-                self._store.record_fill(
+                self._record_fill_with_exec_meta(
+                    exec_channel="LIVE",
+                    exec_meta=exec_meta,
+                    ts_ns=ts_ns,
                     mode="LIVE",
                     symbol=self.params.symbol,
                     interval_mins=self.params.interval_mins,
@@ -3840,13 +4395,12 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             )
             return
         if rejected_intent == OrderIntent.BUILD and is_fak_no_match:
+            idx = min(
+                ctx.consecutive_build_fak_rejects,
+                len(self._BUILD_FAK_BACKOFF_MS) - 1,
+            )
             ctx.consecutive_build_fak_rejects += 1
-            if ctx.consecutive_build_fak_rejects == 1:
-                backoff_ns = 150_000_000
-            elif ctx.consecutive_build_fak_rejects == 2:
-                backoff_ns = 300_000_000
-            else:
-                backoff_ns = 600_000_000
+            backoff_ns = int(self._BUILD_FAK_BACKOFF_MS[idx]) * 1_000_000
         elif event.due_post_only:
             if rejected_intent == OrderIntent.SOFT_SL:
                 backoff_ns = 0
@@ -3940,6 +4494,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self._order_cancel_ts_ms.pop(client_order_id, None)
         self._order_cancel_queued_ts_ms.pop(client_order_id, None)
         self._order_outcome_map.pop(client_order_id, None)
+        self._order_exec_meta.pop(client_order_id, None)
         cond_id = meta[0] if meta is not None else None
         if cond_id is None:
             inst_meta = self._inst_to_window.get(instrument_id)
@@ -4081,6 +4636,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             "sigma_1m_bps": round(self._vol_estimator.sigma_1m_bps, 2),
             "cancels_by_reason": cancels_by_reason,
             "blocked_by_reason": blocked_by_reason,
+            "blocked_split": self.classify_blocked_reasons(blocked_by_reason),
             "merges_requested": merges_requested,
             "merged_shares": merged_shares,
             "rejected_post_only": self._rejected_post_only_count,

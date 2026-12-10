@@ -32,6 +32,8 @@ class StrategyParams(BaseModel):
         "convex_reversal",
         "convex_ask495",
         "regime_mm",
+        "regime_mm_v2",
+        "apex_alpha",
     ] = "favorite_mm"
     pure_poly: dict[str, Any] | None = None
     har_mr_1h: dict[str, Any] | None = None
@@ -40,6 +42,8 @@ class StrategyParams(BaseModel):
     almach_btc5m: dict[str, Any] | None = None
     convex_reversal: dict[str, Any] | None = None
     regime_mm: dict[str, Any] | None = None
+    regime_mm_v2: dict[str, Any] | None = None
+    apex_alpha: dict[str, Any] | None = None
     strategy_label: str | None = None
     allocated_budget_usdc: float | None = Field(default=None, gt=0.0)
     allocated_budget_pct: float | None = Field(default=None, gt=0.0, le=1.0)
@@ -616,7 +620,11 @@ class StrategyParams(BaseModel):
     @property
     def execution_family(self) -> str:
         """Select the shared engine while preserving the registered strategy identity."""
-        return "convex_reversal" if self.strategy_type == "convex_ask495" else self.strategy_type
+        if self.strategy_type == "convex_ask495":
+            return "convex_reversal"
+        if self.strategy_type == "regime_mm_v2":
+            return "regime_mm"
+        return self.strategy_type
 
     @property
     def needs_ma_engine(self) -> bool:

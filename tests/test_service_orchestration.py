@@ -612,6 +612,7 @@ def test_cli_service_dry_run_live_btc_multi() -> None:
 def test_convex_ask495_paper_entry_boundary(ask: float, should_enter: bool) -> None:
     from poly_mm.convex_reversal import ConvexReversalStateMachine
     from poly_mm.state_machine import BookTop, PlaceTakerBuy
+    from poly_mm.strategies.convex_reversal.ask495 import PaperConvexAsk495Strategy
 
     manifest = load_service_manifest(RESEARCH_DIR / "paper_service_convex495.json")
     runtime = build_multi_strategy_runtime(manifest, dry_run=True)
@@ -621,12 +622,14 @@ def test_convex_ask495_paper_entry_boundary(ask: float, should_enter: bool) -> N
         assert runtime.use_binance_feed and not runtime.include_exec_client
         assert slot.params.strategy_type == "convex_ask495"
         assert str(slot.strategy_id) == "POLY-PAPER-CREV15M495"
+        assert isinstance(slot.strategy, PaperConvexAsk495Strategy)
         start = 1_800_000_000_000_000_000
         sm = slot.strategy._create_state_machine(
             condition_id="ask495", window_start_ns=start, window_end_ns=start + 900 * 10**9,
         )
         assert isinstance(sm, ConvexReversalStateMachine)
         assert sm.tracker is slot.strategy._har_mr_tracker
+        assert sm.params.entry_max_price == pytest.approx(0.495)
         sm.set_spot_open(100.0)
         sm.on_spot_tick(100.0, start + 180 * 10**9)
         now = start + 190 * 10**9
@@ -928,12 +931,13 @@ def test_unified_hybrid_manifest_shadow_paper_isolation_and_h1_no_tp_lock(
     hybrid_manifest = load_service_manifest(RESEARCH_DIR / "live_service_btc_hybrid_1h_har.json")
     runtime = build_multi_strategy_runtime(hybrid_manifest, dry_run=True)
     try:
-        assert len(runtime.slots) == 16
+        assert len(runtime.slots) == 20
         assert [s.mode for s in runtime.slots] == (
-            ["live"] * 6 + ["paper"] * 10
+            ["live"] * 6 + ["paper"] * 14
         )
         assert all(s.spec.risk_group == "low_risk" for s in runtime.slots[:9])
-        assert all(s.spec.risk_group == "medium_risk" for s in runtime.slots[9:-1])
+        assert all(s.spec.risk_group == "medium_risk" for s in runtime.slots[9:15])
+        assert all(s.spec.risk_group == "low_risk" for s in runtime.slots[15:])
         assert runtime.portfolio_risk.enabled is True
         assert runtime.slots[0].params.strategy_type == "btc_1h_har_mr"
         assert runtime.slots[1].params.strategy_type == "btc_1h_har_mr"
@@ -948,18 +952,35 @@ def test_unified_hybrid_manifest_shadow_paper_isolation_and_h1_no_tp_lock(
         assert runtime.slots[8].params.strategy_type == "regime_mm"
         assert runtime.slots[9].params.strategy_type == "btc_5m_preopen_mr"
         assert runtime.slots[10].params.strategy_type == "btc_5m_preopen_mr"
-        assert [s.params.preopen_mr_5m["signal_version"] for s in runtime.slots[11:-1]] == [
+        assert [s.params.preopen_mr_5m["signal_version"] for s in runtime.slots[11:15]] == [
             "v2_5m",
             "v2_5m",
             "v2_15m",
             "v2_15m",
         ]
         assert all(s.strategy.use_binance_feed is True for s in runtime.slots[:6])
-        assert all(s.strategy.use_binance_feed is True for s in runtime.slots[7:-1])
-        c1 = runtime.slots[-1]
+        assert all(s.strategy.use_binance_feed is True for s in runtime.slots[7:15])
+        c1 = runtime.slots[15]
         assert str(c1.strategy_id) == "POLY-PAPER-C1FLB15M"
         assert c1.mode == "paper"
         assert c1.spec.risk_group == "low_risk"
+        assert [str(s.strategy_id) for s in runtime.slots[16:]] == [
+            "POLY-PAPER-APEX15M",
+            "POLY-PAPER-APEX1H",
+            "POLY-PAPER-APEX4H",
+            "POLY-PAPER-RGMM5M-V2",
+        ]
+        for apex_slot in runtime.slots[16:19]:
+            assert apex_slot.mode == "paper"
+            assert apex_slot.params.strategy_type == "apex_alpha"
+            assert apex_slot.strategy.use_binance_feed is True
+            assert isinstance(apex_slot.strategy, ShadowPaperBuyOnlyMMStrategy)
+        v2_slot = runtime.slots[19]
+        assert str(v2_slot.strategy_id) == "POLY-PAPER-RGMM5M-V2"
+        assert v2_slot.mode == "paper"
+        assert v2_slot.params.strategy_type == "regime_mm_v2"
+        assert v2_slot.strategy.use_binance_feed is True
+        assert isinstance(v2_slot.strategy, ShadowPaperBuyOnlyMMStrategy)
         assert c1.strategy.use_binance_feed is False
         assert c1.params.strategy_type == "pure_poly"
         assert c1.params.entry_min_price == pytest.approx(0.87)
@@ -1142,7 +1163,7 @@ def test_cli_start_all_one_click_dry_run_and_paper() -> None:
     res_live = runner.invoke(app, ["start", "--dry-run"], env={"COLUMNS": "220"})
     assert res_live.exit_code == 0, res_live.output
     assert "All-Strategies Dry-Run" in res_live.output
-    assert "16 strategies" in res_live.output
+    assert "20 strategies" in res_live.output
     assert "POLY-HAR-BTC60M:low_risk" in res_live.output
     assert "POLY-HAR-BTC4H:low_risk" in res_live.output
     assert "POLY-LIVE-CREV5M:low_risk" in res_live.output
@@ -1159,11 +1180,14 @@ def test_cli_start_all_one_click_dry_run_and_paper() -> None:
     assert "POLY-PAPER-V2BTC15M:medium_risk" in res_live.output
     assert "POLY-PAPER-V2ETH15M:medium_risk" in res_live.output
     assert "POLY-PAPER-C1FLB15M:low_risk" in res_live.output
+    assert "POLY-PAPER-APEX15M:low_risk" in res_live.output
+    assert "POLY-PAPER-APEX1H:low_risk" in res_live.output
+    assert "POLY-PAPER-APEX4H:low_risk" in res_live.output
 
     gc.collect()
     res_paper = runner.invoke(app, ["start", "--paper", "--dry-run"], env={"COLUMNS": "220"})
     assert res_paper.exit_code == 0, res_paper.output
-    assert "PAPER, 16 strategies" in res_paper.output
+    assert "PAPER, 20 strategies" in res_paper.output
 
 
 def test_dynamic_allocated_budget_pct_scaling_and_manifest_guard() -> None:

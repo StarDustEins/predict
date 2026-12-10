@@ -18,6 +18,8 @@ from poly_mm.api.schemas import (
     DataSource,
     EndpointLatencySnapshot,
     EquityPoint,
+    ExecutionDiagnosticsResponse,
+    ExecutionDiagnosticsRow,
     FillRow,
     HealthResponse,
     MaintenanceRunRow,
@@ -26,6 +28,7 @@ from poly_mm.api.schemas import (
     OpsResponse,
     OverviewKpis,
     OverviewResponse,
+    RegimeExecutionStats,
     ReportItem,
     ReportsListResponse,
     RiskActionResponse,
@@ -75,7 +78,7 @@ from poly_mm.service import (
     _resolve_unique_strategy_ids,
     load_service_manifest,
 )
-from poly_mm.storage import TradeStore
+from poly_mm.storage import PROVISIONAL_RESOLUTION_SOURCE, TradeStore
 
 _BJ_TZ = timezone(timedelta(hours=8))
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -210,6 +213,23 @@ def _row_to_window(row: Any) -> WindowResultRow:
     )
 
 
+def _opt_float(val: Any) -> float | None:
+    return float(val) if val is not None else None
+
+
+def _percentile_cont_95(values: list[float]) -> float | None:
+    if not values:
+        return None
+    s = sorted(values)
+    if len(s) == 1:
+        return s[0]
+    pos = 0.95 * (len(s) - 1)
+    lo = int(pos)
+    hi = min(len(s) - 1, lo + 1)
+    frac = pos - lo
+    return s[lo] + frac * (s[hi] - s[lo])
+
+
 def _row_to_fill(row: Any) -> FillRow:
     r = dict(row)
     return FillRow(
@@ -231,8 +251,33 @@ def _row_to_fill(row: Any) -> FillRow:
         notional=float(r["notional"]),
         fee=float(r["fee"]),
         adverse_inflight=bool(r.get("adverse_inflight", 0)),
-        spot_mid=float(r["spot_mid"]) if r.get("spot_mid") is not None else None,
+        spot_mid=_opt_float(r.get("spot_mid")),
+        signal_ask=_opt_float(r.get("signal_ask")),
+        limit_price=_opt_float(r.get("limit_price")),
+        slippage_cents=_opt_float(r.get("slippage_cents")),
+        submit_to_fill_ms=_opt_float(r.get("submit_to_fill_ms")),
+        book_age_ms=_opt_float(r.get("book_age_ms")),
+        spot_lag_ms=_opt_float(r.get("spot_lag_ms")),
+        entry_regime=str(r.get("entry_regime") or ""),
+        exec_channel=str(r.get("exec_channel") or ""),
     )
+
+
+def query_execution_diagnostics(
+    dsn: str | None = None,
+    *,
+    strategy_id: str | None = None,
+    mode: str | None = None,
+    since_hours: float | None = None,
+) -> list[ExecutionDiagnosticsRow]:
+    """Query mechanism-vs-strategy execution diagnostics from PostgreSQL."""
+    raw_rows = TradeStore.query_execution_diagnostics(
+        dsn,
+        strategy_id=strategy_id,
+        mode=mode,
+        since_hours=since_hours,
+    )
+    return [ExecutionDiagnosticsRow.model_validate(r) for r in raw_rows]
 
 
 def _row_to_checkpoint(
@@ -369,6 +414,7 @@ def _compute_metrics_from_windows(
             for w in windows
             if w.strategy_id == strategy_id
             and w.mode == "PAPER"
+            and w.resolution_source != PROVISIONAL_RESOLUTION_SOURCE
             and _window_was_traded(w)
             and w.settled_at_utc >= demoted_at_utc
         ]
@@ -701,6 +747,9 @@ class ConsoleBackend:
                     if f_idx == 0
                     else ("HEDGE" if f_outcome != side_traded else "ADD")
                 )
+                exec_ch = "LIVE" if mode_up == "LIVE" else "SHADOW_PAPER"
+                sig_ask = round(max(0.01, f_price - (0.005 if mode_up == "LIVE" else 0.001)), 4)
+                slip_c = round((f_price - sig_ask) * 100.0, 4)
                 fills.append(
                     FillRow(
                         id=fill_id,
@@ -722,6 +771,14 @@ class ConsoleBackend:
                         fee=f_fee,
                         adverse_inflight=False,
                         spot_mid=round((spot_open + spot_close) / 2.0, 2),
+                        signal_ask=sig_ask,
+                        limit_price=round(min(0.99, f_price + 0.01), 4),
+                        slippage_cents=slip_c,
+                        submit_to_fill_ms=round(145.0 if mode_up == "LIVE" else 8.0, 2),
+                        book_age_ms=round(42.0 if mode_up == "LIVE" else 18.0, 2),
+                        spot_lag_ms=round(15.0 if mode_up == "LIVE" else 12.0, 2),
+                        entry_regime="TREND_SYMMETRIC" if f_idx == 0 else "LOW_VOL_CHOP",
+                        exec_channel=exec_ch,
                     )
                 )
                 fill_id += 1
@@ -2095,3 +2152,167 @@ class ConsoleBackend:
         with self._lock:
             self._cached_latency = snapshot
         return snapshot
+
+    def get_execution_diagnostics(
+        self,
+        *,
+        strategy_id: str | None = None,
+        mode: ModeFilter = "ALL",
+        since_hours: float | None = None,
+    ) -> ExecutionDiagnosticsResponse:
+        source = self.data_source()
+        sid_filter = strategy_id.strip() if strategy_id else None
+        mode_filter = mode.strip().upper() if mode and mode != "ALL" else None
+        now_utc = datetime.now(UTC)
+
+        if source == "pg":
+            rows = query_execution_diagnostics(
+                self.pg_dsn,
+                strategy_id=sid_filter,
+                mode=mode_filter,
+                since_hours=since_hours,
+            )
+            return ExecutionDiagnosticsResponse(
+                data_source=source,
+                generated_at_utc=now_utc.isoformat(),
+                strategy_id=sid_filter,
+                mode=mode_filter,
+                since_hours=since_hours,
+                rows=rows,
+            )
+
+        demo = self._get_demo_dataset()
+        cutoff_iso: str | None = (
+            (now_utc - timedelta(hours=max(0.0, float(since_hours)))).isoformat()
+            if since_hours is not None
+            else None
+        )
+        demo_fills = [
+            f
+            for f in demo.fills
+            if (mode_filter is None or f.mode == mode_filter)
+            and (sid_filter is None or f.strategy_id == sid_filter)
+            and (cutoff_iso is None or f.ts_utc >= cutoff_iso)
+        ]
+        demo_windows = [
+            w
+            for w in demo.windows
+            if (mode_filter is None or w.mode == mode_filter)
+            and (sid_filter is None or w.strategy_id == sid_filter)
+            and (cutoff_iso is None or w.settled_at_utc >= cutoff_iso)
+        ]
+
+        grouped_fills: dict[tuple[str, str, str], list[FillRow]] = {}
+        for f in demo_fills:
+            key = (f.mode, f.strategy_id, f.exec_channel or "")
+            grouped_fills.setdefault(key, []).append(f)
+
+        channels_per_ms: dict[tuple[str, str], int] = {}
+        for m_val, s_val, _ch in grouped_fills:
+            ms_key = (m_val, s_val)
+            channels_per_ms[ms_key] = channels_per_ms.get(ms_key, 0) + 1
+
+        win_by_ms: dict[tuple[str, str], list[WindowResultRow]] = {}
+        for w in demo_windows:
+            win_by_ms.setdefault((w.mode, w.strategy_id), []).append(w)
+
+        diag_rows: list[ExecutionDiagnosticsRow] = []
+        for (m_val, s_val, ch_val), fills_grp in sorted(grouped_fills.items()):
+            lat_vals = [
+                f.submit_to_fill_ms for f in fills_grp if f.submit_to_fill_ms is not None
+            ]
+            slip_vals = [f.slippage_cents for f in fills_grp if f.slippage_cents is not None]
+            book_vals = [f.book_age_ms for f in fills_grp if f.book_age_ms is not None]
+            spot_vals = [f.spot_lag_ms for f in fills_grp if f.spot_lag_ms is not None]
+            adv_cnt = sum(1 for f in fills_grp if f.adverse_inflight)
+
+            by_reg_raw: dict[str, list[FillRow]] = {}
+            for f in fills_grp:
+                by_reg_raw.setdefault(f.entry_regime or "", []).append(f)
+            by_regime = {
+                reg: RegimeExecutionStats(
+                    fills_count=len(r_fills),
+                    avg_slippage_cents=(
+                        round(
+                            sum(x.slippage_cents for x in r_fills if x.slippage_cents is not None)
+                            / len([x for x in r_fills if x.slippage_cents is not None]),
+                            4,
+                        )
+                        if any(x.slippage_cents is not None for x in r_fills)
+                        else None
+                    ),
+                    avg_submit_to_fill_ms=(
+                        round(
+                            sum(
+                                x.submit_to_fill_ms
+                                for x in r_fills
+                                if x.submit_to_fill_ms is not None
+                            )
+                            / len([x for x in r_fills if x.submit_to_fill_ms is not None]),
+                            3,
+                        )
+                        if any(x.submit_to_fill_ms is not None for x in r_fills)
+                        else None
+                    ),
+                    adverse_inflight_count=sum(1 for x in r_fills if x.adverse_inflight),
+                )
+                for reg, r_fills in sorted(by_reg_raw.items())
+            }
+
+            cids = {f.condition_id for f in fills_grp}
+            cand_wins = win_by_ms.get((m_val, s_val), [])
+            matched_wins = (
+                [w for w in cand_wins if w.condition_id in cids]
+                if channels_per_ms.get((m_val, s_val), 1) > 1
+                else cand_wins
+            )
+            w_cnt = len(matched_wins)
+            wins_cnt = sum(1 for w in matched_wins if w.total_cost > 0 and w.net_pnl > 1e-6)
+            loss_cnt = sum(1 for w in matched_wins if w.total_cost > 0 and w.net_pnl < -1e-6)
+            decided = wins_cnt + loss_cnt
+            tot_cost = sum(w.total_cost for w in matched_wins)
+            tot_pnl = sum(w.net_pnl for w in matched_wins)
+
+            p95_lat = _percentile_cont_95(lat_vals)
+            p95_slip = _percentile_cont_95(slip_vals)
+
+            diag_rows.append(
+                ExecutionDiagnosticsRow(
+                    mode=m_val,
+                    strategy_id=s_val,
+                    exec_channel=ch_val,
+                    fills_count=len(fills_grp),
+                    avg_submit_to_fill_ms=(
+                        round(sum(lat_vals) / len(lat_vals), 3) if lat_vals else None
+                    ),
+                    p95_submit_to_fill_ms=round(p95_lat, 3) if p95_lat is not None else None,
+                    avg_slippage_cents=(
+                        round(sum(slip_vals) / len(slip_vals), 4) if slip_vals else None
+                    ),
+                    p95_slippage_cents=round(p95_slip, 4) if p95_slip is not None else None,
+                    avg_book_age_ms=(
+                        round(sum(book_vals) / len(book_vals), 3) if book_vals else None
+                    ),
+                    avg_spot_lag_ms=(
+                        round(sum(spot_vals) / len(spot_vals), 3) if spot_vals else None
+                    ),
+                    adverse_inflight_count=adv_cnt,
+                    windows=w_cnt,
+                    wins=wins_cnt,
+                    losses=loss_cnt,
+                    win_rate=round(wins_cnt / decided, 4) if decided > 0 else 0.0,
+                    total_cost=round(tot_cost, 6),
+                    net_pnl=round(tot_pnl, 6),
+                    roi_pct=round((tot_pnl / tot_cost) * 100.0, 2) if tot_cost > 1e-9 else 0.0,
+                    by_regime=by_regime,
+                )
+            )
+
+        return ExecutionDiagnosticsResponse(
+            data_source=source,
+            generated_at_utc=now_utc.isoformat(),
+            strategy_id=sid_filter,
+            mode=mode_filter,
+            since_hours=since_hours,
+            rows=diag_rows,
+        )

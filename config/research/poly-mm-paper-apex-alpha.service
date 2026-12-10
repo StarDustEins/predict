@@ -1,0 +1,17 @@
+[Unit]
+Description=ApexAlpha 4-sleeve calibrated-Kelly paper trading service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=polymm
+Group=polymm
+EnvironmentFile=/etc/poly-mm/pg.env
+StateDirectory=poly-mm-paper-apex-alpha
+WorkingDirectory=/var/lib/poly-mm-paper-apex-alpha
+ExecStart=/opt/poly-mm/app/.venv/bin/poly-mm service --manifest /etc/poly-mm-paper-apex-alpha/paper_service_apex_alpha.json --base-latency-ms 400 --cancel-latency-ms 550 --no-tg
+Restart=on-failure
+RestartSec=15s
+
+[Install]
+WantedBy=multi-user.target

@@ -986,8 +986,8 @@ def test_strategy_on_order_rejected_delegates_to_pure_mm_and_uses_short_fak_back
         evt.ts_event = ts_ns
         return evt
 
-    # 1. BUILD FAK no_match / ioc rejections get short progressive backoff: 150ms -> 300ms -> 600ms
-    expected_ms = (150, 300, 600)
+    # 1. BUILD FAK no_match / ioc rejections get unified exponential backoff: 500ms -> 1000ms -> 2000ms
+    expected_ms = (500, 1000, 2000)
     reasons = ("FAK no_match", "IOC unfilled", "no orders found to match")
     for idx, (exp_ms, rsn) in enumerate(zip(expected_ms, reasons, strict=True), start=1):
         oid = f"O-BUILD-FAK-{idx}"

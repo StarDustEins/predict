@@ -977,7 +977,7 @@ def test_service_hybrid_manifest_per_slot_binance_isolation() -> None:
     rt = build_multi_strategy_runtime(hybrid_manifest, dry_run=True, tg_enabled=False)
     try:
         assert rt.use_binance_feed is True
-        assert rt.warmup.har_mr_count == 12
+        assert rt.warmup.har_mr_count == 16
         assert set(rt.warmup.symbols) == {"BTC", "ETH"}
         assert rt.worker is not None
         assert rt.worker.min_merge_shares == pytest.approx(1.0)
@@ -1000,6 +1000,10 @@ def test_service_hybrid_manifest_per_slot_binance_isolation() -> None:
             "POLY-PAPER-V2BTC15M",
             "POLY-PAPER-V2ETH15M",
             "POLY-PAPER-C1FLB15M",
+            "POLY-PAPER-APEX15M",
+            "POLY-PAPER-APEX1H",
+            "POLY-PAPER-APEX4H",
+            "POLY-PAPER-RGMM5M-V2",
         }
         for v2_id, version in (
             ("POLY-PAPER-V2BTC5M", "v2_5m"),

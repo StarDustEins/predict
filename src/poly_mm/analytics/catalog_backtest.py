@@ -206,6 +206,7 @@ def _needs_har_tracker(params: StrategyParams) -> bool:
         "btc_5m_preopen_mr",
         "convex_reversal",
         "regime_mm",
+        "apex_alpha",
     ) or (
         params.strategy_type == "almach_btc5m"
         and (

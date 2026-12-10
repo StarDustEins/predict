@@ -113,7 +113,15 @@ CREATE TABLE IF NOT EXISTS fills (
     adverse_inflight INTEGER NOT NULL DEFAULT 0,
     spot_mid DOUBLE PRECISION,
     config_fingerprint TEXT NOT NULL DEFAULT '',
-    sub_mode TEXT NOT NULL DEFAULT ''
+    sub_mode TEXT NOT NULL DEFAULT '',
+    signal_ask DOUBLE PRECISION,
+    limit_price DOUBLE PRECISION,
+    slippage_cents DOUBLE PRECISION,
+    submit_to_fill_ms DOUBLE PRECISION,
+    book_age_ms DOUBLE PRECISION,
+    spot_lag_ms DOUBLE PRECISION,
+    entry_regime TEXT NOT NULL DEFAULT '',
+    exec_channel TEXT NOT NULL DEFAULT ''
 )
 """,
     f"""
@@ -342,6 +350,14 @@ CREATE TABLE IF NOT EXISTS strategy_config_deployments (
     " control_only INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE strategy_risk_state ADD COLUMN IF NOT EXISTS operator_quota_pct DOUBLE PRECISION",
     "ALTER TABLE market_tape ADD COLUMN IF NOT EXISTS ts TIMESTAMPTZ",
+    "ALTER TABLE fills ADD COLUMN IF NOT EXISTS signal_ask DOUBLE PRECISION",
+    "ALTER TABLE fills ADD COLUMN IF NOT EXISTS limit_price DOUBLE PRECISION",
+    "ALTER TABLE fills ADD COLUMN IF NOT EXISTS slippage_cents DOUBLE PRECISION",
+    "ALTER TABLE fills ADD COLUMN IF NOT EXISTS submit_to_fill_ms DOUBLE PRECISION",
+    "ALTER TABLE fills ADD COLUMN IF NOT EXISTS book_age_ms DOUBLE PRECISION",
+    "ALTER TABLE fills ADD COLUMN IF NOT EXISTS spot_lag_ms DOUBLE PRECISION",
+    "ALTER TABLE fills ADD COLUMN IF NOT EXISTS entry_regime TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE fills ADD COLUMN IF NOT EXISTS exec_channel TEXT NOT NULL DEFAULT ''",
 )
 
 # Window-results uniqueness (SQLite used UNIQUE(mode, strategy_id, condition_id)

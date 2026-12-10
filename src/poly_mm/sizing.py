@@ -213,12 +213,14 @@ def compute_dynamic_sizing(
         "almach_btc5m",
         "convex_reversal",
         "regime_mm",
+        "apex_alpha",
     ):
         if params.execution_family in (
             "twap_endgame",
             "btc_5m_preopen_mr",
             "convex_reversal",
             "regime_mm",
+            "apex_alpha",
         ):
             sl_on = False
             sub_cfg: dict[str, object] = {}

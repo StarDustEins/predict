@@ -160,6 +160,7 @@ def _slot_min_operable_floor_usdc(params: StrategyParams) -> float:
         "btc_5m_preopen_mr",
         "convex_reversal",
         "regime_mm",
+        "apex_alpha",
     ):
         return 0.0
     if params.strategy_type in ("pure_poly", "btc_1h_har_mr", "almach_btc5m"):
@@ -382,6 +383,8 @@ class ServiceManifest(BaseModel):
     pg_dsn: str | None = None
     backend: str = "auto"
     log_level: str = "INFO"
+    base_latency_ms: int = Field(default=120, ge=0)
+    cancel_latency_ms: int = Field(default=120, ge=0)
     tg_summary_mins: int = Field(default=30, ge=5)
     tg_summary_align_hourly: bool = True
     tg_summary_timezone_offset_hours: float = Field(default=8.0, ge=-12.0, le=14.0)
@@ -1566,8 +1569,19 @@ class MultiStrategyRuntime:
                 row["risk_tier"] = RiskTier.DEMOTED_PAPER.value
             elif strat.risk_tier is not None:
                 row["risk_tier"] = strat.risk_tier
-            if isinstance(strat, ShadowPaperBuyOnlyMMStrategy) and strat._shadow_volume_usdc > 0.0:
-                row["volume_usdc"] = strat._shadow_volume_usdc
+            if isinstance(strat, ShadowPaperBuyOnlyMMStrategy):
+                if strat._shadow_volume_usdc > 0.0:
+                    row["volume_usdc"] = strat._shadow_volume_usdc
+                prov_w = int(strat._provisional_wins)
+                prov_l = int(strat._provisional_losses)
+                prov_pnl = float(strat._provisional_pnl)
+                prov_vol = float(strat._provisional_volume_usdc)
+                if prov_w or prov_l or abs(prov_pnl) >= 0.005 or prov_vol > 0.0:
+                    row["provisional_wins"] = prov_w
+                    row["provisional_losses"] = prov_l
+                    row["provisional_pnl"] = round(prov_pnl, 6)
+                    if prov_vol > 0.0:
+                        row["provisional_volume_usdc"] = round(prov_vol, 4)
             if budget_pct is not None:
                 row["budget_pct"] = budget_pct
             if budget is not None:
@@ -2290,8 +2304,8 @@ def build_multi_strategy_runtime(
     env_file: str | Path | None = None,
     periods: int = 3,
     data_dir: str | Path = "data/paper",
-    base_latency_ms: int = 120,
-    cancel_latency_ms: int = 120,
+    base_latency_ms: int | None = None,
+    cancel_latency_ms: int | None = None,
     heartbeat_sec: int = 60,
     initial_bankroll_usdc: float | None = None,
 ) -> MultiStrategyRuntime:
@@ -2300,6 +2314,15 @@ def build_multi_strategy_runtime(
     if not enabled_slots:
         msg = "ServiceManifest must have at least one enabled strategy"
         raise ValueError(msg)
+
+    eff_base_latency_ms = (
+        manifest.base_latency_ms if base_latency_ms is None else max(0, int(base_latency_ms))
+    )
+    eff_cancel_latency_ms = (
+        manifest.cancel_latency_ms
+        if cancel_latency_ms is None
+        else max(0, int(cancel_latency_ms))
+    )
 
     config_paths = [Path(slot.config) for slot in enabled_slots]
     params_list = [load_params(p) for p in config_paths]
@@ -2327,6 +2350,7 @@ def build_multi_strategy_runtime(
                         "btc_1h_har_mr",
                         "convex_reversal",
                         "regime_mm",
+                        "apex_alpha",
                     )
                 )
             )
@@ -2546,6 +2570,7 @@ def build_multi_strategy_runtime(
                     "btc_5m_preopen_mr",
                     "convex_reversal",
                     "regime_mm",
+                    "apex_alpha",
                 )
                 or alm_use_har
             ):
@@ -2606,7 +2631,15 @@ def build_multi_strategy_runtime(
                                 else (
                                     f"Regime-MM-{p.interval_mins}m"
                                     if p.strategy_type == "regime_mm"
-                                    else None
+                                    else (
+                                        (
+                                            f"ApexAlpha-{p.interval_mins // 60}h"
+                                            if p.interval_mins >= 60 and p.interval_mins % 60 == 0
+                                            else f"ApexAlpha-{p.interval_mins}m"
+                                        )
+                                        if p.strategy_type == "apex_alpha"
+                                        else None
+                                    )
                                 )
                             )
                         )
@@ -2722,18 +2755,28 @@ def build_multi_strategy_runtime(
                 strategy_cfg,
                 mode="paper",
                 use_binance_feed=slot_use_binance,
-                maker_latency_ms=base_latency_ms,
-                taker_latency_ms=max(base_latency_ms, 200),
-                cancel_latency_ms=cancel_latency_ms,
+                maker_latency_ms=eff_base_latency_ms,
+                taker_latency_ms=max(eff_base_latency_ms, 400),
+                cancel_latency_ms=eff_cancel_latency_ms,
                 merge_delay_sec=p.merge_poll_sec,
                 virtual_bankroll_usdc=p.paper_initial_bankroll_usdc,
+                require_fresh_poly_quote_for_taker=True,
             )  # type: ignore[assignment]
         elif manifest.mode == "paper":
             slot_data_dir = Path(data_dir) / sid.value.lower() if multi_strategy else Path(data_dir)
-            strat = PaperBuyOnlyMMStrategy(
+            paper_strategy_cls: type[PaperBuyOnlyMMStrategy] = PaperBuyOnlyMMStrategy
+            if p.strategy_type == "convex_ask495":
+                from poly_mm.strategies.convex_reversal.ask495 import PaperConvexAsk495Strategy
+
+                paper_strategy_cls = PaperConvexAsk495Strategy
+            elif p.strategy_type == "apex_alpha":
+                from poly_mm.strategies.apex_alpha.strategy import PaperApexAlphaStrategy
+
+                paper_strategy_cls = PaperApexAlphaStrategy
+            strat = paper_strategy_cls(
                 strategy_cfg,
-                base_latency_ms=base_latency_ms,
-                cancel_latency_ms=cancel_latency_ms,
+                base_latency_ms=eff_base_latency_ms,
+                cancel_latency_ms=eff_cancel_latency_ms,
                 merge_delay_sec=p.merge_poll_sec,
                 data_dir=slot_data_dir,
                 heartbeat_sec=heartbeat_sec,
@@ -2808,8 +2851,8 @@ def build_multi_strategy_runtime(
         include_exec = False
         sandbox_exec_cfg = build_sandbox_exec_config(
             taker_fee_theta=primary_params.taker_fee_theta,
-            base_latency_ms=base_latency_ms,
-            cancel_latency_ms=cancel_latency_ms,
+            base_latency_ms=eff_base_latency_ms,
+            cancel_latency_ms=eff_cancel_latency_ms,
         )
         node_name = (
             manifest.service_name
@@ -2877,8 +2920,8 @@ def build_multi_strategy_runtime(
         credentials=creds,
         use_binance_feed=eff_use_binance_feed,
         data_dir=Path(data_dir) if manifest.mode == "paper" else None,
-        base_latency_ms=base_latency_ms,
-        cancel_latency_ms=cancel_latency_ms,
+        base_latency_ms=eff_base_latency_ms,
+        cancel_latency_ms=eff_cancel_latency_ms,
         tg_summary_mins=eff_tg_summary_mins,
         tg_summary_align_hourly=manifest.tg_summary_align_hourly,
         tg_summary_timezone_offset_hours=manifest.tg_summary_timezone_offset_hours,

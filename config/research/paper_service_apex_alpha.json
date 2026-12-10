@@ -1,0 +1,44 @@
+{
+  "service_name": "poly-mm-paper-apex-alpha",
+  "mode": "paper",
+  "use_binance_feed": true,
+  "backend": "dry-run",
+  "pg_dsn": null,
+  "base_latency_ms": 400,
+  "cancel_latency_ms": 550,
+  "market_intel": {
+    "enabled": true,
+    "symbol": "BTC",
+    "extra_symbols": ["ETH"]
+  },
+  "daily_maintenance": {
+    "enabled": false
+  },
+  "strategies": [
+    {
+      "id": "POLY-PAPER-APEX-BTC15M",
+      "label": "ApexAlpha-BTC15m",
+      "config": "btc_15m_apex_alpha_paper.json",
+      "mode": "paper"
+    },
+    {
+      "id": "POLY-PAPER-APEX-BTC1H",
+      "label": "ApexAlpha-BTC1h",
+      "config": "btc_1h_apex_alpha_paper.json",
+      "mode": "paper"
+    },
+    {
+      "id": "POLY-PAPER-APEX-ETH5M",
+      "label": "ApexAlpha-ETH5m",
+      "config": "eth_5m_apex_alpha_paper.json",
+      "mode": "paper",
+      "enabled": false
+    },
+    {
+      "id": "POLY-PAPER-APEX-BTC4H",
+      "label": "ApexAlpha-BTC4h",
+      "config": "btc_4h_apex_alpha_paper.json",
+      "mode": "paper"
+    }
+  ]
+}

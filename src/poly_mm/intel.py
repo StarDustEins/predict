@@ -121,6 +121,134 @@ def odds_and_kelly_shares(
     return max(floor_sh, min(cap, round(raw, 4)))
 
 
+def compute_calibrated_kelly_shares(
+    *,
+    equity_usdc: float,
+    free_usdc: float,
+    peak_equity_usdc: float,
+    ask: float,
+    ask_size: float | None,
+    p_model: float,
+    taker_fee_theta: float,
+    kelly_fraction: float = 0.25,
+    edge_shrink: float = 0.65,
+    edge_cap: float = 0.075,
+    adverse_ev_threshold: float = 0.16,
+    adverse_ev_floor: float = 0.035,
+    max_single_risk_pct: float = 0.10,
+    free_reserve_pct: float = 0.05,
+    min_order_shares: float = 5.0,
+    max_order_shares: float = 40.0,
+    is_underdog: bool | None = None,
+    cppi_enabled: bool = True,
+) -> float:
+    """Compute share size using Capped-Edge Calibrated Fractional Kelly with CPPI brake.
+
+    Unlike :func:`odds_and_kelly_shares` (which only scales down from a fixed clip),
+    this sizer scales UP on high-EV underdogs and DOWN on expensive favorites while
+    capping extreme model EV gaps against adverse selection and enforcing Polymarket
+    minimum share counts, L1 book depth, cash reserve, and drawdown brakes.
+    """
+    eq = float(equity_usdc)
+    free = float(free_usdc)
+    px = float(ask)
+    p_mod = float(p_model)
+    theta = max(0.0, float(taker_fee_theta))
+    k_frac = float(kelly_fraction)
+    min_sh = max(1.0, float(min_order_shares))
+    max_sh = float(max_order_shares)
+
+    if (
+        not (
+            math.isfinite(eq)
+            and math.isfinite(free)
+            and math.isfinite(px)
+            and math.isfinite(p_mod)
+            and math.isfinite(k_frac)
+        )
+        or eq <= 0.0
+        or free <= 0.0
+        or px <= 0.0
+        or px >= 1.0
+        or k_frac <= 0.0
+        or max_sh < min_sh - 1e-9
+    ):
+        return 0.0
+
+    # 1. Fee-adjusted effective cost per share
+    c_eff = px + theta * px * (1.0 - px)
+    if not math.isfinite(c_eff) or c_eff <= 0.0 or c_eff >= 0.995:
+        return 0.0
+
+    # 2. Raw fee-adjusted edge
+    raw_ev = p_mod - c_eff
+    if not math.isfinite(raw_ev) or raw_ev <= 0.0:
+        return 0.0
+
+    # 3. Adverse-selection cap + conservative edge shrinkage
+    underdog = (px < 0.50) if is_underdog is None else bool(is_underdog)
+    if underdog and adverse_ev_threshold > 0.0 and raw_ev > adverse_ev_threshold:
+        eff_edge = min(edge_cap, adverse_ev_floor)
+    else:
+        eff_edge = min(edge_cap, edge_shrink * raw_ev)
+    if eff_edge <= 0.0:
+        return 0.0
+
+    # 4-5. Calibrated win probability & full binary Kelly fraction
+    q_cal = min(0.985, c_eff + eff_edge)
+    f_star = max(0.0, (q_cal - c_eff) / (1.0 - c_eff))
+    if f_star <= 0.0:
+        return 0.0
+
+    # 6. CPPI asymmetric drawdown brake from HWM equity
+    peak = max(float(peak_equity_usdc) if math.isfinite(peak_equity_usdc) else 0.0, eq, 1e-9)
+    dd = max(0.0, 1.0 - eq / peak)
+    if cppi_enabled:
+        if dd >= 0.22 - 1e-12:
+            dd_mult = 0.40
+        elif dd >= 0.14 - 1e-12:
+            dd_mult = 0.65
+        elif dd >= 0.08 - 1e-12:
+            dd_mult = 0.85
+        else:
+            dd_mult = 1.0
+    else:
+        dd_mult = 1.0
+
+    # 7-9. Risk budget & usable cash clamp
+    kelly_risk_pct = k_frac * dd_mult * f_star
+    risk_pct = min(max_single_risk_pct, kelly_risk_pct)
+    usable_cash = max(0.0, free - max(0.0, free_reserve_pct) * eq)
+    max_allowed_stake = min(max_single_risk_pct * eq, usable_cash)
+    dollar_stake = min(risk_pct * eq, usable_cash)
+    if dollar_stake <= 0.0 and max_allowed_stake <= 0.0:
+        return 0.0
+
+    # 10. Integer share granularity with bounded min_order_shares floor
+    raw_shares = float(math.floor(dollar_stake / c_eff + 1e-9))
+    if raw_shares < min_sh - 1e-9:
+        min_sh_int = float(math.ceil(min_sh - 1e-9))
+        if (
+            min_sh_int * c_eff <= max_allowed_stake + 1e-9
+            and eff_edge > 0.0
+            and kelly_risk_pct >= 0.015 - 1e-12
+        ):
+            shares = min_sh_int
+        else:
+            return 0.0
+    else:
+        shares = raw_shares
+
+    # 11. Max order cap & L1 ask_size liquidity cap
+    shares = min(shares, float(math.floor(max_sh + 1e-9)))
+    if ask_size is not None and math.isfinite(ask_size) and ask_size > 0.0:
+        shares = min(shares, float(math.floor(float(ask_size) + 1e-9)))
+    if shares < min_sh - 1e-9:
+        return 0.0
+
+    return float(shares)
+
+
 class MarketIntelConfig(BaseModel):
     """Configuration for the background multi-exchange ``MarketIntelHub``."""
 

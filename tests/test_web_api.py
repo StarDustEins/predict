@@ -301,11 +301,11 @@ def test_demo_fallback_all_endpoints_and_risk_controls(tmp_path: Path) -> None:
     assert ov_all["mode_filter"] == "ALL"
     kpis = ov_all["kpis"]
     assert kpis["live_strategy_count"] == 6
-    assert kpis["paper_strategy_count"] == 10
+    assert kpis["paper_strategy_count"] == 14
     assert kpis["open_checkpoints"] == 2
     assert abs(kpis["net_pnl"] - (kpis["live_net_pnl"] + kpis["paper_net_pnl"])) < 1e-3
     assert len(ov_all["equity_curve"]) >= 20
-    assert len(ov_all["strategies"]) == 16
+    assert len(ov_all["strategies"]) == 20
     assert len(ov_all["open_checkpoints"]) == 2
     assert len(ov_all["recent_windows"]) > 0
 
@@ -318,7 +318,7 @@ def test_demo_fallback_all_endpoints_and_risk_controls(tmp_path: Path) -> None:
 
     r_paper = client.get("/api/overview?mode=PAPER")
     assert r_paper.status_code == 200
-    assert len(r_paper.json()["strategies"]) == 10
+    assert len(r_paper.json()["strategies"]) == 14
 
     # Invalid mode returns 400
     assert client.get("/api/overview?mode=INVALID").status_code == 400
@@ -328,9 +328,9 @@ def test_demo_fallback_all_endpoints_and_risk_controls(tmp_path: Path) -> None:
     assert r_strats.status_code == 200
     strats = r_strats.json()
     assert strats["data_source"] == "demo"
-    assert strats["total"] == 16
+    assert strats["total"] == 20
     assert strats["live_count"] == 6
-    assert strats["paper_count"] == 10
+    assert strats["paper_count"] == 14
     ids = [s["strategy_id"] for s in strats["strategies"]]
     assert "POLY-PURE-BTC15M" in ids
     assert "POLY-HAR-BTC60M" in ids
@@ -341,6 +341,9 @@ def test_demo_fallback_all_endpoints_and_risk_controls(tmp_path: Path) -> None:
     assert "POLY-PAPER-V2BTC15M" in ids
     assert "POLY-PAPER-V2ETH15M" in ids
     assert "POLY-PAPER-C1FLB15M" in ids
+    assert "POLY-PAPER-APEX15M" in ids
+    assert "POLY-PAPER-APEX1H" in ids
+    assert "POLY-PAPER-APEX4H" in ids
 
     r_detail = client.get("/api/strategies/POLY-PURE-BTC15M")
     assert r_detail.status_code == 200

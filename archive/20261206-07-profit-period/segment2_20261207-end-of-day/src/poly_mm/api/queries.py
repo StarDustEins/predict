@@ -1,0 +1,1872 @@
+"""Read-only SQLite + ServiceManifest query engine with transparent demo fallback."""
+
+from __future__ import annotations
+
+import importlib.metadata
+import random
+import sqlite3
+import threading
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Literal
+
+from poly_mm.api.schemas import (
+    CheckpointRow,
+    CheckpointsResponse,
+    DataSource,
+    EndpointLatencySnapshot,
+    EquityPoint,
+    FillRow,
+    HealthResponse,
+    MaintenanceRunRow,
+    ModeFilter,
+    NetworkLatencySnapshot,
+    OpsResponse,
+    OverviewKpis,
+    OverviewResponse,
+    ReportItem,
+    ReportsListResponse,
+    RiskActionResponse,
+    RiskDecisionRow,
+    RiskEventRow,
+    RiskResponse,
+    ServerHealthSnapshot,
+    StrategiesListResponse,
+    StrategyDetailResponse,
+    StrategySummary,
+    TradesResponse,
+    TradesTab,
+    WindowResultRow,
+)
+from poly_mm.config import StrategyParams, load_params
+from poly_mm.ops.diagnostics import (
+    DEFAULT_LATENCY_TARGETS,
+    collect_server_health,
+    run_network_latency_suite,
+)
+from poly_mm.risk_allocator import (
+    BetSizeMode,
+    PersistedRiskState,
+    PortfolioAllocationPlan,
+    RiskTier,
+    StrategyPerformanceMetrics,
+    evaluate_portfolio_risk,
+)
+from poly_mm.service import (
+    ServiceManifest,
+    StrategySlotSpec,
+    _resolve_unique_strategy_ids,
+    load_service_manifest,
+)
+from poly_mm.storage import TradeStore
+
+_BJ_TZ = timezone(timedelta(hours=8))
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_MANIFEST_PATH = Path("config/research/live_service_btc_hybrid_1h_har.json")
+DEFAULT_REPORTS_DIR = Path("data/reports")
+
+
+def _pkg_version() -> str:
+    try:
+        return importlib.metadata.version("poly-mm")
+    except importlib.metadata.PackageNotFoundError:
+        return "1.0.0"
+
+
+def _resolve_repo_path(raw: str | Path) -> Path:
+    path = Path(raw)
+    if path.exists() or path.is_absolute():
+        return path
+    repo_candidate = _REPO_ROOT / path
+    if repo_candidate.exists():
+        return repo_candidate
+    return path
+
+
+def _display_config_path(raw: str) -> str:
+    try:
+        rel = Path(raw).resolve().relative_to(_REPO_ROOT.resolve())
+        return str(rel)
+    except ValueError:
+        return raw
+
+
+def _format_bj(dt_utc: datetime) -> str:
+    return dt_utc.astimezone(_BJ_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _short_label_from_bj(ts_bj: str) -> str:
+    # "YYYY-MM-DD HH:MM:SS" -> "MM-DD HH:MM"
+    if len(ts_bj) >= 16:
+        return ts_bj[5:16]
+    return ts_bj
+
+
+def _connect_ro(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    return {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
+
+
+@dataclass(frozen=True, slots=True)
+class _ResolvedSlot:
+    strategy_id: str
+    label: str
+    slot: StrategySlotSpec
+    params: StrategyParams
+    mode: Literal["live", "paper"]
+    enabled: bool
+    use_binance_feed: bool
+    feed_label: str
+    symbol: str
+    interval_mins: int
+    strategy_type: str
+    config_path: str
+    base_weight_pct: float
+
+
+@dataclass
+class _DemoDataset:
+    windows: list[WindowResultRow]
+    fills: list[FillRow]
+    checkpoints: list[CheckpointRow]
+    risk_events: list[RiskEventRow]
+    maintenance_runs: list[MaintenanceRunRow]
+    latency: NetworkLatencySnapshot
+    wallet_equity_usdc: float
+
+
+def _row_to_window(row: sqlite3.Row | dict[str, Any]) -> WindowResultRow:
+    r = dict(row)
+    return WindowResultRow(
+        id=int(r["id"]),
+        settled_at_utc=str(r["settled_at_utc"]),
+        settled_at_bj=str(r["settled_at_bj"]),
+        mode=str(r["mode"]).upper(),
+        strategy_id=str(r.get("strategy_id") or ""),
+        symbol=str(r["symbol"]).upper(),
+        interval_mins=int(r["interval_mins"]),
+        condition_id=str(r["condition_id"]),
+        winner=str(r["winner"]),
+        resolution_source=str(r["resolution_source"]),
+        side_traded=str(r["side_traded"]),
+        spot_open=float(r["spot_open"]) if r.get("spot_open") is not None else None,
+        spot_close=float(r["spot_close"]) if r.get("spot_close") is not None else None,
+        up_shares=float(r["up_shares"]),
+        dn_shares=float(r["dn_shares"]),
+        merged_shares=float(r["merged_shares"]),
+        total_cost=float(r["total_cost"]),
+        total_fees=float(r["total_fees"]),
+        payout=float(r["payout"]),
+        net_pnl=float(r["net_pnl"]),
+        cumulative_pnl=float(r["cumulative_pnl"]),
+        maker_fills=int(r["maker_fills"]),
+        taker_fills=int(r["taker_fills"]),
+        flips=int(r["flips"]),
+    )
+
+
+def _row_to_fill(row: sqlite3.Row | dict[str, Any]) -> FillRow:
+    r = dict(row)
+    return FillRow(
+        id=int(r["id"]),
+        ts_utc=str(r["ts_utc"]),
+        ts_bj=str(r["ts_bj"]),
+        mode=str(r["mode"]).upper(),
+        strategy_id=str(r.get("strategy_id") or ""),
+        symbol=str(r["symbol"]).upper(),
+        interval_mins=int(r["interval_mins"]),
+        condition_id=str(r["condition_id"]),
+        order_id=str(r["order_id"]),
+        outcome=str(r["outcome"]),
+        side=str(r["side"]).upper(),
+        intent=str(r["intent"]),
+        liquidity=str(r["liquidity"]).upper(),
+        qty=float(r["qty"]),
+        price=float(r["price"]),
+        notional=float(r["notional"]),
+        fee=float(r["fee"]),
+        adverse_inflight=bool(r.get("adverse_inflight", 0)),
+        spot_mid=float(r["spot_mid"]) if r.get("spot_mid") is not None else None,
+    )
+
+
+def _row_to_checkpoint(row: sqlite3.Row | dict[str, Any]) -> CheckpointRow:
+    r = dict(row)
+    return CheckpointRow(
+        strategy_id=str(r["strategy_id"]),
+        condition_id=str(r["condition_id"]),
+        symbol=str(r["symbol"]).upper(),
+        interval_mins=int(r["interval_mins"]),
+        window_start_ns=int(r["window_start_ns"]),
+        window_end_ns=int(r["window_end_ns"]),
+        up_shares=float(r["up_shares"]),
+        dn_shares=float(r["dn_shares"]),
+        merged_shares=float(r["merged_shares"]),
+        total_cost=float(r["total_cost"]),
+        total_fees=float(r["total_fees"]),
+        side_traded=str(r.get("side_traded") or ""),
+        spot_open=float(r["spot_open"]) if r.get("spot_open") is not None else None,
+        maker_fills=int(r.get("maker_fills", 0)),
+        taker_fills=int(r.get("taker_fills", 0)),
+        flips=int(r.get("flips", 0)),
+        dominant_vwap=(
+            float(r["dominant_vwap"]) if r.get("dominant_vwap") is not None else None
+        ),
+        tp_cycles=int(r.get("tp_cycles", 0)),
+        pending_redeem_usdc=float(r.get("pending_redeem_usdc", 0.0)),
+        updated_at_utc=str(r["updated_at_utc"]),
+    )
+
+
+def _compute_metrics_from_windows(
+    windows: list[WindowResultRow],
+    *,
+    strategy_id: str,
+    label: str,
+    base_weight_pct: float,
+    mode: str = "LIVE",
+    rolling_window: int = 10,
+    since_utc: str | None = None,
+    demoted_at_utc: str | None = None,
+) -> StrategyPerformanceMetrics:
+    target_mode = mode.upper()
+    primary = [
+        w
+        for w in windows
+        if w.strategy_id == strategy_id
+        and w.mode == target_mode
+        and (w.total_cost > 1e-9 or abs(w.net_pnl) > 1e-9)
+        and (since_utc is None or w.settled_at_utc >= since_utc)
+    ]
+    trades = len(primary)
+    wins = 0
+    losses = 0
+    net_pnl = 0.0
+    total_cost = 0.0
+    peak_pnl = 0.0
+    cur_dd = 0.0
+    streak = 0
+
+    for w in primary:
+        total_cost += w.total_cost
+        net_pnl += w.net_pnl
+        if w.net_pnl > 1e-6:
+            wins += 1
+            streak = 0
+        elif w.net_pnl < -1e-6:
+            losses += 1
+            streak += 1
+        if net_pnl > peak_pnl:
+            peak_pnl = net_pnl
+        cur_dd = max(0.0, peak_pnl - net_pnl)
+
+    roll = primary[-max(1, int(rolling_window)) :] if primary else []
+    roll_trades = len(roll)
+    roll_wins = sum(1 for w in roll if w.net_pnl > 1e-6)
+    roll_losses = sum(1 for w in roll if w.net_pnl < -1e-6)
+    roll_pnl = sum(w.net_pnl for w in roll)
+    roll_cost = sum(w.total_cost for w in roll)
+
+    p_trades = p_wins = p_losses = 0
+    p_pnl = p_cost = 0.0
+    if demoted_at_utc:
+        paper_rows = [
+            w
+            for w in windows
+            if w.strategy_id == strategy_id
+            and w.mode == "PAPER"
+            and (w.total_cost > 1e-9 or abs(w.net_pnl) > 1e-9)
+            and w.settled_at_utc >= demoted_at_utc
+        ]
+        p_trades = len(paper_rows)
+        p_wins = sum(1 for w in paper_rows if w.net_pnl > 1e-6)
+        p_losses = sum(1 for w in paper_rows if w.net_pnl < -1e-6)
+        p_pnl = sum(w.net_pnl for w in paper_rows)
+        p_cost = sum(w.total_cost for w in paper_rows)
+
+    return StrategyPerformanceMetrics(
+        strategy_id=strategy_id,
+        label=label,
+        base_weight_pct=base_weight_pct,
+        trades=trades,
+        wins=wins,
+        losses=losses,
+        net_pnl=net_pnl,
+        total_cost=total_cost,
+        peak_pnl=peak_pnl,
+        drawdown_usdc=cur_dd,
+        rolling_trades=roll_trades,
+        rolling_wins=roll_wins,
+        rolling_losses=roll_losses,
+        rolling_pnl=roll_pnl,
+        rolling_cost=roll_cost,
+        consecutive_losses=streak,
+        paper_trades_since_demotion=p_trades,
+        paper_wins_since_demotion=p_wins,
+        paper_losses_since_demotion=p_losses,
+        paper_pnl_since_demotion=p_pnl,
+        paper_cost_since_demotion=p_cost,
+    )
+
+
+def _build_equity_curve(windows: list[WindowResultRow]) -> list[EquityPoint]:
+    points: list[EquityPoint] = []
+    cum_pnl = 0.0
+    live_cum = 0.0
+    paper_cum = 0.0
+    peak_pnl = 0.0
+    for w in windows:
+        pnl = float(w.net_pnl)
+        cum_pnl += pnl
+        if w.mode == "LIVE":
+            live_cum += pnl
+        else:
+            paper_cum += pnl
+        if cum_pnl > peak_pnl:
+            peak_pnl = cum_pnl
+        dd = max(0.0, peak_pnl - cum_pnl)
+        points.append(
+            EquityPoint(
+                ts_utc=w.settled_at_utc,
+                ts_bj=w.settled_at_bj,
+                label=_short_label_from_bj(w.settled_at_bj),
+                cumulative_pnl=round(cum_pnl, 4),
+                window_pnl=round(pnl, 4),
+                live_pnl=round(live_cum, 4),
+                paper_pnl=round(paper_cum, 4),
+                drawdown=round(dd, 4),
+            )
+        )
+    return points
+
+
+class ConsoleBackend:
+    """Unified read/write data layer for the Poly-MM v1.0 FastAPI console."""
+
+    def __init__(
+        self,
+        *,
+        manifest_path: str | Path = DEFAULT_MANIFEST_PATH,
+        db_path: str | Path | None = None,
+        wallet_equity_usdc: float | None = None,
+        demo_fallback: bool = True,
+        reports_dir: str | Path = DEFAULT_REPORTS_DIR,
+        service_unit: str = "poly-mm.service",
+    ) -> None:
+        self.manifest_path = _resolve_repo_path(manifest_path).resolve()
+        self.manifest: ServiceManifest = load_service_manifest(self.manifest_path)
+        self.db_path = (
+            Path(db_path) if db_path is not None else Path(self.manifest.db_path)
+        )
+        self.wallet_equity_usdc = wallet_equity_usdc
+        self.demo_fallback = demo_fallback
+        self.reports_dir = _resolve_repo_path(reports_dir)
+        self.service_unit = service_unit
+
+        self._lock = threading.Lock()
+        self._slots: list[_ResolvedSlot] = self._resolve_slots()
+        self._slot_map: dict[str, _ResolvedSlot] = {s.strategy_id: s for s in self._slots}
+        self._cached_latency: NetworkLatencySnapshot | None = None
+        self._demo_dataset: _DemoDataset | None = None
+        self._demo_risk_overrides: dict[str, PersistedRiskState] = {}
+        self._demo_risk_events: list[RiskEventRow] = []
+
+    def _resolve_slots(self) -> list[_ResolvedSlot]:
+        all_slots = list(self.manifest.strategies)
+        params_list = [load_params(slot.config) for slot in all_slots]
+        sids = _resolve_unique_strategy_ids(
+            all_slots, params_list, mode=self.manifest.mode
+        )
+
+        enabled_live_indices = [
+            idx
+            for idx, slot in enumerate(all_slots)
+            if slot.enabled and (slot.mode or self.manifest.mode) == "live"
+        ]
+        raw_bases: dict[int, float] = {}
+        for idx in enabled_live_indices:
+            slot = all_slots[idx]
+            p = params_list[idx]
+            raw_bases[idx] = float(
+                slot.allocated_budget_pct
+                or p.allocated_budget_pct
+                or (1.0 / max(1, len(enabled_live_indices)))
+            )
+        base_sum = sum(raw_bases.values()) or 1.0
+        norm_bases = {
+            idx: (b / base_sum if base_sum > 1.0 else b) for idx, b in raw_bases.items()
+        }
+
+        resolved: list[_ResolvedSlot] = []
+        for idx, (slot, p, sid) in enumerate(
+            zip(all_slots, params_list, sids, strict=True)
+        ):
+            eff_mode: Literal["live", "paper"] = slot.mode or self.manifest.mode
+            use_bn = (
+                slot.use_binance_feed
+                if slot.use_binance_feed is not None
+                else self.manifest.use_binance_feed
+            )
+            resolved.append(
+                _ResolvedSlot(
+                    strategy_id=sid.value,
+                    label=slot.label or p.strategy_label or sid.value,
+                    slot=slot,
+                    params=p,
+                    mode=eff_mode,
+                    enabled=slot.enabled,
+                    use_binance_feed=use_bn,
+                    feed_label="Polymarket + Binance" if use_bn else "Pure Polymarket",
+                    symbol=p.symbol.strip().upper().removesuffix("USDT"),
+                    interval_mins=p.interval_mins,
+                    strategy_type=p.strategy_type,
+                    config_path=_display_config_path(slot.config),
+                    base_weight_pct=round(norm_bases.get(idx, 0.0), 6),
+                )
+            )
+        return resolved
+
+    # ------------------------------------------------------------------
+    # Data source detection
+    # ------------------------------------------------------------------
+
+    def _has_real_sqlite_rows(self) -> bool:
+        if not self.db_path.exists():
+            return False
+        try:
+            conn = _connect_ro(self.db_path)
+            try:
+                if not _table_exists(conn, "window_results"):
+                    return False
+                row = conn.execute("SELECT 1 FROM window_results LIMIT 1").fetchone()
+                return row is not None
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            return False
+
+    def data_source(self) -> DataSource:
+        if self.demo_fallback and not self._has_real_sqlite_rows():
+            return "demo"
+        return "sqlite"
+
+    # ------------------------------------------------------------------
+    # Deterministic demo dataset (generated from actual ServiceManifest)
+    # ------------------------------------------------------------------
+
+    def _get_demo_dataset(self) -> _DemoDataset:
+        with self._lock:
+            if self._demo_dataset is None:
+                self._demo_dataset = self._build_demo_dataset()
+                self._demo_risk_events = list(self._demo_dataset.risk_events)
+            return self._demo_dataset
+
+    def _build_demo_dataset(self) -> _DemoDataset:
+        rng = random.Random(20260401)
+        now = datetime.now(UTC).replace(second=0, microsecond=0)
+        now = now - timedelta(minutes=now.minute % 5)
+
+        spot_anchors: dict[str, float] = {
+            "BTC": 84250.0,
+            "ETH": 2180.0,
+            "SOL": 142.5,
+        }
+
+        # (num_windows, win_pattern_bools, avg_cost, win_roi, loss_roi, maker_bias)
+        live_profiles: list[tuple[int, list[bool], float, float, float, float]] = [
+            # Strong PROFIT flagship
+            (8, [True, True, False, True, True, True, False, True], 48.0, 0.145, -0.095, 0.78),
+            # Mild SMALL_LOSS canary -> triggers SMALL_LOSS tier naturally
+            (6, [True, False, True, False, False, False], 18.0, 0.085, -0.078, 0.35),
+            # Strong PROFIT 1h HAR-MR
+            (7, [True, False, True, True, True, False, True], 42.0, 0.132, -0.088, 0.42),
+            # Solid PROFIT TWAP-15m
+            (5, [True, True, False, True, True], 24.0, 0.118, -0.082, 0.25),
+            # Solid PROFIT TWAP-1h
+            (4, [True, False, True, True], 26.0, 0.125, -0.075, 0.30),
+            # WARMUP (< min_trades_for_eval=3)
+            (2, [True, True], 22.0, 0.110, -0.080, 0.30),
+        ]
+        paper_profiles: list[tuple[int, list[bool], float, float, float, float]] = [
+            (5, [True, False, True, True, True], 20.0, 0.115, -0.085, 0.65),
+            (5, [True, True, False, False, True], 16.0, 0.105, -0.090, 0.40),
+            (4, [False, True, True, True], 15.0, 0.128, -0.092, 0.45),
+        ]
+
+        raw_events: list[tuple[datetime, _ResolvedSlot, bool, float, float, float, float]] = []
+        live_idx = 0
+        paper_idx = 0
+        for slot in self._slots:
+            if not slot.enabled:
+                continue
+            if slot.mode == "live":
+                prof = live_profiles[live_idx % len(live_profiles)]
+                live_idx += 1
+            else:
+                prof = paper_profiles[paper_idx % len(paper_profiles)]
+                paper_idx += 1
+            count, pattern, avg_cost, win_roi, loss_roi, maker_bias = prof
+            step_mins = max(15, min(slot.interval_mins, 60))
+            for k in range(count):
+                age_mins = (count - k) * step_mins + rng.randint(2, 11)
+                ts = now - timedelta(minutes=age_mins)
+                is_win = pattern[k % len(pattern)]
+                raw_events.append((ts, slot, is_win, avg_cost, win_roi, loss_roi, maker_bias))
+
+        raw_events.sort(key=lambda item: item[0])
+
+        windows: list[WindowResultRow] = []
+        fills: list[FillRow] = []
+        cum_by_mode: dict[str, float] = {"LIVE": 0.0, "PAPER": 0.0}
+        fill_id = 1
+
+        for win_idx, (ts_utc, slot, is_win, avg_cost, win_roi, loss_roi, maker_bias) in enumerate(
+            raw_events, start=1
+        ):
+            mode_up = slot.mode.upper()
+            base_spot = spot_anchors.get(slot.symbol, 100.0)
+            drift_pct = rng.uniform(-0.008, 0.008)
+            spot_open = round(base_spot * (1.0 + drift_pct), 2)
+            fav_up = (win_idx + len(slot.strategy_id)) % 2 == 0
+            side_traded = "UP" if fav_up else "DOWN"
+            winner = side_traded if is_win else ("DOWN" if fav_up else "UP")
+            close_move = rng.uniform(0.0008, 0.0038)
+            if winner == "UP":
+                spot_close = round(spot_open * (1.0 + close_move), 2)
+            else:
+                spot_close = round(spot_open * (1.0 - close_move), 2)
+
+            total_cost = round(avg_cost * rng.uniform(0.88, 1.14), 4)
+            roi = (win_roi if is_win else loss_roi) * rng.uniform(0.85, 1.15)
+            net_pnl = round(total_cost * roi, 4)
+            n_fills = 2 if total_cost < 30.0 else 3
+            maker_fills = sum(1 for _ in range(n_fills) if rng.random() < maker_bias)
+            taker_fills = n_fills - maker_fills
+            total_fees = round(taker_fills * total_cost * 0.0065 / max(1, n_fills), 4)
+            payout = round(max(0.0, total_cost + net_pnl + total_fees), 4)
+
+            entry_px = round(rng.uniform(0.56, 0.78), 2)
+            primary_shares = round(total_cost / entry_px, 2)
+            hedge_shares = round(primary_shares * rng.uniform(0.0, 0.25), 2) if maker_fills else 0.0
+            merged_shares = round(min(primary_shares, hedge_shares), 2)
+            up_shares = primary_shares if side_traded == "UP" else hedge_shares
+            dn_shares = hedge_shares if side_traded == "UP" else primary_shares
+
+            cum_by_mode[mode_up] = round(cum_by_mode[mode_up] + net_pnl, 4)
+            cond_id = f"0x{win_idx:04x}{abs(hash(slot.strategy_id)) % 0xFFFFFFFF:08x}"
+            ts_bj = _format_bj(ts_utc)
+
+            windows.append(
+                WindowResultRow(
+                    id=win_idx,
+                    settled_at_utc=ts_utc.isoformat(),
+                    settled_at_bj=ts_bj,
+                    mode=mode_up,
+                    strategy_id=slot.strategy_id,
+                    symbol=slot.symbol,
+                    interval_mins=slot.interval_mins,
+                    condition_id=cond_id,
+                    winner=winner,
+                    resolution_source="polymarket_clob",
+                    side_traded=side_traded,
+                    spot_open=spot_open,
+                    spot_close=spot_close,
+                    up_shares=up_shares,
+                    dn_shares=dn_shares,
+                    merged_shares=merged_shares,
+                    total_cost=total_cost,
+                    total_fees=total_fees,
+                    payout=payout,
+                    net_pnl=net_pnl,
+                    cumulative_pnl=cum_by_mode[mode_up],
+                    maker_fills=maker_fills,
+                    taker_fills=taker_fills,
+                    flips=1 if (hedge_shares > 0 and not is_win) else 0,
+                )
+            )
+
+            # Generate matching FillRow records
+            remaining_maker = maker_fills
+            per_fill_cost = total_cost / n_fills
+            for f_idx in range(n_fills):
+                is_maker = remaining_maker > 0
+                if is_maker:
+                    remaining_maker -= 1
+                liq = "MAKER" if is_maker else "TAKER"
+                f_ts = ts_utc - timedelta(
+                    seconds=max(15, int(slot.interval_mins * 35) - f_idx * 45)
+                )
+                f_price = round(min(0.95, max(0.05, entry_px + (f_idx - 1) * 0.01)), 3)
+                f_qty = round(per_fill_cost / f_price, 2)
+                f_fee = 0.0 if is_maker else round(total_fees / max(1, taker_fills), 4)
+                f_notional = round(f_qty * f_price + f_fee, 4)
+                f_outcome = (
+                    side_traded
+                    if f_idx < n_fills - 1 or hedge_shares <= 0
+                    else ("DOWN" if side_traded == "UP" else "UP")
+                )
+                f_intent = (
+                    "BUILD"
+                    if f_idx == 0
+                    else ("HEDGE" if f_outcome != side_traded else "ADD")
+                )
+                fills.append(
+                    FillRow(
+                        id=fill_id,
+                        ts_utc=f_ts.isoformat(),
+                        ts_bj=_format_bj(f_ts),
+                        mode=mode_up,
+                        strategy_id=slot.strategy_id,
+                        symbol=slot.symbol,
+                        interval_mins=slot.interval_mins,
+                        condition_id=cond_id,
+                        order_id=f"ord-{win_idx:04d}-{f_idx + 1}",
+                        outcome=f_outcome,
+                        side="BUY",
+                        intent=f_intent,
+                        liquidity=liq,
+                        qty=f_qty,
+                        price=f_price,
+                        notional=f_notional,
+                        fee=f_fee,
+                        adverse_inflight=False,
+                        spot_mid=round((spot_open + spot_close) / 2.0, 2),
+                    )
+                )
+                fill_id += 1
+
+        # Two realistic live open checkpoints
+        live_slots = [s for s in self._slots if s.enabled and s.mode == "live"]
+        ckpt_targets = live_slots[:2] if len(live_slots) >= 2 else self._slots[:2]
+        checkpoints: list[CheckpointRow] = []
+        for c_idx, slot in enumerate(ckpt_targets):
+            win_dur_ns = slot.interval_mins * 60 * 1_000_000_000
+            start_dt = now - timedelta(minutes=max(2, slot.interval_mins // 3))
+            start_ns = int(start_dt.timestamp() * 1_000_000_000)
+            spot_open = spot_anchors.get(slot.symbol, 84250.0)
+            is_up = c_idx % 2 == 0
+            ckpt_cid = (
+                f"0xliveckpt{c_idx + 1:02d}{abs(hash(slot.strategy_id)) % 0xFFFF:04x}"
+            )
+            checkpoints.append(
+                CheckpointRow(
+                    strategy_id=slot.strategy_id,
+                    condition_id=ckpt_cid,
+                    symbol=slot.symbol,
+                    interval_mins=slot.interval_mins,
+                    window_start_ns=start_ns,
+                    window_end_ns=start_ns + win_dur_ns,
+                    up_shares=38.5 if is_up else 6.0,
+                    dn_shares=6.0 if is_up else 32.0,
+                    merged_shares=6.0,
+                    total_cost=28.40 if is_up else 22.85,
+                    total_fees=0.12 if is_up else 0.18,
+                    side_traded="UP" if is_up else "DOWN",
+                    spot_open=spot_open,
+                    maker_fills=2 if is_up else 1,
+                    taker_fills=1 if is_up else 2,
+                    flips=0,
+                    dominant_vwap=0.64 if is_up else 0.67,
+                    tp_cycles=1 if is_up else 0,
+                    pending_redeem_usdc=6.0,
+                    updated_at_utc=now.isoformat(),
+                )
+            )
+
+        # Sample historical risk tier events
+        risk_events: list[RiskEventRow] = []
+        event_specs = [
+            (0, None, "WARMUP", 0.12, "PERCENTAGE", "initial_warmup_allocation", 982.5, 0.0, 0),
+            (0, "WARMUP", "PROFIT", 0.38, "PERCENTAGE", "promoted_to_profit_tier", 1012.4, 18.2, 4),
+            (2, "WARMUP", "PROFIT", 0.30, "PERCENTAGE", "promoted_to_profit_tier", 1025.0, 14.6, 4),
+            (
+                1,
+                "WARMUP",
+                "SMALL_LOSS",
+                0.06,
+                "MIN_FLOOR",
+                "rolling_roi_below_threshold",
+                1018.2,
+                -2.1,
+                5,
+            ),
+            (3, "WARMUP", "PROFIT", 0.09, "PERCENTAGE", "promoted_to_profit_tier", 1034.8, 7.4, 3),
+        ]
+        ev_id = 1
+        for slot_i, prev_t, new_t, pct, bmode, reason, eq, pnl, tr in event_specs:
+            if not live_slots:
+                break
+            target_slot = live_slots[slot_i % len(live_slots)]
+            ev_ts = now - timedelta(hours=18 - ev_id * 3)
+            risk_events.append(
+                RiskEventRow(
+                    id=ev_id,
+                    ts_utc=ev_ts.isoformat(),
+                    ts_bj=_format_bj(ev_ts),
+                    strategy_id=target_slot.strategy_id,
+                    prev_tier=prev_t,
+                    new_tier=new_t,
+                    allocated_budget_pct=pct,
+                    bet_size_mode=bmode,
+                    reason=reason,
+                    wallet_equity_usdc=eq,
+                    net_pnl=pnl,
+                    trades=tr,
+                )
+            )
+            ev_id += 1
+        risk_events.reverse()
+
+        # 5 realistic daily maintenance runs (06:00 BJ over past 5 days)
+        maintenance_runs: list[MaintenanceRunRow] = []
+        base_bj_today = now.astimezone(_BJ_TZ).replace(hour=6, minute=0, second=0, microsecond=0)
+        for day_offset in range(5):
+            run_bj = base_bj_today - timedelta(days=day_offset)
+            run_utc = run_bj.astimezone(UTC)
+            wallet_before = round(1000.0 + (4 - day_offset) * 14.5, 2)
+            redeemed_usdc = round(12.4 + (day_offset % 3) * 6.8, 2)
+            wallet_after = round(wallet_before + redeemed_usdc, 2)
+            maintenance_runs.append(
+                MaintenanceRunRow(
+                    id=5 - day_offset,
+                    ts_utc=run_utc.isoformat(),
+                    ts_bj=run_bj.strftime("%Y-%m-%d %H:%M:%S"),
+                    trigger="scheduled_daily_0600" if day_offset > 0 else "scheduled_daily_0600",
+                    ok=True,
+                    duration_sec=round(11.4 + day_offset * 0.9, 2),
+                    wallet_before_usdc=wallet_before,
+                    wallet_after_usdc=wallet_after,
+                    redeemed_count=2 + (day_offset % 3),
+                    redeemed_usdc=redeemed_usdc,
+                    tape_pruned=18400 + day_offset * 1250,
+                    backup_path=f"/var/lib/poly-mm/backups/trades_{run_bj.strftime('%Y%m%d')}.db",
+                    env_grade="A",
+                    env_score=96 - (day_offset % 2),
+                )
+            )
+
+        # Realistic sample latency snapshot
+        sample_ttfb = [42.5, 38.2, 68.4, 54.0, 29.8, 118.6]
+        endpoints: list[EndpointLatencySnapshot] = []
+        for idx, (name, url) in enumerate(DEFAULT_LATENCY_TARGETS):
+            p50 = sample_ttfb[idx % len(sample_ttfb)]
+            endpoints.append(
+                EndpointLatencySnapshot(
+                    name=name,
+                    url=url,
+                    samples=3,
+                    successes=3,
+                    tcp_p50_ms=round(p50 * 0.32, 2),
+                    tls_p50_ms=round(p50 * 0.48, 2),
+                    ttfb_min_ms=round(p50 * 0.88, 2),
+                    ttfb_p50_ms=p50,
+                    ttfb_p95_ms=round(p50 * 1.18, 2),
+                    ttfb_max_ms=round(p50 * 1.24, 2),
+                    jitter_ms=round(p50 * 0.09, 2),
+                    http_status=200,
+                    clock_skew_ms=11.4 if "Binance" in name else None,
+                    error=None,
+                    ok_rate=1.0,
+                )
+            )
+        sample_latency = NetworkLatencySnapshot(
+            timestamp_utc=now.isoformat(),
+            proxy_url=None,
+            clock_skew_ms=11.4,
+            clock_source="Binance Spot /time",
+            endpoints=endpoints,
+        )
+
+        return _DemoDataset(
+            windows=windows,
+            fills=fills,
+            checkpoints=checkpoints,
+            risk_events=risk_events,
+            maintenance_runs=maintenance_runs,
+            latency=sample_latency,
+            wallet_equity_usdc=self.wallet_equity_usdc or 1000.0,
+        )
+
+    # ------------------------------------------------------------------
+    # SQLite read helpers
+    # ------------------------------------------------------------------
+
+    def _query_windows_sqlite(
+        self,
+        *,
+        mode: str | None = None,
+        strategy_id: str | None = None,
+    ) -> list[WindowResultRow]:
+        if not self.db_path.exists():
+            return []
+        conn = _connect_ro(self.db_path)
+        try:
+            if not _table_exists(conn, "window_results"):
+                return []
+            cols = _table_columns(conn, "window_results")
+            clauses: list[str] = []
+            args: list[Any] = []
+            if mode and mode != "ALL":
+                clauses.append("mode = ?")
+                args.append(mode.upper())
+            if strategy_id and "strategy_id" in cols:
+                clauses.append("strategy_id = ?")
+                args.append(strategy_id)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            rows = conn.execute(
+                f"SELECT * FROM window_results {where} ORDER BY id ASC",
+                tuple(args),
+            ).fetchall()
+            return [_row_to_window(r) for r in rows]
+        finally:
+            conn.close()
+
+    def _query_fills_sqlite(
+        self,
+        *,
+        mode: str | None = None,
+        strategy_id: str | None = None,
+        limit: int | None = None,
+        descending: bool = False,
+    ) -> list[FillRow]:
+        if not self.db_path.exists():
+            return []
+        conn = _connect_ro(self.db_path)
+        try:
+            if not _table_exists(conn, "fills"):
+                return []
+            cols = _table_columns(conn, "fills")
+            clauses: list[str] = []
+            args: list[Any] = []
+            if mode and mode != "ALL":
+                clauses.append("mode = ?")
+                args.append(mode.upper())
+            if strategy_id and "strategy_id" in cols:
+                clauses.append("strategy_id = ?")
+                args.append(strategy_id)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            order = "DESC" if descending else "ASC"
+            lim_sql = ""
+            if limit is not None:
+                lim_sql = " LIMIT ?"
+                args.append(max(1, int(limit)))
+            rows = conn.execute(
+                f"SELECT * FROM fills {where} ORDER BY id {order}{lim_sql}",
+                tuple(args),
+            ).fetchall()
+            return [_row_to_fill(r) for r in rows]
+        finally:
+            conn.close()
+
+    def _query_fill_counts_sqlite(self, mode: ModeFilter) -> tuple[int, int, int]:
+        if not self.db_path.exists():
+            return (0, 0, 0)
+        conn = _connect_ro(self.db_path)
+        try:
+            if not _table_exists(conn, "fills"):
+                return (0, 0, 0)
+            where = "WHERE mode = ?" if mode != "ALL" else ""
+            args = (mode,) if mode != "ALL" else ()
+            row = conn.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS total_fills,
+                    COALESCE(SUM(CASE WHEN UPPER(liquidity) = 'MAKER' THEN 1 ELSE 0 END), 0)
+                        AS maker_fills,
+                    COALESCE(SUM(CASE WHEN UPPER(liquidity) = 'TAKER' THEN 1 ELSE 0 END), 0)
+                        AS taker_fills
+                FROM fills {where}
+                """,
+                args,
+            ).fetchone()
+            if row is None:
+                return (0, 0, 0)
+            return (
+                int(row["total_fills"] or 0),
+                int(row["maker_fills"] or 0),
+                int(row["taker_fills"] or 0),
+            )
+        finally:
+            conn.close()
+
+    def _query_risk_events_sqlite(self, limit: int = 50) -> list[RiskEventRow]:
+        if not self.db_path.exists():
+            return []
+        conn = _connect_ro(self.db_path)
+        try:
+            if not _table_exists(conn, "risk_tier_events"):
+                return []
+            rows = conn.execute(
+                """
+                SELECT id, ts_utc, ts_bj, strategy_id, prev_tier, new_tier,
+                       allocated_budget_pct, bet_size_mode, reason,
+                       wallet_equity_usdc, net_pnl, trades
+                FROM risk_tier_events
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+            return [
+                RiskEventRow(
+                    id=int(r["id"]),
+                    ts_utc=str(r["ts_utc"]),
+                    ts_bj=str(r["ts_bj"]),
+                    strategy_id=str(r["strategy_id"]),
+                    prev_tier=str(r["prev_tier"]) if r["prev_tier"] is not None else None,
+                    new_tier=str(r["new_tier"]),
+                    allocated_budget_pct=float(r["allocated_budget_pct"]),
+                    bet_size_mode=str(r["bet_size_mode"]),
+                    reason=str(r["reason"]),
+                    wallet_equity_usdc=(
+                        float(r["wallet_equity_usdc"])
+                        if r["wallet_equity_usdc"] is not None
+                        else None
+                    ),
+                    net_pnl=float(r["net_pnl"]) if r["net_pnl"] is not None else None,
+                    trades=int(r["trades"]) if r["trades"] is not None else None,
+                )
+                for r in rows
+            ]
+        finally:
+            conn.close()
+
+    def _query_maintenance_runs_sqlite(self, limit: int = 20) -> list[MaintenanceRunRow]:
+        if not self.db_path.exists():
+            return []
+        conn = _connect_ro(self.db_path)
+        try:
+            if not _table_exists(conn, "maintenance_runs"):
+                return []
+            rows = conn.execute(
+                """
+                SELECT id, ts_utc, ts_bj, trigger, ok, duration_sec,
+                       wallet_before_usdc, wallet_after_usdc,
+                       redeemed_count, redeemed_usdc, tape_pruned,
+                       backup_path, env_grade, env_score
+                FROM maintenance_runs
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+            return [
+                MaintenanceRunRow(
+                    id=int(r["id"]),
+                    ts_utc=str(r["ts_utc"]),
+                    ts_bj=str(r["ts_bj"]),
+                    trigger=str(r["trigger"]),
+                    ok=bool(r["ok"]),
+                    duration_sec=float(r["duration_sec"]),
+                    wallet_before_usdc=(
+                        float(r["wallet_before_usdc"])
+                        if r["wallet_before_usdc"] is not None
+                        else None
+                    ),
+                    wallet_after_usdc=(
+                        float(r["wallet_after_usdc"])
+                        if r["wallet_after_usdc"] is not None
+                        else None
+                    ),
+                    redeemed_count=int(r["redeemed_count"]),
+                    redeemed_usdc=float(r["redeemed_usdc"]),
+                    tape_pruned=int(r["tape_pruned"]),
+                    backup_path=(
+                        str(r["backup_path"]) if r["backup_path"] is not None else None
+                    ),
+                    env_grade=str(r["env_grade"]) if r["env_grade"] is not None else None,
+                    env_score=int(r["env_score"]) if r["env_score"] is not None else None,
+                )
+                for r in rows
+            ]
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # Portfolio risk & strategy aggregation (shared across sqlite & demo)
+    # ------------------------------------------------------------------
+
+    def _evaluate_risk_plan(
+        self,
+        *,
+        source: DataSource,
+        all_windows: list[WindowResultRow],
+    ) -> PortfolioAllocationPlan:
+        live_slots = [s for s in self._slots if s.enabled and s.mode == "live"]
+        if source == "demo":
+            with self._lock:
+                prev_states = dict(self._demo_risk_overrides)
+            wallet_eq = self._get_demo_dataset().wallet_equity_usdc
+            metrics_list = [
+                _compute_metrics_from_windows(
+                    all_windows,
+                    strategy_id=s.strategy_id,
+                    label=s.label,
+                    base_weight_pct=s.base_weight_pct,
+                    mode="LIVE",
+                    rolling_window=self.manifest.portfolio_risk.rolling_window_trades,
+                    since_utc=(
+                        prev_states[s.strategy_id].evaluation_epoch_utc
+                        if s.strategy_id in prev_states
+                        else None
+                    ),
+                    demoted_at_utc=(
+                        prev_states[s.strategy_id].demoted_at_utc
+                        if s.strategy_id in prev_states
+                        else None
+                    ),
+                )
+                for s in live_slots
+            ]
+        else:
+            prev_states = (
+                TradeStore.query_strategy_risk_states(self.db_path)
+                if self.db_path.exists()
+                else {}
+            )
+            wallet_eq = self.wallet_equity_usdc
+            metrics_list = [
+                TradeStore.build_strategy_performance_metrics(
+                    self.db_path,
+                    strategy_id=s.strategy_id,
+                    label=s.label,
+                    base_weight_pct=s.base_weight_pct,
+                    rolling_window=self.manifest.portfolio_risk.rolling_window_trades,
+                    since_utc=(
+                        prev_states[s.strategy_id].evaluation_epoch_utc
+                        if s.strategy_id in prev_states
+                        else None
+                    ),
+                    demoted_at_utc=(
+                        prev_states[s.strategy_id].demoted_at_utc
+                        if s.strategy_id in prev_states
+                        else None
+                    ),
+                )
+                for s in live_slots
+            ]
+
+        return evaluate_portfolio_risk(
+            metrics_list,
+            previous_states=prev_states,
+            wallet_equity_usdc=wallet_eq,
+            config=self.manifest.portfolio_risk,
+        )
+
+    def _build_strategy_summaries(
+        self,
+        *,
+        plan: PortfolioAllocationPlan,
+        all_windows: list[WindowResultRow],
+    ) -> list[StrategySummary]:
+        merged_by_key: dict[tuple[str, str], float] = {}
+        for w in all_windows:
+            key = (w.strategy_id, w.mode)
+            merged_by_key[key] = merged_by_key.get(key, 0.0) + w.merged_shares
+
+        summaries: list[StrategySummary] = []
+        for s in self._slots:
+            if s.mode == "live" and s.strategy_id in plan.decisions:
+                dec = plan.decisions[s.strategy_id]
+                m = dec.metrics
+                summaries.append(
+                    StrategySummary(
+                        strategy_id=s.strategy_id,
+                        label=s.label,
+                        strategy_type=s.strategy_type,
+                        mode=s.mode,
+                        enabled=s.enabled,
+                        symbol=s.symbol,
+                        interval_mins=s.interval_mins,
+                        use_binance_feed=s.use_binance_feed,
+                        feed_label=s.feed_label,
+                        config_path=s.config_path,
+                        base_weight_pct=round(dec.base_weight_pct, 6),
+                        allocated_budget_pct=round(dec.allocated_budget_pct, 6),
+                        allocated_budget_usdc=(
+                            round(dec.allocated_budget_usdc, 2)
+                            if dec.allocated_budget_usdc is not None
+                            else None
+                        ),
+                        tier=dec.tier.value,
+                        bet_size_mode=dec.bet_size_mode.value,
+                        risk_scale=round(dec.risk_scale, 4),
+                        perf_score=round(dec.perf_score, 4),
+                        trades=m.trades,
+                        wins=m.wins,
+                        losses=m.losses,
+                        win_rate_pct=round(m.win_rate * 100.0, 2),
+                        net_pnl=round(m.net_pnl, 4),
+                        roi_pct=round(m.roi * 100.0, 2),
+                        rolling_pnl=round(m.rolling_pnl, 4),
+                        rolling_roi_pct=round(m.rolling_roi * 100.0, 2),
+                        drawdown_usdc=round(m.drawdown_usdc, 4),
+                        consecutive_losses=m.consecutive_losses,
+                        merged_shares=round(merged_by_key.get((s.strategy_id, "LIVE"), 0.0), 2),
+                        reason=dec.reason,
+                        demoted_to_paper=dec.demoted_to_paper,
+                    )
+                )
+            else:
+                target_mode = s.mode.upper()
+                m = _compute_metrics_from_windows(
+                    all_windows,
+                    strategy_id=s.strategy_id,
+                    label=s.label,
+                    base_weight_pct=0.0,
+                    mode=target_mode,
+                    rolling_window=self.manifest.portfolio_risk.rolling_window_trades,
+                )
+                summaries.append(
+                    StrategySummary(
+                        strategy_id=s.strategy_id,
+                        label=s.label,
+                        strategy_type=s.strategy_type,
+                        mode=s.mode,
+                        enabled=s.enabled,
+                        symbol=s.symbol,
+                        interval_mins=s.interval_mins,
+                        use_binance_feed=s.use_binance_feed,
+                        feed_label=s.feed_label,
+                        config_path=s.config_path,
+                        base_weight_pct=0.0,
+                        allocated_budget_pct=0.0,
+                        allocated_budget_usdc=None,
+                        tier="PAPER" if s.mode == "paper" else "DISABLED",
+                        bet_size_mode=BetSizeMode.PAPER_ONLY.value,
+                        risk_scale=0.0,
+                        perf_score=0.0,
+                        trades=m.trades,
+                        wins=m.wins,
+                        losses=m.losses,
+                        win_rate_pct=round(m.win_rate * 100.0, 2),
+                        net_pnl=round(m.net_pnl, 4),
+                        roi_pct=round(m.roi * 100.0, 2),
+                        rolling_pnl=round(m.rolling_pnl, 4),
+                        rolling_roi_pct=round(m.rolling_roi * 100.0, 2),
+                        drawdown_usdc=round(m.drawdown_usdc, 4),
+                        consecutive_losses=m.consecutive_losses,
+                        merged_shares=round(
+                            merged_by_key.get((s.strategy_id, target_mode), 0.0), 2
+                        ),
+                        reason="paper_shadow_strategy" if s.mode == "paper" else "disabled",
+                        demoted_to_paper=False,
+                    )
+                )
+        return summaries
+
+    # ------------------------------------------------------------------
+    # Public API endpoint handlers
+    # ------------------------------------------------------------------
+
+    def get_health(self) -> HealthResponse:
+        source = self.data_source()
+        return HealthResponse(
+            status="ok",
+            version=_pkg_version(),
+            service_name=self.manifest.service_name,
+            data_source=source,
+            db_path=str(self.db_path),
+            db_exists=self.db_path.exists(),
+            manifest_path=str(self.manifest_path),
+            timestamp_utc=datetime.now(UTC).isoformat(),
+        )
+
+    def get_overview(self, mode: ModeFilter = "ALL") -> OverviewResponse:
+        source = self.data_source()
+        if source == "demo":
+            demo = self._get_demo_dataset()
+            all_windows = demo.windows
+            all_fills = demo.fills
+            checkpoints = demo.checkpoints
+        else:
+            all_windows = self._query_windows_sqlite()
+            all_fills = []
+            checkpoints = [
+                _row_to_checkpoint(r)
+                for r in TradeStore.query_open_position_checkpoints(self.db_path)
+            ]
+
+        plan = self._evaluate_risk_plan(source=source, all_windows=all_windows)
+        all_strategies = self._build_strategy_summaries(plan=plan, all_windows=all_windows)
+
+        live_net_pnl = sum(w.net_pnl for w in all_windows if w.mode == "LIVE")
+        paper_net_pnl = sum(w.net_pnl for w in all_windows if w.mode == "PAPER")
+        filtered_windows = (
+            all_windows if mode == "ALL" else [w for w in all_windows if w.mode == mode]
+        )
+
+        total_windows = len(filtered_windows)
+        traded_windows = sum(
+            1 for w in filtered_windows if w.total_cost > 1e-9 or abs(w.net_pnl) > 1e-9
+        )
+        wins = sum(1 for w in filtered_windows if w.net_pnl > 1e-6)
+        losses = sum(1 for w in filtered_windows if w.net_pnl < -1e-6)
+        net_pnl = sum(w.net_pnl for w in filtered_windows)
+        total_volume = sum(w.total_cost for w in filtered_windows)
+        total_fees = sum(w.total_fees for w in filtered_windows)
+        merged_shares = sum(w.merged_shares for w in filtered_windows)
+
+        gross_profit = sum(w.net_pnl for w in filtered_windows if w.net_pnl > 1e-6)
+        gross_loss = sum(-w.net_pnl for w in filtered_windows if w.net_pnl < -1e-6)
+        profit_factor = round(gross_profit / gross_loss, 2) if gross_loss > 1e-9 else None
+
+        if source == "demo":
+            filtered_fills = (
+                all_fills if mode == "ALL" else [f for f in all_fills if f.mode == mode]
+            )
+            total_fills = len(filtered_fills)
+            maker_fills = sum(1 for f in filtered_fills if f.liquidity == "MAKER")
+            taker_fills = sum(1 for f in filtered_fills if f.liquidity == "TAKER")
+        else:
+            total_fills, maker_fills, taker_fills = self._query_fill_counts_sqlite(mode)
+            if total_fills == 0 and filtered_windows:
+                maker_fills = sum(w.maker_fills for w in filtered_windows)
+                taker_fills = sum(w.taker_fills for w in filtered_windows)
+                total_fills = maker_fills + taker_fills
+
+        roi_pct = round((net_pnl / total_volume) * 100.0, 2) if total_volume > 1e-9 else 0.0
+        decided = wins + losses
+        win_rate_pct = round((wins / decided) * 100.0, 2) if decided > 0 else 0.0
+        maker_ratio_pct = round((maker_fills / total_fills) * 100.0, 2) if total_fills > 0 else 0.0
+
+        live_count = sum(1 for s in self._slots if s.enabled and s.mode == "live")
+        paper_count = sum(1 for s in self._slots if s.enabled and s.mode == "paper")
+
+        filtered_strategies = (
+            all_strategies
+            if mode == "ALL"
+            else [s for s in all_strategies if s.mode.upper() == mode]
+        )
+
+        kpis = OverviewKpis(
+            net_pnl=round(net_pnl, 4),
+            live_net_pnl=round(live_net_pnl, 4),
+            paper_net_pnl=round(paper_net_pnl, 4),
+            roi_pct=roi_pct,
+            win_rate_pct=win_rate_pct,
+            profit_factor=profit_factor,
+            total_windows=total_windows,
+            traded_windows=traded_windows,
+            wins=wins,
+            losses=losses,
+            total_volume=round(total_volume, 4),
+            total_fees=round(total_fees, 4),
+            merged_shares=round(merged_shares, 2),
+            total_fills=total_fills,
+            maker_fills=maker_fills,
+            taker_fills=taker_fills,
+            maker_ratio_pct=maker_ratio_pct,
+            live_strategy_count=live_count,
+            paper_strategy_count=paper_count,
+            open_checkpoints=len(checkpoints),
+            wallet_equity_usdc=(
+                round(plan.wallet_equity_usdc, 2)
+                if plan.wallet_equity_usdc is not None
+                else None
+            ),
+            allocated_pct=round(plan.total_allocated_pct * 100.0, 2),
+            idle_cash_pct=round(plan.idle_cash_pct * 100.0, 2),
+        )
+
+        equity_curve = _build_equity_curve(filtered_windows)
+        recent_windows = list(reversed(filtered_windows[-20:]))
+
+        return OverviewResponse(
+            data_source=source,
+            service_name=self.manifest.service_name,
+            mode_filter=mode,
+            generated_at_utc=datetime.now(UTC).isoformat(),
+            kpis=kpis,
+            equity_curve=equity_curve,
+            strategies=filtered_strategies,
+            recent_windows=recent_windows,
+            open_checkpoints=checkpoints,
+        )
+
+    def get_strategies(self) -> StrategiesListResponse:
+        source = self.data_source()
+        all_windows = (
+            self._get_demo_dataset().windows
+            if source == "demo"
+            else self._query_windows_sqlite()
+        )
+        plan = self._evaluate_risk_plan(source=source, all_windows=all_windows)
+        strategies = self._build_strategy_summaries(plan=plan, all_windows=all_windows)
+        live_count = sum(1 for s in strategies if s.mode == "live")
+        paper_count = sum(1 for s in strategies if s.mode == "paper")
+        return StrategiesListResponse(
+            data_source=source,
+            service_name=self.manifest.service_name,
+            total=len(strategies),
+            live_count=live_count,
+            paper_count=paper_count,
+            strategies=strategies,
+        )
+
+    def get_strategy_detail(self, strategy_id: str) -> StrategyDetailResponse:
+        slot = self._slot_map.get(strategy_id)
+        if slot is None:
+            raise KeyError(strategy_id)
+
+        source = self.data_source()
+        if source == "demo":
+            demo = self._get_demo_dataset()
+            all_windows = demo.windows
+            strat_windows = [w for w in demo.windows if w.strategy_id == strategy_id]
+            strat_fills = [f for f in demo.fills if f.strategy_id == strategy_id]
+            recent_fills = list(reversed(strat_fills[-50:]))
+        else:
+            all_windows = self._query_windows_sqlite()
+            strat_windows = [w for w in all_windows if w.strategy_id == strategy_id]
+            recent_fills = self._query_fills_sqlite(
+                strategy_id=strategy_id, limit=50, descending=True
+            )
+
+        plan = self._evaluate_risk_plan(source=source, all_windows=all_windows)
+        summaries = self._build_strategy_summaries(plan=plan, all_windows=all_windows)
+        summary = next(s for s in summaries if s.strategy_id == strategy_id)
+
+        return StrategyDetailResponse(
+            data_source=source,
+            strategy=summary,
+            params=slot.params.model_dump(mode="json"),
+            equity_curve=_build_equity_curve(strat_windows),
+            recent_windows=list(reversed(strat_windows[-50:])),
+            recent_fills=recent_fills,
+        )
+
+    def get_trades(
+        self,
+        *,
+        tab: TradesTab = "windows",
+        mode: ModeFilter = "ALL",
+        strategy_id: str = "",
+        symbol: str = "",
+        q: str = "",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> TradesResponse:
+        source = self.data_source()
+        safe_limit = max(1, min(500, int(limit)))
+        safe_offset = max(0, int(offset))
+        sid_filter = strategy_id.strip()
+        sym_filter = symbol.strip().upper().removesuffix("USDT")
+        q_filter = q.strip().lower()
+
+        if source == "demo":
+            demo = self._get_demo_dataset()
+            if tab == "windows":
+                rows_w = list(reversed(demo.windows))
+                if mode != "ALL":
+                    rows_w = [w for w in rows_w if w.mode == mode]
+                if sid_filter:
+                    rows_w = [w for w in rows_w if w.strategy_id == sid_filter]
+                if sym_filter:
+                    rows_w = [w for w in rows_w if w.symbol == sym_filter]
+                if q_filter:
+                    rows_w = [
+                        w
+                        for w in rows_w
+                        if q_filter in w.strategy_id.lower()
+                        or q_filter in w.symbol.lower()
+                        or q_filter in w.condition_id.lower()
+                        or q_filter in w.side_traded.lower()
+                        or q_filter in w.winner.lower()
+                    ]
+                total = len(rows_w)
+                page_w = rows_w[safe_offset : safe_offset + safe_limit]
+                return TradesResponse(
+                    data_source=source,
+                    tab=tab,
+                    total=total,
+                    limit=safe_limit,
+                    offset=safe_offset,
+                    windows=page_w,
+                    fills=[],
+                )
+
+            rows_f = list(reversed(demo.fills))
+            if mode != "ALL":
+                rows_f = [f for f in rows_f if f.mode == mode]
+            if sid_filter:
+                rows_f = [f for f in rows_f if f.strategy_id == sid_filter]
+            if sym_filter:
+                rows_f = [f for f in rows_f if f.symbol == sym_filter]
+            if q_filter:
+                rows_f = [
+                    f
+                    for f in rows_f
+                    if q_filter in f.strategy_id.lower()
+                    or q_filter in f.symbol.lower()
+                    or q_filter in f.condition_id.lower()
+                    or q_filter in f.order_id.lower()
+                    or q_filter in f.outcome.lower()
+                    or q_filter in f.intent.lower()
+                    or q_filter in f.liquidity.lower()
+                ]
+            total = len(rows_f)
+            page_f = rows_f[safe_offset : safe_offset + safe_limit]
+            return TradesResponse(
+                data_source=source,
+                tab=tab,
+                total=total,
+                limit=safe_limit,
+                offset=safe_offset,
+                windows=[],
+                fills=page_f,
+            )
+
+        # SQLite mode
+        if not self.db_path.exists():
+            return TradesResponse(
+                data_source=source,
+                tab=tab,
+                total=0,
+                limit=safe_limit,
+                offset=safe_offset,
+                windows=[],
+                fills=[],
+            )
+
+        table = "window_results" if tab == "windows" else "fills"
+        conn = _connect_ro(self.db_path)
+        try:
+            if not _table_exists(conn, table):
+                return TradesResponse(
+                    data_source=source,
+                    tab=tab,
+                    total=0,
+                    limit=safe_limit,
+                    offset=safe_offset,
+                    windows=[],
+                    fills=[],
+                )
+            cols = _table_columns(conn, table)
+            clauses: list[str] = []
+            args: list[Any] = []
+            if mode != "ALL":
+                clauses.append("mode = ?")
+                args.append(mode)
+            if sid_filter and "strategy_id" in cols:
+                clauses.append("strategy_id = ?")
+                args.append(sid_filter)
+            if sym_filter:
+                clauses.append("UPPER(symbol) = ?")
+                args.append(sym_filter)
+            if q_filter:
+                like = f"%{q_filter}%"
+                if tab == "windows":
+                    search_cols = [
+                        c
+                        for c in (
+                            "strategy_id",
+                            "symbol",
+                            "condition_id",
+                            "side_traded",
+                            "winner",
+                        )
+                        if c in cols
+                    ]
+                else:
+                    search_cols = [
+                        c
+                        for c in (
+                            "strategy_id",
+                            "symbol",
+                            "condition_id",
+                            "order_id",
+                            "outcome",
+                            "intent",
+                            "liquidity",
+                        )
+                        if c in cols
+                    ]
+                if search_cols:
+                    or_expr = " OR ".join(f"LOWER({c}) LIKE ?" for c in search_cols)
+                    clauses.append(f"({or_expr})")
+                    args.extend([like] * len(search_cols))
+
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            total_row = conn.execute(
+                f"SELECT COUNT(*) FROM {table} {where}", tuple(args)
+            ).fetchone()
+            total = int(total_row[0]) if total_row else 0
+
+            page_rows = conn.execute(
+                f"SELECT * FROM {table} {where} ORDER BY id DESC LIMIT ? OFFSET ?",
+                (*args, safe_limit, safe_offset),
+            ).fetchall()
+
+            if tab == "windows":
+                return TradesResponse(
+                    data_source=source,
+                    tab=tab,
+                    total=total,
+                    limit=safe_limit,
+                    offset=safe_offset,
+                    windows=[_row_to_window(r) for r in page_rows],
+                    fills=[],
+                )
+            return TradesResponse(
+                data_source=source,
+                tab=tab,
+                total=total,
+                limit=safe_limit,
+                offset=safe_offset,
+                windows=[],
+                fills=[_row_to_fill(r) for r in page_rows],
+            )
+        finally:
+            conn.close()
+
+    def get_checkpoints(self) -> CheckpointsResponse:
+        source = self.data_source()
+        if source == "demo":
+            checkpoints = list(self._get_demo_dataset().checkpoints)
+        else:
+            checkpoints = [
+                _row_to_checkpoint(r)
+                for r in TradeStore.query_open_position_checkpoints(self.db_path)
+            ]
+        return CheckpointsResponse(
+            data_source=source,
+            count=len(checkpoints),
+            checkpoints=checkpoints,
+        )
+
+    def get_risk(self) -> RiskResponse:
+        source = self.data_source()
+        if source == "demo":
+            demo = self._get_demo_dataset()
+            all_windows = demo.windows
+            with self._lock:
+                events = list(self._demo_risk_events[:50])
+        else:
+            all_windows = self._query_windows_sqlite()
+            events = self._query_risk_events_sqlite(limit=50)
+
+        plan = self._evaluate_risk_plan(source=source, all_windows=all_windows)
+        decisions = [
+            RiskDecisionRow.model_validate(dec.to_dict())
+            for dec in plan.decisions.values()
+        ]
+        return RiskResponse(
+            data_source=source,
+            evaluated_at_utc=plan.evaluated_at_utc,
+            wallet_equity_usdc=(
+                round(plan.wallet_equity_usdc, 2)
+                if plan.wallet_equity_usdc is not None
+                else None
+            ),
+            total_allocated_pct=round(plan.total_allocated_pct, 6),
+            idle_cash_pct=round(plan.idle_cash_pct, 6),
+            config=self.manifest.portfolio_risk.model_dump(mode="json"),
+            decisions=decisions,
+            events=events,
+        )
+
+    def demote_strategy(
+        self, strategy_id: str, *, reason: str | None = None
+    ) -> RiskActionResponse:
+        if strategy_id not in self._slot_map:
+            raise KeyError(strategy_id)
+
+        eff_reason = (reason or "").strip() or "manual_demote_to_paper"
+        source = self.data_source()
+        now_dt = datetime.now(UTC)
+        now_utc = now_dt.isoformat()
+        now_bj = _format_bj(now_dt)
+
+        if source == "demo":
+            demo = self._get_demo_dataset()
+            plan = self._evaluate_risk_plan(source="demo", all_windows=demo.windows)
+            prev_dec = plan.decisions.get(strategy_id)
+            prev_tier = prev_dec.tier.value if prev_dec else None
+            with self._lock:
+                prev_state = self._demo_risk_overrides.get(strategy_id)
+                self._demo_risk_overrides[strategy_id] = PersistedRiskState(
+                    strategy_id=strategy_id,
+                    tier=RiskTier.DEMOTED_PAPER,
+                    allocated_budget_pct=0.0,
+                    bet_size_mode=BetSizeMode.PAPER_ONLY,
+                    risk_scale=0.0,
+                    reason=eff_reason,
+                    updated_at_utc=now_utc,
+                    demoted_at_utc=now_utc,
+                    evaluation_epoch_utc=(
+                        prev_state.evaluation_epoch_utc if prev_state else None
+                    ),
+                    manual_override="FORCE_PAPER",
+                )
+                next_id = max((e.id for e in self._demo_risk_events), default=0) + 1
+                self._demo_risk_events.insert(
+                    0,
+                    RiskEventRow(
+                        id=next_id,
+                        ts_utc=now_utc,
+                        ts_bj=now_bj,
+                        strategy_id=strategy_id,
+                        prev_tier=prev_tier,
+                        new_tier=RiskTier.DEMOTED_PAPER.value,
+                        allocated_budget_pct=0.0,
+                        bet_size_mode=BetSizeMode.PAPER_ONLY.value,
+                        reason=eff_reason,
+                        wallet_equity_usdc=demo.wallet_equity_usdc,
+                        net_pnl=prev_dec.metrics.net_pnl if prev_dec else None,
+                        trades=prev_dec.metrics.trades if prev_dec else None,
+                    ),
+                )
+            return RiskActionResponse(
+                ok=True,
+                strategy_id=strategy_id,
+                action="demote",
+                new_tier=RiskTier.DEMOTED_PAPER.value,
+                message=f"Demoted {strategy_id} to DEMOTED_PAPER in demo preview state.",
+                data_source=source,
+            )
+
+        prev_map = (
+            TradeStore.query_strategy_risk_states(self.db_path)
+            if self.db_path.exists()
+            else {}
+        )
+        prev = prev_map.get(strategy_id)
+        TradeStore.upsert_strategy_risk_state(
+            self.db_path,
+            PersistedRiskState(
+                strategy_id=strategy_id,
+                tier=RiskTier.DEMOTED_PAPER,
+                allocated_budget_pct=0.0,
+                bet_size_mode=BetSizeMode.PAPER_ONLY,
+                risk_scale=0.0,
+                reason=eff_reason,
+                updated_at_utc=now_utc,
+                demoted_at_utc=now_utc,
+                evaluation_epoch_utc=prev.evaluation_epoch_utc if prev else None,
+                manual_override="FORCE_PAPER",
+            ),
+        )
+        TradeStore.record_risk_tier_event(
+            self.db_path,
+            strategy_id=strategy_id,
+            prev_tier=prev.tier.value if prev else None,
+            new_tier=RiskTier.DEMOTED_PAPER.value,
+            allocated_budget_pct=0.0,
+            bet_size_mode=BetSizeMode.PAPER_ONLY.value,
+            reason=eff_reason,
+            wallet_equity_usdc=self.wallet_equity_usdc,
+        )
+        return RiskActionResponse(
+            ok=True,
+            strategy_id=strategy_id,
+            action="demote",
+            new_tier=RiskTier.DEMOTED_PAPER.value,
+            message=(
+                f"Demoted {strategy_id} -> DEMOTED_PAPER in {self.db_path} "
+                "(running service hot-applies on next rebalance tick)."
+            ),
+            data_source=source,
+        )
+
+    def promote_strategy(
+        self, strategy_id: str, *, reason: str | None = None
+    ) -> RiskActionResponse:
+        if strategy_id not in self._slot_map:
+            raise KeyError(strategy_id)
+
+        eff_reason = (reason or "").strip() or "manual_promote_probation"
+        source = self.data_source()
+        now_dt = datetime.now(UTC)
+        now_utc = now_dt.isoformat()
+        now_bj = _format_bj(now_dt)
+        min_pct = float(self.manifest.portfolio_risk.small_loss_min_pct)
+
+        if source == "demo":
+            demo = self._get_demo_dataset()
+            plan = self._evaluate_risk_plan(source="demo", all_windows=demo.windows)
+            prev_dec = plan.decisions.get(strategy_id)
+            prev_tier = prev_dec.tier.value if prev_dec else None
+            with self._lock:
+                self._demo_risk_overrides[strategy_id] = PersistedRiskState(
+                    strategy_id=strategy_id,
+                    tier=RiskTier.SMALL_LOSS,
+                    allocated_budget_pct=min_pct,
+                    bet_size_mode=BetSizeMode.MIN_FLOOR,
+                    risk_scale=0.5,
+                    reason=eff_reason,
+                    updated_at_utc=now_utc,
+                    demoted_at_utc=None,
+                    evaluation_epoch_utc=now_utc,
+                    manual_override="PROBATION",
+                )
+                next_id = max((e.id for e in self._demo_risk_events), default=0) + 1
+                self._demo_risk_events.insert(
+                    0,
+                    RiskEventRow(
+                        id=next_id,
+                        ts_utc=now_utc,
+                        ts_bj=now_bj,
+                        strategy_id=strategy_id,
+                        prev_tier=prev_tier,
+                        new_tier=RiskTier.SMALL_LOSS.value,
+                        allocated_budget_pct=min_pct,
+                        bet_size_mode=BetSizeMode.MIN_FLOOR.value,
+                        reason=eff_reason,
+                        wallet_equity_usdc=demo.wallet_equity_usdc,
+                        net_pnl=prev_dec.metrics.net_pnl if prev_dec else None,
+                        trades=prev_dec.metrics.trades if prev_dec else None,
+                    ),
+                )
+            return RiskActionResponse(
+                ok=True,
+                strategy_id=strategy_id,
+                action="promote",
+                new_tier=RiskTier.SMALL_LOSS.value,
+                message=(
+                    f"Promoted {strategy_id} to SMALL_LOSS probation "
+                    f"({min_pct:.0%}, min-bet) in demo preview state."
+                ),
+                data_source=source,
+            )
+
+        prev_map = (
+            TradeStore.query_strategy_risk_states(self.db_path)
+            if self.db_path.exists()
+            else {}
+        )
+        prev = prev_map.get(strategy_id)
+        TradeStore.upsert_strategy_risk_state(
+            self.db_path,
+            PersistedRiskState(
+                strategy_id=strategy_id,
+                tier=RiskTier.SMALL_LOSS,
+                allocated_budget_pct=min_pct,
+                bet_size_mode=BetSizeMode.MIN_FLOOR,
+                risk_scale=0.5,
+                reason=eff_reason,
+                updated_at_utc=now_utc,
+                demoted_at_utc=None,
+                evaluation_epoch_utc=now_utc,
+                manual_override="PROBATION",
+            ),
+        )
+        TradeStore.record_risk_tier_event(
+            self.db_path,
+            strategy_id=strategy_id,
+            prev_tier=prev.tier.value if prev else None,
+            new_tier=RiskTier.SMALL_LOSS.value,
+            allocated_budget_pct=min_pct,
+            bet_size_mode=BetSizeMode.MIN_FLOOR.value,
+            reason=eff_reason,
+            wallet_equity_usdc=self.wallet_equity_usdc,
+        )
+        return RiskActionResponse(
+            ok=True,
+            strategy_id=strategy_id,
+            action="promote",
+            new_tier=RiskTier.SMALL_LOSS.value,
+            message=(
+                f"Promoted {strategy_id} -> SMALL_LOSS (probation {min_pct:.0%}, min-bet) "
+                f"in {self.db_path}."
+            ),
+            data_source=source,
+        )
+
+    def list_reports(self) -> list[ReportItem]:
+        if not self.reports_dir.is_dir():
+            return []
+        items: list[tuple[float, ReportItem]] = []
+        for entry in self.reports_dir.iterdir():
+            if not entry.is_file() or entry.suffix.lower() != ".html":
+                continue
+            stat = entry.stat()
+            mod_utc = datetime.fromtimestamp(stat.st_mtime, tz=UTC).isoformat()
+            items.append(
+                (
+                    stat.st_mtime,
+                    ReportItem(
+                        name=entry.name,
+                        size_kb=round(stat.st_size / 1024.0, 2),
+                        modified_utc=mod_utc,
+                        url=f"/api/reports/{entry.name}",
+                    ),
+                )
+            )
+        items.sort(key=lambda pair: pair[0], reverse=True)
+        return [item for _, item in items]
+
+    def get_reports_response(self) -> ReportsListResponse:
+        reports = self.list_reports()
+        return ReportsListResponse(count=len(reports), reports=reports)
+
+    def resolve_report_path(self, filename: str) -> Path:
+        if (
+            not filename
+            or "/" in filename
+            or "\\" in filename
+            or ".." in filename
+            or "\x00" in filename
+            or not filename.lower().endswith(".html")
+        ):
+            raise ValueError("Invalid report filename")
+
+        base_dir = self.reports_dir.resolve()
+        candidate = (base_dir / filename).resolve()
+        if not candidate.is_relative_to(base_dir) or candidate.parent != base_dir:
+            raise ValueError("Path traversal blocked")
+        if not candidate.is_file():
+            raise FileNotFoundError(filename)
+        return candidate
+
+    def get_ops(self) -> OpsResponse:
+        source = self.data_source()
+        health_dict = collect_server_health(
+            db_path=self.db_path,
+            service_name=self.service_unit,
+        ).to_dict()
+        if health_dict.get("load_avg") is not None:
+            health_dict["load_avg"] = list(health_dict["load_avg"])
+
+        if source == "demo":
+            demo = self._get_demo_dataset()
+            health_dict["open_checkpoints"] = len(demo.checkpoints)
+            with self._lock:
+                latency = self._cached_latency or demo.latency
+            maintenance_runs = list(demo.maintenance_runs)
+        else:
+            with self._lock:
+                latency = self._cached_latency
+            maintenance_runs = self._query_maintenance_runs_sqlite(limit=20)
+
+        return OpsResponse(
+            data_source=source,
+            server=ServerHealthSnapshot.model_validate(health_dict),
+            latency=latency,
+            daily_maintenance_config=self.manifest.daily_maintenance.model_dump(
+                mode="json"
+            ),
+            maintenance_runs=maintenance_runs,
+            reports=self.list_reports(),
+        )
+
+    def probe_latency(self, *, samples: int = 2) -> NetworkLatencySnapshot:
+        report = run_network_latency_suite(samples=samples)
+        snapshot = NetworkLatencySnapshot.model_validate(report.to_dict())
+        with self._lock:
+            self._cached_latency = snapshot
+        return snapshot

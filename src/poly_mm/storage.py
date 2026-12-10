@@ -33,12 +33,36 @@ from poly_mm import db
 logger = logging.getLogger(__name__)
 _BJ_TZ = timezone(timedelta(hours=8))
 
+# Binance TWAP grades the same signal the strategy just traded. It is not the
+# Polymarket contract. Decision metrics (Telegram headline, paper recovery)
+# must not treat it as a confirmed result.
+PROVISIONAL_RESOLUTION_SOURCE = "twap_close"
+
+
+def _resolution_source_clause(
+    *,
+    exclude_provisional: bool = False,
+    only_provisional: bool = False,
+) -> str:
+    if exclude_provisional and only_provisional:
+        raise ValueError("exclude_provisional and only_provisional are mutually exclusive")
+    if exclude_provisional:
+        return f" AND resolution_source <> '{PROVISIONAL_RESOLUTION_SOURCE}'"
+    if only_provisional:
+        return f" AND resolution_source = '{PROVISIONAL_RESOLUTION_SOURCE}'"
+    return ""
+
 _INSERT_FILL_SQL = """
 INSERT INTO fills (
     ts_utc, ts_bj, mode, strategy_id, symbol, interval_mins, condition_id, order_id,
     outcome, side, intent, liquidity, qty, price, notional, fee,
-    adverse_inflight, spot_mid, config_fingerprint, sub_mode
-) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+    adverse_inflight, spot_mid, config_fingerprint, sub_mode,
+    signal_ask, limit_price, slippage_cents, submit_to_fill_ms,
+    book_age_ms, spot_lag_ms, entry_regime, exec_channel
+) VALUES (
+    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+)
 """
 
 _INSERT_WINDOW_SQL = """
@@ -393,10 +417,23 @@ class TradeStore:
         strategy_id: str = "",
         config_fingerprint: str = "",
         sub_mode: str = "",
+        signal_ask: float | None = None,
+        limit_price: float | None = None,
+        slippage_cents: float | None = None,
+        submit_to_fill_ms: float | None = None,
+        book_age_ms: float | None = None,
+        spot_lag_ms: float | None = None,
+        entry_regime: str = "",
+        exec_channel: str = "",
     ) -> bool:
         """Non-blockingly enqueue a single order fill record."""
         ts_utc, ts_bj = _now_timestamps()
         notional = round(qty * price + fee, 6)
+        eff_slippage = slippage_cents
+        if eff_slippage is None and signal_ask is not None:
+            eff_slippage = round((float(price) - float(signal_ask)) * 100.0, 4)
+        elif eff_slippage is not None:
+            eff_slippage = round(float(eff_slippage), 4)
         return self._enqueue(
             _INSERT_FILL_SQL,
             (
@@ -420,6 +457,14 @@ class TradeStore:
                 round(spot_mid, 4) if spot_mid is not None else None,
                 str(config_fingerprint or "").strip(),
                 str(sub_mode or "").strip(),
+                _opt_round(signal_ask, 6),
+                _opt_round(limit_price, 6),
+                eff_slippage,
+                _opt_round(submit_to_fill_ms, 3),
+                _opt_round(book_age_ms, 3),
+                _opt_round(spot_lag_ms, 3),
+                str(entry_regime or "").strip(),
+                str(exec_channel or "").strip().upper(),
             ),
         )
 
@@ -574,6 +619,9 @@ class TradeStore:
                 "row_id": int(row_id),
                 "old_winner": str(old_winner),
                 "new_winner": winner,
+                "old_source": str(old_source),
+                "new_source": resolution_source,
+                "total_cost": float(total_cost),
                 "old_payout": float(old_payout),
                 "new_payout": new_payout,
                 "old_net_pnl": float(old_net_pnl),
@@ -962,6 +1010,8 @@ class TradeStore:
         strategy_id: str | None = None,
         fallback_legacy_unlabeled: bool = False,
         since_utc: str | None = None,
+        exclude_provisional: bool = False,
+        only_provisional: bool = False,
     ) -> tuple[int, int, float]:
         """Return ``(wins, losses, cumulative_pnl)`` for one target or strategy.
 
@@ -979,6 +1029,10 @@ class TradeStore:
         sym_u = symbol.strip().upper().removesuffix("USDT")
         int_m = int(interval_mins)
         sid = strategy_id.strip() if strategy_id is not None else ""
+        source_clause = _resolution_source_clause(
+            exclude_provisional=exclude_provisional,
+            only_provisional=only_provisional,
+        )
 
         conn = _try_connect(dsn)
         if conn is None:
@@ -1002,7 +1056,7 @@ class TradeStore:
                         COALESCE(SUM(net_pnl), 0.0)
                     FROM window_results
                     WHERE mode = %s AND symbol = %s AND interval_mins = %s AND strategy_id = %s
-                    {since_clause}
+                    {since_clause}{source_clause}
                     """,
                     params_q,
                 ).fetchone()
@@ -1011,7 +1065,7 @@ class TradeStore:
                 if not fallback_legacy_unlabeled:
                     return (0, 0, 0.0)
                 legacy_row = conn.execute(
-                    """
+                    f"""
                     SELECT
                         COALESCE(SUM(CASE WHEN total_cost > 0 AND net_pnl > 1e-6
                                           THEN 1 ELSE 0 END), 0),
@@ -1020,6 +1074,7 @@ class TradeStore:
                         COALESCE(SUM(net_pnl), 0.0)
                     FROM window_results
                     WHERE mode = %s AND symbol = %s AND interval_mins = %s AND strategy_id = ''
+                    {source_clause}
                     """,
                     (mode_u, sym_u, int_m),
                 ).fetchone()
@@ -1028,7 +1083,7 @@ class TradeStore:
                 return (int(legacy_row[0]), int(legacy_row[1]), float(legacy_row[2]))
 
             row = conn.execute(
-                """
+                f"""
                 SELECT
                     COALESCE(SUM(CASE WHEN total_cost > 0 AND net_pnl > 1e-6
                                       THEN 1 ELSE 0 END), 0),
@@ -1037,6 +1092,7 @@ class TradeStore:
                     COALESCE(SUM(net_pnl), 0.0)
                 FROM window_results
                 WHERE mode = %s AND symbol = %s AND interval_mins = %s
+                {source_clause}
                 """,
                 (mode_u, sym_u, int_m),
             ).fetchone()
@@ -1055,12 +1111,18 @@ class TradeStore:
         interval_mins: int,
         strategy_id: str | None = None,
         since_utc: str | None = None,
+        exclude_provisional: bool = False,
+        only_provisional: bool = False,
     ) -> float:
         """Return cumulative ``SUM(total_cost)`` matching :meth:`query_target_stats` scope."""
         mode_u = mode.upper()
         sym_u = symbol.strip().upper().removesuffix("USDT")
         int_m = int(interval_mins)
         sid = strategy_id.strip() if strategy_id is not None else ""
+        source_clause = _resolution_source_clause(
+            exclude_provisional=exclude_provisional,
+            only_provisional=only_provisional,
+        )
         conn = _try_connect(dsn)
         if conn is None:
             return 0.0
@@ -1077,16 +1139,17 @@ class TradeStore:
                     SELECT COALESCE(SUM(total_cost), 0.0)
                     FROM window_results
                     WHERE mode = %s AND symbol = %s AND interval_mins = %s AND strategy_id = %s
-                    {since_clause}
+                    {since_clause}{source_clause}
                     """,
                     params_q,
                 ).fetchone()
                 return float(row[0]) if row and row[0] is not None else 0.0
             row = conn.execute(
-                """
+                f"""
                 SELECT COALESCE(SUM(total_cost), 0.0)
                 FROM window_results
                 WHERE mode = %s AND symbol = %s AND interval_mins = %s
+                {source_clause}
                 """,
                 (mode_u, sym_u, int_m),
             ).fetchone()
@@ -1284,6 +1347,203 @@ class TradeStore:
                 "by_symbol": by_symbol,
                 "recent_windows": recent,
             }
+        finally:
+            conn.close()
+
+    @staticmethod
+    def query_execution_diagnostics(
+        dsn: str | None = None,
+        *,
+        strategy_id: str | None = None,
+        mode: str | None = None,
+        since_hours: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Aggregate fills & window outcomes by ``(mode, strategy_id, exec_channel)``.
+
+        Separates execution-mechanism telemetry (submit-to-fill latency, slippage,
+        book freshness, Binance spot lag, adverse-inflight count) from strategy
+        alpha outcomes (windows, win rate, cost, net PnL, ROI, per-regime split).
+        """
+        conn = _try_connect(dsn)
+        if conn is None:
+            return []
+        try:
+            conn.row_factory = dict_row
+            sid = strategy_id.strip() if strategy_id is not None else ""
+            mode_u = mode.strip().upper() if mode is not None else ""
+            if mode_u == "ALL":
+                mode_u = ""
+            cutoff_utc: str | None = None
+            if since_hours is not None:
+                cutoff_utc = (
+                    datetime.now(UTC) - timedelta(hours=max(0.0, float(since_hours)))
+                ).isoformat()
+
+            fill_clauses: list[str] = []
+            fill_args: list[Any] = []
+            win_clauses: list[str] = []
+            win_args: list[Any] = []
+
+            if mode_u:
+                fill_clauses.append("mode = %s")
+                fill_args.append(mode_u)
+                win_clauses.append("mode = %s")
+                win_args.append(mode_u)
+            if sid:
+                fill_clauses.append("strategy_id = %s")
+                fill_args.append(sid)
+                win_clauses.append("strategy_id = %s")
+                win_args.append(sid)
+            if cutoff_utc is not None:
+                fill_clauses.append("ts_utc >= %s")
+                fill_args.append(cutoff_utc)
+                win_clauses.append("settled_at_utc >= %s")
+                win_args.append(cutoff_utc)
+
+            fill_where = f"WHERE {' AND '.join(fill_clauses)}" if fill_clauses else ""
+            win_where = f"WHERE {' AND '.join(win_clauses)}" if win_clauses else ""
+
+            mech_rows = conn.execute(
+                f"""
+                SELECT
+                    mode,
+                    strategy_id,
+                    exec_channel,
+                    COUNT(*) AS fills_count,
+                    AVG(submit_to_fill_ms) AS avg_submit_to_fill_ms,
+                    PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY submit_to_fill_ms)
+                        AS p95_submit_to_fill_ms,
+                    AVG(slippage_cents) AS avg_slippage_cents,
+                    PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY slippage_cents)
+                        AS p95_slippage_cents,
+                    AVG(book_age_ms) AS avg_book_age_ms,
+                    AVG(spot_lag_ms) AS avg_spot_lag_ms,
+                    COALESCE(SUM(CASE WHEN adverse_inflight <> 0 THEN 1 ELSE 0 END), 0)
+                        AS adverse_inflight_count,
+                    ARRAY_AGG(DISTINCT condition_id) AS condition_ids
+                FROM fills
+                {fill_where}
+                GROUP BY mode, strategy_id, exec_channel
+                ORDER BY mode ASC, strategy_id ASC, exec_channel ASC
+                """,
+                tuple(fill_args),
+            ).fetchall()
+
+            if not mech_rows:
+                return []
+
+            regime_rows = conn.execute(
+                f"""
+                SELECT
+                    mode,
+                    strategy_id,
+                    exec_channel,
+                    entry_regime,
+                    COUNT(*) AS fills_count,
+                    AVG(slippage_cents) AS avg_slippage_cents,
+                    AVG(submit_to_fill_ms) AS avg_submit_to_fill_ms,
+                    COALESCE(SUM(CASE WHEN adverse_inflight <> 0 THEN 1 ELSE 0 END), 0)
+                        AS adverse_inflight_count
+                FROM fills
+                {fill_where}
+                GROUP BY mode, strategy_id, exec_channel, entry_regime
+                ORDER BY mode ASC, strategy_id ASC, exec_channel ASC, entry_regime ASC
+                """,
+                tuple(fill_args),
+            ).fetchall()
+
+            by_regime_index: dict[tuple[str, str, str], dict[str, dict[str, Any]]] = {}
+            for rr in regime_rows:
+                g_key = (
+                    str(rr["mode"]),
+                    str(rr["strategy_id"] or ""),
+                    str(rr["exec_channel"] or ""),
+                )
+                regime_key = str(rr["entry_regime"] or "")
+                by_regime_index.setdefault(g_key, {})[regime_key] = {
+                    "fills_count": int(rr["fills_count"] or 0),
+                    "avg_slippage_cents": _opt_round(rr["avg_slippage_cents"], 4),
+                    "avg_submit_to_fill_ms": _opt_round(rr["avg_submit_to_fill_ms"], 3),
+                    "adverse_inflight_count": int(rr["adverse_inflight_count"] or 0),
+                }
+
+            win_rows = conn.execute(
+                f"""
+                SELECT mode, strategy_id, condition_id, total_cost, net_pnl
+                FROM window_results
+                {win_where}
+                """,
+                tuple(win_args),
+            ).fetchall()
+
+            windows_by_ms: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for wr in win_rows:
+                ms_key = (str(wr["mode"]), str(wr["strategy_id"] or ""))
+                windows_by_ms.setdefault(ms_key, []).append(wr)
+
+            channels_per_ms: dict[tuple[str, str], int] = {}
+            for mr in mech_rows:
+                ms_key = (str(mr["mode"]), str(mr["strategy_id"] or ""))
+                channels_per_ms[ms_key] = channels_per_ms.get(ms_key, 0) + 1
+
+            out: list[dict[str, Any]] = []
+            for mr in mech_rows:
+                m_val = str(mr["mode"])
+                s_val = str(mr["strategy_id"] or "")
+                ch_val = str(mr["exec_channel"] or "")
+                g_key = (m_val, s_val, ch_val)
+                ms_key = (m_val, s_val)
+                cids = {str(c) for c in (mr["condition_ids"] or []) if c is not None}
+
+                cand_wins = windows_by_ms.get(ms_key, [])
+                if channels_per_ms.get(ms_key, 1) > 1:
+                    matched_wins = [w for w in cand_wins if str(w["condition_id"]) in cids]
+                else:
+                    matched_wins = cand_wins
+
+                win_count = len(matched_wins)
+                wins_count = 0
+                losses_count = 0
+                total_cost = 0.0
+                net_pnl = 0.0
+                for w in matched_wins:
+                    cost = float(w["total_cost"] or 0.0)
+                    pnl = float(w["net_pnl"] or 0.0)
+                    total_cost += cost
+                    net_pnl += pnl
+                    if cost > 0 and pnl > 1e-6:
+                        wins_count += 1
+                    elif cost > 0 and pnl < -1e-6:
+                        losses_count += 1
+
+                decided = wins_count + losses_count
+                win_rate = round(wins_count / decided, 4) if decided > 0 else 0.0
+                roi_pct = round((net_pnl / total_cost) * 100.0, 2) if total_cost > 1e-9 else 0.0
+
+                out.append(
+                    {
+                        "mode": m_val,
+                        "strategy_id": s_val,
+                        "exec_channel": ch_val,
+                        "fills_count": int(mr["fills_count"] or 0),
+                        "avg_submit_to_fill_ms": _opt_round(mr["avg_submit_to_fill_ms"], 3),
+                        "p95_submit_to_fill_ms": _opt_round(mr["p95_submit_to_fill_ms"], 3),
+                        "avg_slippage_cents": _opt_round(mr["avg_slippage_cents"], 4),
+                        "p95_slippage_cents": _opt_round(mr["p95_slippage_cents"], 4),
+                        "avg_book_age_ms": _opt_round(mr["avg_book_age_ms"], 3),
+                        "avg_spot_lag_ms": _opt_round(mr["avg_spot_lag_ms"], 3),
+                        "adverse_inflight_count": int(mr["adverse_inflight_count"] or 0),
+                        "windows": win_count,
+                        "wins": wins_count,
+                        "losses": losses_count,
+                        "win_rate": win_rate,
+                        "total_cost": round(total_cost, 6),
+                        "net_pnl": round(net_pnl, 6),
+                        "roi_pct": roi_pct,
+                        "by_regime": by_regime_index.get(g_key, {}),
+                    }
+                )
+            return out
         finally:
             conn.close()
 
@@ -1500,6 +1760,7 @@ class TradeStore:
         strategy_id: str,
         mode: str = "LIVE",
         since_utc: str | None = None,
+        exclude_provisional: bool = False,
     ) -> list[tuple[str, float, float]]:
         """Return chronological ``(settled_at_utc, total_cost, net_pnl)`` for traded windows."""
         conn = _try_connect(dsn)
@@ -1515,6 +1776,9 @@ class TradeStore:
             if since_utc:
                 clauses.append("settled_at_utc >= %s")
                 args.append(since_utc)
+            if exclude_provisional:
+                clauses.append("resolution_source <> %s")
+                args.append(PROVISIONAL_RESOLUTION_SOURCE)
             sql = (
                 "SELECT settled_at_utc, total_cost, net_pnl FROM window_results "
                 f"WHERE {' AND '.join(clauses)} ORDER BY id ASC"
@@ -1586,6 +1850,7 @@ class TradeStore:
                 strategy_id=strategy_id,
                 mode="PAPER",
                 since_utc=demoted_at_utc,
+                exclude_provisional=True,
             )
             p_trades = len(paper_rows)
             p_wins = sum(1 for _, _, p in paper_rows if p > 1e-6)

@@ -22,6 +22,7 @@ from poly_mm.storage import TradeStore
 from poly_mm.strategies import (
     STRATEGY_PROTOCOLS,
     AlmachBtc5mStrategy,
+    ApexAlphaStrategy,
     BacktestableProtocol,
     BasePolymarketStrategy,
     ConvexAsk495Strategy,
@@ -37,6 +38,7 @@ from poly_mm.strategies import (
     ProtocolComplianceReport,
     PurePolyStrategy,
     RegimeAdaptiveMMStrategy,
+    RegimeAdaptiveMMV2Strategy,
     RiskManagedProtocol,
     StorageProtocol,
     StrategyRegistry,
@@ -64,6 +66,8 @@ ALL_BUILTINS: tuple[tuple[str, type[BasePolymarketStrategy]], ...] = (
     ("convex_reversal", ConvexReversalStrategy),
     ("convex_ask495", ConvexAsk495Strategy),
     ("regime_mm", RegimeAdaptiveMMStrategy),
+    ("apex_alpha", ApexAlphaStrategy),
+    ("regime_mm_v2", RegimeAdaptiveMMV2Strategy),
 )
 
 

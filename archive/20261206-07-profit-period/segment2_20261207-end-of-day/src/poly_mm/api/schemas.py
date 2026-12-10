@@ -1,0 +1,382 @@
+"""Pydantic v2 API response and request schemas for the Poly-MM v1.0 console."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+DataSource = Literal["sqlite", "demo"]
+ModeFilter = Literal["ALL", "LIVE", "PAPER"]
+TradesTab = Literal["windows", "fills"]
+
+
+class HealthResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+    version: str
+    service_name: str
+    data_source: DataSource
+    db_path: str
+    db_exists: bool
+    manifest_path: str
+    timestamp_utc: str
+
+
+class OverviewKpis(BaseModel):
+    net_pnl: float
+    live_net_pnl: float
+    paper_net_pnl: float
+    roi_pct: float
+    win_rate_pct: float
+    profit_factor: float | None = None
+    total_windows: int
+    traded_windows: int
+    wins: int
+    losses: int
+    total_volume: float
+    total_fees: float
+    merged_shares: float
+    total_fills: int
+    maker_fills: int
+    taker_fills: int
+    maker_ratio_pct: float
+    live_strategy_count: int
+    paper_strategy_count: int
+    open_checkpoints: int
+    wallet_equity_usdc: float | None = None
+    allocated_pct: float
+    idle_cash_pct: float
+
+
+class EquityPoint(BaseModel):
+    ts_utc: str
+    ts_bj: str
+    label: str
+    cumulative_pnl: float
+    window_pnl: float
+    live_pnl: float
+    paper_pnl: float
+    drawdown: float
+
+
+class StrategySummary(BaseModel):
+    strategy_id: str
+    label: str
+    strategy_type: str
+    mode: str
+    enabled: bool
+    symbol: str
+    interval_mins: int
+    use_binance_feed: bool
+    feed_label: str
+    config_path: str
+    base_weight_pct: float
+    allocated_budget_pct: float
+    allocated_budget_usdc: float | None = None
+    tier: str
+    bet_size_mode: str
+    risk_scale: float
+    perf_score: float
+    trades: int
+    wins: int
+    losses: int
+    win_rate_pct: float
+    net_pnl: float
+    roi_pct: float
+    rolling_pnl: float
+    rolling_roi_pct: float
+    drawdown_usdc: float
+    consecutive_losses: int
+    merged_shares: float
+    reason: str
+    demoted_to_paper: bool
+
+
+class WindowResultRow(BaseModel):
+    id: int
+    settled_at_utc: str
+    settled_at_bj: str
+    mode: str
+    strategy_id: str
+    symbol: str
+    interval_mins: int
+    condition_id: str
+    winner: str
+    resolution_source: str
+    side_traded: str
+    spot_open: float | None = None
+    spot_close: float | None = None
+    up_shares: float
+    dn_shares: float
+    merged_shares: float
+    total_cost: float
+    total_fees: float
+    payout: float
+    net_pnl: float
+    cumulative_pnl: float
+    maker_fills: int
+    taker_fills: int
+    flips: int
+
+
+class FillRow(BaseModel):
+    id: int
+    ts_utc: str
+    ts_bj: str
+    mode: str
+    strategy_id: str
+    symbol: str
+    interval_mins: int
+    condition_id: str
+    order_id: str
+    outcome: str
+    side: str
+    intent: str
+    liquidity: str
+    qty: float
+    price: float
+    notional: float
+    fee: float
+    adverse_inflight: bool
+    spot_mid: float | None = None
+
+
+class CheckpointRow(BaseModel):
+    strategy_id: str
+    condition_id: str
+    symbol: str
+    interval_mins: int
+    window_start_ns: int
+    window_end_ns: int
+    up_shares: float
+    dn_shares: float
+    merged_shares: float
+    total_cost: float
+    total_fees: float
+    side_traded: str
+    spot_open: float | None = None
+    maker_fills: int
+    taker_fills: int
+    flips: int
+    dominant_vwap: float | None = None
+    tp_cycles: int
+    pending_redeem_usdc: float
+    updated_at_utc: str
+
+
+class OverviewResponse(BaseModel):
+    data_source: DataSource
+    service_name: str
+    mode_filter: ModeFilter
+    generated_at_utc: str
+    kpis: OverviewKpis
+    equity_curve: list[EquityPoint]
+    strategies: list[StrategySummary]
+    recent_windows: list[WindowResultRow]
+    open_checkpoints: list[CheckpointRow]
+
+
+class StrategiesListResponse(BaseModel):
+    data_source: DataSource
+    service_name: str
+    total: int
+    live_count: int
+    paper_count: int
+    strategies: list[StrategySummary]
+
+
+class StrategyDetailResponse(BaseModel):
+    data_source: DataSource
+    strategy: StrategySummary
+    params: dict[str, Any]
+    equity_curve: list[EquityPoint]
+    recent_windows: list[WindowResultRow]
+    recent_fills: list[FillRow]
+
+
+class TradesResponse(BaseModel):
+    data_source: DataSource
+    tab: TradesTab
+    total: int
+    limit: int
+    offset: int
+    windows: list[WindowResultRow]
+    fills: list[FillRow]
+
+
+class CheckpointsResponse(BaseModel):
+    data_source: DataSource
+    count: int
+    checkpoints: list[CheckpointRow]
+
+
+class RiskDecisionRow(BaseModel):
+    strategy_id: str
+    label: str
+    previous_tier: str | None = None
+    tier: str
+    base_weight_pct: float
+    allocated_budget_pct: float
+    allocated_budget_usdc: float | None = None
+    bet_size_mode: str
+    risk_scale: float
+    force_min_bet: bool
+    demoted_to_paper: bool
+    perf_score: float
+    reason: str
+    changed: bool
+    demoted_at_utc: str | None = None
+    evaluation_epoch_utc: str | None = None
+    manual_override: str | None = None
+    trades: int
+    wins: int
+    losses: int
+    net_pnl: float
+    roi: float
+    rolling_pnl: float
+    rolling_roi: float
+    drawdown_usdc: float
+    consecutive_losses: int
+
+
+class RiskEventRow(BaseModel):
+    id: int
+    ts_utc: str
+    ts_bj: str
+    strategy_id: str
+    prev_tier: str | None = None
+    new_tier: str
+    allocated_budget_pct: float
+    bet_size_mode: str
+    reason: str
+    wallet_equity_usdc: float | None = None
+    net_pnl: float | None = None
+    trades: int | None = None
+
+
+class RiskResponse(BaseModel):
+    data_source: DataSource
+    evaluated_at_utc: str
+    wallet_equity_usdc: float | None = None
+    total_allocated_pct: float
+    idle_cash_pct: float
+    config: dict[str, Any]
+    decisions: list[RiskDecisionRow]
+    events: list[RiskEventRow]
+
+
+class RiskActionRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=240)
+
+
+class RiskActionResponse(BaseModel):
+    ok: bool = True
+    strategy_id: str
+    action: Literal["demote", "promote"]
+    new_tier: str
+    message: str
+    data_source: DataSource
+
+
+class SystemdStatusSnapshot(BaseModel):
+    available: bool
+    unit: str
+    active_state: str
+    sub_state: str
+    main_pid: int
+    n_restarts: int
+    memory_mb: float | None = None
+    memory_high_mb: float | None = None
+    memory_max_mb: float | None = None
+    limit_nofile_soft: int | None = None
+    environment_file: str | None = None
+    recent_error_count: int
+
+
+class ServerHealthSnapshot(BaseModel):
+    timestamp_utc: str
+    hostname: str
+    platform_summary: str
+    cpu_count: int
+    load_avg: list[float] | None = None
+    ram_total_mb: float | None = None
+    ram_avail_mb: float | None = None
+    ram_used_pct: float | None = None
+    disk_path: str
+    disk_total_gb: float
+    disk_free_gb: float
+    disk_used_pct: float
+    nofile_soft: int
+    nofile_hard: int
+    db_path: str | None = None
+    db_exists: bool
+    db_size_mb: float
+    db_wal_size_mb: float
+    db_journal_mode: str | None = None
+    db_integrity_ok: bool | None = None
+    open_checkpoints: int
+    systemd: SystemdStatusSnapshot
+
+
+class EndpointLatencySnapshot(BaseModel):
+    name: str
+    url: str
+    samples: int
+    successes: int
+    tcp_p50_ms: float | None = None
+    tls_p50_ms: float | None = None
+    ttfb_min_ms: float | None = None
+    ttfb_p50_ms: float | None = None
+    ttfb_p95_ms: float | None = None
+    ttfb_max_ms: float | None = None
+    jitter_ms: float | None = None
+    http_status: int | None = None
+    clock_skew_ms: float | None = None
+    error: str | None = None
+    ok_rate: float
+
+
+class NetworkLatencySnapshot(BaseModel):
+    timestamp_utc: str
+    proxy_url: str | None = None
+    clock_skew_ms: float | None = None
+    clock_source: str | None = None
+    endpoints: list[EndpointLatencySnapshot]
+
+
+class MaintenanceRunRow(BaseModel):
+    id: int
+    ts_utc: str
+    ts_bj: str
+    trigger: str
+    ok: bool
+    duration_sec: float
+    wallet_before_usdc: float | None = None
+    wallet_after_usdc: float | None = None
+    redeemed_count: int
+    redeemed_usdc: float
+    tape_pruned: int
+    backup_path: str | None = None
+    env_grade: str | None = None
+    env_score: int | None = None
+
+
+class ReportItem(BaseModel):
+    name: str
+    size_kb: float
+    modified_utc: str
+    url: str
+
+
+class ReportsListResponse(BaseModel):
+    count: int
+    reports: list[ReportItem]
+
+
+class OpsResponse(BaseModel):
+    data_source: DataSource
+    server: ServerHealthSnapshot
+    latency: NetworkLatencySnapshot | None = None
+    daily_maintenance_config: dict[str, Any]
+    maintenance_runs: list[MaintenanceRunRow]
+    reports: list[ReportItem]

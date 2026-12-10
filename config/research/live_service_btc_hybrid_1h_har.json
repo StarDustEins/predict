@@ -262,6 +262,54 @@
       "tg_notify_fills": false,
       "tg_notify_settlements": false,
       "tg_notify_circuit_breakers": false
+    },
+    {
+      "id": "POLY-PAPER-APEX15M",
+      "label": "ApexAlpha-15m",
+      "config": "config/research/btc_15m_apex_alpha_paper.json",
+      "mode": "paper",
+      "risk_group": "low_risk",
+      "enabled": true,
+      "use_binance_feed": true,
+      "tg_notify_fills": false,
+      "tg_notify_settlements": false,
+      "tg_notify_circuit_breakers": false
+    },
+    {
+      "id": "POLY-PAPER-APEX1H",
+      "label": "ApexAlpha-1h",
+      "config": "config/research/btc_1h_apex_alpha_paper.json",
+      "mode": "paper",
+      "risk_group": "low_risk",
+      "enabled": true,
+      "use_binance_feed": true,
+      "tg_notify_fills": false,
+      "tg_notify_settlements": false,
+      "tg_notify_circuit_breakers": false
+    },
+    {
+      "id": "POLY-PAPER-APEX4H",
+      "label": "ApexAlpha-4h",
+      "config": "config/research/btc_4h_apex_alpha_paper.json",
+      "mode": "paper",
+      "risk_group": "low_risk",
+      "enabled": true,
+      "use_binance_feed": true,
+      "tg_notify_fills": false,
+      "tg_notify_settlements": false,
+      "tg_notify_circuit_breakers": false
+    },
+    {
+      "id": "POLY-PAPER-RGMM5M-V2",
+      "label": "Regime-MM-5m-v2",
+      "config": "config/research/btc_5m_regime_mm_v2_paper.json",
+      "mode": "paper",
+      "risk_group": "low_risk",
+      "enabled": true,
+      "use_binance_feed": true,
+      "tg_notify_fills": false,
+      "tg_notify_settlements": false,
+      "tg_notify_circuit_breakers": false
     }
   ]
 }

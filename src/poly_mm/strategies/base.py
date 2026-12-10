@@ -348,6 +348,17 @@ class BasePolymarketStrategy(BuyOnlyFavoriteMMStrategy):
         shadow_vol = float(getattr(self, "_shadow_volume_usdc", 0.0) or 0.0)
         if is_paper and shadow_vol > 0.0:
             snapshot["volume_usdc"] = round(shadow_vol, 4)
+        if is_paper:
+            prov_w = int(getattr(self, "_provisional_wins", 0) or 0)
+            prov_l = int(getattr(self, "_provisional_losses", 0) or 0)
+            prov_pnl = float(getattr(self, "_provisional_pnl", 0.0) or 0.0)
+            prov_vol = float(getattr(self, "_provisional_volume_usdc", 0.0) or 0.0)
+            if prov_w or prov_l or abs(prov_pnl) >= 0.005 or prov_vol > 0.0:
+                snapshot["provisional_wins"] = prov_w
+                snapshot["provisional_losses"] = prov_l
+                snapshot["provisional_pnl"] = round(prov_pnl, 6)
+                if prov_vol > 0.0:
+                    snapshot["provisional_volume_usdc"] = round(prov_vol, 4)
         if budget_pct is not None:
             snapshot["budget_pct"] = round(float(budget_pct), 6)
         if budget_usdc is not None:

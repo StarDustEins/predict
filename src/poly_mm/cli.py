@@ -880,6 +880,22 @@ def service(
             help="Override inclusion of paper monitors in TG summary cards.",
         ),
     ] = None,
+    base_latency_ms: Annotated[
+        int | None,
+        typer.Option(
+            "--base-latency-ms",
+            min=0,
+            help="Override paper/sandbox base & taker latency in ms.",
+        ),
+    ] = None,
+    cancel_latency_ms: Annotated[
+        int | None,
+        typer.Option(
+            "--cancel-latency-ms",
+            min=0,
+            help="Override paper/sandbox cancel latency in ms.",
+        ),
+    ] = None,
 ) -> None:
     """Run (or dry-run validate) a multi-strategy parallel service from a JSON manifest."""
     eff_fills, eff_settlements, eff_cb = _resolve_cli_tg_detail_flags(
@@ -907,6 +923,8 @@ def service(
             tg_include_paper_monitors=tg_paper_monitors,
             proxy=proxy,
             env_file=env_file,
+            base_latency_ms=base_latency_ms,
+            cancel_latency_ms=cancel_latency_ms,
         )
     except Exception as exc:
         console.print(f"[red]Failed to initialize service manifest {manifest}:[/red] {exc}")

@@ -607,6 +607,49 @@ def test_reconcile_live_window_settlement(pg_dsn: str) -> None:
     )
 
 
+def test_paper_recovery_metrics_ignore_twap_close(pg_dsn: str) -> None:
+    """Decision metrics keep live TWAP rows and drop unconfirmed paper TWAP rows."""
+    sid = _sid()
+    store = TradeStore(pg_dsn)
+    try:
+        live_twap = _window_kwargs(sid, "live-twap", net_pnl=4.0)
+        live_twap["resolution_source"] = "twap_close"
+        paper_twap = _window_kwargs(sid, "paper-twap", net_pnl=10.0)
+        paper_twap.update(
+            mode="PAPER",
+            resolution_source="twap_close",
+            total_cost=5.0,
+            payout=15.0,
+        )
+        paper_confirmed = _window_kwargs(sid, "paper-book", net_pnl=-3.0)
+        paper_confirmed.update(
+            mode="PAPER",
+            resolution_source="book_bid_override",
+            total_cost=4.0,
+            payout=1.0,
+        )
+        for row in (live_twap, paper_twap, paper_confirmed):
+            assert store.record_window_result(**row) is True
+        store.flush()
+    finally:
+        store.close()
+
+    metrics = TradeStore.build_strategy_performance_metrics(
+        pg_dsn,
+        strategy_id=sid,
+        label="t",
+        base_weight_pct=10.0,
+        demoted_at_utc="2000-01-01T00:00:00+00:00",
+    )
+    assert metrics.trades == 1
+    assert metrics.net_pnl == pytest.approx(4.0)
+    assert metrics.paper_trades_since_demotion == 1
+    assert metrics.paper_wins_since_demotion == 0
+    assert metrics.paper_losses_since_demotion == 1
+    assert metrics.paper_pnl_since_demotion == pytest.approx(-3.0)
+    assert metrics.paper_cost_since_demotion == pytest.approx(4.0)
+
+
 def test_query_unreachanable_dsn_returns_defaults() -> None:
     bad = "postgresql://postgres:poly_mm@localhost:59999/poly_mm"
     assert TradeStore.query_target_stats(bad, mode="LIVE", symbol="BTC", interval_mins=5) == (

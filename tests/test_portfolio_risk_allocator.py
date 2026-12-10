@@ -459,8 +459,12 @@ def test_strategy_hot_demotion_blocks_live_orders_and_simulates_paper(
     assert live_submits == []
     assert len(strat._demoted_shadow_orders) == 1
 
-    # Advance clock past 200ms taker sim latency -> simulated paper fill!
+    # At +300ms (< 400ms realistic taker sim latency) -> must still be in-flight
     strat._step_demoted_paper_orders(100_300_000_000)
+    assert ctx.sm.up_shares == pytest.approx(0.0)
+
+    # Advance clock past 400ms taker sim latency -> simulated paper fill!
+    strat._step_demoted_paper_orders(100_450_000_000)
     assert ctx.sm.up_shares == pytest.approx(5.0)
     # Paper inventory MUST NOT reduce live locked_collateral_usdc
     assert strat.locked_collateral_usdc() == 0.0
@@ -553,14 +557,14 @@ def test_live_manifest_loads_with_permanent_portfolio_risk_and_pure_5m_l0() -> N
     assert manifest.portfolio_risk.small_loss_min_pct == pytest.approx(0.06)
     assert manifest.portfolio_risk.major_loss_pool_pct == pytest.approx(0.32)
     assert manifest.portfolio_risk.eliminate_pool_roi_pct == pytest.approx(-1.0)
-    assert len(manifest.strategies) == 16
+    assert len(manifest.strategies) == 20
     live_slots = [s for s in manifest.strategies if (s.mode or manifest.mode) == "live"]
     paper_slots = [s for s in manifest.strategies if (s.mode or manifest.mode) == "paper"]
     assert len(live_slots) == 6
-    assert len(paper_slots) == 10
+    assert len(paper_slots) == 14
     assert all(s.risk_group == "low_risk" for s in live_slots)
     assert sum(1 for s in paper_slots if s.risk_group == "medium_risk") == 6
-    assert sum(1 for s in paper_slots if s.risk_group == "low_risk") == 4
+    assert sum(1 for s in paper_slots if s.risk_group == "low_risk") == 8
 
     # Verify TG cards render cleanly
     m = _make_metrics(
