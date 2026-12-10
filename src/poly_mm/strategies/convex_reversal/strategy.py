@@ -7,7 +7,6 @@ from typing import Any, ClassVar
 
 from poly_mm.config import BuyOnlyMMConfig
 from poly_mm.convex_reversal import ConvexReversalParams, ConvexReversalStateMachine
-from poly_mm.har_mr_1h import HarMr1hTracker
 from poly_mm.strategies.base import PolyStrategyBase
 
 
@@ -18,6 +17,8 @@ class ConvexReversalStrategy(PolyStrategyBase):
     STRATEGY_TYPE: ClassVar[str] = "convex_reversal"
     DEFAULT_LABEL: ClassVar[str] = "ConvexRev"
     REQUIRES_BINANCE_FEED: ClassVar[bool] = True
+    PARAM_BLOCK_ATTR: ClassVar[str] = "convex_reversal"
+    REQUIRE_HAR_MR_TRACKER: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -33,9 +34,6 @@ class ConvexReversalStrategy(PolyStrategyBase):
             state_machine_factory=state_machine_factory,
         )
         self._convex_params_override: ConvexReversalParams | dict[str, Any] | None = convex_params
-        if self._har_mr_tracker is None:
-            cfg_tracker = getattr(config, "har_mr_tracker", None)
-            self._har_mr_tracker = cfg_tracker if cfg_tracker is not None else HarMr1hTracker()
 
     def _build_window_state_machine(
         self,
@@ -44,29 +42,24 @@ class ConvexReversalStrategy(PolyStrategyBase):
         window_start_ns: int,
         window_end_ns: int,
     ) -> ConvexReversalStateMachine:
-        dur_sec = max(60.0, float(self.params.interval_mins) * 60.0)
-        default_start = round(0.15 * dur_sec, 2)
-        default_cutoff = round(0.15 * dur_sec, 2)
-        overrides: dict[str, Any] = {
-            "interval_mins": self.params.interval_mins,
-            "entry_start_sec": default_start,
-            "entry_cutoff_sec": default_cutoff,
-            "order_size": self.params.clip_shares,
-            "max_net_shares": self.params.max_net_shares,
-            "min_order_shares": max(1.0, self.params.min_order_shares or self.params.clip_shares),
-            "taker_fee_theta": self.params.taker_fee_theta,
-            "taker_slip_cap": self.params.taker_slip_cap,
-            "min_merge_shares": max(1.0, self.params.min_merge_shares),
-        }
-        raw_block = getattr(self.params, "convex_reversal", None)
-        if isinstance(raw_block, dict) and raw_block:
-            overrides.update(raw_block)
-        if isinstance(self._convex_params_override, ConvexReversalParams):
-            conv_params = self._convex_params_override
-        else:
-            if isinstance(self._convex_params_override, dict):
-                overrides.update(self._convex_params_override)
-            conv_params = ConvexReversalParams(**overrides)
+        dur_sec = self._window_duration_sec(self.params.interval_mins)
+        conv_params = self._resolve_state_machine_params(
+            {
+                "interval_mins": self.params.interval_mins,
+                "entry_start_sec": round(0.15 * dur_sec, 2),
+                "entry_cutoff_sec": round(0.15 * dur_sec, 2),
+                "order_size": self.params.clip_shares,
+                "max_net_shares": self.params.max_net_shares,
+                "min_order_shares": max(
+                    1.0, self.params.min_order_shares or self.params.clip_shares
+                ),
+                "taker_fee_theta": self.params.taker_fee_theta,
+                "taker_slip_cap": self.params.taker_slip_cap,
+                "min_merge_shares": max(1.0, self.params.min_merge_shares),
+            },
+            params_cls=ConvexReversalParams,
+            explicit=self._convex_params_override,
+        )
         return ConvexReversalStateMachine(
             condition_id=condition_id,
             window_start_ns=window_start_ns,

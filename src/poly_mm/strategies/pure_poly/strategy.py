@@ -17,6 +17,7 @@ class PurePolyStrategy(BasePolymarketStrategy):
     STRATEGY_TYPE: ClassVar[str] = "pure_poly"
     DEFAULT_LABEL: ClassVar[str] = "Pure-Poly"
     REQUIRES_BINANCE_FEED: ClassVar[bool] = False
+    PARAM_BLOCK_ATTR: ClassVar[str] = "pure_poly"
 
     def __init__(
         self,
@@ -40,14 +41,17 @@ class PurePolyStrategy(BasePolymarketStrategy):
         window_start_ns: int,
         window_end_ns: int,
     ) -> PurePolyStateMachine:
-        overrides: dict[str, Any] = {
-            "order_size": self.params.clip_shares,
-            "max_net_shares": self.params.max_net_shares,
-            "taker_fee_theta": self.params.taker_fee_theta,
-        }
-        if self.params.pure_poly:
-            overrides.update(self.params.pure_poly)
-        pure_params = PurePolyParams.for_interval(self.params.interval_mins, **overrides)
+        pure_params = self._resolve_state_machine_params(
+            {
+                "order_size": self.params.clip_shares,
+                "max_net_shares": self.params.max_net_shares,
+                "taker_fee_theta": self.params.taker_fee_theta,
+            },
+            params_cls=PurePolyParams,
+            factory=lambda overrides: PurePolyParams.for_interval(
+                self.params.interval_mins, **overrides
+            ),
+        )
         return PurePolyStateMachine(
             condition_id=condition_id,
             window_start_ns=window_start_ns,

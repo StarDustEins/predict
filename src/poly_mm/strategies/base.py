@@ -46,6 +46,11 @@ class BasePolymarketStrategy(BuyOnlyFavoriteMMStrategy):
     REQUIRES_BINANCE_FEED: ClassVar[bool] = False
     PREOPEN_QUOTE_LEAD_SEC: ClassVar[float] = 0.0
     ALLOW_MID_WINDOW_SPOT_ANCHOR_FALLBACK: ClassVar[bool] = True
+    # Declarative per-window state-machine params resolution (见
+    # :meth:`_resolve_state_machine_params` 的合并顺序说明)。
+    PARAM_BLOCK_ATTR: ClassVar[str] = ""
+    PARAM_OVERRIDES: ClassVar[dict[str, Any]] = {}
+    REQUIRE_HAR_MR_TRACKER: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -63,6 +68,8 @@ class BasePolymarketStrategy(BuyOnlyFavoriteMMStrategy):
             state_machine_factory=state_machine_factory,
         )
         self._drain_reason: str = ""
+        if self.REQUIRE_HAR_MR_TRACKER:
+            self._ensure_har_mr_tracker()
 
     # ------------------------------------------------------------------
     # Template Method & Window Registration Hooks
@@ -132,6 +139,74 @@ class BasePolymarketStrategy(BuyOnlyFavoriteMMStrategy):
             )
         finally:
             self._last_spot_mid = saved_spot_mid
+
+    # ------------------------------------------------------------------
+    # Shared State-Machine Params Resolution (子类样板收敛)
+    # ------------------------------------------------------------------
+
+    def _ensure_har_mr_tracker(self) -> None:
+        """Idempotently bind ``self._har_mr_tracker`` (config tracker or fresh instance)."""
+        if self._har_mr_tracker is not None:
+            return
+        from poly_mm.har_mr_1h import HarMr1hTracker
+
+        cfg_tracker = getattr(self.config, "har_mr_tracker", None)
+        self._har_mr_tracker = cfg_tracker if cfg_tracker is not None else HarMr1hTracker()
+
+    @staticmethod
+    def _window_duration_sec(interval_mins: Any) -> float:
+        """Window duration in seconds, clamped to a 60s floor (shared entry-timing default)."""
+        return max(60.0, float(interval_mins) * 60.0)
+
+    def _resolve_state_machine_params(
+        self,
+        base_overrides: dict[str, Any],
+        *,
+        params_cls: Any,
+        block_attr: str | None = None,
+        explicit: Any = None,
+        use_model_validate: bool = False,
+        factory: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> Any:
+        """Merge state-machine param sources and construct the params model.
+
+        Merge order (later wins):
+
+        1. ``base_overrides`` — fields mapped from :attr:`params` by the caller;
+        2. ``StrategyParams`` config block — ``block_attr`` (defaulting to the
+           class-level :attr:`PARAM_BLOCK_ATTR`), accepting either a mapping or a
+           pydantic params model (``model_dump``);
+        3. class-level :attr:`PARAM_OVERRIDES` — declarative subclass pinning
+           (e.g. Ask495 pinning ``entry_max_price``) that config blocks cannot
+           loosen;
+        4. per-instance ``explicit`` override — an already-built params model
+           short-circuits and is returned as-is; a mapping merges with the
+           highest precedence.
+
+        Construction uses ``factory(overrides)`` when given, then
+        ``params_cls.model_validate(overrides)`` when ``use_model_validate``, else
+        ``params_cls(**overrides)``.
+        """
+        if explicit is not None and isinstance(explicit, params_cls):
+            return explicit
+        overrides = dict(base_overrides)
+        attr = block_attr if block_attr is not None else self.PARAM_BLOCK_ATTR
+        if attr:
+            raw_block = getattr(self.params, attr, None)
+            if isinstance(raw_block, dict):
+                if raw_block:
+                    overrides.update(raw_block)
+            elif raw_block is not None and hasattr(raw_block, "model_dump"):
+                overrides.update(raw_block.model_dump())
+        if self.PARAM_OVERRIDES:
+            overrides.update(self.PARAM_OVERRIDES)
+        if isinstance(explicit, dict):
+            overrides.update(explicit)
+        if factory is not None:
+            return factory(overrides)
+        if use_model_validate:
+            return params_cls.model_validate(overrides)
+        return params_cls(**overrides)
 
     def resolved_label(self) -> str:
         """Return the effective display label for this strategy instance."""
