@@ -9,6 +9,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -1116,14 +1117,26 @@ class ConsoleBackend:
         finally:
             conn.close()
 
-    def _query_fill_counts_pg(self, mode: ModeFilter) -> tuple[int, int, int]:
+    def _query_fill_counts_pg(
+        self,
+        mode: ModeFilter,
+        *,
+        strategy_ids: set[str] | None = None,
+    ) -> tuple[int, int, int]:
         try:
             conn = _connect_pg(self.pg_dsn)
         except psycopg.Error:
             return (0, 0, 0)
         try:
-            where = "WHERE mode = %s" if mode != "ALL" else ""
-            args = (mode,) if mode != "ALL" else ()
+            clauses: list[str] = []
+            args: list[Any] = []
+            if strategy_ids:
+                clauses.append("strategy_id = ANY(%s)")
+                args.append(sorted(strategy_ids))
+            elif mode != "ALL":
+                clauses.append("mode = %s")
+                args.append(mode)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             row = conn.execute(
                 f"""
                 SELECT
@@ -1134,7 +1147,7 @@ class ConsoleBackend:
                         AS taker_fills
                 FROM fills {where}
                 """,
-                args,
+                tuple(args),
             ).fetchone()
             if row is None:
                 return (0, 0, 0)
@@ -1505,7 +1518,12 @@ class ConsoleBackend:
             timestamp_utc=datetime.now(UTC).isoformat(),
         )
 
-    def get_overview(self, mode: ModeFilter = "ALL") -> OverviewResponse:
+    def get_overview(
+        self,
+        mode: ModeFilter = "ALL",
+        *,
+        strategy_ids: Sequence[str] | None = None,
+    ) -> OverviewResponse:
         source = self.data_source()
         if source == "demo":
             demo = self._get_demo_dataset()
@@ -1522,11 +1540,28 @@ class ConsoleBackend:
             plan=plan, all_windows=all_windows, session_start_utc=session_start
         )
 
-        live_net_pnl = sum(w.net_pnl for w in all_windows if w.mode == "LIVE")
-        paper_net_pnl = sum(w.net_pnl for w in all_windows if w.mode == "PAPER")
-        filtered_windows = (
-            all_windows if mode == "ALL" else [w for w in all_windows if w.mode == mode]
-        )
+        selected_ids = {s.strip() for s in (strategy_ids or ()) if s.strip()}
+        if selected_ids:
+            filtered_windows = [
+                w for w in all_windows if w.strategy_id in selected_ids
+            ]
+            live_net_pnl = sum(
+                w.net_pnl for w in filtered_windows if w.mode == "LIVE"
+            )
+            paper_net_pnl = sum(
+                w.net_pnl for w in filtered_windows if w.mode == "PAPER"
+            )
+            checkpoints = [
+                cp for cp in checkpoints if cp.strategy_id in selected_ids
+            ]
+        else:
+            live_net_pnl = sum(w.net_pnl for w in all_windows if w.mode == "LIVE")
+            paper_net_pnl = sum(w.net_pnl for w in all_windows if w.mode == "PAPER")
+            filtered_windows = (
+                all_windows
+                if mode == "ALL"
+                else [w for w in all_windows if w.mode == mode]
+            )
 
         total_windows = len(filtered_windows)
         traded_windows = sum(1 for w in filtered_windows if _window_was_traded(w))
@@ -1545,14 +1580,23 @@ class ConsoleBackend:
         profit_factor = round(gross_profit / gross_loss, 2) if gross_loss > 1e-9 else None
 
         if source == "demo":
-            filtered_fills = (
-                all_fills if mode == "ALL" else [f for f in all_fills if f.mode == mode]
-            )
+            if selected_ids:
+                filtered_fills = [
+                    f for f in all_fills if f.strategy_id in selected_ids
+                ]
+            else:
+                filtered_fills = (
+                    all_fills
+                    if mode == "ALL"
+                    else [f for f in all_fills if f.mode == mode]
+                )
             total_fills = len(filtered_fills)
             maker_fills = sum(1 for f in filtered_fills if f.liquidity == "MAKER")
             taker_fills = sum(1 for f in filtered_fills if f.liquidity == "TAKER")
         else:
-            total_fills, maker_fills, taker_fills = self._query_fill_counts_pg(mode)
+            total_fills, maker_fills, taker_fills = self._query_fill_counts_pg(
+                mode, strategy_ids=selected_ids or None
+            )
             if total_fills == 0 and filtered_windows:
                 maker_fills = sum(w.maker_fills for w in filtered_windows)
                 taker_fills = sum(w.taker_fills for w in filtered_windows)

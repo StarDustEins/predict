@@ -784,11 +784,15 @@ export async function fetchHealth(): Promise<HealthResponse> {
 }
 
 export async function fetchOverview(
-  mode: ModeFilter = "ALL"
+  mode: ModeFilter = "ALL",
+  strategyIds?: string[]
 ): Promise<OverviewResponse> {
   return readOrFallback<OverviewResponse>(
     async () => {
       const qs = new URLSearchParams({ mode });
+      if (strategyIds && strategyIds.length > 0) {
+        qs.set("strategy_ids", strategyIds.join(","));
+      }
       const raw = await fetchJson<RawRecord>(`/api/overview?${qs.toString()}`);
       const kpis = (raw.kpis ?? {}) as RawRecord;
       const strategies = Array.isArray(raw.strategies)
@@ -852,7 +856,7 @@ export async function fetchOverview(
           : [],
       };
     },
-    () => getFallbackOverview(mode)
+    () => getFallbackOverview(mode, strategyIds)
   );
 }
 

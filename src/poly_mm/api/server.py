@@ -154,8 +154,15 @@ def create_app(
     @app.get("/api/overview", response_model=OverviewResponse, tags=["overview"])
     def api_overview(
         mode: Annotated[str, Query(description="Mode filter: ALL, LIVE, or PAPER")] = "ALL",
+        strategy_ids: Annotated[
+            str, Query(description="Optional comma-separated strategy_id filter")
+        ] = "",
     ) -> OverviewResponse:
-        return backend.get_overview(mode=_normalize_mode(mode))
+        ids = [s.strip() for s in strategy_ids.split(",") if s.strip()]
+        return backend.get_overview(
+            mode=_normalize_mode(mode),
+            strategy_ids=ids or None,
+        )
 
     @app.get("/api/strategies", response_model=StrategiesListResponse, tags=["strategies"])
     def api_strategies() -> StrategiesListResponse:

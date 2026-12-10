@@ -751,35 +751,40 @@ export function getFallbackHealth(): HealthResponse {
   };
 }
 
-export function getFallbackOverview(mode: ModeFilter = "ALL"): OverviewResponse {
+export function getFallbackOverview(
+  mode: ModeFilter = "ALL",
+  strategyIds?: string[]
+): OverviewResponse {
   const strategies = offlineStrategies.map((s) => ({ ...s }));
-  const liveStrategies = strategies.filter((s) => s.mode === "LIVE");
-  const paperStrategies = strategies.filter((s) => s.mode === "PAPER");
-  const filteredStrategies =
-    mode === "ALL"
+  const idSet = strategyIds && strategyIds.length > 0 ? new Set(strategyIds) : null;
+  const kpiStrategies = idSet
+    ? strategies.filter((s) => idSet.has(s.strategy_id))
+    : mode === "ALL"
       ? strategies
       : strategies.filter((s) => s.mode.toUpperCase() === mode);
+  const liveStrategies = kpiStrategies.filter((s) => s.mode === "LIVE");
+  const paperStrategies = kpiStrategies.filter((s) => s.mode === "PAPER");
 
   const liveNetPnl = liveStrategies.reduce((acc, s) => acc + s.net_pnl, 0);
   const paperNetPnl = paperStrategies.reduce((acc, s) => acc + s.net_pnl, 0);
-  const netPnl =
-    mode === "LIVE"
+  const netPnl = idSet
+    ? liveNetPnl + paperNetPnl
+    : mode === "LIVE"
       ? liveNetPnl
       : mode === "PAPER"
         ? paperNetPnl
         : liveNetPnl + paperNetPnl;
 
-  const wins = filteredStrategies.reduce((acc, s) => acc + s.wins, 0);
-  const losses = filteredStrategies.reduce((acc, s) => acc + s.losses, 0);
+  const wins = kpiStrategies.reduce((acc, s) => acc + s.wins, 0);
+  const losses = kpiStrategies.reduce((acc, s) => acc + s.losses, 0);
   const tradedWindows = wins + losses;
-  const settledWindows = filteredStrategies.reduce(
+  const settledWindows = kpiStrategies.reduce(
     (acc, s) => acc + (s.total_windows ?? s.traded_windows),
     0
   );
-  const allocatedPct = liveStrategies.reduce(
-    (acc, s) => acc + s.dynamic_weight_pct,
-    0
-  );
+  const allocatedPct = strategies
+    .filter((s) => s.mode === "LIVE")
+    .reduce((acc, s) => acc + s.dynamic_weight_pct, 0);
 
   const equityCurve = FALLBACK_EQUITY_CURVE.map((pt) => ({
     ...pt,
@@ -791,13 +796,15 @@ export function getFallbackOverview(mode: ModeFilter = "ALL"): OverviewResponse 
           : pt.cumulative_pnl,
   }));
 
-  const recentWindows =
-    mode === "ALL"
+  const recentWindows = idSet
+    ? FALLBACK_WINDOWS.filter((w) => idSet.has(w.strategy_id))
+    : mode === "ALL"
       ? FALLBACK_WINDOWS
       : FALLBACK_WINDOWS.filter((w) => w.mode.toUpperCase() === mode);
 
-  const openCheckpoints =
-    mode === "ALL"
+  const openCheckpoints = idSet
+    ? FALLBACK_CHECKPOINTS.filter((c) => idSet.has(c.strategy_id))
+    : mode === "ALL"
       ? FALLBACK_CHECKPOINTS
       : FALLBACK_CHECKPOINTS.filter((c) => c.mode.toUpperCase() === mode);
 
@@ -817,12 +824,12 @@ export function getFallbackOverview(mode: ModeFilter = "ALL"): OverviewResponse 
       traded_windows: tradedWindows,
       wins,
       losses,
-      total_volume: filteredStrategies.reduce(
+      total_volume: kpiStrategies.reduce(
         (acc, s) => acc + (s.total_volume ?? 0),
         0
       ),
       total_fees: 3.84,
-      merged_shares: filteredStrategies.reduce(
+      merged_shares: kpiStrategies.reduce(
         (acc, s) => acc + (s.merged_shares ?? 0),
         0
       ),

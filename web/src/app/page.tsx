@@ -131,11 +131,18 @@ export default function OverviewPage() {
   const [data, setData] = React.useState<OverviewResponse | null>(null);
   const [loading, setLoading] = React.useState<boolean>(true);
 
+  const [selectedStrategies, setSelectedStrategies] =
+    React.useState<ReadonlySet<string>>(new Set());
+  const selectedStrategyIds = React.useMemo(
+    () => Array.from(selectedStrategies).sort(),
+    [selectedStrategies]
+  );
+
   React.useEffect(() => {
     let active = true;
     setIsRefreshing(true);
 
-    fetchOverview(mode)
+    fetchOverview(mode, selectedStrategyIds)
       .then((res) => {
         if (!active) return;
         setData(res);
@@ -152,7 +159,15 @@ export default function OverviewPage() {
     return () => {
       active = false;
     };
-  }, [mode, refreshTick, setDataSource, setServiceName, setIsRefreshing, markUpdated]);
+  }, [
+    mode,
+    selectedStrategyIds,
+    refreshTick,
+    setDataSource,
+    setServiceName,
+    setIsRefreshing,
+    markUpdated,
+  ]);
 
   // BTC 走势图：K 线 + 成交标注。图表数据独立于总览模式页签，始终含
   // 实盘 + 纸盘全部策略；筛选集为空 = 全部策略显示。
@@ -164,8 +179,6 @@ export default function OverviewPage() {
   const [chartStrategies, setChartStrategies] = React.useState<StrategySummary[]>(
     []
   );
-  const [selectedStrategies, setSelectedStrategies] =
-    React.useState<ReadonlySet<string>>(new Set());
 
   React.useEffect(() => {
     let active = true;
@@ -347,6 +360,24 @@ export default function OverviewPage() {
   const currentDrawdown =
     curve.length > 0 ? Math.abs(curve[curve.length - 1].drawdown) : 0;
 
+  const hasSelection = selectedStrategies.size > 0;
+  const selectedStrategyObjs = React.useMemo(
+    () =>
+      hasSelection
+        ? chartStrategyList.filter((s) => selectedStrategies.has(s.strategy_id))
+        : [],
+    [hasSelection, chartStrategyList, selectedStrategies]
+  );
+  const selectedPoolUsdc = React.useMemo(
+    () => selectedStrategyObjs.reduce((acc, s) => acc + s.pool_usdc, 0),
+    [selectedStrategyObjs]
+  );
+  const selectedWeightPct = React.useMemo(
+    () =>
+      selectedStrategyObjs.reduce((acc, s) => acc + s.dynamic_weight_pct, 0),
+    [selectedStrategyObjs]
+  );
+
   return (
     <div className="space-y-5">
       {/* 顶部 KPI 统计卡片行 */}
@@ -355,18 +386,39 @@ export default function OverviewPage() {
         className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5"
       >
         <StatTile
-          label="总权益"
+          label={hasSelection ? "已选资金池" : "总权益"}
           icon={PiggyBank}
           loading={loading || !kpis}
-          spark={curve.length > 1 ? curve.map((p) => p.cumulative_pnl + (kpis?.wallet_equity_usdc ?? 0) - (curve[curve.length - 1]?.cumulative_pnl ?? 0)) : undefined}
+          spark={
+            hasSelection
+              ? curve.length > 1
+                ? curve.map((p) => p.cumulative_pnl)
+                : undefined
+              : curve.length > 1
+                ? curve.map(
+                    (p) =>
+                      p.cumulative_pnl +
+                      (kpis?.wallet_equity_usdc ?? 0) -
+                      (curve[curve.length - 1]?.cumulative_pnl ?? 0)
+                  )
+                : undefined
+          }
           sparkColor="var(--chart-cat-1)"
           sub={
-            kpis
-              ? `已分配 ${formatPct(kpis.allocated_pct)} · 闲置 ${formatPct(kpis.idle_cash_pct)}`
-              : undefined
+            hasSelection
+              ? selectedStrategyObjs.length === 1
+                ? `${selectedStrategyObjs[0].label} · 占比 ${formatPct(selectedWeightPct)}`
+                : `已选 ${selectedStrategies.size} 个策略 · 占比 ${formatPct(selectedWeightPct)}`
+              : kpis
+                ? `已分配 ${formatPct(kpis.allocated_pct)} · 闲置 ${formatPct(kpis.idle_cash_pct)}`
+                : undefined
           }
         >
-          {kpis ? formatUsd(kpis.wallet_equity_usdc, { decimals: 0 }) : "—"}
+          {hasSelection
+            ? formatUsd(selectedPoolUsdc, { decimals: 0 })
+            : kpis
+              ? formatUsd(kpis.wallet_equity_usdc, { decimals: 0 })
+              : "—"}
         </StatTile>
 
         <StatTile
@@ -378,7 +430,11 @@ export default function OverviewPage() {
             kpis ? (
               <span className={pnlColorClass(kpis.roi_pct)}>
                 ROI {formatPct(kpis.roi_pct, { signed: true })}
-                {" · "}实盘 {formatUsd(kpis.live_net_pnl, { signed: true })}
+                {hasSelection
+                  ? kpis.paper_net_pnl !== 0 && kpis.live_net_pnl === 0
+                    ? ` · 纸盘 ${formatUsd(kpis.paper_net_pnl, { signed: true })}`
+                    : ` · 实盘 ${formatUsd(kpis.live_net_pnl, { signed: true })}`
+                  : ` · 实盘 ${formatUsd(kpis.live_net_pnl, { signed: true })}`}
               </span>
             ) : undefined
           }

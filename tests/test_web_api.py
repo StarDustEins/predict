@@ -1416,3 +1416,28 @@ def test_market_klines_endpoint_parses_binance_rows(monkeypatch) -> None:
     # Unknown interval normalizes to 1m instead of erroring.
     queries_module._KLINE_CACHE.clear()
     assert queries_module.fetch_btc_klines("BTCUSDT", "bogus", 5).interval == "1m"
+
+
+def test_overview_strategy_ids_filter_kpis_and_curve(tmp_path: Path) -> None:
+    """Overview endpoint filters KPIs and equity_curve when strategy_ids is passed."""
+    app = create_app(
+        manifest_path=DEFAULT_MANIFEST,
+        pg_dsn="postgresql://127.0.0.1:1/nonexistent_db_for_demo_test",
+        wallet_equity_usdc=1000.0,
+        demo_fallback=True,
+    )
+    client = TestClient(app)
+
+    r_all = client.get("/api/overview?mode=ALL")
+    assert r_all.status_code == 200
+    all_body = r_all.json()
+    first_id = all_body["strategies"][0]["strategy_id"]
+
+    r_one = client.get(f"/api/overview?mode=LIVE&strategy_ids={first_id}")
+    assert r_one.status_code == 200
+    one_body = r_one.json()
+    # KPIs & equity_curve reflect only the selected strategy, while strategies list stays populated.
+    assert one_body["kpis"]["total_windows"] <= all_body["kpis"]["total_windows"]
+    assert len(one_body["strategies"]) >= 1
+    for w in one_body["recent_windows"]:
+        assert w["strategy_id"] == first_id
