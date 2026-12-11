@@ -202,6 +202,11 @@ class WindowStateMachine:
         self._pending_taker_sl_ns: int = 0
         self._pending_taker_sl_remaining: float = 0.0
         self._in_stop_loss: bool = False
+        # Hard-SL confirmation / latched top-up tracking (opt-in via params)
+        self._hard_sl_seen_since_ns: int | None = None
+        self._hard_sl_latched: bool = False
+        self._hard_sl_topup_attempts: int = 0
+        self._last_hard_sl_topup_ns: int = 0
 
         # Telemetry counters & latest pricing snapshot
         self.maker_fills: int = 0
@@ -674,46 +679,84 @@ class WindowStateMachine:
                 eff_soft_sl_loss_cents = self.params.soft_sl_loss_cents
 
             # Priority A: Stage 2 Hard Stop-Loss (Taker IOC Buy-Opposite 1.00x)
+            hard_cond = False
             if opp_book.ask > 0.0:
                 eff_opp_ask = effective_taker_price(opp_book.ask, self.params.taker_fee_theta)
                 hard_loss = eff_opp_ask + dom_vwap - 1.0
-                if (
+                hard_cond = (
                     hard_loss >= eff_hard_sl_loss_cents - 1e-9
                     and opp_book.ask >= eff_hard_sl_opp_price - 1e-9
                     and opp_fair >= self.params.hard_sl_fair_prob - 1e-9
-                ):
-                    self.phase = WindowPhase.HARD_SL
-                    self._in_stop_loss = True
-                    # Reserve any in-flight same-outcome hedge (SOFT_SL/TP_LOCK) size so
-                    # HARD_SL IOC + a late cancel-window fill cannot overshoot flat 0.
-                    active = self.active_order
-                    inflight_same_opp = (
-                        active.size
-                        if active is not None
-                        and active.outcome == opp
-                        and active.intent in (OrderIntent.SOFT_SL, OrderIntent.TP_LOCK)
-                        else 0.0
-                    )
-                    actions.extend(self._cancel_active("hard_sl_override"))
+                )
+            # Optional confirmation: conditions must hold continuously for
+            # hard_sl_confirm_sec before the first fire (whipsaw-spike guard).
+            if hard_cond:
+                if self._hard_sl_seen_since_ns is None:
+                    self._hard_sl_seen_since_ns = ts_ns
+                hard_confirmed = (
+                    self.params.hard_sl_confirm_sec <= 0.0
+                    or (ts_ns - self._hard_sl_seen_since_ns)
+                    >= int(self.params.hard_sl_confirm_sec * 1e9)
+                )
+            else:
+                self._hard_sl_seen_since_ns = None
+                hard_confirmed = False
+            # Latched top-up: once a hard SL has fired, keep flattening any
+            # residual net inventory (partial FAK fills) until flat, even if
+            # the trigger conditions have since relaxed.
+            topup_due = (
+                self.params.hard_sl_topup_enabled
+                and self._hard_sl_latched
+                and tau_sec > self.params.hard_sl_topup_min_tau_sec
+                and (ts_ns - self._last_hard_sl_topup_ns)
+                >= int(self.params.hard_sl_topup_retry_sec * 1e9)
+            )
+            if hard_confirmed or topup_due:
+                if hard_confirmed:
+                    self._hard_sl_latched = True
+                self.phase = WindowPhase.HARD_SL
+                self._in_stop_loss = True
+                # Reserve any in-flight same-outcome hedge (SOFT_SL/TP_LOCK) size so
+                # HARD_SL IOC + a late cancel-window fill cannot overshoot flat 0.
+                active = self.active_order
+                inflight_same_opp = (
+                    active.size
+                    if active is not None
+                    and active.outcome == opp
+                    and active.intent in (OrderIntent.SOFT_SL, OrderIntent.TP_LOCK)
+                    else 0.0
+                )
+                actions.extend(self._cancel_active("hard_sl_override"))
 
-                    safe_shares = net_qty - inflight_same_opp
-                    if (
-                        not self._is_taker_sl_inflight(ts_ns)
-                        and safe_shares >= self.params.dust_shares
-                    ):
-                        max_px = min(
-                            0.99,
-                            round_up_tick(opp_book.ask + self.params.taker_slip_cap, tick),
+                safe_shares = net_qty - inflight_same_opp
+                if safe_shares < self.params.dust_shares:
+                    self._hard_sl_latched = False
+                elif (
+                    not self._is_taker_sl_inflight(ts_ns)
+                    and safe_shares >= self.params.dust_shares
+                    and opp_book.ask > 0.0
+                ):
+                    slip_cap = self.params.taker_slip_cap
+                    if self._hard_sl_topup_attempts > 0:
+                        slip_cap += min(
+                            self.params.hard_sl_topup_max_slip_widen,
+                            0.02 * self._hard_sl_topup_attempts,
                         )
-                        actions.append(
-                            PlaceTakerBuy(
-                                outcome=opp,
-                                shares=safe_shares,
-                                max_price=max_px,
-                                intent=OrderIntent.HARD_SL,
-                            )
+                    max_px = min(
+                        0.99,
+                        round_up_tick(opp_book.ask + slip_cap, tick),
+                    )
+                    actions.append(
+                        PlaceTakerBuy(
+                            outcome=opp,
+                            shares=safe_shares,
+                            max_price=max_px,
+                            intent=OrderIntent.HARD_SL,
                         )
-                    return actions
+                    )
+                    self._last_hard_sl_topup_ns = ts_ns
+                    self._hard_sl_topup_attempts += 1
+                return actions
 
             # Never emit TP_LOCK or SOFT_SL (e.g. after canceling a resting maker order)
             # while a HARD_SL IOC is still in flight.
@@ -1446,6 +1489,9 @@ class WindowStateMachine:
                     self.sl_exits += 1
                     self.flips += 1
                     self._in_stop_loss = False
+                    self._hard_sl_latched = False
+                    self._hard_sl_seen_since_ns = None
+                    self._hard_sl_topup_attempts = 0
                 elif is_tp:
                     self.tp_cycles += 1
                 self.phase = WindowPhase.IDLE

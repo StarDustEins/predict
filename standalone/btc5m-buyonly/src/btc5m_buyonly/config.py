@@ -103,6 +103,12 @@ class StrategyParams(BaseModel):
     hard_sl_opp_price: float = Field(default=0.70, ge=0.0, le=1.0)
     hard_sl_fair_prob: float = Field(default=0.66, ge=0.0, le=1.0)
     taker_slip_cap: float = Field(default=0.03, ge=0.0, le=0.50)
+    # Hard-SL confirmation + latched top-up (opt-in; defaults preserve legacy firing)
+    hard_sl_confirm_sec: float = Field(default=0.0, ge=0.0, le=30.0)
+    hard_sl_topup_enabled: bool = False
+    hard_sl_topup_min_tau_sec: float = Field(default=8.0, ge=0.0, le=120.0)
+    hard_sl_topup_retry_sec: float = Field(default=2.0, ge=0.5, le=30.0)
+    hard_sl_topup_max_slip_widen: float = Field(default=0.08, ge=0.0, le=0.30)
 
     # Chop & Whipsaw Protection
     max_flips: int = Field(default=1, ge=0)

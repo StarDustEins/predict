@@ -122,7 +122,13 @@ def _drive_pair(
     win_end = win_start + 300 * ns_sec
     cid = f"0xparity_{scenario}"
 
-    params_seg1 = seg1["StrategyParams"].model_validate(params_standalone.model_dump())
+    # Standalone may add newer params fields seg1 does not know; drop them
+    # so the seg1 model (extra="forbid") validates on the shared subset.
+    dump = params_standalone.model_dump()
+    seg_fields = set(seg1["StrategyParams"].model_fields)
+    params_seg1 = seg1["StrategyParams"].model_validate(
+        {k: v for k, v in dump.items() if k in seg_fields}
+    )
 
     ma_sa = (
         standalone_ma_regime.MultiTimeframeMAEngine.from_params(params_standalone)
