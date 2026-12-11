@@ -48,6 +48,7 @@ from btc5m_buyonly.telegram import (
     format_fill_alert,
     format_stats_summary,
     format_window_alert,
+    resolve_tg_tag,
 )
 
 _NS_PER_MS = 1_000_000
@@ -300,10 +301,15 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
             name="tg_summary",
             interval=timedelta(minutes=max(5, int(self.config.tg_summary_mins))),
         )
+        self._tg_summary_only = os.environ.get("TG_SUMMARY_ONLY", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
         self._tg_send(
             "\n".join(
                 [
-                    "🚀 [独立Seg1-5u] 模拟盘启动",
+                    f"🚀 [{resolve_tg_tag()}] 模拟盘启动",
                     "",
                     f"🕐 {_bj_time_str()}",
                     f"🎯 {self.params.symbol.upper()} {self.params.interval_mins}m · "
@@ -311,7 +317,8 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                     f"(上限≤${self.params.max_net_shares * self.params.entry_max_price:.2f})",
                     f"⏱ 模拟延迟 base={self._base_latency_ms}ms / cxl={self._cancel_latency_ms}ms",
                     f"📈 MA过滤={'开' if self.params.ma_enabled else '关'} · "
-                    f"统计推送=每{self.config.tg_summary_mins}分钟",
+                    f"统计推送=每{self.config.tg_summary_mins}分钟"
+                    + (" (仅汇总)" if self._tg_summary_only else ""),
                 ]
             )
         )
@@ -581,23 +588,24 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                 spot_mid=self._last_spot_mid,
             )
         ctx_p = self._windows.get(cond_id)
-        self._tg_send(
-            format_fill_alert(
-                mode="PAPER",
-                time_bj=_bj_time_str(),
-                symbol=self.params.symbol,
-                interval_mins=self.params.interval_mins,
-                outcome=outcome,
-                amount_usdc=qty * price + fee,
-                price=price,
-                qty=qty,
-                intent=intent.value if intent is not None else None,
-                book_up_bid=ctx_p.book_up.bid if (ctx_p and ctx_p.book_up) else None,
-                book_up_ask=ctx_p.book_up.ask if (ctx_p and ctx_p.book_up) else None,
-                book_dn_bid=ctx_p.book_dn.bid if (ctx_p and ctx_p.book_dn) else None,
-                book_dn_ask=ctx_p.book_dn.ask if (ctx_p and ctx_p.book_dn) else None,
+        if not getattr(self, "_tg_summary_only", False):
+            self._tg_send(
+                format_fill_alert(
+                    mode="PAPER",
+                    time_bj=_bj_time_str(),
+                    symbol=self.params.symbol,
+                    interval_mins=self.params.interval_mins,
+                    outcome=outcome,
+                    amount_usdc=qty * price + fee,
+                    price=price,
+                    qty=qty,
+                    intent=intent.value if intent is not None else None,
+                    book_up_bid=ctx_p.book_up.bid if (ctx_p and ctx_p.book_up) else None,
+                    book_up_ask=ctx_p.book_up.ask if (ctx_p and ctx_p.book_up) else None,
+                    book_dn_bid=ctx_p.book_dn.bid if (ctx_p and ctx_p.book_dn) else None,
+                    book_dn_ask=ctx_p.book_dn.ask if (ctx_p and ctx_p.book_dn) else None,
+                )
             )
-        )
 
     # ------------------------------------------------------------------
     # Simulated Merge, 5s Markout & Expiry Settlement
@@ -794,7 +802,9 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                 taker_fills=sm.taker_fills,
                 flips=sm.flips,
             )
-        if total_cost > 0.0 or sm.maker_fills + sm.taker_fills > 0:
+        if (total_cost > 0.0 or sm.maker_fills + sm.taker_fills > 0) and not getattr(
+            self, "_tg_summary_only", False
+        ):
             side_label = first_side or winner
             cum_pnl = summary["realized_pnl"]
             self._tg_send(

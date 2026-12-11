@@ -22,6 +22,14 @@ logger = logging.getLogger(__name__)
 _DEFAULT_TAG = "独立Seg1-5u"
 
 
+def resolve_tg_tag(tag: str | None = None) -> str:
+    """Resolve Telegram message tag from explicit arg, ``TG_TAG`` env, or default."""
+    if tag is not None and tag.strip():
+        return tag.strip()
+    env_tag = (os.environ.get("TG_TAG") or "").strip()
+    return env_tag or _DEFAULT_TAG
+
+
 class TelegramNotifier:
     """Thread-safe, bounded-queue Telegram Bot push client."""
 
@@ -238,10 +246,11 @@ def format_fill_alert(
     book_up_ask: float | None = None,
     book_dn_bid: float | None = None,
     book_dn_ask: float | None = None,
-    tag: str = _DEFAULT_TAG,
+    tag: str | None = None,
 ) -> str:
     """Format a clean multi-line mobile-friendly Telegram alert for an executed fill."""
     _ = (book_up_bid, book_up_ask, book_dn_bid, book_dn_ask)
+    eff_tag = resolve_tg_tag(tag)
     is_live = mode.upper() == "LIVE"
     icon = "⚡" if is_live else "📝"
     prefix = "实盘" if is_live else "模拟"
@@ -253,7 +262,7 @@ def format_fill_alert(
         amt = f"{amt} ({_fmt_num(qty, 1)}股)"
 
     lines = [
-        f"{icon} [{tag}] {prefix}{action}",
+        f"{icon} [{eff_tag}] {prefix}{action}",
         "",
         f"🕐 {t_str}",
         f"🎯 {symbol.upper()} {interval_mins}m · 买{outcome}",
@@ -276,10 +285,11 @@ def format_window_alert(
     cumulative_pnl: float | None = None,
     wins: int | None = None,
     losses: int | None = None,
-    tag: str = _DEFAULT_TAG,
+    tag: str | None = None,
 ) -> str:
     """Format a clean multi-line mobile-friendly Telegram alert for a settled window."""
     _ = side_label
+    eff_tag = resolve_tg_tag(tag)
     is_live = mode.upper() == "LIVE"
     prefix = "实盘" if is_live else "模拟"
     t_str = _short_time(time_bj)
@@ -294,7 +304,7 @@ def format_window_alert(
 
     sign_pnl = f"+${net_pnl:.2f}" if net_pnl >= 0 else f"-${abs(net_pnl):.2f}"
     lines = [
-        f"{dot} [{tag}] {prefix}结算",
+        f"{dot} [{eff_tag}] {prefix}结算",
         "",
         f"🕐 {t_str}",
         f"🎯 {target}",
@@ -330,9 +340,10 @@ def format_stats_summary(
     merged_shares: float = 0.0,
     max_drawdown: float | None = None,
     extra_line: str | None = None,
-    tag: str = _DEFAULT_TAG,
+    tag: str | None = None,
 ) -> str:
     """Format periodic or on-demand Telegram performance summary."""
+    eff_tag = resolve_tg_tag(tag)
     is_live = mode.upper() == "LIVE"
     prefix = "实盘" if is_live else "模拟"
     wr = (wins / traded_windows * 100.0) if traded_windows > 0 else 0.0
@@ -342,7 +353,7 @@ def format_stats_summary(
     maker_pct = (maker_fills / tot_fills * 100.0) if tot_fills > 0 else 0.0
 
     lines = [
-        f"📊 [{tag}] {prefix}统计汇总",
+        f"📊 [{eff_tag}] {prefix}统计汇总",
         "",
         f"🕐 {time_bj}",
         f"🎯 {symbol.upper()} {interval_mins}m",
@@ -363,4 +374,5 @@ __all__ = [
     "format_fill_alert",
     "format_stats_summary",
     "format_window_alert",
+    "resolve_tg_tag",
 ]
