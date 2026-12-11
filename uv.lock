@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.15'",
@@ -1017,7 +1017,7 @@ wheels = [
 
 [[package]]
 name = "polymarket-client"
-version = "0.20.1"
+version = "0.21.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "eth-abi" },
@@ -1029,9 +1029,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d1/f4/1a7a9b23b41ec454e328f33c52f816e0a23d4c9bac898d882b74afe27187/polymarket_client-0.20.1.tar.gz", hash = "sha256:aa33d6ba7ec9a4d510c8e6a564a5536220ff56087db20496b02e510e8c0299ef", size = 467854, upload-time = "2026-11-21T07:19:11.083Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/cd/11/ad43438e02d86b3c765dd644bf61ef93efb9861a36453306ddaec567a3c7/polymarket_client-0.21.0.tar.gz", hash = "sha256:0f87d38a63a7dfbc5254f3f2d4e88c66b946b31c9a3393da873c97fefb921c4f", size = 460886, upload-time = "2026-12-02T11:30:30.483Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ae/c7/b9975f0c80e88a8bedc939450eb9ec31ee76a49ae70b8b08697b32e5f4bd/polymarket_client-0.20.1-py3-none-any.whl", hash = "sha256:45109077df2b22aafb63879c4dbd292149de63bcadbefbc9686fd7cb71227997", size = 430245, upload-time = "2026-11-21T07:19:09.476Z" },
+    { url = "https://files.pythonhosted.org/packages/5b/45/0de60c44a7ea5d743356cb53ab2b1fce62aeb57600ddb3b5a28c19c5a4ce/polymarket_client-0.21.0-py3-none-any.whl", hash = "sha256:a93582ed8fa342c66b8e4d8db2f9265cfdfbefdbb10c6deed44b6be3a9bdd8f6", size = 420273, upload-time = "2026-12-02T11:30:28.585Z" },
 ]
 
 [package.optional-dependencies]
@@ -1077,7 +1077,7 @@ requires-dist = [
     { name = "lightgbm", specifier = ">=4.6.0" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "pandas", specifier = ">=2.3.3" },
-    { name = "polymarket-client", specifier = ">=0.20" },
+    { name = "polymarket-client", specifier = ">=0.21.0" },
     { name = "polymarket-client", extras = ["pandas"], marker = "extra == 'pandas'" },
     { name = "pyarrow", specifier = ">=21.0.0" },
     { name = "python-dotenv", specifier = ">=1.2.4" },
@@ -1535,7 +1535,7 @@ resolution-markers = [
     "python_full_version < '3.12'",
 ]
 dependencies = [
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" } },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/7a/97/5a3609c4f8d58b039179648e62dd220f89864f56f7357f5d4f45c29eb2cc/scipy-1.17.1.tar.gz", hash = "sha256:95d8e012d8cb8816c226aef832200b1d45109ed4464303e997c5b13122b297c0", size = 30573822, upload-time = "2026-02-23T00:26:24.851Z" }
 wheels = [
@@ -1610,7 +1610,7 @@ resolution-markers = [
     "python_full_version >= '3.12' and python_full_version < '3.15'",
 ]
 dependencies = [
-    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" } },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/7e/74/66de6258867beb2ef08f35f9f2ac017a52cacd5081714d239ff1a442d458/scipy-1.18.1.tar.gz", hash = "sha256:52c4b7422442aba924d03ad4019852b08a92e64ea187b933135687bfe2747307", size = 30781235, upload-time = "2026-08-21T23:28:50.599Z" }
 wheels = [
