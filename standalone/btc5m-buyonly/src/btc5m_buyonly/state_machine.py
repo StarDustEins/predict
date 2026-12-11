@@ -207,6 +207,10 @@ class WindowStateMachine:
         self._hard_sl_latched: bool = False
         self._hard_sl_topup_attempts: int = 0
         self._last_hard_sl_topup_ns: int = 0
+        # Fair-breach cancel confirmation tracking (opt-in via params)
+        self._fair_breach_since_ns: int | None = None
+        self._fair_breach_cid: str | None = None
+        self._peg_breach_since_ns: int | None = None
 
         # Telemetry counters & latest pricing snapshot
         self.maker_fills: int = 0
@@ -580,9 +584,25 @@ class WindowStateMachine:
                     )
                 )
                 if order.price - p_fair > breach_buffer + 1e-9:
-                    cancel_reason = "fair_value_breach"
+                    if (
+                        self._fair_breach_since_ns is None
+                        or self._fair_breach_cid != order.client_order_id
+                    ):
+                        self._fair_breach_since_ns = ts_ns
+                        self._fair_breach_cid = order.client_order_id
+                    confirm_ns = int(self.params.fair_breach_confirm_sec * 1e9)
+                    if (
+                        confirm_ns <= 0
+                        or ts_ns - self._fair_breach_since_ns >= confirm_ns
+                    ):
+                        cancel_reason = "fair_value_breach"
+                else:
+                    self._fair_breach_since_ns = None
+                    self._fair_breach_cid = None
 
             if cancel_reason is not None:
+                self._fair_breach_since_ns = None
+                self._fair_breach_cid = None
                 self.cancel_cooldown_until_ns = ts_ns + self.params.cancel_cooldown_ms * 1_000_000
                 self.phase = WindowPhase.COOLDOWN
                 return [self._record_cancel(order, cancel_reason)]
@@ -1263,10 +1283,23 @@ class WindowStateMachine:
             tick,
         )
         if best_bid_peg > max_allowed_bid + 1e-9:
-            self.phase = WindowPhase.IDLE
-            self._record_blocked("overpriced_vs_fair")
-            actions.extend(self._cancel_active("overpriced_vs_fair"))
+            if self._peg_breach_since_ns is None:
+                self._peg_breach_since_ns = ts_ns
+            confirm_ns = int(self.params.fair_breach_confirm_sec * 1e9)
+            sustained = (
+                confirm_ns <= 0
+                or ts_ns - self._peg_breach_since_ns >= confirm_ns
+            )
+            if self.active_order is None or sustained:
+                self.phase = WindowPhase.IDLE
+                self._record_blocked("overpriced_vs_fair")
+                actions.extend(self._cancel_active("overpriced_vs_fair"))
+                return actions
+            # Unconfirmed breach with a resting order: keep the order (and its
+            # queue position) instead of churn-cancelling on the first tick.
+            self.phase = WindowPhase.BUILDING
             return actions
+        self._peg_breach_since_ns = None
         target_px = best_bid_peg
 
         # Pyramid Guard: cap add-higher chasing above dom_vwap + max_pyramid_cents

@@ -76,6 +76,11 @@ class StrategyParams(BaseModel):
     activity_burst_ratio_cap: float = Field(default=1.8, ge=0.0)
     activity_burst_min_adverse_bps: float = Field(default=1.0, ge=0.0)
     cancel_min_edge: float = Field(default=0.005)
+    # Fair-value breach cancels must hold continuously this long before firing
+    # (0.0 = legacy immediate cancel). Applies to fast-path fair breach and
+    # book-path overpriced_vs_fair peg breach; new placements stay blocked
+    # immediately while breaching regardless.
+    fair_breach_confirm_sec: float = Field(default=0.0, ge=0.0, le=10.0)
     cancel_cooldown_ms: int = Field(default=1500, ge=0)
 
     # Buy-Opposite Take-Profit Lock (TP_LOCK, 100% Buy-Only)
