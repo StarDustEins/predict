@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import statistics
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -159,6 +160,11 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self._unaccepted_cids: set[str] = set()
         self._deferred_emergency_cancels: dict[str, str] = {}
         self._deferred_requote_cids: set[str] = set()
+        self._order_submit_ts_ns: dict[str, int] = {}
+        self._order_cancel_ts_ns: dict[str, int] = {}
+        self._rtt_samples_ms: deque[float] = deque(maxlen=self.params.rtt_guard_window)
+        self._rtt_pause_until_ns: int = 0
+        self._rtt_pause_trips: int = 0
         self._pending_instruments: dict[str, dict[Outcome, BinaryOption]] = {}
         self._last_spot_mid: float | None = None
         self._monotonic_ts_ns: int = 0
@@ -335,6 +341,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             self._unaccepted_cids.discard(cid)
             self._deferred_emergency_cancels.pop(cid, None)
             self._deferred_requote_cids.discard(cid)
+            self._order_submit_ts_ns.pop(cid, None)
+            self._order_cancel_ts_ns.pop(cid, None)
 
     def _prune_pending_instruments(self, now_ns: int) -> None:
         if now_ns <= 0 or not self._pending_instruments:
@@ -832,6 +840,11 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                         )
                 if dec is not None:
                     sz_str = f" {dec.format_heartbeat()}"
+            rtt_str = ""
+            if m["rtt_p50_ms"] is not None or m["rtt_paused"]:
+                p50_s = f"{m['rtt_p50_ms']:.0f}ms" if m["rtt_p50_ms"] is not None else "n/a"
+                pause_s = " PAUSED" if m["rtt_paused"] else ""
+                rtt_str = f" rtt_p50={p50_s}(trips={m['rtt_pause_trips']}{pause_s})"
             self.log.info(
                 f"[LIVE {self.params.symbol.upper()} {self.params.interval_mins}m] "
                 f"spot={round(self._last_spot_mid, 2) if self._last_spot_mid else None} "
@@ -839,7 +852,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 f"active_win={len(self._windows)} orders={m['orders_submitted']} "
                 f"fills={m['maker_fills']}M/{m['taker_fills']}T "
                 f"merges={m['merged_shares']:.1f}sh fees=${m['total_fees']:.4f}"
-                f"{top_block}{ma_str}{sz_str}"
+                f"{rtt_str}{top_block}{ma_str}{sz_str}"
             )
 
     def on_instrument_close(self, close: InstrumentClose) -> None:
@@ -1167,6 +1180,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     continue
                 self._pending_cancel_cids.add(cid)
                 self._cancel_reasons[cid] = action.reason
+                self._order_cancel_ts_ns.setdefault(cid, ts_ns)
                 self.log.info(f"CancelOrder cid={cid} reason={action.reason}")
                 self.cancel_order(ClientOrderId(cid))
 
@@ -1178,6 +1192,12 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     ctx.sm._record_blocked("below_min_order_size")
                     continue
                 if action.intent == OrderIntent.BUILD:
+                    if (
+                        self.params.rtt_guard_max_median_ms > 0.0
+                        and ts_ns < self._rtt_pause_until_ns
+                    ):
+                        ctx.sm._record_blocked("circuit_breaker_rtt")
+                        continue
                     is_live = type(self) is BuyOnlyFavoriteMMStrategy
                     if (
                         is_live
@@ -1350,6 +1370,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 cid = order.client_order_id.value
                 self._order_to_window[cid] = (ctx.condition_id, action.intent)
                 self._unaccepted_cids.add(cid)
+                self._order_submit_ts_ns[cid] = ts_ns
                 ctx.sm.on_order_acked(
                     client_order_id=cid,
                     outcome=action.outcome,
@@ -1386,6 +1407,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 )
                 cid = order.client_order_id.value
                 self._order_to_window[cid] = (ctx.condition_id, action.intent)
+                self._order_submit_ts_ns[cid] = ts_ns
                 ctx.sm.on_taker_submitted(cid, ts_ns, shares=qty.as_double())
                 self._orders_submitted += 1
                 self.submit_order(order)
@@ -1409,9 +1431,62 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
     # Order Event Callbacks
     # ------------------------------------------------------------------
 
+    def _record_rtt_sample(self, rtt_ms: float, now_ns: int, *, kind: str) -> None:
+        """Record an observed CLOB RTT sample and trip the BUILD pause if median exceeds cap."""
+        if not (0.0 <= rtt_ms <= 60_000.0):
+            return
+        if self.params.rtt_guard_max_median_ms > 0.0 and now_ns < self._rtt_pause_until_ns:
+            # While paused, do not retain stale RTT samples across the cooldown boundary.
+            return
+        self._rtt_samples_ms.append(rtt_ms)
+        if (
+            self.params.rtt_guard_max_median_ms <= 0.0
+            or len(self._rtt_samples_ms) < self.params.rtt_guard_window
+        ):
+            return
+        med_ms = float(statistics.median(self._rtt_samples_ms))
+        if med_ms <= self.params.rtt_guard_max_median_ms:
+            return
+        pause_ns = int(self.params.rtt_guard_pause_sec * 1_000_000_000)
+        self._rtt_pause_until_ns = max(self._rtt_pause_until_ns, now_ns + pause_ns)
+        self._rtt_pause_trips += 1
+        samples_snapshot = [round(x, 1) for x in self._rtt_samples_ms]
+        # Clear stale samples so fresh post-pause RTTs are required after cooldown expires.
+        self._rtt_samples_ms.clear()
+        self.log.warning(
+            f"[RTT-GUARD] Tripped on {kind} RTT: median={med_ms:.0f}ms > "
+            f"{self.params.rtt_guard_max_median_ms:.0f}ms (samples={samples_snapshot}); "
+            f"pausing BUILD for {self.params.rtt_guard_pause_sec:.0f}s (SL/TP preserved)"
+        )
+        # Immediately cancel any resting BUILD orders across active windows (never cancel SL/TP).
+        for wctx in list(self._windows.values()):
+            active = wctx.sm.active_order
+            if active is not None and active.intent == OrderIntent.BUILD:
+                cancels = wctx.sm._cancel_active("circuit_breaker_rtt")
+                if cancels:
+                    self._execute_actions(wctx, cancels, now_ns)
+        if type(self) is BuyOnlyFavoriteMMStrategy:
+            self._tg_send_throttled(
+                f"circuit_breaker_rtt:{self.params.symbol}:{self.params.interval_mins}",
+                (
+                    "⏱️ 实盘 RTT 熔断暂停 · LIVE\n\n"
+                    f"🕐 时间：{_bj_time_str()}\n"
+                    f"🎯 标的：{self.params.symbol.upper()} {self.params.interval_mins}m\n"
+                    f"📶 近期 {self.params.rtt_guard_window} 笔 RTT 中位数：{med_ms:.0f}ms "
+                    f"(上限 {self.params.rtt_guard_max_median_ms:.0f}ms)\n"
+                    f"🛡️ 已暂停新开仓(BUILD) {self.params.rtt_guard_pause_sec / 60.0:.0f} 分钟，"
+                    "已有仓位的止盈/止损照常运行"
+                ),
+                min_interval_sec=300.0,
+            )
+
     def on_order_accepted(self, event: OrderAccepted) -> None:
         """Reset rejection backoff, flush any queued pre-accept cancel, or re-evaluate requotes."""
         cid = event.client_order_id.value
+        now_ns = self._now_ns(event.ts_event)
+        submit_ts = self._order_submit_ts_ns.pop(cid, None)
+        if submit_ts is not None:
+            self._record_rtt_sample((now_ns - submit_ts) / 1e6, now_ns, kind="accept")
         self._unaccepted_cids.discard(cid)
         deferred_reason = self._deferred_emergency_cancels.pop(cid, None)
         had_deferred_requote = cid in self._deferred_requote_cids
@@ -1431,6 +1506,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         if deferred_reason is not None:
             self._pending_cancel_cids.add(cid)
             self._cancel_reasons[cid] = deferred_reason
+            self._order_cancel_ts_ns.setdefault(cid, now_ns)
             self.log.info(f"Flush pre-accept cancel cid={cid} reason={deferred_reason}")
             self.cancel_order(event.client_order_id)
             return
@@ -1443,10 +1519,9 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             and ctx.book_dn is not None
             and ctx.sm.phase not in (WindowPhase.COOLDOWN, WindowPhase.EXPIRED)
         ):
-            ts_ns = self._now_ns(event.ts_event)
-            actions = ctx.sm.on_book_update(ts_ns, ctx.book_up, ctx.book_dn)
+            actions = ctx.sm.on_book_update(now_ns, ctx.book_up, ctx.book_dn)
             if actions:
-                self._execute_actions(ctx, actions, ts_ns)
+                self._execute_actions(ctx, actions, now_ns)
 
     def _is_order_closed(self, client_order_id: ClientOrderId) -> bool:
         try:
@@ -1511,6 +1586,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             self._unaccepted_cids.discard(cid)
             self._deferred_emergency_cancels.pop(cid, None)
             self._deferred_requote_cids.discard(cid)
+            self._order_submit_ts_ns.pop(cid, None)
+            self._order_cancel_ts_ns.pop(cid, None)
 
         if type(self) is BuyOnlyFavoriteMMStrategy:
             self._live_window_cost[cond_id] = (
@@ -1563,6 +1640,10 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
     def on_order_canceled(self, event: OrderCanceled) -> None:
         """Clear canceled order state and immediately re-evaluate if not in cooldown."""
         cid = event.client_order_id.value
+        now_ns = self._now_ns(event.ts_event)
+        cancel_ts = self._order_cancel_ts_ns.pop(cid, None)
+        if cancel_ts is not None:
+            self._record_rtt_sample((now_ns - cancel_ts) / 1e6, now_ns, kind="cancel")
         ctx = self._clear_order_state(cid, event.instrument_id)
         if (
             ctx is not None
@@ -1571,10 +1652,9 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             and ctx.book_dn is not None
             and ctx.sm.phase not in (WindowPhase.COOLDOWN, WindowPhase.EXPIRED)
         ):
-            ts_ns = self._now_ns(event.ts_event)
-            actions = ctx.sm.on_book_update(ts_ns, ctx.book_up, ctx.book_dn)
+            actions = ctx.sm.on_book_update(now_ns, ctx.book_up, ctx.book_dn)
             if actions:
-                self._execute_actions(ctx, actions, ts_ns)
+                self._execute_actions(ctx, actions, now_ns)
 
     def on_order_rejected(self, event: OrderRejected) -> None:
         """Cleanly clear rejected order (including post-only rejections) and apply backoff."""
@@ -1642,6 +1722,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self._unaccepted_cids.discard(client_order_id)
         self._deferred_emergency_cancels.pop(client_order_id, None)
         self._deferred_requote_cids.discard(client_order_id)
+        self._order_submit_ts_ns.pop(client_order_id, None)
+        self._order_cancel_ts_ns.pop(client_order_id, None)
         cond_id = meta[0] if meta is not None else None
         if cond_id is None:
             inst_meta = self._inst_to_window.get(instrument_id)
@@ -1771,6 +1853,16 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             "merges_requested": merges_requested,
             "merged_shares": merged_shares,
             "rejected_post_only": self._rejected_post_only_count,
+            "rtt_p50_ms": (
+                round(float(statistics.median(self._rtt_samples_ms)), 1)
+                if self._rtt_samples_ms
+                else None
+            ),
+            "rtt_pause_trips": self._rtt_pause_trips,
+            "rtt_paused": bool(
+                self.params.rtt_guard_max_median_ms > 0.0
+                and self._monotonic_ts_ns < self._rtt_pause_until_ns
+            ),
             "ma_regime": (
                 self._ma_engine.snapshot(self._last_spot_mid).to_dict()
                 if self._ma_engine is not None

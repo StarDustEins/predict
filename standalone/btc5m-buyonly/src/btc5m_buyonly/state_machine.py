@@ -948,6 +948,15 @@ class WindowStateMachine:
         delta_bp = self._delta_cents_per_bp(ts_ns)
         self.last_delta_cents_per_bp = delta_bp
 
+        # Session blackout guard (UTC hours; BUILD only — SL/TP/MERGE already ran above)
+        if self.params.blocked_utc_hours:
+            utc_hour = (ts_ns // 1_000_000_000 // 3600) % 24
+            if utc_hour in self.params.blocked_utc_hours:
+                self.phase = WindowPhase.IDLE
+                self._record_blocked("blocked_utc_hour")
+                actions.extend(self._cancel_active("blocked_utc_hour"))
+                return actions
+
         # Cancel-on-Move cooldown guard
         if ts_ns < self.cancel_cooldown_until_ns:
             self.phase = WindowPhase.COOLDOWN

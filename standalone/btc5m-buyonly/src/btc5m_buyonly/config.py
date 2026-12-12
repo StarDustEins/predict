@@ -32,6 +32,9 @@ class StrategyParams(BaseModel):
     min_open_sec: float = Field(default=8.0, ge=0.0)
     entry_cutoff_sec: float = Field(default=60.0, ge=0.0)
     entry_cutoff_pct: float = Field(default=0.80, gt=0.0, le=1.0)
+    # Session blackout hours in UTC (0..23); blocks new BUILD entries & cancels
+    # resting BUILD orders during listed hours while preserving SL/TP/MERGE.
+    blocked_utc_hours: tuple[int, ...] = ()
 
     # Favorite-side quoting & FIFO protection
     entry_min_price: float = Field(default=0.53, ge=0.01, le=0.99)
@@ -141,6 +144,10 @@ class StrategyParams(BaseModel):
     # Live Capital Protection Circuit Breakers (0.0 = disabled)
     min_free_balance_usdc: float = Field(default=0.0, ge=0.0)
     max_session_loss_usdc: float = Field(default=0.0, ge=0.0)
+    # Live CLOB RTT Circuit Breaker (0.0 = disabled; BUILD only, never blocks SL/TP)
+    rtt_guard_max_median_ms: float = Field(default=0.0, ge=0.0, le=30_000.0)
+    rtt_guard_window: int = Field(default=5, ge=1, le=50)
+    rtt_guard_pause_sec: float = Field(default=600.0, ge=10.0, le=7200.0)
 
     # Dynamic Fractional-Kelly & Buffett CPPI Compounding Sizer (opt-in; default disabled)
     dynamic_sizing_enabled: bool = False
@@ -243,6 +250,24 @@ class StrategyParams(BaseModel):
                 msg = "symbol must be a non-empty string"
                 raise ValueError(msg)
             return cleaned
+        return v
+
+    @field_validator("blocked_utc_hours", mode="before")
+    @classmethod
+    def _normalize_blocked_utc_hours(cls, v: Any) -> Any:
+        if v is None:
+            return ()
+        if isinstance(v, (list, tuple, set)):
+            hours: list[int] = []
+            for item in v:
+                if isinstance(item, bool) or not isinstance(item, int):
+                    msg = f"blocked_utc_hours entries must be ints in 0..23, got {item!r}"
+                    raise ValueError(msg)
+                if not (0 <= item <= 23):
+                    msg = f"blocked_utc_hours entry {item} out of range 0..23"
+                    raise ValueError(msg)
+                hours.append(item)
+            return tuple(sorted(set(hours)))
         return v
 
     @model_validator(mode="after")
