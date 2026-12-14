@@ -931,9 +931,9 @@ def test_unified_hybrid_manifest_shadow_paper_isolation_and_h1_no_tp_lock(
     hybrid_manifest = load_service_manifest(RESEARCH_DIR / "live_service_btc_hybrid_1h_har.json")
     runtime = build_multi_strategy_runtime(hybrid_manifest, dry_run=True)
     try:
-        assert len(runtime.slots) == 20
+        assert len(runtime.slots) == 27
         assert [s.mode for s in runtime.slots] == (
-            ["live"] * 6 + ["paper"] * 14
+            ["live"] * 6 + ["paper"] * 21
         )
         assert all(s.spec.risk_group == "low_risk" for s in runtime.slots[:9])
         assert all(s.spec.risk_group == "medium_risk" for s in runtime.slots[9:15])
@@ -969,6 +969,13 @@ def test_unified_hybrid_manifest_shadow_paper_isolation_and_h1_no_tp_lock(
             "POLY-PAPER-APEX1H",
             "POLY-PAPER-APEX4H",
             "POLY-PAPER-RGMM5M-V2",
+            "POLY-PAPER-MH15M",
+            "POLY-PAPER-MH15M-SC2",
+            "POLY-PAPER-HAR1H-NSS",
+            "POLY-PAPER-CREV1H-495",
+            "POLY-PAPER-MH15MV2",
+            "POLY-PAPER-MH15MSC2V2",
+            "POLY-PAPER-CREV15MV2",
         ]
         for apex_slot in runtime.slots[16:19]:
             assert apex_slot.mode == "paper"
@@ -981,6 +988,17 @@ def test_unified_hybrid_manifest_shadow_paper_isolation_and_h1_no_tp_lock(
         assert v2_slot.params.strategy_type == "regime_mm_v2"
         assert v2_slot.strategy.use_binance_feed is True
         assert isinstance(v2_slot.strategy, ShadowPaperBuyOnlyMMStrategy)
+        for mh_slot in runtime.slots[20:22]:
+            assert mh_slot.mode == "paper"
+            assert mh_slot.params.strategy_type == "multi_horizon_15m"
+            assert mh_slot.strategy.use_binance_feed is True
+            assert isinstance(mh_slot.strategy, ShadowPaperBuyOnlyMMStrategy)
+        assert runtime.slots[22].params.strategy_type == "btc_1h_har_mr"
+        assert runtime.slots[22].params.har_mr_1h["skip_settlement_utc_hours"] == []
+        assert isinstance(runtime.slots[22].strategy, ShadowPaperBuyOnlyMMStrategy)
+        assert runtime.slots[23].params.strategy_type == "convex_reversal"
+        assert runtime.slots[23].params.interval_mins == 60
+        assert isinstance(runtime.slots[23].strategy, ShadowPaperBuyOnlyMMStrategy)
         assert c1.strategy.use_binance_feed is False
         assert c1.params.strategy_type == "pure_poly"
         assert c1.params.entry_min_price == pytest.approx(0.87)
@@ -1163,7 +1181,7 @@ def test_cli_start_all_one_click_dry_run_and_paper() -> None:
     res_live = runner.invoke(app, ["start", "--dry-run"], env={"COLUMNS": "220"})
     assert res_live.exit_code == 0, res_live.output
     assert "All-Strategies Dry-Run" in res_live.output
-    assert "20 strategies" in res_live.output
+    assert "27 strategies" in res_live.output
     assert "POLY-HAR-BTC60M:low_risk" in res_live.output
     assert "POLY-HAR-BTC4H:low_risk" in res_live.output
     assert "POLY-LIVE-CREV5M:low_risk" in res_live.output
@@ -1183,11 +1201,19 @@ def test_cli_start_all_one_click_dry_run_and_paper() -> None:
     assert "POLY-PAPER-APEX15M:low_risk" in res_live.output
     assert "POLY-PAPER-APEX1H:low_risk" in res_live.output
     assert "POLY-PAPER-APEX4H:low_risk" in res_live.output
+    assert "POLY-PAPER-MH15M:low_risk" in res_live.output
+    assert "POLY-PAPER-MH15M-SC2:low_risk" in res_live.output
+    assert "POLY-PAPER-HAR1H-NSS:low_risk" in res_live.output
+    assert "POLY-PAPER-CREV1H-495:low_risk" in res_live.output
+    assert "POLY-PAPER-MH15MV2:low_risk" in res_live.output
+    assert "POLY-PAPER-MH15MSC2V2:low_risk" in res_live.output
+    assert "POLY-PAPER-CREV15MV2:low_risk" in res_live.output
 
     gc.collect()
     res_paper = runner.invoke(app, ["start", "--paper", "--dry-run"], env={"COLUMNS": "220"})
     assert res_paper.exit_code == 0, res_paper.output
-    assert "PAPER, 20 strategies" in res_paper.output
+    assert "PAPER, 27 strategies" in res_paper.output
+    assert "POLY-PAPER-CREV15MV2:low_risk" in res_paper.output
 
 
 def test_dynamic_allocated_budget_pct_scaling_and_manifest_guard() -> None:
@@ -1258,3 +1284,84 @@ def test_dynamic_allocated_budget_pct_scaling_and_manifest_guard() -> None:
                 ],
             }
         )
+
+
+def test_crev_v2_shadow_policy_rejects_live_mode() -> None:
+    raw = json.loads((RESEARCH_DIR / "live_service_btc_hybrid_1h_har.json").read_text())
+    v2 = next(s for s in raw["strategies"] if s["id"] == "POLY-PAPER-CREV15MV2")
+    v2["mode"] = "live"
+    with pytest.raises(ValueError, match="shadow_taker requires a paper slot"):
+        ServiceManifest.model_validate(raw)
+
+
+@pytest.mark.parametrize("all_paper", [False, True])
+@pytest.mark.parametrize("timeout", [False, True])
+def test_crev_v2_shadow_isolation_latency_and_limits(all_paper: bool, timeout: bool) -> None:
+    from poly_mm.paper import ShadowPaperBuyOnlyMMStrategy
+    from poly_mm.state_machine import BookTop, OrderIntent, PlaceTakerBuy
+
+    manifest = load_service_manifest(RESEARCH_DIR / "live_service_btc_hybrid_1h_har.json")
+    if all_paper:
+        manifest = manifest.model_copy(update={
+            "mode": "paper",
+            "strategies": [s.model_copy(update={"mode": "paper"}) for s in manifest.strategies],
+        })
+    runtime = build_multi_strategy_runtime(manifest, dry_run=True, tg_enabled=False)
+    try:
+        slots = {str(slot.strategy_id): slot for slot in runtime.slots}
+        v2 = slots["POLY-PAPER-CREV15MV2"]
+        assert v2.mode == "paper" and not v2.demoted_from_live
+        assert v2.allocated_budget_pct is None and v2.allocated_budget_usdc is None
+        if not all_paper:
+            assert slots["POLY-LIVE-CREV15M"].mode == "live"
+            assert "ConvexRev-15m-V2" in runtime.build_paper_card()
+            assert slots["POLY-PAPER-CREV1H-495"].strategy._taker_latency_ns == 400_000_000
+        shadow = v2.strategy
+        assert isinstance(shadow, ShadowPaperBuyOnlyMMStrategy)
+        assert shadow.use_binance_feed and shadow._virtual_bankroll_usdc == 350
+        assert shadow.config.merge_callback is shadow.config.redeem_callback is None
+        with pytest.raises(RuntimeError, match="must NEVER submit"):
+            shadow.submit_order(object())
+        start = 1_765_000_200_000_000_000
+        sm = shadow._create_state_machine(
+            condition_id="v2", window_start_ns=start, window_end_ns=start + 900_000_000_000
+        )
+        assert sm.params.first_signal_filter.max_l1_age_ms == 1000
+        t = start + 160_000_000_000
+        assert shadow._shadow_cash_veto(t, 3.51) == "shadow_order_limit"
+        shadow._provisional_volume_usdc = 10.0
+        assert shadow._shadow_cash_veto(t, 2) == "shadow_daily_limit"
+        shadow._provisional_volume_usdc = 0
+        shadow._live_cumulative_pnl = -41
+        assert shadow._shadow_cash_veto(t + 86_400_000_000_000, 2) == "shadow_drawdown_limit"
+        shadow._live_cumulative_pnl = 0
+        ctx = _WindowContext(
+            condition_id="v2",
+            up_instrument_id=InstrumentId.from_str("v2-up.POLYMARKET"),
+            down_instrument_id=InstrumentId.from_str("v2-dn.POLYMARKET"),
+            sm=sm,
+            book_up=BookTop(0.26, 0.28, 10, 2.5),
+            book_dn=BookTop(0.72, 0.74, 10, 10),
+            last_poly_quote_ns=t,
+        )
+        shadow._windows["v2"] = ctx
+        act = PlaceTakerBuy(outcome="Up", shares=6, max_price=0.32, intent=OrderIntent.BUILD)
+        shadow._execute_actions(ctx, [act], t)
+        ctx.last_up_quote_ns = ctx.last_poly_quote_ns = t + 1_999_000_000
+        shadow._step_shadow_orders(ctx.last_poly_quote_ns)
+        assert sm.up_shares == 0 and len(shadow._shadow_orders) == 1
+        ctx.last_dn_quote_ns = ctx.last_poly_quote_ns = t + 2_000_000_000
+        shadow._step_shadow_orders(ctx.last_poly_quote_ns)
+        assert sm.up_shares == 0 and len(shadow._shadow_orders) == 1
+        if timeout:
+            shadow._step_shadow_orders(t + 3_500_000_000)
+            assert sm.up_shares == 0 and not shadow._shadow_orders
+            assert shadow._shadow_stale_book_rejects == 1
+            return
+        ctx.last_up_quote_ns = ctx.last_poly_quote_ns
+        shadow._step_shadow_orders(ctx.last_poly_quote_ns)
+        assert sm.up_shares == 2.5 and not shadow._shadow_orders
+        assert sm.total_fees == pytest.approx(2.5 * 0.05 * 0.28 * 0.72)
+        assert shadow._shadow_partial_taker_fills == 1
+    finally:
+        runtime.close()

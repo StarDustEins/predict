@@ -9,6 +9,10 @@ from poly_mm.strategies.convex_reversal import ConvexAsk495Strategy, ConvexRever
 from poly_mm.strategies.favorite_mm import FavoriteMMStrategy
 from poly_mm.strategies.har_mr_1h import HarMr1hStrategy
 from poly_mm.strategies.mtf_sniper import MtfSniperStrategy
+from poly_mm.strategies.multi_horizon_15m import (
+    MultiHorizon15mStrategy,
+    PaperMultiHorizon15mStrategy,
+)
 from poly_mm.strategies.preopen_mr_5m import PreOpenMr5mStrategy
 from poly_mm.strategies.protocols import (
     STRATEGY_PROTOCOLS,
@@ -48,7 +52,9 @@ __all__ = [
     "LifecycleTransitionProtocol",
     "LifecycleTransitionResult",
     "MtfSniperStrategy",
+    "MultiHorizon15mStrategy",
     "PaperApexAlphaStrategy",
+    "PaperMultiHorizon15mStrategy",
     "PolyStrategyBase",
     "PolyStrategyProtocol",
     "PreOpenMr5mStrategy",

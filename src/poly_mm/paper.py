@@ -37,7 +37,7 @@ from nautilus_trader.model import (
     QuoteTick,
 )
 
-from poly_mm.config import BuyOnlyMMConfig
+from poly_mm.config import BuyOnlyMMConfig, ShadowTakerPolicy
 from poly_mm.state_machine import (
     Action,
     CancelOrder,
@@ -924,6 +924,7 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
         maker_queue_ahead_ratio: float = 0.5,
         require_fresh_poly_quote_for_taker: bool = False,
         taker_fresh_quote_timeout_ms: int = 1500,
+        shadow_taker: ShadowTakerPolicy | None = None,
     ) -> None:
         super().__init__(
             config,
@@ -931,6 +932,12 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
             state_machine_factory=state_machine_factory,
         )
         self._maker_latency_ns = max(0, int(maker_latency_ms)) * _NS_PER_MS
+        self._shadow_taker = shadow_taker
+        self._cash_day: int | None = None
+        self._day_open_cash = 0.0
+        self._peak_cash = float(virtual_bankroll_usdc)
+        if shadow_taker is not None:
+            taker_latency_ms = shadow_taker.latency_ms
         self._taker_latency_ns = max(0, int(taker_latency_ms)) * _NS_PER_MS
         self._cancel_latency_ns = max(0, int(cancel_latency_ms)) * _NS_PER_MS
         self._merge_delay_ns = max(0, int(merge_delay_sec * _NS_PER_SEC))
@@ -1279,6 +1286,33 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
     # Simulated Execution Engine (L1 Book Matching)
     # ------------------------------------------------------------------
 
+    def _shadow_cash_veto(self, ts_ns: int, worst_cost: float) -> str | None:
+        """Use confirmed PnL only. Reserve unsettled and provisional bets at full loss."""
+        policy = self._shadow_taker
+        if policy is None:
+            return None
+        reserved_fees = sum(
+            o.qty * self.params.taker_fee_theta * o.limit_price * (1.0 - o.limit_price)
+            for o in self._shadow_orders.values() if o.is_taker
+        )
+        cash = max(
+            0.0,
+            (self._wallet_free_collateral() or 0.0)
+            - self._provisional_volume_usdc - reserved_fees,
+        )
+        day = ts_ns // (86400 * _NS_PER_SEC)
+        if self._cash_day != day:
+            self._cash_day = day
+            self._day_open_cash = cash
+        self._peak_cash = max(self._peak_cash, cash)
+        if worst_cost > policy.max_order_pct * cash:
+            return "shadow_order_limit"
+        if cash - worst_cost < (1 - policy.max_daily_loss_pct) * self._day_open_cash:
+            return "shadow_daily_limit"
+        if cash - worst_cost < (1 - policy.max_drawdown_pct) * self._peak_cash:
+            return "shadow_drawdown_limit"
+        return None
+
     def _next_shadow_cid(self) -> str:
         self._shadow_order_seq += 1
         return f"SHDW-{self.strategy_id.value}-{self._shadow_order_seq}"
@@ -1359,10 +1393,16 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                     * action.max_price
                     * (1.0 - action.max_price)
                 )
-                if action.intent == OrderIntent.BUILD and not self._check_build_circuit_breakers(
-                    ctx, action.max_price * action.shares + est_fee + 0.05, ts_ns=ts_ns
-                ):
-                    continue
+                if action.intent == OrderIntent.BUILD:
+                    worst_cost = action.max_price * action.shares + est_fee
+                    veto = self._shadow_cash_veto(ts_ns, worst_cost)
+                    if veto is not None:
+                        ctx.sm._record_blocked(veto)
+                        continue
+                    if not self._check_build_circuit_breakers(
+                        ctx, worst_cost + 0.05, ts_ns=ts_ns
+                    ):
+                        continue
                 if action.intent == OrderIntent.BUILD and ts_ns < ctx.reject_backoff_until_ns:
                     ctx.sm._record_blocked("reject_backoff")
                     continue
@@ -1486,7 +1526,16 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
             if order.is_taker:
                 if now_ns < order.ready_ts_ns:
                     continue
-                if (
+                if self._shadow_taker is not None:
+                    # A timer or the opposite leg must not match a pre-arrival quote.
+                    quote_ns = (
+                        ctx.last_up_quote_ns if order.outcome == "Up" else ctx.last_dn_quote_ns
+                    )
+                    if quote_ns < order.ready_ts_ns and now_ns < order.max_fresh_wait_ts_ns:
+                        continue
+                    if not order.ready_ts_ns <= quote_ns <= order.max_fresh_wait_ts_ns:
+                        stale_reason = "shadow_no_fresh_quote"
+                elif (
                     self._require_fresh_poly_quote_for_taker
                     and order.submit_poly_quote_ns > 0
                     and ctx.last_poly_quote_ns <= order.submit_poly_quote_ns
@@ -1500,13 +1549,21 @@ class ShadowPaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                     and book.ask > 0.0
                     and book.ask <= order.limit_price + 1e-9
                 )
-                depth_ok = book is not None and book.ask_size >= min_order_shares - 1e-9
+                allow_small_fill = (
+                    self._shadow_taker is not None
+                    and self._shadow_taker.allow_partial_below_min
+                )
+                depth_ok = book is not None and (
+                    book.ask_size > 0.0 if allow_small_fill
+                    else book.ask_size >= min_order_shares - 1e-9
+                )
                 if price_ok and depth_ok:
                     assert book is not None
                     fill_px = book.ask
                     fill_qty = min(order.qty, book.ask_size)
                     if fill_qty < order.qty - 1e-6:
-                        fill_qty = max(min_order_shares, round(fill_qty, 2))
+                        if not allow_small_fill:
+                            fill_qty = max(min_order_shares, round(fill_qty, 2))
                         self._shadow_partial_taker_fills += 1
                     fee = (
                         fill_qty

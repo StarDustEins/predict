@@ -631,6 +631,66 @@ class TradeStore:
         finally:
             conn.close()
 
+    @staticmethod
+    def query_provisional_condition_ids(
+        dsn: str | Path,
+        *,
+        min_age_sec: float = 90.0,
+        limit: int = 20,
+    ) -> list[str]:
+        """Return distinct condition_ids still graded as provisional ``twap_close``.
+
+        Prioritizes traded windows (``total_cost > 0``) and newest settled windows first,
+        ignoring windows settled more recently than ``min_age_sec`` so Polymarket has time
+        to finalize on-chain resolution.
+        """
+        conn = _try_connect(dsn)
+        if conn is None:
+            return []
+        cutoff_iso = (
+            datetime.now(UTC) - timedelta(seconds=max(0.0, float(min_age_sec)))
+        ).isoformat()
+        try:
+            rows = conn.execute(
+                """
+                SELECT condition_id
+                FROM window_results
+                WHERE resolution_source = %s
+                  AND settled_at_utc <= %s
+                GROUP BY condition_id
+                ORDER BY
+                  MAX(CASE WHEN total_cost > 0 THEN 1 ELSE 0 END) DESC,
+                  MAX(settled_at_utc) DESC
+                LIMIT %s
+                """,
+                (PROVISIONAL_RESOLUTION_SOURCE, cutoff_iso, max(1, int(limit))),
+            ).fetchall()
+            return [str(r[0]) for r in rows if r and r[0]]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def query_provisional_rows_for_condition(
+        dsn: str | Path,
+        condition_id: str,
+    ) -> list[tuple[str, str]]:
+        """Return distinct ``(mode, strategy_id)`` still graded ``twap_close`` for one market."""
+        conn = _try_connect(dsn)
+        if conn is None:
+            return []
+        try:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT mode, strategy_id
+                FROM window_results
+                WHERE resolution_source = %s AND condition_id = %s
+                """,
+                (PROVISIONAL_RESOLUTION_SOURCE, str(condition_id)),
+            ).fetchall()
+            return [(str(r[0]), str(r[1])) for r in rows]
+        finally:
+            conn.close()
+
     def record_capital_event(
         self,
         *,
@@ -1800,6 +1860,7 @@ class TradeStore:
         rolling_window: int = 10,
         since_utc: str | None = None,
         demoted_at_utc: str | None = None,
+        dust_streak_min_cost_usdc: float = 0.50,
     ) -> Any:
         """Compute full lifetime, drawdown, streak, rolling & paper-recovery metrics."""
         from poly_mm.risk_allocator import StrategyPerformanceMetrics
@@ -1819,16 +1880,20 @@ class TradeStore:
         max_dd = 0.0
         cur_dd = 0.0
         streak = 0
+        min_streak_cost = max(0.0, float(dust_streak_min_cost_usdc))
 
         for _, cost, pnl in live_rows:
             total_cost += cost
             net_pnl += pnl
+            counts_for_streak = cost >= min_streak_cost - 1e-9
             if pnl > 1e-6:
                 wins += 1
-                streak = 0
+                if counts_for_streak:
+                    streak = 0
             elif pnl < -1e-6:
                 losses += 1
-                streak += 1
+                if counts_for_streak:
+                    streak += 1
             if net_pnl > peak_pnl:
                 peak_pnl = net_pnl
             cur_dd = max(0.0, peak_pnl - net_pnl)

@@ -977,7 +977,7 @@ def test_service_hybrid_manifest_per_slot_binance_isolation() -> None:
     rt = build_multi_strategy_runtime(hybrid_manifest, dry_run=True, tg_enabled=False)
     try:
         assert rt.use_binance_feed is True
-        assert rt.warmup.har_mr_count == 16
+        assert rt.warmup.har_mr_count == 23
         assert set(rt.warmup.symbols) == {"BTC", "ETH"}
         assert rt.worker is not None
         assert rt.worker.min_merge_shares == pytest.approx(1.0)
@@ -1004,6 +1004,13 @@ def test_service_hybrid_manifest_per_slot_binance_isolation() -> None:
             "POLY-PAPER-APEX1H",
             "POLY-PAPER-APEX4H",
             "POLY-PAPER-RGMM5M-V2",
+            "POLY-PAPER-MH15M",
+            "POLY-PAPER-MH15M-SC2",
+            "POLY-PAPER-HAR1H-NSS",
+            "POLY-PAPER-CREV1H-495",
+            "POLY-PAPER-MH15MV2",
+            "POLY-PAPER-MH15MSC2V2",
+            "POLY-PAPER-CREV15MV2",
         }
         for v2_id, version in (
             ("POLY-PAPER-V2BTC5M", "v2_5m"),
@@ -1028,6 +1035,7 @@ def test_service_hybrid_manifest_per_slot_binance_isolation() -> None:
         assert isinstance(sm, Btc1hHarMrStateMachine)
         assert sm.tracker is har_strat._har_mr_tracker
     finally:
+        rt.close()
         del rt
         gc.collect()
 
@@ -1042,6 +1050,7 @@ def test_service_hybrid_manifest_per_slot_binance_isolation() -> None:
         assert rt_pure.worker.min_merge_shares == pytest.approx(1.0)
         assert all(not slot.strategy.use_binance_feed for slot in rt_pure.slots)
     finally:
+        rt_pure.close()
         del rt_pure
         gc.collect()
 

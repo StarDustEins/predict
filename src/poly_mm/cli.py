@@ -18,6 +18,7 @@ from rich.table import Table
 from poly_mm import __version__
 from poly_mm.backtest import BacktestSummary, run_ablation_suite, run_backtest
 from poly_mm.config import StrategyParams, load_params
+from poly_mm.history_cli import history_app
 from poly_mm.merge_worker import (
     BatchMergeRedeemWorker,
     RelayerBackend,
@@ -1595,6 +1596,7 @@ risk_app = typer.Typer(
     help="Permanent portfolio risk-tiering, dynamic % pool allocation, and paper demotion controls."
 )
 app.add_typer(risk_app, name="risk")
+app.add_typer(history_app, name="history")
 
 
 def _evaluate_manifest_risk(
@@ -1647,6 +1649,7 @@ def _evaluate_manifest_risk(
             rolling_window=loaded.portfolio_risk.rolling_window_trades,
             since_utc=prev.evaluation_epoch_utc if prev is not None else None,
             demoted_at_utc=prev.demoted_at_utc if prev is not None else None,
+            dust_streak_min_cost_usdc=loaded.portfolio_risk.dust_streak_min_cost_usdc,
         )
         metrics_list.append(m)
 

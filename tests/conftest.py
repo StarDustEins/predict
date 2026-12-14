@@ -165,12 +165,15 @@ def _pg_default_sink(monkeypatch: pytest.MonkeyPatch) -> None:
     """Point POLY_MM_PG_DSN at a fresh per-test schema in the throwaway sink DB."""
     sink = _ensure_sink()
     if sink is None:
+        yield
         return
     schema = f"sink{uuid.uuid4().hex[:10]}"
     admin = psycopg.connect(sink, autocommit=True, connect_timeout=5)
     try:
         admin.execute(f'CREATE SCHEMA "{schema}"')
     except psycopg.Error:
+        admin.close()
+        yield
         return
     finally:
         admin.close()

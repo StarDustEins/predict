@@ -37,7 +37,7 @@
   "dynamic_min_free_reserve_pct": 0.05,
   "min_free_balance_usdc": 0.0,
   "max_session_loss_usdc": 14.0,
-  "record_market_tape": true,
+  "record_market_tape": false,
   "record_market_tape_interval_ms": 5000,
   "cross_asset_enabled": false,
   "chop_regime_enabled": false,
@@ -53,8 +53,14 @@
     "min_taker_ev": 0.025,
     "max_book_spread": 0.03,
     "reject_complement_desync": true,
-    "skip_utc_hours": [0, 20, 21],
-    "skip_settlement_utc_hours": [0],
+    "skip_utc_hours": [
+      0,
+      20,
+      21
+    ],
+    "skip_settlement_utc_hours": [
+      0
+    ],
     "max_entries_per_window": 1,
     "order_size": 5.0,
     "max_net_shares": 5.0,
@@ -68,7 +74,7 @@
     "spot_max_stale_sec": 5.0,
     "fail_open_pure_poly": false,
     "fail_open_entry_start_sec": 7200.0,
-    "fail_open_min_price": 0.80,
+    "fail_open_min_price": 0.8,
     "fail_open_max_price": 0.94,
     "fail_open_min_lead_hold_sec": 30.0,
     "fail_open_max_window_lead_flips": 1,
@@ -82,7 +88,7 @@
     "use_rv60_vol_floor": true,
     "dvol_vol_weight": 0.35,
     "use_student_t_cdf": true,
-    "max_iv_rv_ratio": 1.60,
+    "max_iv_rv_ratio": 1.6,
     "max_ret_5m_exhaustion_bps": 55.0,
     "max_perp_ofi_15m_chase": 0.24,
     "min_book_obi": -0.55,

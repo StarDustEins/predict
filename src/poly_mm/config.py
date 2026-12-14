@@ -13,6 +13,18 @@ from nautilus_trader.trading import StrategyConfig
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
+class ShadowTakerPolicy(BaseModel):
+    """Optional per-slot execution and cash limits for simulated taker entries."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    latency_ms: int = Field(ge=0)
+    allow_partial_below_min: bool = False
+    max_order_pct: float = Field(gt=0, le=1)
+    max_daily_loss_pct: float = Field(gt=0, le=1)
+    max_drawdown_pct: float = Field(gt=0, le=1)
+
+
 class StrategyParams(BaseModel):
     """Pydantic v2 strategy parameters (strict schema, JSON loadable)."""
 
@@ -34,6 +46,7 @@ class StrategyParams(BaseModel):
         "regime_mm",
         "regime_mm_v2",
         "apex_alpha",
+        "multi_horizon_15m",
     ] = "favorite_mm"
     pure_poly: dict[str, Any] | None = None
     har_mr_1h: dict[str, Any] | None = None
@@ -44,6 +57,7 @@ class StrategyParams(BaseModel):
     regime_mm: dict[str, Any] | None = None
     regime_mm_v2: dict[str, Any] | None = None
     apex_alpha: dict[str, Any] | None = None
+    multi_horizon_15m: dict[str, Any] | None = None
     strategy_label: str | None = None
     allocated_budget_usdc: float | None = Field(default=None, gt=0.0)
     allocated_budget_pct: float | None = Field(default=None, gt=0.0, le=1.0)

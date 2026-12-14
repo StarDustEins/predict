@@ -17,6 +17,7 @@ import json
 import logging
 import sys
 import time
+import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, timezone
@@ -31,9 +32,10 @@ from rich.markup import escape as rich_escape
 from rich.table import Table
 
 from poly_mm.chop_regime import ChopRegimeMonitor
-from poly_mm.config import BuyOnlyMMConfig, StrategyParams, load_params
+from poly_mm.config import BuyOnlyMMConfig, ShadowTakerPolicy, StrategyParams, load_params
 from poly_mm.db import record_service_boot, resolve_dsn
 from poly_mm.intel import MarketIntelConfig, MarketIntelHub
+from poly_mm.ledger_book import LedgerStrategySpec, read_summary_row
 from poly_mm.ma_regime import ALL_TIMEFRAMES, MultiTimeframeMAEngine
 from poly_mm.ma_warmup import (
     WarmupReport,
@@ -91,6 +93,43 @@ if TYPE_CHECKING:
     from nautilus_trader.live import LiveNode
 
 _VALID_BACKENDS: frozenset[str] = frozenset({"auto", "nautilus", "polymarket", "dry-run"})
+_CLOB_MARKET_URL = "https://clob.polymarket.com/markets/{condition_id}"
+
+
+def fetch_clob_market_winner(
+    condition_id: str,
+    *,
+    timeout_sec: float = 6.0,
+    proxy_url: str | None = None,
+) -> Literal["Up", "Down"] | None:
+    """Query Polymarket CLOB for official on-chain resolution of a binary Up/Down market."""
+    cid = str(condition_id or "").strip()
+    if not cid:
+        return None
+    url = _CLOB_MARKET_URL.format(condition_id=cid)
+    req = urllib.request.Request(url, headers={"User-Agent": "poly-mm-reconcile/1.0"})
+    try:
+        if proxy_url:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+            )
+            resp_ctx = opener.open(req, timeout=timeout_sec)
+        else:
+            resp_ctx = urllib.request.urlopen(req, timeout=timeout_sec)
+        with resp_ctx as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(payload, dict) or not payload.get("closed"):
+        return None
+    for tok in payload.get("tokens") or []:
+        if isinstance(tok, dict) and tok.get("winner") is True:
+            outcome = str(tok.get("outcome") or "").strip().lower()
+            if outcome == "up":
+                return "Up"
+            if outcome == "down":
+                return "Down"
+    return None
 
 
 def _dedupe_market_tape_recorders(
@@ -161,6 +200,7 @@ def _slot_min_operable_floor_usdc(params: StrategyParams) -> float:
         "convex_reversal",
         "regime_mm",
         "apex_alpha",
+        "multi_horizon_15m",
     ):
         return 0.0
     if params.strategy_type in ("pure_poly", "btc_1h_har_mr", "almach_btc5m"):
@@ -261,6 +301,7 @@ class StrategySlotSpec(BaseModel):
     label: str | None = None
     risk_group: Literal["low_risk", "medium_risk", "high_risk"] = "low_risk"
     config: str
+    shadow_taker: ShadowTakerPolicy | None = None
     mode: Literal["live", "paper"] | None = None
     enabled: bool = True
     allocated_budget_usdc: float | None = Field(default=None, gt=0.0)
@@ -396,6 +437,8 @@ class ServiceManifest(BaseModel):
     tg_notify_summary: bool = True
     tg_include_paper_monitors: bool = True
     paper_monitors: list[PaperMonitorSpec] = Field(default_factory=list)
+    # Books that share the ledger and Telegram summary but are not window strategies.
+    ledger_strategies: list[LedgerStrategySpec] = Field(default_factory=list)
     # Deprecated SQLite-era field: accepted for backwards compatibility, logged,
     # and ignored (the SQLite ledger file is never opened anymore).
     db_path: str | None = None
@@ -438,6 +481,18 @@ class ServiceManifest(BaseModel):
         if not self.strategies:
             msg = "ServiceManifest.strategies must contain at least one StrategySlotSpec"
             raise ValueError(msg)
+        for slot in self.strategies:
+            if slot.shadow_taker is not None and (slot.mode or self.mode) != "paper":
+                raise ValueError("shadow_taker requires a paper slot")
+        ledger_ids = [book.id for book in self.ledger_strategies]
+        if len(ledger_ids) != len(set(ledger_ids)):
+            raise ValueError("ServiceManifest.ledger_strategies contains a duplicate id")
+        slot_ids = {slot.id for slot in self.strategies if slot.id}
+        overlap = slot_ids.intersection(ledger_ids)
+        if overlap:
+            raise ValueError(
+                f"ledger strategy id collides with a window slot: {sorted(overlap)}"
+            )
         live_pct_sum = sum(
             s.allocated_budget_pct
             for s in self.strategies
@@ -459,6 +514,11 @@ class ServiceManifest(BaseModel):
     def enabled_paper_monitors(self) -> list[PaperMonitorSpec]:
         """Return all enabled paper monitor entries in declaration order."""
         return [mon for mon in self.paper_monitors if mon.enabled]
+
+    @property
+    def enabled_ledger_strategies(self) -> list[LedgerStrategySpec]:
+        """Return ledger books that should appear in the strategy center."""
+        return [book for book in self.ledger_strategies if book.enabled]
 
 
 def _resolve_manifest_config_path(raw_path: str, manifest_dir: Path) -> str:
@@ -501,8 +561,24 @@ def load_service_manifest(path: str | Path) -> ServiceManifest:
         )
         for mon in manifest.paper_monitors
     ]
+    resolved_ledgers = [
+        book.model_copy(
+            update={
+                "config": (
+                    _resolve_manifest_config_path(book.config, manifest_dir)
+                    if book.config
+                    else None
+                ),
+            }
+        )
+        for book in manifest.ledger_strategies
+    ]
     return manifest.model_copy(
-        update={"strategies": resolved_slots, "paper_monitors": resolved_monitors}
+        update={
+            "strategies": resolved_slots,
+            "paper_monitors": resolved_monitors,
+            "ledger_strategies": resolved_ledgers,
+        }
     )
 
 
@@ -1036,6 +1112,7 @@ class MultiStrategyRuntime:
     tg_notify_summary: bool = True
     tg_include_paper_monitors: bool = True
     paper_monitors: list[PaperMonitorSpec] = field(default_factory=list)
+    ledger_strategies: list[LedgerStrategySpec] = field(default_factory=list)
     pg_dsn: str | None = None
     manifest_path: Path | None = None
     portfolio_risk: PortfolioRiskConfig = field(
@@ -1417,6 +1494,7 @@ class MultiStrategyRuntime:
                     rolling_window=self.portfolio_risk.rolling_window_trades,
                     since_utc=prev.evaluation_epoch_utc if prev is not None else None,
                     demoted_at_utc=prev.demoted_at_utc if prev is not None else None,
+                    dust_streak_min_cost_usdc=self.portfolio_risk.dust_streak_min_cost_usdc,
                 )
                 if min_floor_usdc > 0.0:
                     m = replace(m, min_operable_floor_usdc=min_floor_usdc)
@@ -1547,6 +1625,9 @@ class MultiStrategyRuntime:
         for slot in self.slots:
             strat = slot.strategy
             is_demoted = slot.demoted_from_live or strat.is_demoted_to_paper
+            is_hot_demoted = bool(strat.is_demoted_to_paper) and not isinstance(
+                strat, ShadowPaperBuyOnlyMMStrategy
+            )
             eff_mode = "PAPER" if (slot.mode == "paper" or is_demoted) else "LIVE"
             budget_pct = (
                 strat.effective_allocated_budget_pct() if eff_mode == "LIVE" else None
@@ -1554,6 +1635,14 @@ class MultiStrategyRuntime:
             budget = (
                 strat.effective_allocated_budget_usdc() if eff_mode == "LIVE" else None
             )
+            if is_hot_demoted:
+                wins_val = int(strat._demoted_paper_wins)
+                losses_val = int(strat._demoted_paper_losses)
+                pnl_val = float(strat._demoted_paper_pnl)
+            else:
+                wins_val = int(strat._live_wins)
+                losses_val = int(strat._live_losses)
+                pnl_val = float(strat._live_cumulative_pnl)
             row: dict[str, Any] = {
                 "id": str(strat.strategy_id),
                 "label": strat._tg_strategy_label(),
@@ -1561,9 +1650,9 @@ class MultiStrategyRuntime:
                 "symbol": strat.params.symbol,
                 "interval_mins": strat.params.interval_mins,
                 "mode": eff_mode,
-                "wins": strat._live_wins,
-                "losses": strat._live_losses,
-                "pnl": strat._live_cumulative_pnl,
+                "wins": wins_val,
+                "losses": losses_val,
+                "pnl": pnl_val,
             }
             if is_demoted:
                 row["risk_tier"] = RiskTier.DEMOTED_PAPER.value
@@ -1582,6 +1671,19 @@ class MultiStrategyRuntime:
                     row["provisional_pnl"] = round(prov_pnl, 6)
                     if prov_vol > 0.0:
                         row["provisional_volume_usdc"] = round(prov_vol, 4)
+            elif is_hot_demoted:
+                if strat._demoted_paper_volume_usdc > 0.0:
+                    row["volume_usdc"] = strat._demoted_paper_volume_usdc
+                prov_w = int(strat._demoted_provisional_wins)
+                prov_l = int(strat._demoted_provisional_losses)
+                prov_pnl = float(strat._demoted_provisional_pnl)
+                prov_vol = float(strat._demoted_provisional_volume_usdc)
+                if prov_w or prov_l or abs(prov_pnl) >= 0.005 or prov_vol > 0.0:
+                    row["provisional_wins"] = prov_w
+                    row["provisional_losses"] = prov_l
+                    row["provisional_pnl"] = round(prov_pnl, 6)
+                    if prov_vol > 0.0:
+                        row["provisional_volume_usdc"] = round(prov_vol, 4)
             if budget_pct is not None:
                 row["budget_pct"] = budget_pct
             if budget is not None:
@@ -1591,6 +1693,9 @@ class MultiStrategyRuntime:
             for mon in self.paper_monitors:
                 if mon.enabled:
                     rows.append(_read_paper_monitor_row(mon))
+        for book in self.ledger_strategies:
+            if book.enabled:
+                rows.append(read_summary_row(self.pg_dsn, book))
         return rows
 
     def _h1_tp_lock_enabled(self) -> bool | None:
@@ -1627,6 +1732,22 @@ class MultiStrategyRuntime:
         pap_w = sum(int(r.get("wins") or 0) for r in paper_rows)
         pap_l = sum(int(r.get("losses") or 0) for r in paper_rows)
         pap_pnl = sum(float(r.get("pnl") or 0.0) for r in paper_rows)
+        primary_by_id: dict[str, tuple[float, int, int]] = {}
+        for idx, r in enumerate(primary_rows):
+            key = str(r.get("id") or r.get("label") or f"prim:{idx}")
+            primary_by_id[key] = (
+                float(r.get("pnl") or 0.0),
+                int(r.get("wins") or 0),
+                int(r.get("losses") or 0),
+            )
+        paper_by_id: dict[str, tuple[float, int, int]] = {}
+        for idx, r in enumerate(paper_rows):
+            key = str(r.get("id") or r.get("label") or f"paper:{idx}")
+            paper_by_id[key] = (
+                float(r.get("pnl") or 0.0),
+                int(r.get("wins") or 0),
+                int(r.get("losses") or 0),
+            )
         return {
             "pnl": prim_pnl,
             "wins": prim_w,
@@ -1636,6 +1757,8 @@ class MultiStrategyRuntime:
             "paper_wins": pap_w,
             "paper_losses": pap_l,
             "paper_trades": pap_w + pap_l,
+            "primary_by_id": primary_by_id,
+            "paper_by_id": paper_by_id,
         }
 
     def _compute_hourly_delta(
@@ -1644,31 +1767,51 @@ class MultiStrategyRuntime:
         *,
         commit: bool = False,
     ) -> dict[str, Any]:
-        """Compute PnL & trade deltas since the previous committed summary baseline."""
+        """Compute PnL & trade deltas since the previous committed summary baseline.
+
+        Per-strategy diffing prevents hot-demotion (LIVE -> PAPER) or promotion
+        (PAPER -> LIVE) from injecting historical cumulative PnL into the hourly delta.
+        """
         current = self._snapshot_summary_totals(rows)
         base = self._summary_delta_baseline
         if base is None:
-            base = {
-                "pnl": 0.0,
-                "wins": 0,
-                "losses": 0,
-                "trades": 0,
-                "paper_pnl": 0.0,
-                "paper_wins": 0,
-                "paper_losses": 0,
-                "paper_trades": 0,
-            }
-        d_w = max(0, int(current["wins"]) - int(base["wins"]))
-        d_l = max(0, int(current["losses"]) - int(base["losses"]))
-        p_dw = max(0, int(current["paper_wins"]) - int(base["paper_wins"]))
-        p_dl = max(0, int(current["paper_losses"]) - int(base["paper_losses"]))
+            d_pnl = float(current["pnl"])
+            d_w = max(0, int(current["wins"]))
+            d_l = max(0, int(current["losses"]))
+            p_dpnl = float(current["paper_pnl"])
+            p_dw = max(0, int(current["paper_wins"]))
+            p_dl = max(0, int(current["paper_losses"]))
+        elif "primary_by_id" in base and "paper_by_id" in base:
+            base_prim: Mapping[str, tuple[float, int, int]] = base["primary_by_id"]
+            base_paper: Mapping[str, tuple[float, int, int]] = base["paper_by_id"]
+            d_pnl, d_w, d_l = 0.0, 0, 0
+            for key, (cur_pnl, cur_w, cur_l) in current["primary_by_id"].items():
+                if key in base_prim:
+                    b_pnl, b_w, b_l = base_prim[key]
+                    d_pnl += cur_pnl - b_pnl
+                    d_w += max(0, cur_w - b_w)
+                    d_l += max(0, cur_l - b_l)
+            p_dpnl, p_dw, p_dl = 0.0, 0, 0
+            for key, (cur_pnl, cur_w, cur_l) in current["paper_by_id"].items():
+                if key in base_paper:
+                    b_pnl, b_w, b_l = base_paper[key]
+                    p_dpnl += cur_pnl - b_pnl
+                    p_dw += max(0, cur_w - b_w)
+                    p_dl += max(0, cur_l - b_l)
+        else:
+            d_w = max(0, int(current["wins"]) - int(base["wins"]))
+            d_l = max(0, int(current["losses"]) - int(base["losses"]))
+            d_pnl = float(current["pnl"]) - float(base["pnl"])
+            p_dw = max(0, int(current["paper_wins"]) - int(base["paper_wins"]))
+            p_dl = max(0, int(current["paper_losses"]) - int(base["paper_losses"]))
+            p_dpnl = float(current["paper_pnl"]) - float(base["paper_pnl"])
         window_label = "本小时" if self.tg_summary_mins == 60 else f"近{self.tg_summary_mins}m"
         delta: dict[str, Any] = {
-            "pnl": float(current["pnl"]) - float(base["pnl"]),
+            "pnl": d_pnl,
             "wins": d_w,
             "losses": d_l,
             "trades": d_w + d_l,
-            "paper_pnl": float(current["paper_pnl"]) - float(base["paper_pnl"]),
+            "paper_pnl": p_dpnl,
             "paper_wins": p_dw,
             "paper_losses": p_dl,
             "paper_trades": p_dw + p_dl,
@@ -1718,12 +1861,9 @@ class MultiStrategyRuntime:
         now_utc = datetime.now(UTC)
         bj_now = now_utc.astimezone(tz).strftime("%m-%d %H:%M:%S")
         rows = self._lifecycle_strategy_rows()
-        primary_slots = (
-            [slot for slot in self.slots if slot.mode == "live"]
-            if self.mode == "live"
-            else self.slots
-        )
-        total_pnl = sum(slot.strategy._live_cumulative_pnl for slot in primary_slots)
+        live_rows = [r for r in rows if str(r.get("mode") or self.mode).upper() == "LIVE"]
+        primary_rows = live_rows if (self.mode == "live" and live_rows) else rows
+        total_pnl = sum(float(r.get("pnl") or 0.0) for r in primary_rows)
         free_usdc = None if event == "STARTED" else self._current_free_usdc()
         hourly_delta = (
             self._compute_hourly_delta(rows, commit=commit_delta)
@@ -1780,10 +1920,17 @@ class MultiStrategyRuntime:
         tz = timezone(timedelta(hours=float(self.tg_summary_timezone_offset_hours)))
         now_utc = datetime.now(UTC)
         bj_now = now_utc.astimezone(tz).strftime("%m-%d %H:%M:%S")
-        live_cnt = sum(1 for slot in self.slots if slot.mode == "live")
-        paper_cnt = sum(1 for slot in self.slots if slot.mode == "paper") + (
-            len(self.paper_monitors) if self.tg_include_paper_monitors else 0
+        live_cnt = sum(
+            1
+            for slot in self.slots
+            if slot.mode == "live"
+            and not (slot.demoted_from_live or slot.strategy.is_demoted_to_paper)
         )
+        paper_cnt = sum(
+            1
+            for slot in self.slots
+            if slot.mode == "paper" or slot.demoted_from_live or slot.strategy.is_demoted_to_paper
+        ) + (len(self.paper_monitors) if self.tg_include_paper_monitors else 0)
         next_slot = self._next_summary_slot_label(now_utc=now_utc)
         reserve_pct: float | None = None
         if self.last_risk_plan is not None:
@@ -1966,6 +2113,91 @@ class MultiStrategyRuntime:
             return self.notifier.send_sync(msg)
         return self.notifier.send(msg)
 
+    async def reconcile_provisional_settlements_once(
+        self,
+        *,
+        min_age_sec: float = 90.0,
+        limit: int = 20,
+        fetch_winner_fn: Callable[[str], Literal["Up", "Down"] | None] | None = None,
+    ) -> int:
+        """Promote provisional ``twap_close`` rows to official Polymarket CLOB resolutions."""
+        dsn = self._effective_dsn()
+        if dsn is None:
+            return 0
+        cids = await asyncio.to_thread(
+            TradeStore.query_provisional_condition_ids,
+            dsn,
+            min_age_sec=min_age_sec,
+            limit=limit,
+        )
+        if not cids:
+            return 0
+        proxy_url = getattr(self.credentials, "polymarket_proxy_url", None)
+
+        def _resolve_all() -> dict[str, Literal["Up", "Down"]]:
+            found: dict[str, Literal["Up", "Down"]] = {}
+            for idx, cid in enumerate(cids):
+                win = (
+                    fetch_winner_fn(cid)
+                    if fetch_winner_fn is not None
+                    else fetch_clob_market_winner(cid, proxy_url=proxy_url)
+                )
+                if win in ("Up", "Down"):
+                    found[cid] = win
+                if fetch_winner_fn is None and idx + 1 < len(cids):
+                    time.sleep(0.08)
+            return found
+
+        resolved = await asyncio.to_thread(_resolve_all)
+        if not resolved:
+            return 0
+
+        promoted = 0
+        for cid, winner in resolved.items():
+            # Apply on main asyncio thread so in-memory PyO3 strategy counters promote immediately.
+            for slot in self.slots:
+                slot.strategy._reconcile_onchain_winner(
+                    cid,
+                    winner,
+                    source="onchain_clob_resolved",
+                )
+            # Also reconcile any remaining inactive/historical strategy rows in PG.
+            leftover = await asyncio.to_thread(
+                TradeStore.query_provisional_rows_for_condition,
+                dsn,
+                cid,
+            )
+            for mode, sid in leftover:
+                res = await asyncio.to_thread(
+                    TradeStore.reconcile_live_window_settlement,
+                    dsn,
+                    strategy_id=sid,
+                    condition_id=cid,
+                    winner=winner,
+                    resolution_source="onchain_clob_resolved",
+                    mode=mode,
+                )
+                if res:
+                    promoted += 1
+            promoted += 1
+        return promoted
+
+    async def _reconcile_provisional_loop(self) -> None:
+        """Periodically reconcile provisional TWAP grades against Polymarket CLOB every 3m."""
+        await asyncio.sleep(20.0)
+        while True:
+            try:
+                await self.reconcile_provisional_settlements_once(min_age_sec=90.0, limit=20)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(
+                    f"[OPS] provisional reconcile error: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            await asyncio.sleep(180.0)
+
     async def _summary_loop(self) -> None:
         """Clock-aligned (on-the-hour) TG summary emitter on the main asyncio loop."""
         tz = timezone(timedelta(hours=float(self.tg_summary_timezone_offset_hours)))
@@ -1993,6 +2225,11 @@ class MultiStrategyRuntime:
             if self.tg_summary_align_hourly and slot_key == self._last_sent_summary_slot_key:
                 continue
             try:
+                with contextlib.suppress(Exception):
+                    await self.reconcile_provisional_settlements_once(
+                        min_age_sec=60.0,
+                        limit=25,
+                    )
                 emitted_slot = slot_label if self.tg_summary_align_hourly else None
                 sent = self._emit_lifecycle_alert(
                     "SUMMARY",
@@ -2181,6 +2418,12 @@ class MultiStrategyRuntime:
         drain_task: asyncio.Task[None] | None = None
         daily_task: asyncio.Task[None] | None = None
         intel_task: asyncio.Task[None] | None = None
+        reconcile_task: asyncio.Task[None] | None = None
+        if not self.dry_run and self._effective_dsn() is not None:
+            reconcile_task = asyncio.create_task(
+                self._reconcile_provisional_loop(),
+                name="poly-mm-provisional-reconcile",
+            )
         if self.intel_hub is not None and self.intel_hub.config.enabled and not self.dry_run:
             intel_task = asyncio.create_task(
                 self.intel_hub.run_loop(),
@@ -2218,6 +2461,7 @@ class MultiStrategyRuntime:
             if self.mode == "live":
                 self.checkpoint_all_live_strategies()
             for bg_task in (
+                reconcile_task,
                 intel_task,
                 daily_task,
                 drain_task,
@@ -2249,6 +2493,9 @@ class MultiStrategyRuntime:
     def close(self) -> None:
         """Release PyO3 LiveNode handle cleanly (single-LiveNode-per-process hygiene)."""
         self.node = None
+        if self.mode == "paper" and self.store is not None:
+            self.store.close(wait_sec=2.0)
+            self.store = None
         gc.collect()
 
 
@@ -2357,6 +2604,7 @@ def build_multi_strategy_runtime(
                         "convex_reversal",
                         "regime_mm",
                         "apex_alpha",
+                        "multi_horizon_15m",
                     )
                 )
             )
@@ -2577,6 +2825,7 @@ def build_multi_strategy_runtime(
                     "convex_reversal",
                     "regime_mm",
                     "apex_alpha",
+                    "multi_horizon_15m",
                 )
                 or alm_use_har
             ):
@@ -2644,7 +2893,11 @@ def build_multi_strategy_runtime(
                                             else f"ApexAlpha-{p.interval_mins}m"
                                         )
                                         if p.strategy_type == "apex_alpha"
-                                        else None
+                                        else (
+                                            f"MultiHorizon-{p.interval_mins}m"
+                                            if p.strategy_type == "multi_horizon_15m"
+                                            else None
+                                        )
                                     )
                                 )
                             )
@@ -2654,7 +2907,13 @@ def build_multi_strategy_runtime(
             )
         )
         is_demoted_startup = demoted_slot_flags[idx]
-        is_shadow_paper = manifest.mode == "live" and (slot_mode == "paper" or is_demoted_startup)
+        # A slot-specific simulator must also be used when start --paper forces
+        # the whole service into a sandbox with a single shared execution latency.
+        is_shadow_paper = (
+            manifest.mode == "live" and (slot_mode == "paper" or is_demoted_startup)
+        ) or (slot_mode == "paper" and slot.shadow_taker is not None)
+        if is_shadow_paper and manifest.mode == "paper" and not dry_run and store is None:
+            store = TradeStore(eff_dsn)
         eff_budget_pct = (
             None
             if is_shadow_paper
@@ -2735,7 +2994,7 @@ def build_multi_strategy_runtime(
             redeem_callback=redeem_cb,
             notifier=None if is_shadow_paper else (notifier if notifier.enabled else None),
             tg_summary_mins=eff_tg_summary_mins,
-            store=store,
+            store=store if manifest.mode == "live" or is_shadow_paper else None,
             ma_engine=ma_eng,
             chop_monitor=chop_mon,
             har_mr_tracker=har_tracker,
@@ -2763,6 +3022,7 @@ def build_multi_strategy_runtime(
                 use_binance_feed=slot_use_binance,
                 maker_latency_ms=eff_base_latency_ms,
                 taker_latency_ms=max(eff_base_latency_ms, 400),
+                shadow_taker=slot.shadow_taker,
                 cancel_latency_ms=eff_cancel_latency_ms,
                 merge_delay_sec=p.merge_poll_sec,
                 virtual_bankroll_usdc=p.paper_initial_bankroll_usdc,
@@ -2779,6 +3039,12 @@ def build_multi_strategy_runtime(
                 from poly_mm.strategies.apex_alpha.strategy import PaperApexAlphaStrategy
 
                 paper_strategy_cls = PaperApexAlphaStrategy
+            elif p.strategy_type == "multi_horizon_15m":
+                from poly_mm.strategies.multi_horizon_15m.strategy import (
+                    PaperMultiHorizon15mStrategy,
+                )
+
+                paper_strategy_cls = PaperMultiHorizon15mStrategy
             strat = paper_strategy_cls(
                 strategy_cfg,
                 base_latency_ms=eff_base_latency_ms,
@@ -2936,6 +3202,7 @@ def build_multi_strategy_runtime(
         tg_notify_summary=eff_tg_summary,
         tg_include_paper_monitors=eff_tg_include_paper,
         paper_monitors=list(manifest.enabled_paper_monitors),
+        ledger_strategies=list(manifest.enabled_ledger_strategies),
         pg_dsn=resolve_dsn(eff_dsn),
         portfolio_risk=manifest.portfolio_risk,
         daily_maintenance=manifest.daily_maintenance,
@@ -2961,6 +3228,7 @@ def build_multi_strategy_runtime(
 __all__ = [
     "MergeRedeemRouter",
     "MultiStrategyRuntime",
+    "LedgerStrategySpec",
     "PaperMonitorSpec",
     "ResolvedStrategySlot",
     "ServiceManifest",

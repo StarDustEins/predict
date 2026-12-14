@@ -27,6 +27,7 @@ from nautilus_trader.model import (
     OrderPendingCancel,
     OrderRejected,
     OrderSide,
+    OrderUpdated,
     Price,
     Quantity,
     QuoteTick,
@@ -51,6 +52,7 @@ from btc5m_buyonly.state_machine import (
     WindowStateMachine,
 )
 from btc5m_buyonly.telegram import format_fill_alert, format_window_alert
+from btc5m_buyonly.trial import Trial
 
 
 class Notifier(Protocol):
@@ -105,6 +107,21 @@ _SYMBOL_ALIASES: dict[str, tuple[str, ...]] = {
 
 
 @dataclass
+class _EntryWatch:
+    cid: str
+    condition_id: str
+    submitted_ns: int
+    accepted_ns: int = 0
+    cancel_intent_ns: int = 0
+    timed_out: bool = False
+    outcome: Outcome | None = None
+    limit: float | None = None
+    fair_up: float | None = None
+    first_fill_event_ns: int = 0
+    first_fill_received_ns: int = 0
+
+
+@dataclass
 class _WindowContext:
     """Runtime binding between a Polymarket Up/Down instrument pair and its state machine."""
 
@@ -119,6 +136,8 @@ class _WindowContext:
     consecutive_po_rejects: int = 0
     consecutive_tp_min_size_rejects: int = 0
     tp_lock_extra_buffer_until_ns: int = 0
+    up_ts_ns: int = 0
+    down_ts_ns: int = 0
 
 
 class BuyOnlyFavoriteMMStrategy(Strategy):
@@ -166,6 +185,10 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self._rtt_pause_until_ns: int = 0
         self._rtt_pause_trips: int = 0
         self._pending_instruments: dict[str, dict[Outcome, BinaryOption]] = {}
+        self._spot_ts_ns = 0
+        self._entry_watch: _EntryWatch | None = None
+        self._trial: Trial | None = None
+        self._order_history: dict[str, tuple[str, OrderIntent]] = {}
         self._last_spot_mid: float | None = None
         self._monotonic_ts_ns: int = 0
         self._orders_submitted: int = 0
@@ -325,12 +348,18 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
 
     def _safe_cancel_all_orders(self, instrument_id: InstrumentId) -> None:
         """Cancel all resting orders on an instrument; ignore unregistered errors."""
+        if self._trial:
+            # The pilot submits IOC only. Never issue account-wide cancels on a shared wallet.
+            return
         try:
             self.cancel_all_orders(instrument_id)
         except RuntimeError:
             pass
 
     def _prune_order_map_for_window(self, condition_id: str) -> None:
+        self._order_history = {
+            k: v for k, v in self._order_history.items() if v[0] != condition_id
+        }
         stale_cids = [
             cid for cid, meta in self._order_to_window.items() if meta[0] == condition_id
         ]
@@ -703,6 +732,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             cid = ctx.condition_id
             sm = ctx.sm
             sm.phase = WindowPhase.EXPIRED
+            self._report_entry(ctx, complete=True)
             self._on_window_expiring(ctx, now_ns)
             self._safe_cancel_all_orders(ctx.up_instrument_id)
             self._safe_cancel_all_orders(ctx.down_instrument_id)
@@ -751,6 +781,12 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
     def on_start(self) -> None:
         """Subscribe to spot feed, native housekeeping timer, and Polymarket windows."""
         self._stopping = False
+        if self.params.entry_guard:
+            if self._runtime_mode() != "PAPER" and not self._trial:
+                raise RuntimeError("Guarded entries are for paper testing only")
+            if self._trial and self.params.entry_guard.route != "ioc_stop":
+                raise RuntimeError("The bounded pilot requires AB5")
+            self.clock.set_timer(name="entry_watch", interval=timedelta(milliseconds=100))
         self.subscribe_quotes(self.config.spot_instrument_id)
         self.clock.set_timer(
             name="window_housekeeping",
@@ -794,6 +830,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         for ctx in self._windows.values():
             self._safe_cancel_all_orders(ctx.up_instrument_id)
             self._safe_cancel_all_orders(ctx.down_instrument_id)
+            self._report_entry(ctx, complete=False)
         if type(self) is BuyOnlyFavoriteMMStrategy:
             if self._notifier is not None:
                 self._notifier.stop(wait_sec=2.0)
@@ -802,7 +839,22 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
 
     def on_time_event(self, event: TimeEvent) -> None:
         """Handle native NautilusTrader periodic housekeeping timers."""
-        if event.name == "window_housekeeping":
+        if event.name == "entry_watch":
+            if not self._stopping:
+                now = self._now_ns(event.ts_event)
+                if self._trial:
+                    self._trial.poll(now)
+                for ctx in self._windows.values():
+                    fresh = self._fresh(ctx, now)
+                    if ctx.sm.entry_trace:
+                        ctx.sm.entry_trace.check_feed(
+                            now, self._spot_ts_ns, ctx.up_ts_ns, ctx.down_ts_ns
+                        )
+                    if not fresh:
+                        ctx.sm.reset_build_confirmation()
+                        ctx.sm.reset_ioc_stop_confirmation()
+                self._check_entry(now)
+        elif event.name == "window_housekeeping":
             self._prune_expired_windows(self._now_ns(event.ts_event))
         elif event.name == "live_heartbeat":
             is_flat = self._is_flat_across_windows()
@@ -947,6 +999,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             ma_engine=self._ma_engine,
         )
         now_ns = self._now_ns()
+        if sm.entry_trace:
+            sm.entry_trace.registered_ns = now_ns
         if now_ns >= window_start_ns and self._last_spot_mid is not None:
             anchor: float | None = None
             if self.params.twap_window_sec > 0.0:
@@ -1076,6 +1130,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             mid = 0.5 * (quote.bid_price.as_double() + quote.ask_price.as_double())
             if mid <= 0.0:
                 return
+            self._spot_ts_ns = min(quote.ts_event, ts_ns)
             self._update_shared_spot_trackers(mid, ts_ns)
             for ctx in self._windows.values():
                 if ctx.sm.phase == WindowPhase.EXPIRED:
@@ -1087,6 +1142,14 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     and ctx.book_dn is not None
                 ):
                     self._refresh_window_sizing(ctx, ts_ns)
+                if self.params.entry_guard and not self._fresh(ctx, ts_ns):
+                    ctx.sm.reset_build_confirmation()
+                    ctx.sm.reset_ioc_stop_confirmation()
+                    if self.params.entry_guard.route != "maker" or (
+                        ctx.sm.active_order is None and ctx.sm.abs_net == 0
+                    ):
+                        ctx.sm.on_spot_tick(mid, ts_ns)
+                        continue
                 actions = ctx.sm.on_spot_tick(mid, ts_ns, ctx.book_up, ctx.book_dn)
                 if actions:
                     self._execute_actions(ctx, actions, ts_ns)
@@ -1107,13 +1170,22 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             ask_size=quote.ask_size.as_double(),
         )
         if outcome == "Up":
+            ctx.up_ts_ns = min(quote.ts_event, ts_ns)
             ctx.book_up = top
         else:
+            ctx.down_ts_ns = min(quote.ts_event, ts_ns)
             ctx.book_dn = top
 
         if ctx.book_up is not None and ctx.book_dn is not None:
             if self.params.dynamic_sizing_enabled and not ctx.sm.sizing_frozen:
                 self._refresh_window_sizing(ctx, ts_ns)
+            if self.params.entry_guard and not self._fresh(ctx, ts_ns):
+                ctx.sm.reset_build_confirmation()
+                ctx.sm.reset_ioc_stop_confirmation()
+                if self.params.entry_guard.route != "maker" or (
+                    ctx.sm.active_order is None and ctx.sm.abs_net == 0
+                ):
+                    return
             actions = ctx.sm.on_book_update(ts_ns, ctx.book_up, ctx.book_dn)
             if actions:
                 self._execute_actions(ctx, actions, ts_ns)
@@ -1157,11 +1229,116 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         reason = self._cancel_reasons.get(client_order_id)
         return reason not in self._NON_ADVERSE_CANCEL_REASONS
 
+    def _report_entry(self, ctx: _WindowContext, *, complete: bool) -> None:
+        trace = ctx.sm.entry_trace
+        if trace and self._trial:
+            self._trial.record("entry_diagnostics", **trace.summary(ctx.sm, complete))
+
+    def _fresh(self, ctx: _WindowContext, now: int) -> bool:
+        guard = self.params.entry_guard
+        oldest = min(self._spot_ts_ns, ctx.up_ts_ns, ctx.down_ts_ns)
+        return guard is None or (oldest > 0 and now - oldest <= guard.max_feed_age_ms * 1_000_000)
+
+    def _watch_build(
+        self, ctx: _WindowContext, cid: str, side: Outcome, price: float, now: int
+    ) -> None:
+        guard = self.params.entry_guard
+        assert guard is not None
+        if ctx.sm.entry_trace:
+            ctx.sm.entry_trace.submitted_ns = now
+        self._entry_watch = _EntryWatch(
+            cid, ctx.condition_id, now, outcome=side, limit=price, fair_up=ctx.sm.last_p_twap_bs_up
+        )
+        self.log.info(
+            f"BUILD route={guard.route} cid={cid} condition={ctx.condition_id} "
+            f"side={side} limit={price} fair_up={ctx.sm.last_p_twap_bs_up}"
+        )
+
+    def _check_entry(self, now: int, *, terminal: bool = False) -> None:
+        """Count queued cancels from intent. A timeout never releases open exposure."""
+        guard, watch = self.params.entry_guard, self._entry_watch
+        if not guard or not watch:
+            return
+        ctx = self._windows.get(watch.condition_id)
+        reason = None
+        # For IOC, acceptance is not terminal. Keep the reservation until fill/expiry.
+        waiting = guard.route != "maker" or not watch.accepted_ns
+        if waiting and now - watch.submitted_ns >= guard.accept_ms * 1_000_000:
+            reason = "ioc_timeout" if guard.route != "maker" else "accept_timeout"
+        if watch.cancel_intent_ns and now - watch.cancel_intent_ns >= guard.cancel_ms * 1_000_000:
+            reason = "cancel_timeout"
+        if reason and not watch.timed_out:
+            watch.timed_out = True
+            self._rtt_pause_trips += 1
+            self._rtt_pause_until_ns = max(
+                self._rtt_pause_until_ns, now + int(self.params.rtt_guard_pause_sec * 1e9)
+            )
+            self.log.warning(f"BUILD {reason} cid={watch.cid}, pausing new entries")
+        if terminal or ctx is None or guard.route != "maker" or watch.cancel_intent_ns:
+            return
+        if not self._fresh(ctx, now):
+            reason = reason or "feed_stale"
+        reason = reason or ctx.sm.build_deadline_reason(now)
+        active = ctx.sm.active_order
+        if reason and active and active.client_order_id == watch.cid:
+            self._execute_actions(ctx, ctx.sm._cancel_active(reason), now)
+
+    def _finish_entry(self, cid: str, now: int, status: str) -> None:
+        watch = self._entry_watch
+        if watch and watch.cid == cid:
+            self._check_entry(now, terminal=True)
+            cancel_ms = (now - watch.cancel_intent_ns) / 1e6 if watch.cancel_intent_ns else None
+            self.log.info(
+                f"BUILD terminal cid={cid} status={status} "
+                f"lag_ms={(now - watch.submitted_ns) / 1e6:.1f} "
+                f"intent_to_terminal_ms={cancel_ms}"
+            )
+            self._entry_watch = None
+
     def _execute_actions(self, ctx: _WindowContext, actions: list[Action], ts_ns: int) -> None:
         for action in actions:
+            trial = self._trial
+            if trial:
+                if not isinstance(action, PlaceTakerBuy) or not self._fresh(ctx, ts_ns):
+                    ctx.sm._record_blocked("trial_invalid_or_stale")
+                    continue
+                if action.intent == OrderIntent.BUILD and (
+                    ctx.sm.window_start_ns < trial.started_ns + 60_000_000_000
+                    or self._live_cumulative_pnl < 0 or not self._is_flat_across_windows()
+                ):
+                    ctx.sm._record_blocked("trial_not_ready")
+                    continue
+                bounded = trial.limit(action, ctx.condition_id, ts_ns, self._free_collateral())
+                if bounded is None:
+                    ctx.sm._record_blocked("trial_breaker")
+                    continue
+                action = bounded
+            if (
+                self.params.entry_guard
+                and isinstance(action, (PlaceMakerBid, PlaceTakerBuy))
+                and action.intent == OrderIntent.BUILD
+            ):
+                if self._runtime_mode() != "PAPER" and not trial:
+                    ctx.sm._record_blocked("paper_only")
+                    continue
+                if (
+                    self._entry_watch
+                    or ts_ns < self._rtt_pause_until_ns
+                    or not self._fresh(ctx, ts_ns)
+                ):
+                    ctx.sm.reset_build_confirmation()
+                    reason = "entry_unresolved" if self._entry_watch else (
+                        "circuit_breaker_rtt" if ts_ns < self._rtt_pause_until_ns else "feed_stale"
+                    )
+                    ctx.sm._record_blocked(reason)
+                    continue
             if isinstance(action, CancelOrder):
                 cid = action.client_order_id
                 is_benign_requote = action.reason in self._NON_ADVERSE_CANCEL_REASONS
+                watch = self._entry_watch
+                if watch and watch.cid == cid:
+                    watch.cancel_intent_ns = watch.cancel_intent_ns or ts_ns
+                    is_benign_requote = False  # A one-shot BUILD is never replaced.
                 if cid in self._unaccepted_cids:
                     if is_benign_requote:
                         # Defer non-emergency repricing until venue OrderAccepted arrives.
@@ -1369,6 +1546,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 )
                 cid = order.client_order_id.value
                 self._order_to_window[cid] = (ctx.condition_id, action.intent)
+                self._order_history[cid] = (ctx.condition_id, action.intent)
                 self._unaccepted_cids.add(cid)
                 self._order_submit_ts_ns[cid] = ts_ns
                 ctx.sm.on_order_acked(
@@ -1379,6 +1557,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     intent=action.intent,
                     ts_ns=ts_ns,
                 )
+                if self.params.entry_guard and action.intent == OrderIntent.BUILD:
+                    self._watch_build(ctx, cid, action.outcome, px.as_double(), ts_ns)
                 self._orders_submitted += 1
                 self.submit_order(order)
                 if self.params.dynamic_sizing_enabled and action.intent == OrderIntent.BUILD:
@@ -1406,9 +1586,33 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     tags=[action.intent.value],
                 )
                 cid = order.client_order_id.value
+                if trial:
+                    if qty.as_double() != action.shares or px.as_double() > action.max_price:
+                        trial.halt("rounding")
+                        continue
+                    now = self._now_ns(ts_ns)
+                    if not self._fresh(ctx, now) or not trial.reserve(
+                        action, cid, ctx.condition_id, now, self._free_collateral(),
+                        dict(spot=self._last_spot_mid, spot_ns=self._spot_ts_ns,
+                             up_ns=ctx.up_ts_ns, down_ns=ctx.down_ts_ns,
+                             fair_up=ctx.sm.last_p_twap_bs_up,
+                             up_ask=ctx.book_up.ask if ctx.book_up else None,
+                             down_ask=ctx.book_dn.ask if ctx.book_dn else None),
+                    ):
+                        continue
+                    after = self._now_ns(now)
+                    if not self._fresh(ctx, after) or after - ts_ns > 100_000_000 or (
+                        action.intent == OrderIntent.BUILD and after >= trial.until_ns
+                    ):
+                        trial.halt("stale_pre_submit")
+                        continue
+                    trial.record("submit", cid=cid, signal_ns=ts_ns, command_ns=after)
                 self._order_to_window[cid] = (ctx.condition_id, action.intent)
+                self._order_history[cid] = (ctx.condition_id, action.intent)
                 self._order_submit_ts_ns[cid] = ts_ns
                 ctx.sm.on_taker_submitted(cid, ts_ns, shares=qty.as_double())
+                if self.params.entry_guard and action.intent == OrderIntent.BUILD:
+                    self._watch_build(ctx, cid, action.outcome, px.as_double(), ts_ns)
                 self._orders_submitted += 1
                 self.submit_order(order)
 
@@ -1484,6 +1688,13 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         """Reset rejection backoff, flush any queued pre-accept cancel, or re-evaluate requotes."""
         cid = event.client_order_id.value
         now_ns = self._now_ns(event.ts_event)
+        if self._trial and cid in self._trial.pending:
+            self._trial.record("accepted",cid=cid,callback_ns=now_ns,event_ns=event.ts_event)
+        watch = self._entry_watch
+        if watch and watch.cid == cid:
+            self._check_entry(now_ns)
+            watch.accepted_ns = now_ns
+            self.log.info(f"BUILD accepted cid={cid} lag_ms={(now_ns-watch.submitted_ns)/1e6:.1f}")
         submit_ts = self._order_submit_ts_ns.pop(cid, None)
         if submit_ts is not None:
             self._record_rtt_sample((now_ns - submit_ts) / 1e6, now_ns, kind="accept")
@@ -1519,6 +1730,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             and ctx.book_dn is not None
             and ctx.sm.phase not in (WindowPhase.COOLDOWN, WindowPhase.EXPIRED)
         ):
+            if self.params.entry_guard and not self._fresh(ctx, now_ns):
+                return
             actions = ctx.sm.on_book_update(now_ns, ctx.book_up, ctx.book_dn)
             if actions:
                 self._execute_actions(ctx, actions, now_ns)
@@ -1527,8 +1740,21 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         try:
             order = self.cache.order(client_order_id)
         except RuntimeError:
-            return True
-        return order is None or order.is_closed
+            order = None
+        if order is None:
+            # Missing cache evidence cannot release a guarded partial fill.
+            return self.params.entry_guard is None
+        return order.is_closed
+
+    def on_order_updated(self, event: OrderUpdated) -> None:
+        cid = event.client_order_id.value
+        if not self._trial or cid not in (self._trial.build_id, self._trial.stop_id):
+            return
+        now = self._now_ns(event.ts_event)
+        self._trial.record("updated",cid=cid,callback_ns=now,event_ns=event.ts_event,
+                           qty=event.quantity.as_double() if event.quantity else None)
+        if cid in self._trial.pending and self._is_order_closed(event.client_order_id):
+            self._clear_order_state(cid,event.instrument_id,now,"closed_after_update")
 
     def on_order_filled(self, event: OrderFilled) -> None:
         """Update window state machine on maker or taker fill and trigger merge if ready."""
@@ -1537,8 +1763,18 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         if cid.startswith("EXPIRATION-"):
             return
         adverse_inflight = self._is_adverse_inflight_fill(cid)
-        order_meta = self._order_to_window.get(cid)
+        order_meta = self._order_to_window.get(cid) or self._order_history.get(cid)
         inst_meta = self._inst_to_window.get(event.instrument_id)
+        if self._trial:
+            now = self._now_ns(event.ts_event)
+            if not self._trial.fill(
+                cid, str(event.trade_id), event.last_qty.as_double(), event.last_px.as_double(),
+                event.commission.as_double() if event.commission else 0.0, now, event.ts_event,
+                init_ns=event.ts_init, liquidity=str(event.liquidity_side),
+            ):
+                return
+            if self._is_order_closed(event.client_order_id):
+                self._trial.terminal(cid,now,"filled")
 
         if inst_meta is None:
             return
@@ -1557,6 +1793,13 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         ts_ns = self._now_ns(event.ts_event)
 
         order_closed = self._is_order_closed(event.client_order_id)
+        watch = self._entry_watch
+        if watch and watch.cid == cid:
+            if not watch.first_fill_received_ns:
+                watch.first_fill_event_ns = event.ts_event
+                watch.first_fill_received_ns = ts_ns
+            if order_closed:
+                self._finish_entry(cid, ts_ns, "filled")
         qty_val = event.last_qty.as_double()
         px_val = event.last_px.as_double()
         fill_notional = qty_val * px_val + fee
@@ -1644,7 +1887,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         cancel_ts = self._order_cancel_ts_ns.pop(cid, None)
         if cancel_ts is not None:
             self._record_rtt_sample((now_ns - cancel_ts) / 1e6, now_ns, kind="cancel")
-        ctx = self._clear_order_state(cid, event.instrument_id)
+        ctx = self._clear_order_state(cid, event.instrument_id, event.ts_event, "canceled")
         if (
             ctx is not None
             and not self._stopping
@@ -1652,6 +1895,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             and ctx.book_dn is not None
             and ctx.sm.phase not in (WindowPhase.COOLDOWN, WindowPhase.EXPIRED)
         ):
+            if self.params.entry_guard and not self._fresh(ctx, now_ns):
+                return
             actions = ctx.sm.on_book_update(now_ns, ctx.book_up, ctx.book_dn)
             if actions:
                 self._execute_actions(ctx, actions, now_ns)
@@ -1663,7 +1908,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         rejected_intent = order_meta[1] if order_meta is not None else None
         if event.due_post_only:
             self._rejected_post_only_count += 1
-        ctx = self._clear_order_state(cid, event.instrument_id)
+        ctx = self._clear_order_state(cid, event.instrument_id, event.ts_event, "rejected")
         if ctx is None:
             return
         now_ns = self._now_ns(event.ts_event)
@@ -1705,17 +1950,27 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
 
     def on_order_expired(self, event: OrderExpired) -> None:
         """Cleanly clear expired order (e.g., unfilled IOC Hard SL)."""
-        self._clear_order_state(event.client_order_id.value, event.instrument_id)
+        self._clear_order_state(
+            event.client_order_id.value, event.instrument_id, event.ts_event, "expired"
+        )
 
     def on_order_denied(self, event: OrderDenied) -> None:
         """Cleanly clear risk-engine denied order."""
-        self._clear_order_state(event.client_order_id.value, event.instrument_id)
+        self._clear_order_state(
+            event.client_order_id.value, event.instrument_id, event.ts_event, "denied"
+        )
 
     def _clear_order_state(
         self,
         client_order_id: str,
         instrument_id: InstrumentId,
+        event_ns: int,
+        status: str,
     ) -> _WindowContext | None:
+        if self._trial:
+            self._trial.terminal(client_order_id,self._now_ns(event_ns),status)
+        if self._entry_watch:
+            self._finish_entry(client_order_id, self._now_ns(event_ns), status)
         meta = self._order_to_window.pop(client_order_id, None)
         self._pending_cancel_cids.discard(client_order_id)
         self._cancel_reasons.pop(client_order_id, None)
@@ -1858,11 +2113,9 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 if self._rtt_samples_ms
                 else None
             ),
+            "entry_unresolved": self._entry_watch is not None,
             "rtt_pause_trips": self._rtt_pause_trips,
-            "rtt_paused": bool(
-                self.params.rtt_guard_max_median_ms > 0.0
-                and self._monotonic_ts_ns < self._rtt_pause_until_ns
-            ),
+            "rtt_paused": self._monotonic_ts_ns < self._rtt_pause_until_ns,
             "ma_regime": (
                 self._ma_engine.snapshot(self._last_spot_mid).to_dict()
                 if self._ma_engine is not None

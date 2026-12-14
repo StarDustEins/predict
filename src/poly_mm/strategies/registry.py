@@ -220,6 +220,7 @@ class StrategyRegistry:
                 "btc_1h_har_mr": 60,
                 "convex_ask495": 15,
                 "apex_alpha": 15,
+                "multi_horizon_15m": 15,
             }.get(param_type, 5)
             audit_params = StrategyParams(
                 symbol="BTC",
@@ -397,6 +398,7 @@ def _populate_builtin_strategies(registry: StrategyRegistry) -> StrategyRegistry
     from poly_mm.strategies.favorite_mm.strategy import FavoriteMMStrategy
     from poly_mm.strategies.har_mr_1h.strategy import HarMr1hStrategy
     from poly_mm.strategies.mtf_sniper.strategy import MtfSniperStrategy
+    from poly_mm.strategies.multi_horizon_15m.strategy import MultiHorizon15mStrategy
     from poly_mm.strategies.preopen_mr_5m.strategy import PreOpenMr5mStrategy
     from poly_mm.strategies.pure_poly.strategy import PurePolyStrategy
     from poly_mm.strategies.regime_mm.strategy import RegimeAdaptiveMMStrategy
@@ -448,6 +450,10 @@ def _populate_builtin_strategies(registry: StrategyRegistry) -> StrategyRegistry
         (
             RegimeAdaptiveMMV2Strategy,
             "Causal 3-state regime-adaptive fair-value & pre-open 60s TWAP v2 engine.",
+        ),
+        (
+            MultiHorizon15mStrategy,
+            "Multi-horizon BTC 15m Student-t(12) + directional tilt hold-to-settlement taker.",
         ),
     )
     for cls, desc in builtins:

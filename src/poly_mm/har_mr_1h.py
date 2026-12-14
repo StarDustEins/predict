@@ -844,6 +844,7 @@ class Btc1hHarMrParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     interval_mins: int = Field(default=60, gt=0)
+    trend_distance_v2: bool = False
     entry_start_sec: float = Field(default=1440.0, ge=0.0)
     entry_cutoff_sec: float = Field(default=120.0, ge=0.0)
     early_p_min: float = Field(default=0.65, ge=0.01, le=0.99)
@@ -897,6 +898,12 @@ class Btc1hHarMrParams(BaseModel):
 
     @model_validator(mode="after")
     def _validate(self) -> Btc1hHarMrParams:
+        if self.trend_distance_v2 and (
+            self.interval_mins != 60 or self.order_size != 5 or self.max_net_shares != 5
+            or self.max_entries_per_window != 1 or self.sl_enabled or self.tp_lock_enabled
+            or self.kelly_fraction or self.odds_aware_sizing
+        ):
+            raise ValueError("Trend Distance V2 requires a single fixed five-share 1h entry")
         if (
             self.entry_min_price > self.entry_max_price
             or self.early_p_min > self.entry_max_price
@@ -956,6 +963,12 @@ class Btc1hHarMrStateMachine:
         self.sizing_frozen: bool = False
         self.sizing_decision: Any = None
         self._intel: MarketIntelSnapshot | None = None
+        self.distance_anchor: float | None = None
+        self._distance_ticks: deque[tuple[int, float]] = deque()
+        self._distance_slot = -1
+        self._distance_consumed = False
+        self._distance_l1: tuple[float, ...] | None = None
+        self._distance_change_ns = 0
 
         self.spot_open: float | None = self.tracker.get_hour_open(window_start_ns)
         self.active_order: _sm.ActiveOrder | None = None
@@ -1263,6 +1276,12 @@ class Btc1hHarMrStateMachine:
     ) -> list[_sm.Action]:
         """Update tracker on live spot tick. ALWAYS returns ``[]`` (zero micro-cancels)."""
         _ = (book_up, book_dn)
+        if self.params.trend_distance_v2 and math.isfinite(price) and price > 0:
+            ticks = self._distance_ticks
+            if not ticks or ts_ns >= ticks[-1][0]:
+                ticks.append((ts_ns, price))
+                while ticks and ts_ns - ticks[0][0] > 6 * NS_PER_SEC:
+                    ticks.popleft()
         self.tracker.on_spot_tick(price, ts_ns, volume=volume, taker_buy_base=taker_buy_base)
         self._refresh_exact_spot_open()
         return []
@@ -1299,6 +1318,81 @@ class Btc1hHarMrStateMachine:
 
     # ---- Core Book Update (100% Buy-Only Capped-FAK Taker) ----
 
+    def record_l1_change(self, ts_ns: int, up: _sm.BookTop, dn: _sm.BookTop) -> None:
+        if self.params.trend_distance_v2:
+            l1 = (
+                up.bid, up.ask, up.bid_size, up.ask_size, dn.bid, dn.ask, dn.bid_size, dn.ask_size,
+            )
+            if l1 != self._distance_l1:
+                self._distance_change_ns, self._distance_l1 = ts_ns, l1
+
+    def _distance_entry(
+        self, ts_ns: int, up: _sm.BookTop, dn: _sm.BookTop,
+    ) -> list[_sm.Action]:
+        """BTC hourly distance control from scripts/trend_frequency, one signal per window."""
+        p = self.params
+        self.record_l1_change(ts_ns, up, dn)
+        t = (ts_ns - self.window_start_ns) // NS_PER_SEC
+        if (
+            self._distance_consumed or t % 10 != 5 or t <= self._distance_slot
+            or not p.entry_start_sec <= t < 3600 - p.entry_cutoff_sec
+            or self.entries_count or self.up_shares or self.dn_shares
+            or self._pending_taker_id or self.active_order is not None
+        ):
+            return []
+        self._distance_slot = t
+        snap = self._intel
+        anchor = self.distance_anchor
+        if anchor is None or not math.isfinite(anchor) or anchor <= 0:
+            return self._block("distance_missing_open", [])
+        if (
+            snap is None or not snap.is_binance_fresh(ts_ns) or not snap.is_dvol_fresh(ts_ns)
+            or max(snap.binance_ts_ns, snap.dvol_ts_ns) > ts_ns
+        ):
+            return self._block("distance_stale_intel", [])
+        rv, dv = snap.spot_rv_60m_bps, snap.dvol_1m_bps
+        ret, flow = snap.btc_ret_5m_bps, snap.perp_ofi_5m
+        if (
+            rv is None or dv is None or ret is None or flow is None
+            or not all(math.isfinite(x) for x in (rv, dv, ret, flow))
+            or rv <= 0 or dv <= 0
+        ):
+            return self._block("distance_missing_intel", [])
+        cutoff = self.window_start_ns + (t - 1) * NS_PER_SEC
+        oldest = ts_ns - p.spot_max_stale_sec * NS_PER_SEC
+        spot = next(
+            (px for stamp, px in reversed(self._distance_ticks) if oldest <= stamp <= cutoff),
+            None,
+        )
+        if spot is None:
+            return self._block("distance_stale_spot", [])
+        sign = 1 if spot > anchor else -1
+        book = up if sign > 0 else dn
+        if (
+            not 0 <= ts_ns - self._distance_change_ns <= 5 * NS_PER_SEC
+            or not 0 < book.bid < book.ask or not book.ask_size >= 5
+            or not p.entry_min_price <= book.ask <= p.entry_max_price
+            or book.ask - book.bid > p.max_book_spread + 1e-9
+            or not 0.999999 <= up.ask + dn.ask <= 1.030001
+        ):
+            return self._block("distance_book", [])
+        if abs(ret) > 45 or sign * flow > 0.22:
+            return self._block("distance_exhaustion", [])
+        sigma = max(2.0, 0.75 * rv + 0.25 * dv)
+        z = abs(1e4 * math.log(spot / anchor)) / (sigma * math.sqrt(60 - t / 60))
+        fair = 0.5 + 0.5 * math.erf(z / math.sqrt(2))
+        self.last_p_twap_bs_up = fair if sign > 0 else 1 - fair
+        self._last_pricing_mode = "trend_distance_v2"
+        cap = min(p.entry_max_price, round(book.ask + p.taker_slip_cap, 4))
+        if z < 1.5 or fair < cap + p.taker_fee_theta * cap * (1 - cap):
+            return self._block("distance_margin", [])
+        self._distance_consumed = True
+        self.phase = _sm.WindowPhase.BUILDING
+        return [_sm.PlaceTakerBuy(
+            outcome="Up" if sign > 0 else "Down", shares=p.order_size,
+            max_price=cap, intent=_sm.OrderIntent.BUILD,
+        )]
+
     def on_book_update(
         self,
         ts_ns: int,
@@ -1315,6 +1409,8 @@ class Btc1hHarMrStateMachine:
             return acts + self._cancel("window_expired")
 
         mid_up = self._update_book_stats(ts_ns, book_up, book_dn)
+        if self.params.trend_distance_v2:
+            return acts + self._distance_entry(ts_ns, book_up, book_dn)
         self._refresh_exact_spot_open()
         p = self.params
 

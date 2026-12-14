@@ -123,6 +123,10 @@ class PortfolioRiskConfig(BaseModel):
     major_loss_rolling_usdc: float = Field(default=6.0, ge=0.5, le=500.0)
     major_loss_dd_pct: float = Field(default=0.30, ge=0.08, le=0.90)
     max_consecutive_losses: int = Field(default=4, ge=2, le=20)
+    # Ignore tiny dust partial-fill windows (e.g. 0.16sh / $0.11 IOC) when updating
+    # consecutive_losses so a dime-sized residual fill cannot trigger 4L demotion.
+    # Full cost/PnL/drawdown accounting still includes every window.
+    dust_streak_min_cost_usdc: float = Field(default=0.50, ge=0.0, le=50.0)
 
     # Tier 4: ELIMINATED -> permanent removal with NO paper retention (ROI <= -100%)
     eliminate_pool_roi_pct: float = Field(default=-1.0, ge=-5.0, le=-0.10)

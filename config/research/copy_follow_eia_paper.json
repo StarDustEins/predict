@@ -1,0 +1,29 @@
+{
+  "execution": "paper",
+  "paper_db": "data/paper/copy_follow/eia.sqlite3",
+  "total_equity_usdc": 1000,
+  "cash_buffer": 0.15,
+  "min_order_usdc": 5,
+  "min_shares": 5,
+  "aggregate_window_sec": 600,
+  "daily_drawdown_halt": 0.05,
+  "max_consecutive_api_errors": 5,
+  "title_blocklist": [
+    "up or down"
+  ],
+  "wallets": [
+    {
+      "alias": "eia",
+      "address": "0x166a49699aba5d7a9ce3142450062deedf83d7ed",
+      "enabled": true,
+      "live": false,
+      "weight": 1.0,
+      "max_market_cap": 0.03,
+      "min_trigger_usd": 250,
+      "max_slippage": 0.01,
+      "min_entry_price": 0.05,
+      "max_entry_price": 0.95,
+      "reference_equity_usdc": 50000
+    }
+  ]
+}

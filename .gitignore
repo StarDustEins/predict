@@ -21,3 +21,7 @@ web/node_modules/
 web/.next/
 web/out/
 web/tsconfig.tsbuildinfo
+
+# Local research spill files and database snapshots
+/.tmp/
+/backups/*.dump

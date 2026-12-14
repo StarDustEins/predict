@@ -780,3 +780,108 @@ def test_service_shadow_paper_latency_and_fresh_quote_wiring() -> None:
         assert strat._require_fresh_poly_quote_for_taker is True
     finally:
         rt.close()
+
+
+def test_live_order_events_recorded_when_market_tape_disabled() -> None:
+    """LIVE order_events must persist even when high-frequency record_market_tape is False."""
+    from types import SimpleNamespace
+
+    recorded: list[dict[str, Any]] = []
+
+    class _CapturingStore(_TelemetryCaptureStore):
+        def record_order_event(self, **kwargs: Any) -> bool:
+            recorded.append(kwargs)
+            return True
+
+    store = _CapturingStore()
+    strat = SimpleNamespace(
+        strategy_id="POLY-LIVE-RGMM5M",
+        params=StrategyParams(record_market_tape=False),
+        _store=store,
+        _is_live_strategy=lambda: True,
+        _live_telemetry_context=lambda _ctx, _ts: (
+            50_000.0,
+            None,
+            0.49,
+            0.50,
+            0.49,
+            0.50,
+            0.55,
+            8.0,
+            "ASIA",
+            None,
+        ),
+        _order_exec_meta={},
+        _use_binance_feed=True,
+        _last_spot_lag_ms=1.2,
+    )
+
+    BuyOnlyFavoriteMMStrategy._record_order_event(
+        strat,  # type: ignore[arg-type]
+        ctx=None,
+        condition_id="0xcond_live",
+        order_id="O-1",
+        event_type="REJECTED",
+        ts_ns=1_700_000_000_000_000_000,
+        outcome="Up",
+        intent="BUILD",
+        price=0.50,
+        qty=5.0,
+        reason="no orders found to match with FAK order",
+        latency_ms=1286.0,
+    )
+    assert len(recorded) == 1
+    assert recorded[0]["event_type"] == "REJECTED"
+    assert recorded[0]["order_id"] == "O-1"
+
+    # Paper strategy must still NOT emit live order_events.
+    strat._is_live_strategy = lambda: False
+    BuyOnlyFavoriteMMStrategy._record_order_event(
+        strat,  # type: ignore[arg-type]
+        ctx=None,
+        condition_id="0xcond_paper",
+        order_id="O-2",
+        event_type="SUBMITTED",
+        ts_ns=1_700_000_001_000_000_000,
+    )
+    assert len(recorded) == 1
+
+
+def test_capture_order_exec_meta_falls_back_to_poly_lag_when_same_tick() -> None:
+    """Synchronous quote-callback orders should report poly feed lag instead of constant 0.0."""
+    from types import SimpleNamespace
+
+    strat = SimpleNamespace(
+        _use_binance_feed=True,
+        _last_spot_lag_ms=1.5,
+        _order_exec_meta={},
+    )
+
+    ts_ns = 1_700_000_000_000_000_000
+    ctx = SimpleNamespace(
+        book_up=SimpleNamespace(ask=0.52),
+        book_dn=SimpleNamespace(ask=0.49),
+        last_poly_quote_ns=ts_ns,
+        last_poly_lag_ms=37.4,
+        sm=SimpleNamespace(entry_regime="LOW_VOL_CHOP", current_regime="LOW_VOL_CHOP"),
+    )
+    meta_sync = BuyOnlyFavoriteMMStrategy._capture_order_exec_meta(
+        strat,  # type: ignore[arg-type]
+        "O-sync",
+        ctx=ctx,  # type: ignore[arg-type]
+        outcome="Up",
+        limit_price=0.54,
+        ts_ns=ts_ns,
+    )
+    assert meta_sync["book_age_ms"] == pytest.approx(37.4)
+
+    # Async trigger 85ms later keeps true elapsed quote age.
+    meta_async = BuyOnlyFavoriteMMStrategy._capture_order_exec_meta(
+        strat,  # type: ignore[arg-type]
+        "O-async",
+        ctx=ctx,  # type: ignore[arg-type]
+        outcome="Up",
+        limit_price=0.54,
+        ts_ns=ts_ns + 85 * _NS_PER_MS,
+    )
+    assert meta_async["book_age_ms"] == pytest.approx(85.0)

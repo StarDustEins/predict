@@ -530,7 +530,7 @@ def test_ops_cli_guardrails_fingerprints_promo_check_and_replay(
     )
     assert res_fp.exit_code == 0, res_fp.output
     fp_rows = json.loads(res_fp.output)
-    assert len(fp_rows) == 20
+    assert len(fp_rows) == 27
 
     res_pc = runner.invoke(
         app,
@@ -702,7 +702,12 @@ def test_all_registered_strategies_live_preregistration_and_rejection_invariants
     early_sec = base_sec - 1800  # registered 30 minutes early
 
     for spec in registry.list_specs():
-        interval = {"btc_1h_har_mr": 60, "convex_ask495": 15}.get(spec.strategy_type, 5)
+        interval = {
+            "btc_1h_har_mr": 60,
+            "convex_ask495": 15,
+            "apex_alpha": 15,
+            "multi_horizon_15m": 15,
+        }.get(spec.strategy_type, 5)
         params = StrategyParams(
             symbol="BTC",
             interval_mins=interval,
@@ -814,11 +819,12 @@ def test_production_runtime_dedupes_market_tape_one_binance_recorder_per_market(
                         int(slot.params.record_market_tape_interval_ms),
                     )
                 )
+        # Tape recording policy (2026-12-12): BTC 1h/4h HAR configs no longer
+        # record (history is sourced from PendulumFlow archive instead);
+        # remaining recorders must still be unique per market.
         assert set(recorders_by_market) == {
             ("BTC", 5),
             ("BTC", 15),
-            ("BTC", 60),
-            ("BTC", 240),
             ("ETH", 5),
             ("ETH", 15),
         }

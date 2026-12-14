@@ -7,6 +7,7 @@ from enum import StrEnum
 from typing import Any, Literal
 
 from btc5m_buyonly.config import StrategyParams
+from btc5m_buyonly.entry_trace import EntryTrace
 from btc5m_buyonly.ma_regime import MADecision, MARegimeSnapshot, MultiTimeframeMAEngine
 from btc5m_buyonly.pricing import (
     RollingSubsampledVolEstimator,
@@ -188,6 +189,11 @@ class WindowStateMachine:
         self.pending_merge_shares: float = 0.0
         self.last_merge_req_ns: int = 0
 
+        self._build_candidate: tuple[Outcome, float, int] | None = None
+        self._build_attempted = False
+        self._ioc_stop_attempted = False
+        self._ioc_stop_last_ns = 0
+
         # Risk & order tracking
         self.sl_exits: int = 0
         self.flips: int = 0
@@ -222,6 +228,7 @@ class WindowStateMachine:
         self.last_p_twap_bs_up: float | None = None
         self.last_best_bid_peg: float | None = None
         self.last_delta_cents_per_bp: float | None = None
+        self.entry_trace = EntryTrace(self) if params.entry_guard else None
 
     # ------------------------------------------------------------------
     # Derived properties
@@ -382,11 +389,16 @@ class WindowStateMachine:
     def _is_taker_sl_inflight(self, ts_ns: int) -> bool:
         return (
             self._pending_taker_sl_id is not None
-            and (ts_ns - self._pending_taker_sl_ns) < 5_000_000_000
+            and (
+                self.params.entry_guard is not None
+                or (ts_ns - self._pending_taker_sl_ns) < 5_000_000_000
+            )
         )
 
     def _record_blocked(self, reason: str) -> None:
         self.blocked_by_reason[reason] = self.blocked_by_reason.get(reason, 0) + 1
+        if self.entry_trace:
+            self.entry_trace.note(self, self._last_ts_ns, reason)
 
     def _update_ma_wall_touch(self, ts_ns: int) -> None:
         """Track causal HTF opposing wall touch for active dominant inventory (A4b)."""
@@ -653,6 +665,12 @@ class WindowStateMachine:
         if tau_sec <= 0.0:
             self.phase = WindowPhase.EXPIRED
             actions.extend(self._cancel_active("window_expired"))
+            return actions
+
+        guard = self.params.entry_guard
+        if guard and guard.route != "maker" and self._build_attempted:
+            if guard.route == "ioc_stop":
+                actions.extend(self._one_shot_stop(ts_ns, book_up, book_dn))
             return actions
 
         # 2. Zero Pre-Open bound
@@ -939,14 +957,37 @@ class WindowStateMachine:
         """Evaluate risk-increasing BUILD guards and CLOB-anchored favorite quoting."""
         tick = self.params.tick_size
 
+        guard = self.params.entry_guard
+        previous = self._build_candidate
+        self._build_candidate = None  # Any failed gate breaks signal continuity.
+        if guard and self._build_attempted and self.active_order is None:
+            self._record_blocked("build_attempted")
+            return actions
+
         # Track favorite best-bid peg and analytical binary Delta for telemetry
         side: Outcome = dom if dom is not None else ("Up" if p_up >= p_dn else "Down")
         p_fair = p_up if side == "Up" else p_dn
         side_book = book_up if side == "Up" else book_dn
+        if self.entry_trace:
+            self.entry_trace.begin(ts_ns, side, side_book)
         best_bid_peg = self._post_only_bid_peg(side_book)
         self.last_best_bid_peg = best_bid_peg
         delta_bp = self._delta_cents_per_bp(ts_ns)
         self.last_delta_cents_per_bp = delta_bp
+
+        if guard:
+            reason = self.build_deadline_reason(ts_ns)
+            if not reason and (
+                any(not (0 < b.bid < b.ask < 1 and b.ask - b.bid <= guard.max_spread + 1e-9)
+                    for b in (book_up, book_dn))
+                or book_up.bid + book_dn.bid > 1 + 1e-9
+                or book_up.ask + book_dn.ask < 1 - 1e-9
+            ):
+                reason = "invalid_pair"
+            if reason:
+                self._record_blocked(reason)
+                actions.extend(self._cancel_active(reason))
+                return actions
 
         # Session blackout guard (UTC hours; BUILD only — SL/TP/MERGE already ran above)
         if self.params.blocked_utc_hours:
@@ -1291,6 +1332,16 @@ class WindowStateMachine:
             p_fair + self._effective_max_fair_overpay(p_fair) + ma_overpay_adjust,
             tick,
         )
+        if guard:
+            # Delta is cents/bp. Keep one tick after the assumed adverse spot move.
+            stressed = p_fair - guard.adverse_bps * delta_bp / 100.0 - tick
+            max_allowed_bid = min(max_allowed_bid, round_down_tick(stressed, tick))
+            if self.entry_trace:
+                self.entry_trace.cap = max_allowed_bid
+            active = self.active_order
+            if active and (active.outcome != side or active.price > max_allowed_bid + 1e-9):
+                actions.extend(self._cancel_active("resting_edge_lost"))
+                return actions
         if best_bid_peg > max_allowed_bid + 1e-9:
             if self._peg_breach_since_ns is None:
                 self._peg_breach_since_ns = ts_ns
@@ -1329,6 +1380,32 @@ class WindowStateMachine:
             self._record_blocked("below_min_order_size")
             return actions
 
+        if guard and self.active_order is None:
+            since = ts_ns
+            if previous and previous[:2] == (side, target_px):
+                since = previous[2]
+            self._build_candidate = (side, target_px, since)
+            if ts_ns - since < guard.confirm_ms * 1_000_000:
+                self._record_blocked("build_confirm")
+                return actions
+
+            if self.entry_trace:
+                self.entry_trace.confirmed += 1
+            if guard.route != "maker":
+                limit = self.ioc_entry_limit(target_px, side_book.ask, p_fair)
+                if limit is None or side_book.ask_size <= 0:
+                    # AB5 consumes the first confirmation. The opt-in paper variant can
+                    # re-evaluate an untradeable quote, but needs a fresh confirmation.
+                    self._build_attempted = not guard.wait_for_liquidity
+                    self.reset_build_confirmation()
+                    self._record_blocked("ioc_unmarketable")
+                    return actions
+                # Latch before handing off to execution. Never retry a rejected/slow IOC.
+                self._build_attempted = True
+                self.phase = WindowPhase.BUILDING
+                actions.append(PlaceTakerBuy(side, order_size, limit, OrderIntent.BUILD))
+                return actions
+
         self.phase = WindowPhase.BUILDING
         actions.extend(
             self._reconcile_maker_order(
@@ -1344,6 +1421,70 @@ class WindowStateMachine:
     # ------------------------------------------------------------------
     # Single-Level Best-Bid Peg & Lazy Requote Helpers
     # ------------------------------------------------------------------
+
+    def reset_ioc_stop_confirmation(self) -> None:
+        if self.params.entry_guard and self.params.entry_guard.route == "ioc_stop":
+            self._hard_sl_seen_since_ns = None
+            self._ioc_stop_last_ns = 0
+
+    def _one_shot_stop(self, ts_ns: int, up: BookTop, dn: BookTop) -> list[Action]:
+        """Paper only. Buy the opposite side once after a sustained loss, without chasing."""
+        guard = self.params.entry_guard
+        assert guard is not None
+        if self._ioc_stop_attempted or self._is_taker_sl_inflight(ts_ns):
+            return []
+        opp = self.opposite_side
+        qty = self.abs_net
+        if opp is None or qty < self.params.min_order_shares:
+            return []
+        book = up if opp == "Up" else dn
+        tick = self.params.tick_size
+        cap = min(0.99, round_up_tick(book.ask + self.params.taker_slip_cap, tick))
+        cost = self.dominant_vwap + self.total_fees / qty
+        loss = cost + effective_taker_price(cap, self.params.taker_fee_theta) - 1
+        if (
+            not self.params.hard_sl_opp_price <= book.ask <= cap
+            or book.ask * qty < self.params.tp_taker_min_notional_usdc
+            or loss < self.params.hard_sl_loss_cents - 1e-9
+        ):
+            self.reset_ioc_stop_confirmation()
+            return []
+        if ts_ns - self._ioc_stop_last_ns > guard.max_feed_age_ms * 1_000_000:
+            self.reset_ioc_stop_confirmation()
+        self._ioc_stop_last_ns = ts_ns
+        if self._hard_sl_seen_since_ns is None:
+            self._hard_sl_seen_since_ns = ts_ns
+        if ts_ns - self._hard_sl_seen_since_ns < self.params.hard_sl_confirm_sec * 1e9:
+            return []
+        self.phase = WindowPhase.HARD_SL
+        self._ioc_stop_attempted = True
+        return [PlaceTakerBuy(opp, qty, cap, OrderIntent.HARD_SL)]
+
+    def ioc_entry_limit(self, bid: float, ask: float, fair: float) -> float | None:
+        """Reserve one tick of model edge after fees, even at the limit."""
+        tick = self.params.tick_size
+        cap = round_down_tick(min(ask + tick, bid + 3 * tick, self.params.entry_max_price), tick)
+        while cap >= ask - 1e-9:
+            if effective_taker_price(cap, self.params.taker_fee_theta) + tick <= fair + 1e-9:
+                return cap
+            cap = round_down_tick(cap - tick, tick)
+        return None
+
+    def reset_build_confirmation(self) -> None:
+        self._build_candidate = None
+
+    def build_deadline_reason(self, ts_ns: int) -> str | None:
+        guard = self.params.entry_guard
+        if guard is None:
+            return None
+        if self.active_order and ts_ns - self.active_order.created_ns >= guard.ttl_ms * 1_000_000:
+            return "build_ttl"
+        # Start withdrawing before the entry cutoff, allowing time for a queued cancel.
+        elapsed = self.params.max_entry_elapsed_sec(self.duration_sec)
+        cutoff = self.window_start_ns + int(elapsed * 1e9)
+        if ts_ns + guard.cancel_ms * 1_000_000 >= cutoff:
+            return "build_cutoff_buffer"
+        return None
 
     def _post_only_bid_peg(self, book: BookTop) -> float | None:
         tick = self.params.tick_size
@@ -1408,6 +1549,9 @@ class WindowStateMachine:
         """Record an accepted (or submitted in-flight) maker bid."""
         if ts_ns > self._last_ts_ns:
             self._last_ts_ns = ts_ns
+        if intent == OrderIntent.BUILD:
+            self._build_attempted = True
+            self._build_candidate = None
         self.active_order = ActiveOrder(
             client_order_id=client_order_id,
             outcome=outcome,
@@ -1485,7 +1629,10 @@ class WindowStateMachine:
             client_order_id is None or self.active_order.client_order_id == client_order_id
         ):
             remaining = self.active_order.size - qty
-            if remaining <= max(1e-6, self.params.dust_shares * 0.1):
+            threshold = 1e-6 if self.params.entry_guard else max(
+                1e-6, self.params.dust_shares * 0.1
+            )
+            if remaining <= threshold or (self.params.entry_guard and order_closed):
                 self.active_order = None
                 self._pending_cancel_id = None
             else:
@@ -1499,6 +1646,7 @@ class WindowStateMachine:
                 self._pending_taker_sl_remaining = max(0.0, self._pending_taker_sl_remaining - qty)
             if order_closed or (
                 had_tracked_shares
+                and self.params.entry_guard is None
                 and self._pending_taker_sl_remaining <= max(1e-6, self.params.dust_shares * 0.1)
             ):
                 self._pending_taker_sl_id = None

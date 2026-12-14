@@ -18,6 +18,7 @@ from typing import Any, Literal
 import psycopg
 
 from poly_mm.api.schemas import (
+    BtcKlinesResponse,
     CheckpointRow,
     CheckpointsResponse,
     DataSource,
@@ -25,7 +26,6 @@ from poly_mm.api.schemas import (
     EquityPoint,
     ExecutionDiagnosticsResponse,
     ExecutionDiagnosticsRow,
-    BtcKlinesResponse,
     FillRow,
     HealthResponse,
     KlinePoint,
@@ -53,6 +53,7 @@ from poly_mm.api.schemas import (
 from poly_mm.config import StrategyParams, load_params
 from poly_mm.db import connect as pg_connect
 from poly_mm.db import read_service_boot, resolve_dsn
+from poly_mm.ledger_book import LedgerStrategySpec, books_from_manifest
 from poly_mm.operator_control import (
     describe_demote,
     describe_paper_promote,
@@ -374,6 +375,7 @@ def _compute_metrics_from_windows(
     rolling_window: int = 10,
     since_utc: str | None = None,
     demoted_at_utc: str | None = None,
+    dust_streak_min_cost_usdc: float = 0.50,
 ) -> StrategyPerformanceMetrics:
     target_mode = mode.upper()
     primary = [
@@ -392,16 +394,20 @@ def _compute_metrics_from_windows(
     peak_pnl = 0.0
     cur_dd = 0.0
     streak = 0
+    min_streak_cost = max(0.0, float(dust_streak_min_cost_usdc))
 
     for w in primary:
         total_cost += w.total_cost
         net_pnl += w.net_pnl
+        counts_for_streak = w.total_cost >= min_streak_cost - 1e-9
         if w.net_pnl > 1e-6:
             wins += 1
-            streak = 0
+            if counts_for_streak:
+                streak = 0
         elif w.net_pnl < -1e-6:
             losses += 1
-            streak += 1
+            if counts_for_streak:
+                streak += 1
         if net_pnl > peak_pnl:
             peak_pnl = net_pnl
         cur_dd = max(0.0, peak_pnl - net_pnl)
@@ -602,6 +608,10 @@ class ConsoleBackend:
         self._lock = threading.Lock()
         self._slots: list[_ResolvedSlot] = self._resolve_slots()
         self._slot_map: dict[str, _ResolvedSlot] = {s.strategy_id: s for s in self._slots}
+        self._ledger_books: list[LedgerStrategySpec] = books_from_manifest(self.manifest)
+        self._ledger_map: dict[str, LedgerStrategySpec] = {
+            book.id: book for book in self._ledger_books
+        }
         self._cached_latency: NetworkLatencySnapshot | None = None
         self._demo_dataset: _DemoDataset | None = None
         self._demo_risk_overrides: dict[str, PersistedRiskState] = {}
@@ -1335,6 +1345,9 @@ class ConsoleBackend:
                         if s.strategy_id in prev_states
                         else None
                     ),
+                    dust_streak_min_cost_usdc=(
+                        self.manifest.portfolio_risk.dust_streak_min_cost_usdc
+                    ),
                 )
                 for s in live_slots
             ]
@@ -1357,6 +1370,9 @@ class ConsoleBackend:
                         prev_states[s.strategy_id].demoted_at_utc
                         if s.strategy_id in prev_states
                         else None
+                    ),
+                    dust_streak_min_cost_usdc=(
+                        self.manifest.portfolio_risk.dust_streak_min_cost_usdc
                     ),
                 )
                 for s in live_slots
@@ -1499,7 +1515,160 @@ class ConsoleBackend:
                         **activity_fields,
                     )
                 )
+        source = self.data_source()
+        for book in self._ledger_books:
+            summaries.append(
+                self._ledger_summary(
+                    book,
+                    all_windows=all_windows,
+                    session_start_utc=session_start_utc,
+                    source=source,
+                )
+            )
         return summaries
+
+    def _mode_counts(self) -> tuple[int, int]:
+        live = sum(1 for slot in self._slots if slot.enabled and slot.mode == "live")
+        paper = sum(1 for slot in self._slots if slot.enabled and slot.mode == "paper")
+        for book in self._ledger_books:
+            if book.mode == "live":
+                live += 1
+            else:
+                paper += 1
+        return live, paper
+
+    def _ledger_fill_stats(self, strategy_id: str, mode: str) -> tuple[int, float]:
+        """Return ``(fill_count, net_qty)`` for one ledger book. Misses are zero."""
+        try:
+            conn = _connect_pg(self.pg_dsn)
+        except psycopg.Error:
+            return 0, 0.0
+        try:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS fill_count,
+                       COALESCE(SUM(CASE WHEN side = 'BUY' THEN qty ELSE -qty END), 0) AS net_qty
+                FROM fills
+                WHERE strategy_id = %s AND mode = %s
+                """,
+                (strategy_id, mode.upper()),
+            ).fetchone()
+        except psycopg.Error:
+            return 0, 0.0
+        finally:
+            conn.close()
+        if row is None:
+            return 0, 0.0
+        return int(row["fill_count"] or 0), float(row["net_qty"] or 0.0)
+
+    def _ledger_summary(
+        self,
+        book: LedgerStrategySpec,
+        *,
+        all_windows: list[WindowResultRow],
+        session_start_utc: str | None,
+        source: DataSource,
+    ) -> StrategySummary:
+        mode = book.mode.upper()
+        book_windows = [
+            w for w in all_windows if w.strategy_id == book.id and w.mode == mode
+        ]
+        wins = sum(1 for w in book_windows if w.net_pnl > 1e-6)
+        losses = sum(1 for w in book_windows if w.net_pnl < -1e-6)
+        net_pnl = sum(w.net_pnl for w in book_windows)
+        cost = sum(w.total_cost for w in book_windows)
+        decided = wins + losses
+        s_trades, s_wins, s_losses, s_pnl = _session_stats(
+            all_windows, strategy_id=book.id, since_utc=session_start_utc
+        )
+        fill_count, net_qty = (0, 0.0) if source == "demo" else self._ledger_fill_stats(
+            book.id, mode
+        )
+        settled = len(book_windows)
+        traded = sum(1 for w in book_windows if _window_was_traded(w))
+        last = book_windows[-1].settled_at_bj if book_windows else ""
+        return StrategySummary(
+            strategy_id=book.id,
+            label=book.label,
+            strategy_type="copy_follow",
+            mode=book.mode,
+            enabled=book.enabled,
+            symbol=book.symbol,
+            interval_mins=book.interval_mins,
+            use_binance_feed=False,
+            feed_label="Polymarket",
+            config_path=book.config or "",
+            base_weight_pct=0.0,
+            allocated_budget_pct=0.0,
+            allocated_budget_usdc=None,
+            tier="EXTERNAL",
+            bet_size_mode="EXTERNAL",
+            risk_scale=0.0,
+            perf_score=0.0,
+            trades=fill_count,
+            wins=wins,
+            losses=losses,
+            win_rate_pct=round((wins / decided) * 100.0, 2) if decided else 0.0,
+            net_pnl=round(net_pnl, 4),
+            roi_pct=round((net_pnl / cost) * 100.0, 2) if cost > 1e-9 else 0.0,
+            rolling_pnl=round(net_pnl, 4),
+            rolling_roi_pct=round((net_pnl / cost) * 100.0, 2) if cost > 1e-9 else 0.0,
+            drawdown_usdc=0.0,
+            consecutive_losses=0,
+            merged_shares=0.0,
+            reason="跟单进程写入同一账本，不参与窗口配额",
+            demoted_to_paper=False,
+            paused=False,
+            settled_windows=settled,
+            participation_trades=traded,
+            participation_pct=(
+                round((traded / settled) * 100.0, 2) if settled else None
+            ),
+            in_position=net_qty > 0.01,
+            last_settled_at_bj=last,
+            session_trades=s_trades,
+            session_wins=s_wins,
+            session_losses=s_losses,
+            session_net_pnl=s_pnl,
+        )
+
+    def _ledger_params(self, book: LedgerStrategySpec) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "strategy_type": "copy_follow",
+            "strategy_id": book.id,
+            "label": book.label,
+            "mode": book.mode,
+            "symbol": book.symbol,
+            "interval_mins": book.interval_mins,
+            "config": book.config or "",
+            "note": "独立进程。成交写入同一账本，不进入窗口状态机。",
+        }
+        if book.config:
+            path = Path(book.config)
+            if path.is_file():
+                try:
+                    payload["copy_follow"] = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    payload["copy_follow"] = None
+        return payload
+
+    def _external_book_response(
+        self, strategy_id: str, action: str
+    ) -> RiskActionResponse | None:
+        if strategy_id not in self._ledger_map:
+            return None
+        return RiskActionResponse(
+            ok=False,
+            strategy_id=strategy_id,
+            action=action,  # type: ignore[arg-type]
+            new_tier="EXTERNAL",
+            paused=False,
+            message=(
+                f"{strategy_id} 由跟单进程独立运行。"
+                "策略中心只汇总成交和盈亏，不在这里暂停、降级或改配额。"
+            ),
+            data_source=self.data_source(),
+        )
 
     # ------------------------------------------------------------------
     # Public API endpoint handlers
@@ -1607,8 +1776,7 @@ class ConsoleBackend:
         win_rate_pct = round((wins / decided) * 100.0, 2) if decided > 0 else 0.0
         maker_ratio_pct = round((maker_fills / total_fills) * 100.0, 2) if total_fills > 0 else 0.0
 
-        live_count = sum(1 for s in self._slots if s.enabled and s.mode == "live")
-        paper_count = sum(1 for s in self._slots if s.enabled and s.mode == "paper")
+        live_count, paper_count = self._mode_counts()
 
         filtered_strategies = (
             all_strategies
@@ -1710,7 +1878,10 @@ class ConsoleBackend:
     def get_strategy_detail(self, strategy_id: str) -> StrategyDetailResponse:
         slot = self._slot_map.get(strategy_id)
         if slot is None:
-            raise KeyError(strategy_id)
+            book = self._ledger_map.get(strategy_id)
+            if book is None:
+                raise KeyError(strategy_id)
+            return self._ledger_detail(book)
 
         source = self.data_source()
         # Attribute windows strictly by the slot's mode: a hot-demoted strategy
@@ -1750,6 +1921,36 @@ class ConsoleBackend:
             data_source=source,
             strategy=summary,
             params=slot.params.model_dump(mode="json"),
+            equity_curve=_build_equity_curve(strat_windows),
+            recent_windows=list(reversed(strat_windows[-50:])),
+            recent_fills=recent_fills,
+        )
+
+    def _ledger_detail(self, book: LedgerStrategySpec) -> StrategyDetailResponse:
+        source = self.data_source()
+        target_mode = book.mode.upper()
+        if source == "demo":
+            all_windows = self._get_demo_dataset().windows
+            recent_fills: list[FillRow] = []
+        else:
+            all_windows = self._query_windows_pg()
+            recent_fills = self._query_fills_pg(
+                strategy_id=book.id, mode=target_mode, limit=50, descending=True
+            )
+        strat_windows = [
+            w for w in all_windows if w.strategy_id == book.id and w.mode == target_mode
+        ]
+        plan = self._evaluate_risk_plan(source=source, all_windows=all_windows)
+        summaries = self._build_strategy_summaries(
+            plan=plan,
+            all_windows=all_windows,
+            session_start_utc=self._session_start(source),
+        )
+        summary = next(s for s in summaries if s.strategy_id == book.id)
+        return StrategyDetailResponse(
+            data_source=source,
+            strategy=summary,
+            params=self._ledger_params(book),
             equity_curve=_build_equity_curve(strat_windows),
             recent_windows=list(reversed(strat_windows[-50:])),
             recent_fills=recent_fills,
@@ -1987,6 +2188,9 @@ class ConsoleBackend:
     def pause_strategy(
         self, strategy_id: str, *, reason: str | None = None
     ) -> RiskActionResponse:
+        blocked = self._external_book_response(strategy_id, "pause")
+        if blocked is not None:
+            return blocked
         if strategy_id not in self._slot_map:
             raise KeyError(strategy_id)
         source = self.data_source()
@@ -2014,6 +2218,9 @@ class ConsoleBackend:
     def resume_strategy(
         self, strategy_id: str, *, reason: str | None = None
     ) -> RiskActionResponse:
+        blocked = self._external_book_response(strategy_id, "resume")
+        if blocked is not None:
+            return blocked
         if strategy_id not in self._slot_map:
             raise KeyError(strategy_id)
         source = self.data_source()
@@ -2087,6 +2294,9 @@ class ConsoleBackend:
         clear: bool,
         reason: str | None = None,
     ) -> RiskActionResponse:
+        blocked = self._external_book_response(strategy_id, "quota")
+        if blocked is not None:
+            return blocked
         if strategy_id not in self._slot_map:
             raise KeyError(strategy_id)
         _ = reason
@@ -2123,6 +2333,9 @@ class ConsoleBackend:
     def demote_strategy(
         self, strategy_id: str, *, reason: str | None = None
     ) -> RiskActionResponse:
+        blocked = self._external_book_response(strategy_id, "demote")
+        if blocked is not None:
+            return blocked
         if strategy_id not in self._slot_map:
             raise KeyError(strategy_id)
 
@@ -2192,6 +2405,9 @@ class ConsoleBackend:
     def promote_strategy(
         self, strategy_id: str, *, reason: str | None = None
     ) -> RiskActionResponse:
+        blocked = self._external_book_response(strategy_id, "promote")
+        if blocked is not None:
+            return blocked
         if strategy_id not in self._slot_map:
             raise KeyError(strategy_id)
 

@@ -37,6 +37,7 @@ from __future__ import annotations
 import math
 from collections import deque
 from dataclasses import dataclass
+from statistics import median
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -205,6 +206,10 @@ class RegimeAdaptiveMMParams(BaseModel):
     execution_mode: ExecutionMode = "taker_only"
     taker_fee_theta: float = Field(default=0.05, ge=0.0, le=1.0)
     taker_slip_cap: float = Field(default=0.02, ge=0.0, le=0.15)
+    # Optional EV floor used ONLY when computing the FAK limit-price cap (ev_cap).
+    # Signal entry still requires ev >= min_ev; when set lower than min_ev (e.g. 0.015),
+    # marginal triggers can use their taker_slip_cap headroom instead of locking at 0c slip.
+    taker_slip_ev_floor: float | None = Field(default=None, ge=0.0, le=0.50)
     max_book_spread: float = Field(default=0.03, gt=0.0, le=0.50)
     reject_complement_desync: bool = True
     spot_max_stale_sec: float = Field(default=5.0, gt=0.0)
@@ -246,9 +251,14 @@ class RegimeAdaptiveMMParams(BaseModel):
     min_taker_ev: float = Field(default=0.030, ge=0.0, le=0.50)
 
     # State 3: LOW_VOL_CHOP (flat or extreme mispricing in symmetric mid-band)
+    chop_only: bool = False
+    min_open_twap_sec: float = Field(default=0.0, ge=0.0, le=300.0)
+    settlement_basis_bps: float = Field(default=0.0, ge=0.0, le=100.0)
     chop_allow_extreme_ev: bool = True
     chop_min_ev: float = Field(default=0.050, ge=0.0, le=0.50)
     chop_min_price: float = Field(default=0.45, ge=0.05, le=0.90)
+    chop_turn_max_tau_sec: float = Field(default=120.0, gt=0.0)
+    chop_turn_min_price: float | None = Field(default=None, ge=0.05, lt=0.50)
     chop_max_price: float = Field(default=0.68, ge=0.05, le=0.90)
 
     # Fair-Value Volatility & Student-t12 Calibration
@@ -272,6 +282,10 @@ class RegimeAdaptiveMMParams(BaseModel):
 
     @model_validator(mode="after")
     def _validate(self) -> RegimeAdaptiveMMParams:
+        if self.min_open_twap_sec > self.twap_window_sec:
+            raise ValueError("min_open_twap_sec must be <= twap_window_sec")
+        if self.chop_only and (self.preopen_enabled or not self.chop_allow_extreme_ev):
+            raise ValueError("chop_only requires preopen disabled and chop entries enabled")
         if self.entry_min_price > self.entry_max_price:
             raise ValueError("entry_min_price must be <= entry_max_price")
         if self.preopen_min_price > self.preopen_max_price:
@@ -280,6 +294,10 @@ class RegimeAdaptiveMMParams(BaseModel):
             raise ValueError("preopen_start_t_rel must be <= preopen_end_t_rel")
         if self.chop_min_price > self.chop_max_price:
             raise ValueError("chop_min_price must be <= chop_max_price")
+        if self.chop_turn_min_price is not None and (
+            not self.chop_only or self.chop_min_price != 0.50 or self.execution_mode != "taker_only"
+        ):
+            raise ValueError("Depth turn requires taker-only chop with a 0.50 regular floor")
         if self.min_sigma_1m_bps > self.max_sigma_1m_bps:
             raise ValueError("min_sigma_1m_bps must be <= max_sigma_1m_bps")
         if self.order_size > self.max_net_shares:
@@ -380,6 +398,9 @@ class RegimeAdaptiveMMStateMachine:
 
         # Short rolling spot history for optional Hybrid Maker shock guard
         self._spot_hist: deque[tuple[int, float]] = deque(maxlen=128)
+        self._depth_history: deque[tuple[int, tuple[float, float], tuple[float, float]]] = deque(
+            maxlen=11
+        )
 
         # Inventory & accounting
         self.phase: _sm.WindowPhase = _sm.WindowPhase.IDLE
@@ -535,7 +556,8 @@ class RegimeAdaptiveMMStateMachine:
                 and int(getattr(trk, "_last_ts_ms", 0)) >= start_ms - 5_000
                 for trk in (self._local_twap, self._shared_twap)
             )
-            if has_fresh and cov >= min(25.0, twap_sec * 0.5) and wsum > 0.0:
+            required = max(self.params.min_open_twap_sec, min(25.0, twap_sec * 0.5))
+            if has_fresh and cov >= required and wsum > 0.0:
                 self.spot_open = wsum / cov
                 self._spot_open_locked_from_twap = True
                 return
@@ -765,7 +787,11 @@ class RegimeAdaptiveMMStateMachine:
         log_ret = math.log(expected_spot / strike)
         delta_bps = log_ret * 1e4
         mr_comp = self.tracker.compute_pre_open_mr(self.window_start_ns)
-        z_raw = log_ret / (sigma_1m * math.sqrt(etau_min))
+        deviation = sigma_1m * math.sqrt(etau_min)
+        if p.settlement_basis_bps:
+            # A spot-feed proxy can differ from the oracle even as time runs out.
+            deviation = math.hypot(deviation, p.settlement_basis_bps * 1e-4)
+        z_raw = log_ret / deviation
         z_adj = z_raw + p.beta_mr * mr_comp * math.sqrt(min(60.0, etau_min) / 60.0)
         p_up = _clamp(student_t_cdf_df12(z_adj), 0.001, 0.999)
 
@@ -938,6 +964,29 @@ class RegimeAdaptiveMMStateMachine:
 
     # ---- Core Book Update (100% Buy-Only, Zero TP_LOCK, Zero HARD_SL) ----
 
+    def _record_depth(self, ts_ns: int, up: _sm.BookTop, down: _sm.BookTop) -> None:
+        # One observation per second so bursts of quote updates cannot dominate the vote.
+        sec = ts_ns // NS_PER_SEC
+        history = self._depth_history
+        if history and history[-1][0] == sec:
+            history.pop()
+        history.append((sec, (up.bid_size, up.ask_size), (down.bid_size, down.ask_size)))
+
+    def _depth_turned(self, side: _sm.Outcome) -> bool:
+        history = self._depth_history
+        if len(history) != 11 or history[-1][0] - history[0][0] != 10:
+            return False
+        index = 1 if side == "Up" else 2
+        books = [sample[index] for sample in history]
+        if any(not (0 < size < math.inf) for pair in books for size in pair):
+            return False
+        bid, ask = books.pop()
+        return (
+            bid > ask
+            and sum(bq > aq for bq, aq in books) <= 5
+            and bid > median(bq for bq, _ in books)
+        )
+
     def on_book_update(
         self,
         ts_ns: int,
@@ -999,6 +1048,12 @@ class RegimeAdaptiveMMStateMachine:
         ):
             return self._block("stale_frozen_book", acts)
 
+        if p.chop_turn_min_price is not None and (
+            not p.reject_complement_desync
+            or abs(book_up.bid + book_dn.ask - 1.0) < _DESYNC_THR
+        ):
+            self._record_depth(ts_ns, book_up, book_dn)
+
         if self._is_taker_inflight(ts_ns):
             return acts
 
@@ -1031,6 +1086,13 @@ class RegimeAdaptiveMMStateMachine:
         if regime != "PREOPEN_TWAP" and t_rel < p.entry_start_sec - 1e-9:
             return self._block("pre_open", acts)
 
+        if p.chop_only and (not regime_snap.ready or regime != "LOW_VOL_CHOP"):
+            return self._block("chop_only", acts)
+        if p.min_open_twap_sec > 0.0:
+            self._auto_seed_spot_open(ts_ns)
+            if not self._spot_open_locked_from_twap:
+                return self._block("open_twap_incomplete", acts)
+
         # State 3 flat gate (capital preservation in LOW_VOL_CHOP when extreme-EV disabled)
         if regime == "LOW_VOL_CHOP" and not p.chop_allow_extreme_ev:
             return self._block("low_vol_chop_flat", acts)
@@ -1060,9 +1122,11 @@ class RegimeAdaptiveMMStateMachine:
             min_p_side = p.min_fair_prob
         else:  # LOW_VOL_CHOP with extreme-EV symmetric mid-band enabled
             min_px = p.chop_min_price
+            if p.chop_turn_min_price is not None and tau <= p.chop_turn_max_tau_sec:
+                min_px = p.chop_turn_min_price
             max_px = p.chop_max_price
             min_ev = p.chop_min_ev
-            min_p_side = max(0.50, min_px)
+            min_p_side = max(0.50, p.chop_min_price)
 
         sz_cap = min(self.effective_order_size, rem)
         if sz_cap < _DUST:
@@ -1107,6 +1171,14 @@ class RegimeAdaptiveMMStateMachine:
                 best_eff_ask = eff_ask
 
         if best_side is not None:
+            if (
+                regime == "LOW_VOL_CHOP"
+                and best_ask < p.chop_min_price - 1e-9
+                and not self._depth_turned(best_side)
+            ):
+                self._sig_confirm_side = None
+                self._sig_confirm_since_ns = 0
+                return self._block("depth_turn_unconfirmed", acts)
             if p.min_book_obi > -0.999:
                 obi = book_obi_net(book_up, book_dn, best_side)
                 if obi is not None and obi < p.min_book_obi - 1e-9:
@@ -1129,13 +1201,18 @@ class RegimeAdaptiveMMStateMachine:
                 return acts + self._cancel("switch_to_taker")
 
             raw_cap = min(0.99, max_px, _round_up_tick(best_ask + p.taker_slip_cap))
+            ev_floor = (
+                min(min_ev, p.taker_slip_ev_floor)
+                if p.taker_slip_ev_floor is not None
+                else min_ev
+            )
             ev_cap = best_ask
             max_steps = max(0, int(round((raw_cap - best_ask) / _TICK)))
             for step in range(1, max_steps + 1):
                 cand = round(best_ask + step * _TICK, 4)
                 if cand > raw_cap + 1e-9:
                     break
-                if effective_taker_ask(cand, p.taker_fee_theta) <= best_p_side - min_ev + 1e-9:
+                if effective_taker_ask(cand, p.taker_fee_theta) <= best_p_side - ev_floor + 1e-9:
                     ev_cap = cand
                 else:
                     break

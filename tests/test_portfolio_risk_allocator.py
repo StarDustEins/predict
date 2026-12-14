@@ -557,14 +557,14 @@ def test_live_manifest_loads_with_permanent_portfolio_risk_and_pure_5m_l0() -> N
     assert manifest.portfolio_risk.small_loss_min_pct == pytest.approx(0.06)
     assert manifest.portfolio_risk.major_loss_pool_pct == pytest.approx(0.32)
     assert manifest.portfolio_risk.eliminate_pool_roi_pct == pytest.approx(-1.0)
-    assert len(manifest.strategies) == 20
+    assert len(manifest.strategies) == 27
     live_slots = [s for s in manifest.strategies if (s.mode or manifest.mode) == "live"]
     paper_slots = [s for s in manifest.strategies if (s.mode or manifest.mode) == "paper"]
     assert len(live_slots) == 6
-    assert len(paper_slots) == 14
+    assert len(paper_slots) == 21
     assert all(s.risk_group == "low_risk" for s in live_slots)
     assert sum(1 for s in paper_slots if s.risk_group == "medium_risk") == 6
-    assert sum(1 for s in paper_slots if s.risk_group == "low_risk") == 8
+    assert sum(1 for s in paper_slots if s.risk_group == "low_risk") == 15
 
     # Verify TG cards render cleanly
     m = _make_metrics(
@@ -1175,3 +1175,105 @@ def test_control_only_quota_does_not_freeze_warmup_tier() -> None:
     assert decision.tier == RiskTier.PROFIT
     assert decision.allocated_budget_pct == 0.20
     assert decision.operator_quota_pct == 0.20
+
+
+def test_dust_partial_fill_does_not_inflate_loss_streak(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reproduces 2026-12-13 RGMM5M 0.16sh ($0.106) dust fill: keeps PnL, skips streak."""
+    from poly_mm.api.queries import _compute_metrics_from_windows
+    from poly_mm.api.schemas import WindowResultRow
+
+    # 3 real losses with a $0.106 dust partial-fill loss in between (plus an earlier win)
+    sample_rows = [
+        ("2026-12-12T22:25:00+00:00", 3.36, +1.80),
+        ("2026-12-12T22:50:00+00:00", 2.46, -2.46),
+        ("2026-12-12T23:20:00+00:00", 3.11, -3.11),
+        ("2026-12-12T23:25:00+00:00", 0.106, -0.106),  # 0.16sh dust partial fill
+        ("2026-12-12T23:30:00+00:00", 2.92, -2.92),
+    ]
+    monkeypatch.setattr(
+        TradeStore,
+        "query_strategy_window_history",
+        staticmethod(lambda *_a, **_kw: list(sample_rows)),
+    )
+
+    m_store = TradeStore.build_strategy_performance_metrics(
+        "postgresql://unused",
+        strategy_id="POLY-LIVE-RGMM5M",
+        label="Regime-MM-5m",
+        base_weight_pct=0.12,
+        rolling_window=10,
+        dust_streak_min_cost_usdc=0.50,
+    )
+    assert m_store.trades == 5
+    assert m_store.consecutive_losses == 3
+    assert m_store.total_cost == pytest.approx(sum(c for _, c, _ in sample_rows))
+    assert m_store.net_pnl == pytest.approx(sum(p for _, _, p in sample_rows))
+
+    # Same sequence via API metrics builder must match identically, and a tiny dust win
+    # must NOT reset an existing 3L streak.
+    api_rows = [
+        WindowResultRow(
+            id=i + 1,
+            settled_at_utc=ts,
+            settled_at_bj=ts,
+            mode="LIVE",
+            strategy_id="POLY-LIVE-RGMM5M",
+            symbol="BTC",
+            interval_mins=5,
+            condition_id=f"0xc{i}",
+            winner="Up",
+            resolution_source="onchain_instrument_close",
+            side_traded="Down",
+            up_shares=0.0,
+            dn_shares=5.0 if cost >= 0.5 else 0.16,
+            merged_shares=0.0,
+            total_cost=cost,
+            total_fees=0.0,
+            payout=max(0.0, cost + pnl),
+            net_pnl=pnl,
+            cumulative_pnl=0.0,
+            maker_fills=0,
+            taker_fills=1,
+            flips=0,
+        )
+        for i, (ts, cost, pnl) in enumerate(
+            [*sample_rows, ("2026-12-12T23:35:00+00:00", 0.10, +0.06)]
+        )
+    ]
+    m_api = _compute_metrics_from_windows(
+        api_rows,
+        strategy_id="POLY-LIVE-RGMM5M",
+        label="Regime-MM-5m",
+        base_weight_pct=0.12,
+        rolling_window=10,
+        dust_streak_min_cost_usdc=0.50,
+    )
+    assert m_api.consecutive_losses == 3
+    assert m_api.net_pnl == pytest.approx(sum(p for _, _, p in sample_rows) + 0.06)
+
+    # With 3 real losses (below max_consecutive_losses=4) and positive lifetime PnL,
+    # the allocator must NOT demote to DEMOTED_PAPER.
+    m_positive = _make_metrics(
+        "POLY-LIVE-RGMM5M",
+        base_pct=0.12,
+        trades=49,
+        wins=28,
+        losses=21,
+        net_pnl=15.41,
+        total_cost=128.44,
+        rolling_trades=10,
+        rolling_pnl=-9.91,
+        rolling_cost=26.0,
+        consecutive_losses=m_store.consecutive_losses,
+    )
+    plan = evaluate_portfolio_risk(
+        [m_positive],
+        previous_states={"POLY-LIVE-RGMM5M": _state("POLY-LIVE-RGMM5M", tier=RiskTier.SMALL_LOSS)},
+        wallet_equity_usdc=103.56,
+        config=PortfolioRiskConfig(
+            max_consecutive_losses=4,
+            major_loss_rolling_usdc=10.0,
+        ),
+        allow_upgrades=False,
+    )
+    assert plan.decisions["POLY-LIVE-RGMM5M"].tier != RiskTier.DEMOTED_PAPER

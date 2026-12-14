@@ -37,7 +37,7 @@
   "dynamic_min_free_reserve_pct": 0.05,
   "min_free_balance_usdc": 0.0,
   "max_session_loss_usdc": 18.0,
-  "record_market_tape": true,
+  "record_market_tape": false,
   "record_market_tape_interval_ms": 5000,
   "cross_asset_enabled": false,
   "chop_regime_enabled": false,
@@ -53,8 +53,16 @@
     "min_taker_ev": 0.02,
     "max_book_spread": 0.03,
     "reject_complement_desync": true,
-    "skip_utc_hours": [0, 8, 16],
-    "skip_settlement_utc_hours": [0, 8, 16],
+    "skip_utc_hours": [
+      0,
+      8,
+      16
+    ],
+    "skip_settlement_utc_hours": [
+      0,
+      8,
+      16
+    ],
     "max_entries_per_window": 1,
     "order_size": 8.0,
     "max_net_shares": 8.0,

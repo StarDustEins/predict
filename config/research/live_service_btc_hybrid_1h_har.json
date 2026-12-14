@@ -82,6 +82,17 @@
     "stale_ttl_sec": 180.0
   },
   "paper_monitors": [],
+  "ledger_strategies": [
+    {
+      "id": "copy-follow",
+      "label": "跟单",
+      "mode": "live",
+      "symbol": "COPY",
+      "interval_mins": 0,
+      "enabled": true,
+      "config": "config/research/copy_follow_live.json"
+    }
+  ],
   "strategies": [
     {
       "id": "POLY-HAR-BTC60M",
@@ -109,7 +120,7 @@
       "config": "config/research/btc_5m_convex_rev_live.json",
       "mode": "live",
       "risk_group": "low_risk",
-      "enabled": true,
+      "enabled": false,
       "use_binance_feed": true,
       "allocated_budget_pct": 0.12
     },
@@ -307,6 +318,97 @@
       "risk_group": "low_risk",
       "enabled": true,
       "use_binance_feed": true,
+      "tg_notify_fills": false,
+      "tg_notify_settlements": false,
+      "tg_notify_circuit_breakers": false
+    },
+    {
+      "id": "POLY-PAPER-MH15M",
+      "label": "MultiHorizon-15m",
+      "config": "config/research/btc_15m_multi_horizon_paper.json",
+      "mode": "paper",
+      "risk_group": "low_risk",
+      "enabled": true,
+      "use_binance_feed": true,
+      "tg_notify_fills": false,
+      "tg_notify_settlements": false,
+      "tg_notify_circuit_breakers": false
+    },
+    {
+      "id": "POLY-PAPER-MH15M-SC2",
+      "label": "MultiHorizon-15m-Sc2",
+      "config": "config/research/btc_15m_multi_horizon_scale2_paper.json",
+      "mode": "paper",
+      "risk_group": "low_risk",
+      "enabled": true,
+      "use_binance_feed": true,
+      "tg_notify_fills": false,
+      "tg_notify_settlements": false,
+      "tg_notify_circuit_breakers": false
+    },
+    {
+      "id": "POLY-PAPER-HAR1H-NSS",
+      "label": "HAR-MR-1h-NoSkip",
+      "config": "config/research/btc_1h_har_mr_no_sskip_paper.json",
+      "mode": "paper",
+      "risk_group": "low_risk",
+      "enabled": true,
+      "use_binance_feed": true,
+      "tg_notify_fills": false,
+      "tg_notify_settlements": false,
+      "tg_notify_circuit_breakers": false
+    },
+    {
+      "id": "POLY-PAPER-CREV1H-495",
+      "label": "ConvexRev-1h-495",
+      "config": "config/research/btc_1h_convex_ask495_paper.json",
+      "mode": "paper",
+      "risk_group": "low_risk",
+      "enabled": true,
+      "use_binance_feed": true,
+      "tg_notify_fills": false,
+      "tg_notify_settlements": false,
+      "tg_notify_circuit_breakers": false
+    },
+    {
+      "id": "POLY-PAPER-MH15MV2",
+      "label": "MultiHorizon-15m-v2",
+      "config": "config/research/btc_15m_multi_horizon_v2_paper.json",
+      "mode": "paper",
+      "risk_group": "low_risk",
+      "enabled": true,
+      "use_binance_feed": true,
+      "tg_notify_fills": false,
+      "tg_notify_settlements": false,
+      "tg_notify_circuit_breakers": false
+    },
+    {
+      "id": "POLY-PAPER-MH15MSC2V2",
+      "label": "MultiHorizon-15m-Sc2-v2",
+      "config": "config/research/btc_15m_multi_horizon_v2_scale2_paper.json",
+      "mode": "paper",
+      "risk_group": "low_risk",
+      "enabled": true,
+      "use_binance_feed": true,
+      "tg_notify_fills": false,
+      "tg_notify_settlements": false,
+      "tg_notify_circuit_breakers": false
+    },
+    {
+      "id": "POLY-PAPER-CREV15MV2",
+      "label": "ConvexRev-15m-V2",
+      "config": "config/research/btc_15m_convex_rev_v2_paper.json",
+      "mode": "paper",
+      "risk_group": "low_risk",
+      "enabled": true,
+      "use_binance_feed": true,
+      "shadow_taker": {
+        "latency_ms": 2000,
+        "allow_partial_below_min": true,
+        "max_order_pct": 0.01,
+        "max_daily_loss_pct": 0.03,
+        "max_drawdown_pct": 0.12
+      },
       "tg_notify_fills": false,
       "tg_notify_settlements": false,
       "tg_notify_circuit_breakers": false

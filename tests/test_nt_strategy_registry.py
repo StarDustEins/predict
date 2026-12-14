@@ -44,6 +44,7 @@ from poly_mm.backtest import (
 from poly_mm.config import BuyOnlyMMConfig, StrategyParams, load_params
 from poly_mm.convex_reversal import ConvexReversalStateMachine
 from poly_mm.har_mr_1h import Btc1hHarMrStateMachine
+from poly_mm.multi_horizon_15m import MultiHorizon15mStateMachine
 from poly_mm.paper import ShadowPaperBuyOnlyMMStrategy
 from poly_mm.preopen_mr_5m import PreOpenMr5mStateMachine
 from poly_mm.pure_mm import PurePolyStateMachine
@@ -60,6 +61,7 @@ from poly_mm.strategies import (
     FavoriteMMStrategy,
     HarMr1hStrategy,
     MtfSniperStrategy,
+    MultiHorizon15mStrategy,
     PreOpenMr5mStrategy,
     PurePolyStrategy,
     RegimeAdaptiveMMStrategy,
@@ -90,6 +92,7 @@ EXPECTED_STRATEGIES: tuple[tuple[str, type[BasePolymarketStrategy], type[Any], b
     ("regime_mm", RegimeAdaptiveMMStrategy, RegimeAdaptiveMMStateMachine, True),
     ("apex_alpha", ApexAlphaStrategy, ApexAlphaStateMachine, True),
     ("regime_mm_v2", RegimeAdaptiveMMV2Strategy, RegimeAdaptiveMMV2StateMachine, True),
+    ("multi_horizon_15m", MultiHorizon15mStrategy, MultiHorizon15mStateMachine, True),
 )
 
 
@@ -170,9 +173,12 @@ def test_registered_strategy_live_instantiation_and_state_machine(
     expected_binance: bool,
 ) -> None:
     registry = default_registry()
-    interval_mins = {"btc_1h_har_mr": 60, "convex_ask495": 15, "apex_alpha": 15}.get(
-        strategy_type, 5
-    )
+    interval_mins = {
+        "btc_1h_har_mr": 60,
+        "convex_ask495": 15,
+        "apex_alpha": 15,
+        "multi_horizon_15m": 15,
+    }.get(strategy_type, 5)
     cfg = _make_config(strategy_type, interval_mins=interval_mins)
 
     strat = registry.create_strategy(cfg, mode="live")
@@ -279,9 +285,12 @@ def test_registered_strategy_shadow_paper_mode(
     expected_binance: bool,
 ) -> None:
     registry = default_registry()
-    interval_mins = {"btc_1h_har_mr": 60, "convex_ask495": 15, "apex_alpha": 15}.get(
-        strategy_type, 5
-    )
+    interval_mins = {
+        "btc_1h_har_mr": 60,
+        "convex_ask495": 15,
+        "apex_alpha": 15,
+        "multi_horizon_15m": 15,
+    }.get(strategy_type, 5)
     cfg = _make_config(strategy_type, interval_mins=interval_mins)
 
     strat = registry.create_strategy(cfg, mode="paper", virtual_bankroll_usdc=250.0)
@@ -419,9 +428,12 @@ def test_build_importable_config_resolvable_paths(
     _binance: bool,
 ) -> None:
     registry = default_registry()
-    interval_mins = {"btc_1h_har_mr": 60, "convex_ask495": 15, "apex_alpha": 15}.get(
-        strategy_type, 5
-    )
+    interval_mins = {
+        "btc_1h_har_mr": 60,
+        "convex_ask495": 15,
+        "apex_alpha": 15,
+        "multi_horizon_15m": 15,
+    }.get(strategy_type, 5)
     params = StrategyParams(
         symbol="BTC",
         interval_mins=interval_mins,

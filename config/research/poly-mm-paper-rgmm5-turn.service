@@ -1,0 +1,29 @@
+[Unit]
+Description=Regime-MM-5m-Edge-Turn (sandbox only)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=poly-mm-paper-rgmm5-turn
+WorkingDirectory=/var/lib/poly-mm-paper-rgmm5-turn
+EnvironmentFile=/etc/poly-mm/pg.env
+Environment=PYTHONPATH=/opt/poly-mm-paper-rgmm5-turn/src PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+ExecStart=/opt/poly-mm/app/.venv/bin/python /opt/poly-mm-paper-rgmm5-turn/scripts/run_rgmm5_edge_paper.py --turn
+Restart=on-failure
+RestartSec=25
+KillSignal=SIGINT
+TimeoutStopSec=40
+Nice=5
+CPUWeight=20
+MemoryHigh=320M
+MemoryMax=448M
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+InaccessiblePaths=-/etc/poly-mm -/opt/poly-mm/app/.env
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1604,6 +1604,10 @@ def _run_window(
         from poly_mm.strategies.apex_alpha.strategy import ApexAlphaStrategy
 
         strategy = ApexAlphaStrategy(cfg)
+    elif params.strategy_type == "multi_horizon_15m":
+        from poly_mm.strategies.multi_horizon_15m.strategy import MultiHorizon15mStrategy
+
+        strategy = MultiHorizon15mStrategy(cfg)
     else:
         strategy = BuyOnlyFavoriteMMStrategy(cfg)
     strategy_ref.append(strategy)

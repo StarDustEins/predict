@@ -1,0 +1,38 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>BTC 15m · T60 退出复盘</title>
+<style>
+*{box-sizing:border-box}body{margin:30px auto;max-width:1000px;padding:0 18px;background:#f6f7f4;color:#162e30;font:15px/1.6 system-ui;font-variant-numeric:tabular-nums}
+h1{font-size:26px;margin:3px 0}small,footer{color:#506569}select,button{font:inherit;color:inherit;background:white;border:1px solid #b5c8c5;border-radius:7px;padding:6px;max-width:100%}section{background:white;padding:14px;border-radius:12px;margin:14px 0}svg{width:100%;display:block;touch-action:pan-y}text{font:14px system-ui;fill:#456066}input{width:100%;accent-color:#006a65}strong{color:#006a65}#read{min-height:26px}footer{font-size:13px}
+</style>
+<small>BTC / 15 MIN　·　两秒成交延迟　·　历史模拟</small>
+<h1>T60 转向时，卖出值不值？</h1>
+<p id="intro"></p>
+<select id="cases"></select> <button id="next">下一笔 →</button>
+<section><b id="trade"></b><div id="money"></div>
+<svg viewBox="0 0 940 502" id="plot"></svg>
+<input id="slider" type="range" min="705" max="899" aria-label="窗口秒数"><div id="read"></div>
+</section>
+<footer>时间按 UTC。图示最后 195 秒，虚线为首次成功卖出对应的信号，成交模拟使用两秒后买一及数量。滑动查看各秒。现货与滚动均价相对开盘代理价，正值向上，Down 仓位反向理解。斜率为十秒变化，偏离为现货相对 T60 的距离，突变为偏离的五秒变化。盘口缺值留空。仅展示实际模拟卖出样本，不能代表全部交易。</footer>
+<script>
+const all=__CASES__, $=id=>document.getElementById(id),money=x=>(x>=0?'+':'−')+Math.abs(x).toFixed(2),stamp=x=>new Date(x*1000).toISOString().slice(5,16).replace('T',' '),cent=x=>Math.round(x*100)+'¢';
+$('intro').textContent=all.length+' 次提前卖出，'+all.filter(e=>!e.win).length+' 次减少损失，'+all.filter(e=>e.win).length+' 次少赚或卖亏。相对持有合计 '+money(all.reduce((a,e)=>a+e.delta,0))+' USDC。';
+all.forEach((e,i)=>$('cases').add(new Option((i+1)+' · '+stamp(e.ws)+' · '+e.side+' · 相对持有 '+money(e.delta),i)));
+const X=t=>65+(t-705)*850/194, line=(x,y,u,v,c,d='')=>'<line x1="'+x+'" y1="'+y+'" x2="'+u+'" y2="'+v+'" stroke="'+c+'" stroke-dasharray="'+d+'"/>',txt=(x,y,s)=>'<text x="'+x+'" y="'+y+'">'+s+'</text>';
+let e;
+function draw(){
+e=all[+$('cases').value];$('trade').textContent=e.side+' 买入 '+cent(e.price)+'　·　剩 '+(900-e.t)+' 秒触发 '+e.reason+'　·　原方向最终'+(e.win?'胜':'负');
+$('money').textContent='提前卖出 '+money(e.pnl)+'　持有 '+money(e.hold)+'　差额 '+money(e.delta)+' USDC';
+let s='',colors=['#006e68','#ef7137','#5952b1','#006e68','#cd4b47','#1e5487'];
+[[0,1],[2,4],[5]].forEach((cols,j)=>{
+let y=34+j*159,v=cols.flatMap(c=>e.data.map(r=>r[c])).filter(Number.isFinite),lo=Math.min(...v,j===2?100:0),hi=Math.max(...v,j===2?0:0,lo+.1),Y=z=>y+113*(hi-z)/(hi-lo);
+s+=txt(65,y-12,['现货（绿）与 T60（橙） · bp','斜率（紫）与偏离突变（红） · bp','所持合约买一（蓝） · 美分'][j]);
+for(let z of new Set([lo,hi,...(j<2?[0]:[])])) s+=line(65,Y(z),915,Y(z),z===0?'#9daead':'#e0e7e6')+txt(4,Y(z)+4,z.toFixed(1));
+for(let c of cols){let path='',pen='M';e.data.forEach((r,i)=>{if(r[c]==null){pen='M';return}path+=pen+X(i+705)+' '+Y(r[c])+' ';pen='L'});s+='<path stroke="'+colors[c]+'" stroke-width="2" fill="none" d="'+path+'"/>'}
+});
+for(let t of [720,750,780,810,840,870,899])s+=txt(X(t)-17,493,'−'+(900-t)+'s');
+$('plot').innerHTML=s+line(X(e.t),27,X(e.t),467,'#a34524','5 4')+'<g id="cursor"></g>';
+$('slider').value=e.t;read()}
+function read(){let t=+$('slider').value,r=e.data[t-705],f=i=>r[i]==null?'—':r[i].toFixed(2);$('cursor').innerHTML=line(X(t),27,X(t),467,'#172f34');$('read').textContent='剩 '+(900-t)+'s　现货 '+f(0)+'　T60 '+f(1)+'　斜率 '+f(2)+'　偏离 '+f(3)+'　突变 '+f(4)+' bp　买一 '+f(5)+'¢'}
+$('plot').onpointermove=ev=>{let box=$('plot').getBoundingClientRect();$('slider').value=Math.round(705+194*((ev.clientX-box.left)*940/box.width-65)/850);read()};
+$('next').onclick=()=>{$('cases').selectedIndex=($('cases').selectedIndex+1)%all.length;draw()};$('slider').oninput=read;$('cases').onchange=draw;draw();
+</script></html>

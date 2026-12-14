@@ -647,3 +647,183 @@ def test_nautilus_backtest_engine_replay_buy_only_and_convex_fill() -> None:
     assert wres.taker_fills >= 1
     # Bought 10 Up shares around 0.28 + ~5% theta fee -> settled at $10.00 -> net profit > $6.50
     assert wres.net_pnl > 6.50
+
+
+def _v2_signal(
+    monkeypatch: pytest.MonkeyPatch, sigma: float, *, warm: bool = True, v3: bool = False,
+):
+    config = "btc_15m_convex_rev_v3_live.json" if v3 else "btc_15m_convex_rev_v2_paper.json"
+    params = ConvexReversalParams.model_validate(
+        json.loads((CFG_15M_PATH.parent / config).read_text())["convex_reversal"]
+    )
+    start_ms = 1_765_000_200_000
+    start = start_ms * NS_PER_MS
+    tracker = HarMr1hTracker()
+    if warm:
+        tracker.seed_closed_1m_bars(_make_1m_bars(start_ms - 120 * MS_PER_MIN, 120))
+    monkeypatch.setattr(HarMr1hTracker, "estimate_sigma_1m_bps", lambda *a, **kw: sigma)
+    sm = ConvexReversalStateMachine("test-v2", start, start + 900 * NS_PER_SEC, params, tracker)
+    sm.set_spot_open(90_000.0)
+    assert sm.spot_open
+    t = start + 160 * NS_PER_SEC
+    up, dn = BookTop(0.26, 0.28, 10, 10), BookTop(0.72, 0.74, 10, 10)
+    sm.on_spot_tick(sm.spot_open * math.exp(-12e-4), t - 10 * NS_PER_SEC)
+    assert not sm.on_book_update(t - 2 * NS_PER_SEC, up, dn)
+    sm.on_spot_tick(sm.spot_open * math.exp(-4e-4), t)
+    return sm, t, up, dn
+
+
+@pytest.mark.parametrize("case", ["miss", "timeout", "partial", "cancel", "wrong", "stale"])
+def test_v3_only_retries_proven_zero_once(monkeypatch, case):
+    sm, t, up, dn = _v2_signal(monkeypatch, 8, v3=True)
+    up.ask_size += 1
+    (order,) = sm.on_book_update(t, up, dn)
+    assert order.shares == 5 and order.max_price == pytest.approx(0.34)
+    sm.on_taker_submitted("first", t, 5, order.intent)
+    miss = "no orders found to match with FAK order"
+    if case == "partial":
+        sm.on_fill("Up", 1, 0.30, True, t + 1, client_order_id="first", intent=order.intent)
+    if case == "cancel":
+        sm.on_order_canceled("first")
+    else:
+        sm.on_order_rejected(
+            "wrong" if case == "wrong" else "first",
+            "timeout" if case == "timeout" else miss, t + 2, order.intent,
+        )
+    assert not sm.on_book_update(t + 2 * NS_PER_SEC, up, dn)
+    if case != "stale":
+        up.ask_size += 1
+    again = sm.on_book_update(t + 3 * NS_PER_SEC, up, dn)
+    assert again == ([order] if case == "miss" else [])
+    if again:
+        sm.on_taker_submitted("again", t + 3 * NS_PER_SEC, 5, order.intent)
+        sm.on_order_rejected("again", miss, t + 4 * NS_PER_SEC, order.intent)
+        up.ask_size += 1
+        sm.on_spot_tick(90_000, t + 6 * NS_PER_SEC)
+        assert not sm.on_book_update(t + 6 * NS_PER_SEC, up, dn)
+
+
+@pytest.mark.parametrize("sigma", [6.0, 8.0, 10.0])
+def test_v2_single_attempt_even_after_fak_reject(monkeypatch, sigma):
+    sm, t, up, dn = _v2_signal(monkeypatch, sigma)
+    up.ask_size += 1  # size-only L1 change refreshes the clock
+    (act,) = sm.on_book_update(t, up, dn)
+    assert isinstance(act, PlaceTakerBuy)
+    assert act.shares == 6 and act.outcome == "Up"
+    assert act.max_price == pytest.approx(0.32)
+    sm.on_taker_submitted("one", t, shares=6, intent=act.intent)
+    sm.on_order_rejected("one", reason="fak_no_match", ts_ns=t, intent=act.intent)
+    up.ask_size += 1
+    assert not sm.on_book_update(t + NS_PER_SEC, up, dn)
+    assert sm.entries_count == 0
+
+
+@pytest.mark.parametrize(
+    "sigma, warm, change, reason",
+    [
+        (5.99, True, True, "first_signal_sigma"),
+        (10.01, True, True, "first_signal_sigma"),
+        (8, True, False, "first_signal_stale_l1"),
+        (8, False, True, "first_signal_har_unready"),
+    ],
+)
+def test_v2_veto_consumes_first_signal(monkeypatch, sigma, warm, change, reason):
+    sm, t, up, dn = _v2_signal(monkeypatch, sigma, warm=warm)
+    if change:
+        dn.bid_size += 1
+    assert not sm.on_book_update(t, up, dn)
+    assert sm.blocked_by_reason[reason] == 1
+    up.ask_size += 1
+    assert not sm.on_book_update(t + NS_PER_MS, up, dn)
+    assert sm.blocked_by_reason[reason] == 1
+
+
+@pytest.mark.parametrize("age_ms, eligible", [(1000, True), (1001, False), (-1, False)])
+def test_v2_uses_original_l1_timestamp(monkeypatch, age_ms, eligible):
+    sm, t, up, dn = _v2_signal(monkeypatch, 8)
+    up.ask_size += 1
+    sm.record_l1_change(t - age_ms * NS_PER_MS, up, dn)
+    assert bool(sm.on_book_update(t, up, dn)) is eligible
+
+
+@pytest.mark.parametrize("case", ["missing", "stall", "up", "down", "partial", "stale"])
+def test_persistent_v4_motion_and_lock(monkeypatch, case):
+    sm, t, up, dn = _v2_signal(monkeypatch, 8, v3=True)
+    path = CFG_15M_PATH.parent / "btc_15m_convex_rev_v4_live.json"
+    sm.params = ConvexReversalParams.model_validate(json.loads(path.read_text())["convex_reversal"])
+    sm._spot_hist_max_ns = 76 * NS_PER_SEC
+    sm._spot_hist.clear()
+    sm.distance_anchor = None if case == "missing" else 90_000
+    sign = -1 if case == "down" else 1
+    if sign < 0:
+        up, dn = dn, up
+    for i in range(70, -1, -1):
+        bps = 5 if i >= 60 else -12 if i >= 10 else -8 if i >= 5 else -4
+        if case == "stall" and i < 10:
+            bps = -4
+        sm.on_spot_tick(90_000 * math.exp(sign * bps * 1e-4), t - i * NS_PER_SEC)
+    up.ask_size += 1
+    acts = sm.on_book_update(t, up, dn)
+    if case in ("missing", "stall"):
+        assert not acts and sm._first_signal_consumed
+        return
+    (build,) = acts
+    assert build.intent == OrderIntent.BUILD and sm._v4_sigma == 8
+    sm.on_fill(build.outcome, 4 if case == "partial" else 5, .28, True, t, intent=build.intent)
+    for i in range(1, 12 if case != "stale" else 3):
+        sm.on_spot_tick(90_000 * math.exp(-sign * 15e-4), t + i * NS_PER_SEC)
+    a, b = BookTop(.50, .52, 10, 10), BookTop(.48, .50, 10, 10)
+    if sign < 0:
+        a, b = b, a
+    now = t + 11 * NS_PER_SEC
+    actions = sm.on_book_update(now, a, b)
+    if case in ("partial", "stale"):
+        assert not actions
+        return
+    (lock,) = actions
+    assert lock.intent == OrderIntent.TP_LOCK and lock.outcome != build.outcome
+    assert lock.shares == 5 and lock.max_price == .50
+    assert not sm.on_book_update(now + NS_PER_SEC, a, b)
+    sm.on_fill(lock.outcome, 5, .50, True, now + NS_PER_SEC, intent=lock.intent)
+    assert sm.check_merge(now + 2 * NS_PER_SEC).matched_shares == 5
+
+
+@pytest.mark.parametrize("qty,price,fee", [
+    (5.581395, .43, .0684), (5.384615, .26, .0518), (6.388889, .18, .04715),
+])
+@pytest.mark.parametrize("hedge_qty", [2.0, 5.0, 6.5])
+def test_v4_overnight_sizes(monkeypatch, qty, price, fee, hedge_qty):
+    params = json.loads((CFG_15M_PATH.parent / "btc_15m_convex_rev_v4_live.json").read_text())
+    sm = ConvexReversalStateMachine(
+        "overnight", 0, 900 * NS_PER_SEC,
+        ConvexReversalParams.model_validate(params["convex_reversal"]),
+    )
+    sm._first_signal_consumed = True
+    sm._v4_sigma = 8
+    monkeypatch.setattr(sm, "_v4_motion", lambda *args: (True, -1, -1, 0, .25))
+    t = 300 * NS_PER_SEC
+    sm.on_fill("Down", qty, price, True, t, fee=fee, intent=OrderIntent.BUILD)
+    up, dn = BookTop(.49, .50, 10, 10), BookTop(.50, .51, 10, 10)
+    t += 11 * NS_PER_SEC
+    if price == .43:
+        # Five pairs would not recover the entire cost at this quote.
+        assert not sm.on_book_update(t, up, dn)
+        t += NS_PER_SEC
+        up, dn = BookTop(.39, .40, 10, 10), BookTop(.60, .61, 10, 10)
+    (lock,) = sm.on_book_update(t, up, dn)
+    assert lock.outcome == "Up" and lock.intent == OrderIntent.TP_LOCK
+    assert lock.shares == 5 and lock.max_price * 5 <= up.ask * qty
+    assert price * qty + fee + 5 * lock.max_price * 1.05 <= 4.75
+    assert sm.v4_lock_allowed("Up", 5, lock.max_price)
+    assert not sm.v4_lock_allowed("Down", 5, lock.max_price)
+    assert not sm.v4_lock_allowed("Up", qty, lock.max_price)
+    assert not sm.v4_lock_allowed("Up", 5, lock.max_price + .01)
+    sm.on_taker_submitted("hedge", t, 5, lock.intent)
+    fill_px = min(up.ask, lock.max_price * 5 / hedge_qty)
+    sm.on_fill("Up", hedge_qty, fill_px, True, t, client_order_id="hedge", intent=lock.intent)
+    merge = sm.check_merge(t)
+    assert merge.matched_shares == min(qty, hedge_qty)
+    sm.on_merge_complete(merge.matched_shares)
+    assert sm.net_shares == pytest.approx(hedge_qty - qty)
+    assert not sm.v4_lock_allowed("Up", 5, lock.max_price)
+    assert not sm.on_book_update(t + NS_PER_SEC, up, dn)

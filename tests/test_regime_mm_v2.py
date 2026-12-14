@@ -111,7 +111,7 @@ def test_hybrid_manifest_has_v2_paper_slot_and_preserves_v1_live_slot() -> None:
     assert v2_slot["tg_notify_fills"] is False
     assert v2_slot["tg_notify_settlements"] is False
     assert v2_slot["tg_notify_circuit_breakers"] is False
-    assert manifest["strategies"][-1]["id"] == "POLY-PAPER-RGMM5M-V2"
+    assert sum(s["id"] == "POLY-PAPER-RGMM5M-V2" for s in manifest["strategies"]) == 1
 
     # V1 live slot and config remain intact
     assert "POLY-LIVE-RGMM5M" in slots

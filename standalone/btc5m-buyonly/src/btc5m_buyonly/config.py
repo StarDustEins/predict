@@ -12,6 +12,21 @@ from nautilus_trader.trading import StrategyConfig
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
+class EntryGuard(BaseModel):
+    """One BUILD attempt per window, with local response deadlines."""
+
+    model_config = ConfigDict(extra="forbid")
+    route: Literal["maker", "ioc_hold", "ioc_stop"]
+    confirm_ms: int = Field(ge=0, le=5000)
+    adverse_bps: float = Field(ge=0, le=100)
+    ttl_ms: int = Field(gt=0, le=30000)
+    accept_ms: int = Field(gt=0, le=30000)
+    cancel_ms: int = Field(gt=0, le=30000)
+    max_feed_age_ms: int = Field(gt=0, le=10000)
+    max_spread: float = Field(gt=0, lt=1)
+    wait_for_liquidity: bool = False
+
+
 class StrategyParams(BaseModel):
     """Pydantic v2 strategy parameters (strict schema, JSON loadable)."""
 
@@ -35,6 +50,8 @@ class StrategyParams(BaseModel):
     # Session blackout hours in UTC (0..23); blocks new BUILD entries & cancels
     # resting BUILD orders during listed hours while preserving SL/TP/MERGE.
     blocked_utc_hours: tuple[int, ...] = ()
+
+    entry_guard: EntryGuard | None = None
 
     # Favorite-side quoting & FIFO protection
     entry_min_price: float = Field(default=0.53, ge=0.01, le=0.99)

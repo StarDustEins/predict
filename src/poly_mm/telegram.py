@@ -524,6 +524,7 @@ _INTENT_LABELS = {
     "TP_LOCK": "锁利",
     "SOFT_SL": "软止损",
     "HARD_SL": "硬止损",
+    "EXIT": "平仓",
 }
 
 _LIFECYCLE_EVENTS: dict[str, tuple[str, str]] = {
@@ -709,6 +710,9 @@ def format_fill_alert(
     book_dn_ask: float | None = None,
     strategy_label: str | None = None,
     strategy_id: str | None = None,
+    side: str | None = None,
+    market: str | None = None,
+    note: str | None = None,
 ) -> str:
     """Format a clean multi-line mobile-friendly Telegram alert for an executed fill."""
     _ = (book_up_bid, book_up_ask, book_dn_bid, book_dn_ask)
@@ -721,15 +725,20 @@ def format_fill_alert(
     if qty is not None and qty > 0.0:
         amt = f"{amt} ({_fmt_num(qty, 1)}股)"
 
-    target_str = format_target_header(symbol, interval_mins)
+    target_str = market.strip() if market and market.strip() else format_target_header(
+        symbol, interval_mins
+    )
+    verb = "卖" if (side or "").strip().upper() == "SELL" else "买"
     rows: list[str] = [f"🕐 {t_str} BJ", _CARD_DIVIDER]
     strat_row = _strategy_row(strategy_label, strategy_id)
     if strat_row is not None:
         rows.append(strat_row)
-    rows.append(f"🎯 {target_str} · 买{outcome}")
+    rows.append(f"🎯 {target_str} · {verb}{outcome}")
     rows.append(f"💵 {amt}")
     if price is not None and price > 0.0:
         rows.append(f"📈 {_fmt_num(price * 100.0, 1)}¢ · {_fmt_odds(price)}")
+    if note and note.strip():
+        rows.append(note.strip())
     return _render_alert_card(f"{icon} {prefix}{action}", rows)
 
 
@@ -899,6 +908,20 @@ def _format_provisional_clause(item: Mapping[str, Any]) -> str | None:
     return " · ".join(parts)
 
 
+def _sort_paper_items_by_pnl(
+    items: Sequence[Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+    """Sort paper strategy entries by confirmed PnL descending (provisional PnL tie-break)."""
+    return sorted(
+        items,
+        key=lambda item: (
+            float(item.get("pnl") or 0.0),
+            float(item.get("provisional_pnl") or 0.0),
+        ),
+        reverse=True,
+    )
+
+
 def _fmt_wl_badge(wins: int, losses: int) -> str:
     total = wins + losses
     if total <= 0:
@@ -920,7 +943,7 @@ def _format_strategy_summary_line(
     symbol = str(item.get("symbol") or "?").strip().upper()
     raw_interval = item.get("interval_mins")
     interval_mins = int(raw_interval) if raw_interval is not None else 0
-    market = f"{symbol} {_fmt_interval(interval_mins)}"
+    market = symbol if interval_mins <= 0 else f"{symbol} {_fmt_interval(interval_mins)}"
 
     raw_label = item.get("label") if "label" in item else item.get("strategy_label")
     raw_type = item.get("strategy_type")
@@ -1135,7 +1158,8 @@ def format_service_lifecycle_alert(
                 f"{_fmt_wl_badge(pw, pl)}{p_bar}{p_delta_sfx}"
                 f"{_provisional_total_suffix(paper_items)}"
             )
-        for idx, item in enumerate(paper_items, start=1):
+        ordered_paper = paper_items if is_startup else _sort_paper_items_by_pnl(paper_items)
+        for idx, item in enumerate(ordered_paper, start=1):
             lines.append(
                 _format_strategy_summary_line(
                     item,
@@ -1149,7 +1173,12 @@ def format_service_lifecycle_alert(
     else:
         if is_summary:
             lines.append("")
-        for idx, item in enumerate(strategies, start=1):
+        ordered_items = (
+            _sort_paper_items_by_pnl(strategies)
+            if (not is_startup and mode.strip().upper() == "PAPER")
+            else list(strategies)
+        )
+        for idx, item in enumerate(ordered_items, start=1):
             lines.append(
                 _format_strategy_summary_line(
                     item,
@@ -1189,7 +1218,8 @@ def format_paper_monitors_card(
     tot_line += _provisional_total_suffix(paper_strategies)
     lines.append(tot_line)
     lines.append("")
-    for idx, item in enumerate(paper_strategies, start=1):
+    ordered_paper = _sort_paper_items_by_pnl(paper_strategies)
+    for idx, item in enumerate(ordered_paper, start=1):
         lines.append(
             _format_strategy_summary_line(
                 item,

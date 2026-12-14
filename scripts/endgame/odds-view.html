@@ -1,0 +1,86 @@
+<section id="btc-odds" data-viz-composition>
+  <h2>BTC 盘中胜率与买入赔率</h2>
+  <div class="viz-row" style="margin-block:calc(var(--font-size-base)*.5)">
+    <label class="form-label">周期
+      <select class="form-select" id="odds-period" disabled><option value="15">15m</option><option value="60">1h</option></select>
+    </label>
+    <label class="form-label">开盘时间（北京时间）
+      <select class="form-select" id="odds-window" disabled></select>
+    </label>
+    <label class="form-label">方向
+      <select class="form-select" id="odds-side" disabled><option>Up</option><option>Down</option></select>
+    </label>
+    <label class="form-label">时间范围
+      <select class="form-select" id="odds-scope" disabled><option value="all">全场</option><option value="tail">尾盘逐秒</option></select>
+    </label>
+    <label class="form-label">显示
+      <select class="form-select" id="odds-metric" disabled><option value="rates">胜率对比</option><option value="odds">含费赔率</option></select>
+    </label>
+  </div>
+  <div data-viz-container></div>
+  <div id="odds-caption" class="text-small text-muted tabular-nums" aria-live="polite"></div>
+  <script type="application/json" id="odds-archive">ODDS_DATA</script>
+</section>
+<script type="module">
+import { mountChart } from "https://persistent.oaistatic.com/plugins/visualize/charts/1.10.3/element.js";
+const root = document.getElementById("btc-odds");
+const archive = JSON.parse(root.querySelector("#odds-archive").textContent);
+const [period,market,side,scope,metric] = root.querySelectorAll("select");
+const base = {iv:15, ws:1797029100, direction:"Up", view:"all"};
+function build(s) {
+  const {iv,ws,direction,view}=s;
+  const up=direction==="Up", tail=view==="tail", m=archive[iv][ws];
+  const step=tail?1:iv/3, start=tail?iv*60-(iv===15?180:600):0;
+  const rows=[];
+  m[view].forEach(([a,b,n,w],i)=>{
+    const x=start+i*step, px=up?a:b, ask=px===null?null:px/1000;
+    const c=ask===null?null:ask*(1+(iv===15 ? .05 : .01)*(1-ask));
+    const wins=n?(up?w:n-w):null;
+    const price=ask===null?null:px/10;
+    const odds=c===null?null:1/c;
+    if(s.metric==="odds") {
+      rows.push([x,odds,price,c,c===null?null:1,iv*60-x]);
+      return;
+    }
+    rows.push([x,"同类历史胜率",n>=30?wins/n:null,wins,n,price,odds,iv*60-x]);
+    rows.push([x,"含费保本胜率",c,null,null,price,odds,iv*60-x]);
+  });
+  const header={id:"btc-odds-lines",title:"BTC "+(iv===15?"15m":"1h")+" · "+direction,
+    description:m.time+" 开盘 · "+(tail?"逐秒":"每 "+step+" 秒")+" · 结算 "+m.result};
+  if(s.metric==="odds") return {...header,columns:["时间","含费赔率","卖一（美分）","每份成本（U）","赢时兑付（U）","剩余秒数"],
+    rows,height:300,spec:{type:"line",x:"时间",xScale:"linear",xLabel:"开盘后秒数",y:"含费赔率",yScale:"log",
+      yLabel:"倍数（对数刻度）",valueFormat:{style:"decimal",maximumFractionDigits:4},
+      tooltipFields:["卖一（美分）","每份成本（U）","赢时兑付（U）","剩余秒数"].map(field=>({field,label:field}))}};
+  return {...header,
+    columns:["时间","系列","概率","同向胜出场数","历史场数","卖一（美分）","含费返还倍数","剩余秒数"],
+    rows, height:300,
+    spec:{type:"line",x:"时间",xScale:"linear",xLabel:"开盘后秒数",y:"概率",series:"系列",
+      yDomain:[0,1],valueFormat:{style:"percent",maximumFractionDigits:2},
+      tooltipFields:["同向胜出场数","历史场数","卖一（美分）","含费返还倍数","剩余秒数"].map(field=>({field,label:field}))}};
+}
+let chart;
+function show(raw,save=false) {
+  const iv=raw?.iv===60?60:15;
+  const ws=Object.hasOwn(archive[iv],String(raw?.ws))?Number(raw.ws):(iv===15?base.ws:1797004800);
+  const s={iv,ws,direction:raw?.direction==="Down"?"Down":"Up",view:raw?.view==="tail"?"tail":"all",metric:raw?.metric==="odds"?"odds":"rates"};
+  if(market.dataset.period!==String(iv)){
+    market.replaceChildren(...Object.keys(archive[iv]).sort().reverse().map(k=>new Option(archive[iv][k].time,k)));
+    market.dataset.period=String(iv);
+  }
+  period.value=String(iv);market.value=String(ws);side.value=s.direction;scope.value=s.view;metric.value=s.metric;
+  const config=build(s);
+  if(chart) chart.config=config;
+  else chart=mountChart(root.querySelector("[data-viz-container]"),config);
+  root.querySelector("#odds-caption").textContent=s.metric==="odds"?"胜出时含本金的返还倍数 · 按卖一计费 · 无报价处留空":"历史基准为同周期、同一秒、相近领先幅度的已结算场次 · 少于 30 场或无报价处留空";
+  if(save) window.openai?.setWidgetState?.({modelContent:s,privateContent:null})?.catch(()=>{});
+}
+show(window.openai?.widgetState?.modelContent??base);
+for(const e of [period,market,side,scope,metric]){
+  e.disabled=false;
+  e.onchange=()=>show({iv:Number(period.value),ws:e===period?null:Number(market.value),direction:side.value,view:scope.value,metric:metric.value},true);
+}
+window.addEventListener("openai:set_globals",e=>{
+  const data=e.detail?.globals?.widgetState?.modelContent;
+  if(data&&root.isConnected)show(data);
+});
+</script>

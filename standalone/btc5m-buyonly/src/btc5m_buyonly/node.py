@@ -263,6 +263,7 @@ def build_binance_data_config(
     *,
     symbol: str = "BTC",
     credentials: LiveCredentials | None = None,
+    market_data_only: bool = False,
 ) -> BinanceDataClientConfig:
     """Build public unauthenticated Binance Spot ``BinanceDataClientConfig``.
 
@@ -278,6 +279,8 @@ def build_binance_data_config(
     return BinanceDataClientConfig(
         product_type=BinanceProductType.SPOT,
         environment=BinanceEnvironment.LIVE,
+        base_url_http="https://data-api.binance.vision" if market_data_only else None,
+        base_url_ws="wss://data-stream.binance.vision" if market_data_only else None,
         spot_market_data_mode=BinanceSpotMarketDataMode.Json,
         instrument_provider=BinanceInstrumentProviderConfig(
             load_all=False,
@@ -348,6 +351,8 @@ def build_live_node(
     cache_config: CacheConfig | None = None,
     environment: Environment | None = None,
     sandbox_exec_config: SandboxExecutionClientConfig | None = None,
+    paper_market_data_only: bool = False,
+    execution_retries: int = 3,
 ) -> LiveNode:
     """Build a NautilusTrader 2.0 :class:`LiveNode` wired for Polymarket + Binance Spot.
 
@@ -374,6 +379,7 @@ def build_live_node(
     binance_data_cfg = build_binance_data_config(
         symbol=symbol,
         credentials=creds,
+        market_data_only=paper_market_data_only and sandbox_exec_config is not None,
     )
 
     logger_cfg = LoggerConfig(
@@ -405,7 +411,7 @@ def build_live_node(
             credentials=creds,
             instrument_config=inst_cfg,
             heartbeat_enabled=True,
-            max_retries=3,
+            max_retries=execution_retries,
         )
         builder = builder.add_exec_client(
             POLYMARKET,

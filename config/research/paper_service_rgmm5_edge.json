@@ -1,0 +1,28 @@
+{
+  "service_name": "poly-mm-paper-rgmm5-edge",
+  "mode": "paper",
+  "backend": "dry-run",
+  "use_binance_feed": true,
+  "base_latency_ms": 400,
+  "cancel_latency_ms": 550,
+  "market_intel": {
+    "enabled": true,
+    "symbol": "BTC",
+    "extra_symbols": [],
+    "binance_poll_sec": 15.0,
+    "dvol_poll_sec": 30.0,
+    "coinbase_poll_sec": 30.0
+  },
+  "daily_maintenance": {"enabled": false},
+  "portfolio_risk": {"enabled": false},
+  "strategies": [
+    {
+      "id": "POLY-PAPER-RGMM5EDGE",
+      "label": "Regime-MM-5m-Edge",
+      "config": "btc_5m_regime_mm_edge_paper.json",
+      "mode": "paper",
+      "enabled": true,
+      "use_binance_feed": true
+    }
+  ]
+}

@@ -641,3 +641,77 @@ def test_preregistered_future_window_never_locks_stale_twap_spot_open() -> None:
         machine.on_spot_tick(47_510.0, ts_ns)
     assert machine._spot_open_locked_from_twap is True
     assert machine.spot_open == pytest.approx(47_510.0, abs=1.0)
+
+
+def test_taker_slip_ev_floor_unlocks_slippage_headroom_on_marginal_ev() -> None:
+    """When EV barely clears min_ev, taker_slip_ev_floor lets cap_px use taker_slip_cap."""
+    w_start = BASE_START_NS
+    w_end = w_start + 300 * NS_PER_SEC
+    ts_eval = w_start + 60 * NS_PER_SEC
+
+    def _run_with_floor(ev_floor: float | None) -> list[sm.Action]:
+        tracker = HarMr1hTracker()
+        # Low-vol chop bars so regime resolves to LOW_VOL_CHOP (chop_min_ev = 0.05)
+        bars = _make_bars(
+            end_sec=BASE_START_SEC, n_bars=80, start_price=50_000.0, step_bps=2.0, alternating=True
+        )
+        tracker.seed_closed_1m_bars(bars, now_ns=w_start)
+        params = RegimeAdaptiveMMParams(
+            interval_mins=5,
+            twap_window_sec=60.0,
+            preopen_enabled=False,
+            chop_allow_extreme_ev=True,
+            chop_min_ev=0.05,
+            chop_min_price=0.45,
+            chop_max_price=0.68,
+            taker_fee_theta=0.05,
+            taker_slip_cap=0.02,
+            taker_slip_ev_floor=ev_floor,
+            min_book_obi=-1.0,
+            order_size=5.0,
+            max_net_shares=5.0,
+            min_order_shares=5.0,
+        )
+        machine = RegimeAdaptiveMMStateMachine(
+            condition_id="cid-ev-floor",
+            window_start_ns=w_start,
+            window_end_ns=w_end,
+            params=params,
+            tracker=tracker,
+        )
+        machine.spot_open = 50_000.0
+        spot_px = 50_010.0
+        machine.on_spot_tick(spot_px, ts_eval)
+        fv = machine._compute_fair_value(
+            spot_px=spot_px,
+            ts_ns=ts_eval,
+            regime_snap=machine.evaluate_regime(ts_eval),
+        )
+        assert fv is not None
+        assert fv.regime == "LOW_VOL_CHOP"
+        # Pick ask so EV is strictly in (0.050, 0.059): triggers min_ev=0.05, +1c fails 0.05
+        # but +2c still passes ev_floor=0.02.
+        target_ask = round(fv.p_up - 0.054 - 0.0124, 2)
+        target_ask = max(0.45, min(0.65, target_ask))
+        book_up = sm.BookTop(
+            bid=round(target_ask - 0.01, 2),
+            ask=target_ask,
+            bid_size=50.0,
+            ask_size=50.0,
+        )
+        book_dn = sm.BookTop(
+            bid=round(1.0 - target_ask - 0.01, 2),
+            ask=round(1.0 - target_ask, 2),
+            bid_size=50.0,
+            ask_size=50.0,
+        )
+        return machine.on_book_update(ts_eval, book_up, book_dn)
+
+    acts_default = _run_with_floor(None)
+    acts_relaxed = _run_with_floor(0.02)
+
+    assert len(acts_default) == 1 and isinstance(acts_default[0], sm.PlaceTakerBuy)
+    assert len(acts_relaxed) == 1 and isinstance(acts_relaxed[0], sm.PlaceTakerBuy)
+    # Without taker_slip_ev_floor, marginal EV locks cap_px at 0c slippage (best_ask).
+    # With taker_slip_ev_floor=0.02, cap_px unlocks +2c slippage headroom.
+    assert acts_relaxed[0].max_price == pytest.approx(acts_default[0].max_price + 0.02, abs=1e-6)

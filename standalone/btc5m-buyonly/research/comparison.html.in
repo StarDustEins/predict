@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BTC 5m · 原版与 AB5 收益对比</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f6f1;color:#172938;font:15px/1.62 system-ui,sans-serif;font-variant-numeric:tabular-nums}main{max-width:1100px;margin:auto;padding:34px 22px}h1{font-size:clamp(22px,4vw,34px);margin:0 0 8px}small,footer,p{color:#485f6e}small{letter-spacing:.08em}select{font:inherit;color:inherit;background:white;padding:8px;border:1px solid #bfd0db;border-radius:6px;max-width:100%}section{background:white;padding:20px;border-radius:10px;border:1px solid #dae0df;margin:18px 0}header,.controls{display:flex;align-items:center;gap:10px;justify-content:space-between;flex-wrap:wrap}output{display:block;min-height:30px;font-size:14px}svg{width:100%;height:auto;display:block;touch-action:pan-y}.row{overflow-x:auto}table{width:100%;border-collapse:collapse;white-space:nowrap}th,td{padding:8px;text-align:right;border-bottom:1px solid #e8eeed}th:first-child,td:first-child{text-align:left}th{font-weight:500;color:#485f6e}tr.on{background:#f6f9f9}label{cursor:pointer}input{margin-right:7px}strong{font-weight:650}footer{font-size:13px}a{color:#145f7e}.pos{color:#087957}.neg{color:#a43d19}@media(max-width:600px){section,main{padding:10px}table{font-size:13px}}
+</style>
+<main>
+<small>BTC 5 MIN · 2026 / 12 / 12 · USDC</small>
+<h1>原版和 AB5 在同一批市场赚了多少</h1>
+<p>12 月 6 日原版可归属的实盘收益为 <strong class="pos">+69.06</strong>，42 个成交窗。另有 +2.40 仅在交易所账户查到，未计入策略。AB5 曲线均为历史回放。</p>
+<section>
+<header><strong>逐窗累计净收益</strong><select id="sample" aria-label="选择市场样本"></select></header>
+<p id="caption"></p>
+<svg id="plot" viewBox="0 0 920 308" aria-label="累计收益曲线"></svg>
+<output id="cursor"></output>
+<div class="row"><table><thead><tr><th>勾选显示曲线</th><th>盈利 / 成交窗</th><th>含费支出</th><th>净收益</th><th>最大回撤</th><th>每份多付 1¢ 后</th></tr></thead><tbody id="body"></tbody></table></div>
+</section>
+<footer>
+<p>时间按北京时间显示。每个点代表一个样本窗口，未采样时间不占横轴。回撤按已结算窗口计算。支出含两腿，结算与合并不重复入账。每份多付 1¢ 仅作静态压力测试。原版动态仓位按每组起始 100 USDC 模拟，5/5 和 5/10 分别表示每单份数与净持仓上限。</p>
+<p>仅标为 LIVE 的行使用原版真实逐笔账。回放默认挂单生效、撤单生效和 IOC 到达各用 0.5 秒。穿价版本要求卖一低于挂价至少 1¢。AB5 提前入场只把最早入场从第 60 秒改到第 12 秒。公开盘口无法还原排队名次。12 月 11 日对照 221 张实单，基础模型只识别出 19 张真实成交建仓单中的 9 张。</p>
+<p>数据来自本地账本、Polymarket 账户与 Gamma、Binance 现货及 <a href="https://huggingface.co/datasets/chitoyuuri/polymarket-l2-v3-1-archive">PendulumFlow V3.1</a>（CC BY-NC 4.0）。仅供离线研究。历史表现不保证未来收益。</p>
+</footer></main>
+<script>
+const D=__SERIES__;
+const $=id=>document.getElementById(id), menu=$('sample'),plot=$('plot'), body=$('body');
+const colors=['#17765a','#184780','#be580b','#8b4ab0','#b83568','#29828c','#564235','#718206','#5c6282','#283e39','#81705e','#694043','#954155'];
+const number=n=>n.toFixed(2), signed=n=>(n>0?'+':'')+number(n),tone=n=>n<0?'neg':n>0?'pos':'';
+function time(t){return new Date((t+28800)*1000).toISOString().slice(5,16).replace('T',' ')}
+if(D.ab6){
+  document.title='BTC 5m · AB6 收益复核';
+  document.querySelector('h1').textContent='原版、AB5 和 AB6 的同市场回放';
+  document.querySelector('main > p').textContent=D.ab6.intro;
+  document.querySelector('footer p').textContent='每个点代表一个样本窗口，未采样时间不占横轴。回撤按已结算窗口计算。支出包含两腿，每份多付 1¢ 仅作静态压力测试。';
+  document.querySelectorAll('footer p')[1].textContent=D.ab6.note;
+  delete D.ab6;
+}
+for(const k in D)menu.add(new Option(D[k].title,k));
+let data,active,lines;
+function choose(){
+  data=D[menu.value];active=data.series.map((s,i)=>i<(data.visible??(menu.value==='btc5_dec6'?3:2)));
+  const n=data.times.length;
+  $('caption').textContent=n+' 个窗口 · '+(menu.value==='overnight'?'本地约 1 秒采样，缺失窗口不计。': '盘口 100 毫秒，现货 1 秒。')+(menu.value==='both'?' 两批分别运行后按时间排序。':'')+(data.detail||'');
+  lines=data.series.map(s=>{let v=0;return [0,...s.values.map(x=>v+=x)]});
+  body.innerHTML=data.series.map((s,i)=>'<tr><td><label style="color:'+colors[i]+'"><input type="checkbox" style="accent-color:'+colors[i]+'" '+(active[i]?'checked':'')+'>'+s.label+'</label></td><td>'+s.wins+' / '+s.n+'</td><td>'+number(s.cost)+'</td><td class="'+tone(s.net)+'"><strong>'+signed(s.net)+'</strong></td><td>'+number(s.dd)+'</td><td>'+signed(s.after_cent)+'</td></tr>').join('');
+  [...body.querySelectorAll('input')].forEach((e,i)=>e.onchange=()=>{active[i]=e.checked;draw()});
+  draw();
+}
+function draw(){
+  const n=data.times.length,x=i=>65+832*i/n,values=[0,...lines.filter((l,i)=>active[i]).flat()];
+  const low=Math.floor(Math.min(...values)),high=Math.max(1,Math.ceil(Math.max(...values))),y=v=>269-242*(v-low)/(high-low);
+  let s='';
+  for(let j=0;j<=4;j++){
+    const v=low+(high-low)*j/4;
+    s+='<path d="M65 '+y(v)+'H897" stroke="#e4eaea"/><text x="55" y="'+(y(v)+5)+'" text-anchor="end" fill="#5c6b72">'+v.toFixed(1)+'</text>';
+  }
+  s+='<path d="M65 '+y(0)+'H897" stroke="#81919a" stroke-dasharray="4 3"/>';
+  for(let j=0;j<=4;j++){
+    const i=Math.round(n*j/4);
+    s+='<text x="'+x(i)+'" y="299" fill="#5c6b72" text-anchor="'+(j===0?'start':j===4?'end':'middle')+'">'+time(data.times[Math.min(n-1,i)])+'</text>';
+  }
+  lines.forEach((l,i)=>{
+    body.rows[i].classList.toggle('on',active[i]);
+    if(active[i])s+='<polyline fill="none" stroke="'+colors[i]+'" stroke-width="2.3" stroke-linejoin="round" points="'+l.map((v,k)=>x(k)+','+y(v)).join(' ')+'"/>';
+  });
+  plot.innerHTML=s+'<line id="mark" stroke="#637787" y1="15" y2="270" stroke-dasharray="4 4"/>';
+  function show(k){
+    $('mark').setAttribute('x1',x(k));$('mark').setAttribute('x2',x(k));
+    $('cursor').innerHTML=time(data.times[k-1])+' 开盘　'+lines.map((l,i)=>active[i]?'<b style="color:'+colors[i]+'">'+data.series[i].label+' '+signed(l[k])+'</b>':'').filter(Boolean).join('　');
+  }
+  plot.onpointermove=e=>{const b=plot.getBoundingClientRect();show(Math.max(1,Math.min(n,Math.round(((e.clientX-b.left)*920/b.width-65)*n/832))))};
+  plot.onpointerleave=()=>show(n);show(n);
+}
+menu.onchange=choose;choose();
+</script></html>

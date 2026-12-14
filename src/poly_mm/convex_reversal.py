@@ -205,6 +205,16 @@ def compute_causal_regime_stats(
 # ---------------------------------------------------------------------------
 
 
+class ConvexFirstSignalFilter(BaseModel):
+    """Evaluate the first eligible entry once, even if vetoed or not filled."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    min_sigma_bps: float = Field(gt=0.0)
+    max_sigma_bps: float = Field(gt=0.0)
+    max_l1_age_ms: int = Field(gt=0)
+
+
 class ConvexReversalParams(BaseModel):
     """Strict Pydantic v2 parameters for the Impulse-Confirmed Convex Reversal Taker."""
 
@@ -240,6 +250,9 @@ class ConvexReversalParams(BaseModel):
     max_rv_15m_bps: float = Field(default=0.0, ge=0.0, le=200.0)
 
     # Sizing & Capped-FAK execution
+    first_signal_filter: ConvexFirstSignalFilter | None = None
+    retry_zero_fill_v3: bool = False
+    persistent_v4: bool = False
     max_entries_per_window: int = Field(default=1, ge=1, le=5)
     order_size: float = Field(default=5.0, gt=0.0)
     max_net_shares: float = Field(default=5.0, gt=0.0)
@@ -272,6 +285,26 @@ class ConvexReversalParams(BaseModel):
             or self.min_sigma_1m_bps > self.max_sigma_1m_bps
         ):
             raise ValueError("Invalid price band, sizing, or volatility bounds")
+        gate = self.first_signal_filter
+        if self.persistent_v4 and (
+            not self.retry_zero_fill_v3 or self.taker_fee_theta != 0.05
+            or self.max_lock_pair_cost != 0.95 or self.profit_lock_slip_cap != 0.02
+            or self.profit_lock_min_tau_sec != 90
+        ):
+            raise ValueError("V4 requires V3 entry limits and fee-aware dynamic lock settings")
+        if self.retry_zero_fill_v3 and (
+            gate is None or self.interval_mins != 15 or self.profit_lock_enabled
+            or self.order_size != 5 or self.max_net_shares != 5
+            or self.kelly_fraction or self.odds_aware_sizing
+        ):
+            raise ValueError("V3 requires a single fixed five-share 15m entry")
+        if gate is not None and (
+            self.max_entries_per_window != 1
+            or self.vol_mode != "har"
+            or not self.min_sigma_1m_bps < gate.min_sigma_bps
+            <= gate.max_sigma_bps < self.max_sigma_1m_bps
+        ):
+            raise ValueError("First signal requires one entry and an interior HAR sigma band")
         dur_sec = self.interval_mins * 60.0
         if self.entry_start_sec + self.entry_cutoff_sec >= dur_sec:
             raise ValueError(
@@ -321,7 +354,9 @@ class ConvexReversalStateMachine:
 
         # Causal trailing spot ring buffer for short snap-back impulse calculation
         self._spot_hist: deque[tuple[int, float]] = deque()
-        max_hist_sec = max(65.0, params.impulse_lookback_sec + 10.0)
+        max_hist_sec = max(
+            76.0 if params.persistent_v4 else 65.0, params.impulse_lookback_sec + 10.0,
+        )
         self._spot_hist_max_ns: int = int(max_hist_sec * NS_PER_SEC)
         self._max_up_dist_bps: float = 0.0
         self._max_dn_dist_bps: float = 0.0
@@ -366,6 +401,18 @@ class ConvexReversalStateMachine:
         self._cached_regime_key: tuple[int, int] | None = None
 
         self._now: int = 0
+        self._first_signal_consumed = False
+        self.distance_anchor: float | None = None
+        self._v4_sigma = 0.0
+        self._v4_fill_ns = 0
+        self._v4_check_sec = -1
+        self._v4_lock_cap = 0.0
+        self._v4_lock_sent = False
+        self._first_build: _sm.PlaceTakerBuy | None = None
+        self._build_attempts = 0
+        self._retry_due_ns = 0
+        self._previous_l1: tuple[float, ...] | None = None
+        self._last_l1_change_ns = 0
         self.last_merge_req_ns: int = 0
         self.cancels_by_reason: dict[str, int] = {}
         self.blocked_by_reason: dict[str, int] = {}
@@ -548,6 +595,98 @@ class ConvexReversalStateMachine:
             return None
         return math.log(current_spot / past_px) * 1e4
 
+    def _v4_motion(self, ts_ns: int, sign: float, sigma: float):
+        """Sample last-known spot at one-second intervals, newest first."""
+        if not self.distance_anchor or sigma <= 0:
+            return None
+        samples: list[float] = []
+        target = ts_ns
+        for stamp, price in reversed(self._spot_hist):
+            while stamp <= target:
+                if target - stamp > self.params.spot_max_stale_sec * NS_PER_SEC:
+                    return None
+                samples.append(price)
+                target -= NS_PER_SEC
+                if len(samples) == 70:
+                    break
+            if len(samples) == 70:
+                break
+        if len(samples) < 70:
+            return None
+        tau = (self.window_end_ns - ts_ns) / NS_PER_SEC
+        if tau < 90:
+            return None
+
+        def move(a: float, b: float) -> float:
+            return sign * 1e4 * math.log(a / b)
+
+        spot = samples[0]
+        r5, r10, r20 = (move(spot, samples[k]) for k in (5, 10, 20))
+        total = math.fsum(samples[:60])
+        slope = move(total, math.fsum(samples[10:]))
+        roll = move(math.fsum(samples[:50]) + 10 * spot, total)
+        gap = move(spot, self.distance_anchor)
+        pace = .5 * r5 + .5 * r10 + .125 * r20
+        strength = pace + min(0., slope) + min(0., roll) - max(0., -gap) * 10 / (tau - 30)
+        z = (gap + max(-sigma, min(sigma, pace)) + slope) / (sigma * math.sqrt((tau-40)/60))
+        hold = 1 / (1 + math.exp(max(-700., min(700., -1.7 * z))))
+        return slope <= 0 and roll > 0, strength, r5, r20, hold
+
+    def v4_lock_allowed(self, side: _sm.Outcome, shares: float, price: float) -> bool:
+        """Validate rounded IOC against the single lock authorized for this position."""
+        return (
+            self.params.persistent_v4 and not self._v4_lock_sent
+            and self._pending_taker_id is None and not self.matched_shares
+            and side == self.opposite_side and shares == 5.0 and self.abs_net >= shares
+            and .20 <= price <= self._v4_lock_cap + 1e-9
+        )
+
+    def _v4_lock(self, ts_ns: int, up: _sm.BookTop, dn: _sm.BookTop) -> list[_sm.Action]:
+        side = self.opposite_side
+        if (
+            not side or not self._v4_sigma or self._v4_lock_cap or not self._v4_fill_ns
+            or self.abs_net < 5 or self.matched_shares or self._pending_taker_id
+            or ts_ns < self._v4_fill_ns + 10 * NS_PER_SEC
+            or self.window_end_ns - ts_ns < 90 * NS_PER_SEC
+            or self._v4_check_sec == ts_ns // NS_PER_SEC
+            or not 0 <= ts_ns - self._last_l1_change_ns <= NS_PER_SEC
+        ):
+            return []
+        book = dn if side == "Down" else up
+        if not (
+            book.ask_size >= 5 and 0 < book.bid < book.ask < 1
+            and book.ask - book.bid <= .04000001 and .999999 <= up.ask + dn.ask <= 1.040001
+        ):
+            return []
+        self._v4_check_sec = ts_ns // NS_PER_SEC
+        motion = self._v4_motion(ts_ns, 1 if side == "Down" else -1, self._v4_sigma)
+        if motion is None:
+            return []
+        _, strength, r5, _, hold = motion
+        if strength > 0 or r5 > 0:
+            return []
+        fee = self.params.taker_fee_theta
+        # Price improvement can return more shares for the same quote spend.
+        # Charge the entire entry against five pairs, valuing excess shares at zero.
+        entry_cost = max(
+            self.abs_net * effective_taker_ask(self.dominant_vwap, fee),
+            self.up_cost + self.dn_cost + self.total_fees,
+        )
+        budget = min(self.params.max_lock_pair_cost - entry_cost / 5, 1 - hold - .02)
+        for ticks in (2, 1, 0):
+            cap = _round_up_tick(book.ask + ticks * _TICK)
+            # Never target more than the inventory at the observed ask. If the
+            # arrival price improves further, bound fees by theta * quote spend.
+            if (
+                .20 <= cap < 1 and cap * 5 <= book.ask * self.abs_net + 1e-9
+                and cap * (1 + fee) <= budget + 1e-9
+            ):
+                self._v4_lock_cap = cap
+                self.phase = _sm.WindowPhase.TP_LOCKING
+                return [_sm.PlaceTakerBuy(outcome=side, shares=5., max_price=cap,
+                                          intent=_sm.OrderIntent.TP_LOCK)]
+        return []
+
     def _regime_stats(self, ts_ns: int) -> ConvexRegimeStats:
         ver = int(getattr(self.tracker, "_version", 0))
         bucket = ts_ns // (MS_PER_MIN * NS_PER_MS)
@@ -688,6 +827,21 @@ class ConvexReversalStateMachine:
 
     # ---- Core Book Update (100% Buy-Only Impulse-Confirmed Capped-FAK Taker) ----
 
+    @staticmethod
+    def _l1_snapshot(up: _sm.BookTop, dn: _sm.BookTop) -> tuple[float, ...]:
+        return (
+            up.bid, up.ask, up.bid_size, up.ask_size,
+            dn.bid, dn.ask, dn.bid_size, dn.ask_size,
+        )
+
+    def record_l1_change(self, ts_ns: int, up: _sm.BookTop, dn: _sm.BookTop) -> None:
+        """Preserve the actual change time when evaluations are throttled or sampled."""
+        if self.params.first_signal_filter is not None and (
+            not self._first_signal_consumed or self.params.retry_zero_fill_v3
+        ):
+            self._previous_l1 = self._l1_snapshot(up, dn)
+            self._last_l1_change_ns = ts_ns
+
     def on_book_update(
         self,
         ts_ns: int,
@@ -702,6 +856,13 @@ class ConvexReversalStateMachine:
         if tau <= 0.0:
             self.phase = _sm.WindowPhase.EXPIRED
             return acts + self._cancel("window_expired")
+
+        gate = self.params.first_signal_filter
+        if gate is not None and (not self._first_signal_consumed or self.params.retry_zero_fill_v3):
+            l1 = self._l1_snapshot(book_up, book_dn)
+            if l1 != self._previous_l1:
+                self._previous_l1 = l1
+                self._last_l1_change_ns = ts_ns
 
         u_ok = 0.0 < book_up.bid < book_up.ask < 1.0
         d_ok = 0.0 < book_dn.bid < book_dn.ask < 1.0
@@ -721,6 +882,8 @@ class ConvexReversalStateMachine:
         dom, opp, qty = self.dominant_side, self.opposite_side, self.abs_net
         vwap, ao = self.dominant_vwap, self.active_order
         if dom is not None and opp is not None:
+            if p.persistent_v4:
+                return acts + self._v4_lock(ts_ns, book_up, book_dn)
             if p.profit_lock_enabled and tau >= p.profit_lock_min_tau_sec - 1e-9:
                 opp_book = book_dn if opp == "Down" else book_up
                 if 0.0 < opp_book.bid < opp_book.ask < 1.0:
@@ -768,6 +931,30 @@ class ConvexReversalStateMachine:
             return acts + self._cancel("hedge_condition_cleared")
 
         # 2. Entry Gates
+        if self._first_signal_consumed:
+            if self._retry_due_ns and ts_ns >= self._retry_due_ns:
+                due, self._retry_due_ns = self._retry_due_ns, 0
+                order = self._first_build
+                if (
+                    order is not None and self._build_attempts == 1
+                    and ts_ns < due + 2 * NS_PER_SEC
+                    and ts_ns >= self._build_backoff_until_ns
+                    and self._pending_taker_id is None and ao is None
+                    and self.entries_count == self.up_shares == self.dn_shares == 0
+                    and tau > p.entry_cutoff_sec and u_ok and d_ok
+                    and gate is not None
+                    and 0 <= ts_ns - self._last_l1_change_ns <= gate.max_l1_age_ms * NS_PER_MS
+                    and self._spot_hist
+                    and 0 <= ts_ns - self._spot_hist[-1][0] <= p.spot_max_stale_sec * NS_PER_SEC
+                ):
+                    book = book_up if order.outcome == "Up" else book_dn
+                    if (
+                        p.entry_min_price <= book.ask <= order.max_price and book.ask_size > 0
+                        and book.ask - book.bid <= p.max_book_spread + 1e-9
+                        and 1 - 1e-9 <= book_up.ask + book_dn.ask <= 1 + p.max_book_spread + 1e-9
+                    ):
+                        return acts + [order]
+            return acts
         utc_hour = ((self.window_start_ns // NS_PER_SEC) // 3600) % 24
         if utc_hour in p.skip_utc_hours:
             return self._block("skip_utc_hour", acts)
@@ -944,6 +1131,26 @@ class ConvexReversalStateMachine:
             self._sig_confirm_side = None
             self._sig_confirm_since_ns = 0
 
+        if gate is not None:
+            # Consume before the additional vetoes and before any execution callback.
+            self._first_signal_consumed = True
+            if regime.vol_source != "har":
+                return self._block("first_signal_har_unready", acts)
+            if not gate.min_sigma_bps <= regime.sigma_1m_bps <= gate.max_sigma_bps:
+                return self._block("first_signal_sigma", acts)
+            if not 0 <= ts_ns - self._last_l1_change_ns <= gate.max_l1_age_ms * NS_PER_MS:
+                return self._block("first_signal_stale_l1", acts)
+
+        if p.persistent_v4:
+            motion = self._v4_motion(ts_ns, 1 if best_side == "Up" else -1, regime.sigma_1m_bps)
+            if motion is None:
+                return self._block("v4_missing_history", acts)
+            fragile, strength, r5, r20, _ = motion
+            if fragile:
+                if strength <= 0 or r5 < 1.75 or r20 <= 0:
+                    return self._block("v4_weak_reversal", acts)
+                self._v4_sigma = regime.sigma_1m_bps
+
         # Compute EV-preserving Capped-FAK limit price:
         # Entry trigger already verified best_ask <= entry_max_price and best_ev >= min_taker_ev.
         # Allow up to taker_slip_cap above best_ask (not starved at entry_max_price) as long as
@@ -986,14 +1193,12 @@ class ConvexReversalStateMachine:
         )
 
         self.phase = _sm.WindowPhase.BUILDING
-        return acts + [
-            _sm.PlaceTakerBuy(
-                outcome=best_side,
-                shares=order_sz,
-                max_price=cap_px,
-                intent=_sm.OrderIntent.BUILD,
-            )
-        ]
+        order = _sm.PlaceTakerBuy(
+            outcome=best_side, shares=order_sz, max_price=cap_px, intent=_sm.OrderIntent.BUILD,
+        )
+        if p.retry_zero_fill_v3:
+            self._first_build = order
+        return acts + [order]
 
     # ---- Order Lifecycle, Exponential FAK Backoff & Fills ----
 
@@ -1028,6 +1233,10 @@ class ConvexReversalStateMachine:
         self._pending_taker_id = client_order_id
         self._pending_taker_ts_ns = self._now
         self._pending_taker_intent = intent
+        if self.params.persistent_v4 and intent == _sm.OrderIntent.TP_LOCK:
+            self._v4_lock_sent = True
+        if self.params.retry_zero_fill_v3 and intent == _sm.OrderIntent.BUILD:
+            self._build_attempts += 1
 
     def on_order_canceled(self, client_order_id: str | None = None) -> None:
         if self.active_order is not None and client_order_id in (
@@ -1070,9 +1279,17 @@ class ConvexReversalStateMachine:
             or (eff_intent is None and self.phase == _sm.WindowPhase.BUILDING)
         )
 
+        reason_l = (reason or "").lower()
+        if (
+            self.params.retry_zero_fill_v3 and self._build_attempts == 1
+            and client_order_id and client_order_id == self._pending_taker_id
+            and eff_intent == _sm.OrderIntent.BUILD
+            and "no orders found to match" in reason_l
+            and self.entries_count == self.up_shares == self.dn_shares == 0
+        ):
+            self._retry_due_ns = self._pending_taker_ts_ns + 3 * NS_PER_SEC
         self.on_order_canceled(client_order_id)
 
-        reason_l = (reason or "").lower()
         is_fak_reject = (not reason_l) or any(k in reason_l for k in _FAK_REJECT_KEYS)
         now = max(ts_ns, self._now) if ts_ns > 0 else self._now
         self._now = now
@@ -1136,6 +1353,7 @@ class ConvexReversalStateMachine:
             eff_intent is None and (prev_dom is None or outcome == prev_dom)
         )
         if is_build_fill:
+            self._v4_fill_ns = ts_ns
             self._build_rej_count = 0
             self._build_backoff_until_ns = 0
             if client_order_id is not None:

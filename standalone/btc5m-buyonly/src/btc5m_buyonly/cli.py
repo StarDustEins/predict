@@ -285,6 +285,10 @@ def paper(
         str | None,
         typer.Option("--proxy", help="HTTP/SOCKS proxy URL for both Binance and Polymarket feeds."),
     ] = None,
+    binance_market_data_only: Annotated[
+        bool,
+        typer.Option("--binance-market-data-only", help="Use Binance public data-only URLs."),
+    ] = False,
     base_latency_ms: Annotated[
         int,
         typer.Option("--base-latency-ms", min=0, help="Simulated order submission latency (ms)."),
@@ -410,6 +414,7 @@ def paper(
         include_exec_client=False,
         environment=Environment.SANDBOX,
         sandbox_exec_config=sandbox_exec_cfg,
+        paper_market_data_only=binance_market_data_only,
     )
 
     if dry_run:
@@ -509,6 +514,9 @@ def live(
     """Wire and launch (or dry-run validate) the NautilusTrader 2.0 LiveNode."""
     resolved_cfg = _resolve_config_path(config)
     params = load_params(resolved_cfg)
+    if params.entry_guard and not dry_run:
+        console.print("[red]This research configuration is paper-only.[/red]")
+        raise typer.Exit(code=1)
     creds = LiveCredentials.from_env()
     if proxy:
         creds = replace(creds, binance_proxy_url=proxy, polymarket_proxy_url=proxy)

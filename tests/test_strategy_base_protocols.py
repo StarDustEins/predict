@@ -32,6 +32,7 @@ from poly_mm.strategies import (
     LifecycleTransitionProtocol,
     LifecycleTransitionResult,
     MtfSniperStrategy,
+    MultiHorizon15mStrategy,
     PolyStrategyBase,
     PolyStrategyProtocol,
     PreOpenMr5mStrategy,
@@ -68,6 +69,7 @@ ALL_BUILTINS: tuple[tuple[str, type[BasePolymarketStrategy]], ...] = (
     ("regime_mm", RegimeAdaptiveMMStrategy),
     ("apex_alpha", ApexAlphaStrategy),
     ("regime_mm_v2", RegimeAdaptiveMMV2Strategy),
+    ("multi_horizon_15m", MultiHorizon15mStrategy),
 )
 
 
@@ -105,7 +107,12 @@ def _make_config(
     params: StrategyParams | None = None,
 ) -> BuyOnlyMMConfig:
     eff_interval = interval_mins if interval_mins is not None else (
-        {"btc_1h_har_mr": 60, "convex_ask495": 15}.get(strategy_type, 5)
+        {
+            "btc_1h_har_mr": 60,
+            "convex_ask495": 15,
+            "apex_alpha": 15,
+            "multi_horizon_15m": 15,
+        }.get(strategy_type, 5)
     )
     eff_params = params or StrategyParams(
         symbol="BTC",

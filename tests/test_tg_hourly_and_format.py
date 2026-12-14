@@ -579,3 +579,86 @@ def test_all_beautified_cards_visual_integrity_and_length_bounds() -> None:
         assert _CARD_DIVIDER in card
         assert len(card) < 3800, f"Card exceeded 3800 chars ({len(card)}): {card[:80]}"
         assert len(card) < 4096
+
+
+def test_hot_demoted_paper_stats_summary_delta_and_status_accuracy() -> None:
+    """Hot-demoted strategies must report demoted paper stats, clean live totals & Δ1h."""
+    manifest = ServiceManifest(
+        service_name="test-hot-demote-tg",
+        mode="live",
+        tg_summary_mins=60,
+        tg_summary_align_hourly=True,
+        tg_summary_timezone_offset_hours=8.0,
+        strategies=[
+            StrategySlotSpec(
+                id="POLY-LIVE-A",
+                label="Live-A",
+                config=str(RESEARCH_DIR / "btc_1h_har_mr_taker.json"),
+                mode="live",
+            ),
+            StrategySlotSpec(
+                id="POLY-LIVE-B",
+                label="Live-B",
+                config=str(RESEARCH_DIR / "btc_15m_convex_rev_live.json"),
+                mode="live",
+            ),
+        ],
+    )
+    runtime = build_multi_strategy_runtime(manifest, dry_run=True)
+    try:
+        strat_a, strat_b = runtime.strategies
+
+        # Hour 1: both live; A earns +$10 (2W/0L), B earns +$5 (1W/0L)
+        strat_a._live_wins = 2
+        strat_a._live_cumulative_pnl = 10.0
+        strat_b._live_wins = 1
+        strat_b._live_cumulative_pnl = 5.0
+
+        h1 = runtime.build_summary_card("SUMMARY", slot_label="14:00", commit_delta=True)
+        assert "累计 +$15.00" in h1
+        assert "实盘累计 +$15.00" not in h1  # no paper strategies yet
+        assert "2 实盘 + 0 模拟纸盘" in runtime.build_status_card()
+
+        # Hot-demote B mid-session and accumulate confirmed + provisional paper stats
+        strat_b.apply_risk_directive(
+            tier="DEMOTED_PAPER",
+            allocated_budget_pct=0.0,
+            risk_scale=0.0,
+            demoted_to_paper=True,
+            reason="loss_streak",
+        )
+        strat_b._demoted_paper_wins = 2
+        strat_b._demoted_paper_losses = 1
+        strat_b._demoted_paper_pnl = 3.25
+        strat_b._demoted_paper_volume_usdc = 10.0
+        strat_b._demoted_provisional_wins = 1
+        strat_b._demoted_provisional_losses = 2
+        strat_b._demoted_provisional_pnl = -1.75
+        strat_b._demoted_provisional_volume_usdc = 6.0
+
+        # A has +$2.00 new live PnL in Hour 2; B's old +$5.00 live PnL must NOT distort Δ1h
+        strat_a._live_wins = 3
+        strat_a._live_cumulative_pnl = 12.0
+
+        h2 = runtime.build_summary_card("SUMMARY", slot_label="15:00", commit_delta=True)
+        # Live total matches ONLY active live strategy A (+$12.00, 3W/0L)
+        assert "📈 本小时 +$2.00 (1W/0L) | 累计 +$12.00" in h2
+        assert "💰 实盘累计 +$12.00 · 3W/0L (100%)" in h2
+        # Demoted B shows its real paper stats (confirmed +$3.25 & provisional -$1.75), NOT +$5.00
+        assert "[🧊 降级纸盘]" in h2
+        assert "+$3.25 · 2W/1L (67%)" in h2
+        assert "未确认 TWAP -$1.75 · 1W/2L (33%)" in h2
+        assert "1 实盘 + 1 模拟纸盘" in runtime.build_status_card()
+
+        paper_card = runtime.build_paper_card()
+        assert "+$3.25 · 2W/1L (67%)" in paper_card
+        assert "未确认 TWAP -$1.75 · 1W/2L (33%)" in paper_card
+
+        # Hour 3: B gets another confirmed paper win (+$1.75 -> +$5.00) -> Δ reflects +$1.75
+        strat_b._demoted_paper_wins = 3
+        strat_b._demoted_paper_pnl = 5.00
+        h3 = runtime.build_summary_card("SUMMARY", slot_label="16:00", commit_delta=True)
+        assert "⏱️ 本小时 +$0.00 (无新成交) | 累计 +$12.00" in h3
+        assert "Δ +$1.75" in h3
+    finally:
+        runtime.close()

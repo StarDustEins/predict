@@ -1,0 +1,61 @@
+{
+  "execution": "paper",
+  "total_equity_usdc": 1000,
+  "cash_buffer": 0.15,
+  "min_order_usdc": 10,
+  "min_shares": 5,
+  "aggregate_window_sec": 600,
+  "daily_drawdown_halt": 0.05,
+  "max_consecutive_api_errors": 5,
+  "title_blocklist": ["up or down"],
+  "wallets": [
+    {
+      "alias": "ndb1",
+      "address": "0xfea31bc088000ff909be1dfd8d0e3f2c7ef2d227",
+      "enabled": true,
+      "weight": 0.40,
+      "max_market_cap": 0.10,
+      "min_trigger_usd": 2000,
+      "max_slippage": 0.020,
+      "min_entry_price": 0.15,
+      "max_entry_price": 0.92,
+      "reference_equity_usdc": 50000
+    },
+    {
+      "alias": "hobits",
+      "address": "0x1058f156b207cafe61d102e97bf6796931d301c1",
+      "enabled": true,
+      "weight": 0.40,
+      "max_market_cap": 0.12,
+      "min_trigger_usd": 1500,
+      "max_slippage": 0.008,
+      "min_entry_price": 0.85,
+      "max_entry_price": 0.99,
+      "reference_equity_usdc": 50000
+    },
+    {
+      "alias": "r2d2rs",
+      "address": "0x5152b2e40e8e98d8b6fad95157b37b8acacb200d",
+      "enabled": true,
+      "weight": 0.20,
+      "max_market_cap": 0.05,
+      "min_trigger_usd": 5000,
+      "max_slippage": 0.020,
+      "min_entry_price": 0.25,
+      "max_entry_price": 0.80,
+      "reference_equity_usdc": 50000
+    },
+    {
+      "alias": "hauchn",
+      "address": "0xf0ca28d5b0141f0a8e7b251dea80fd881cb166ed",
+      "enabled": false,
+      "weight": 0.20,
+      "max_market_cap": 0.06,
+      "min_trigger_usd": 500,
+      "max_slippage": 0.020,
+      "min_entry_price": 0.20,
+      "max_entry_price": 0.85,
+      "reference_equity_usdc": 50000
+    }
+  ]
+}

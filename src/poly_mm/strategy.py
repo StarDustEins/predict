@@ -109,6 +109,8 @@ class _WindowContext:
     last_poly_price_change_ns: int = 0
     last_poly_lag_ms: float = 0.0
     last_poly_eval_ns: int = 0
+    last_up_quote_ns: int = 0
+    last_dn_quote_ns: int = 0
 
 
 MECHANISM_BLOCK_REASONS: frozenset[str] = frozenset(
@@ -244,7 +246,16 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             max_sigma_1m_bps=self.params.max_sigma_1m_bps,
             fast_lookback_sec=self.params.vol_fast_lookback_sec,
         )
-        self._spot_twap = SpotTwapTracker(window_sec=max(1.0, self.params.twap_window_sec))
+        self._trial_started_ns = time.time_ns()
+        self._trial_price_cap: float | None = None
+        self._trend_distance = (self.params.har_mr_1h or {}).get("trend_distance_v2", False)
+        if (self.params.convex_reversal or {}).get("retry_zero_fill_v3"):
+            self._trial_price_cap = 0.51
+        if self._trend_distance:
+            self._trial_price_cap = 0.94
+        self._persistent_v4 = (self.params.convex_reversal or {}).get("persistent_v4", False)
+        history_sec = 70.0 if self._trend_distance or self._persistent_v4 else 1.0
+        self._spot_twap = SpotTwapTracker(window_sec=max(history_sec, self.params.twap_window_sec))
         self._cross_asset_monitor: CrossAssetConfirmMonitor | None = (
             CrossAssetConfirmMonitor(
                 lookback_sec=self.params.cross_asset_lookback_sec,
@@ -289,6 +300,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             "convex_reversal",
             "regime_mm",
             "apex_alpha",
+            "multi_horizon_15m",
         ) or (
             self.params.strategy_type == "almach_btc5m"
             and (
@@ -308,6 +320,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self._windows: dict[str, _WindowContext] = {}
         self._inst_to_window: dict[InstrumentId, tuple[str, Outcome]] = {}
         self._settled_inst_map: dict[InstrumentId, tuple[str, Outcome]] = {}
+        self._pending_close_subs: dict[str, tuple[int, InstrumentId, InstrumentId]] = {}
         self._live_realtime_mode: bool = bool(getattr(config, "live_realtime_mode", False))
         self._last_spot_dispatch_ns: int = 0
         self._last_eth_dispatch_ns: int = 0
@@ -428,10 +441,15 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         self._on_circuit_breaker_demote_fn: Callable[[str, str], None] | None = (
             config.on_circuit_breaker_demote_fn
         )
+        self._demoted_paper_hydrated: bool = False
         self._demoted_paper_wins: int = 0
         self._demoted_paper_losses: int = 0
         self._demoted_paper_pnl: float = 0.0
         self._demoted_paper_volume_usdc: float = 0.0
+        self._demoted_provisional_wins: int = 0
+        self._demoted_provisional_losses: int = 0
+        self._demoted_provisional_pnl: float = 0.0
+        self._demoted_provisional_volume_usdc: float = 0.0
 
         # Zero-loss upgrade / crash-safe checkpoint & graceful drain state
         self._draining: bool = False
@@ -1067,6 +1085,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 )
 
         if self._demoted_to_paper and not was_demoted:
+            self._hydrate_demoted_paper_stats()
             # Hot-demote: cancel all resting live BUILD orders; leave existing live positions
             # untouched so they finish/merge/redeem naturally, and mark flat windows as paper.
             for cid, ctx in self._windows.items():
@@ -1090,6 +1109,56 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         elif not self._demoted_to_paper and was_demoted:
             # Promoted back from hot-demoted paper to live probation; keep already-active
             # paper windows finishing in paper, while future windows trade live.
+            pass
+
+    def _hydrate_demoted_paper_stats(self) -> None:
+        """Load persisted PAPER history on first hot-demotion for parity with ShadowPaper."""
+        if self._demoted_paper_hydrated:
+            return
+        self._demoted_paper_hydrated = True
+        if self._store is None or not hasattr(self._store, "query_target_stats"):
+            return
+        try:
+            w, lo, pnl = self._store.query_target_stats(
+                self._store.dsn,
+                mode="PAPER",
+                symbol=self.params.symbol,
+                interval_mins=self.params.interval_mins,
+                strategy_id=str(self.strategy_id),
+                exclude_provisional=True,
+            )
+            self._demoted_paper_wins += w
+            self._demoted_paper_losses += lo
+            self._demoted_paper_pnl += pnl
+            pw, plo, ppnl = self._store.query_target_stats(
+                self._store.dsn,
+                mode="PAPER",
+                symbol=self.params.symbol,
+                interval_mins=self.params.interval_mins,
+                strategy_id=str(self.strategy_id),
+                only_provisional=True,
+            )
+            self._demoted_provisional_wins += pw
+            self._demoted_provisional_losses += plo
+            self._demoted_provisional_pnl += ppnl
+            if hasattr(self._store, "query_target_volume"):
+                self._demoted_paper_volume_usdc += self._store.query_target_volume(
+                    self._store.dsn,
+                    mode="PAPER",
+                    symbol=self.params.symbol,
+                    interval_mins=self.params.interval_mins,
+                    strategy_id=str(self.strategy_id),
+                    exclude_provisional=True,
+                )
+                self._demoted_provisional_volume_usdc += self._store.query_target_volume(
+                    self._store.dsn,
+                    mode="PAPER",
+                    symbol=self.params.symbol,
+                    interval_mins=self.params.interval_mins,
+                    strategy_id=str(self.strategy_id),
+                    only_provisional=True,
+                )
+        except Exception:
             pass
 
     def _total_wallet_equity_usdc(self) -> float | None:
@@ -1565,6 +1634,17 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
     def _prune_expired_windows(self, now_ns: int, *, grace_ns: int = 5_000_000_000) -> None:
         """Unsubscribe and release expired windows to keep 24/7 memory flat."""
         self._prune_pending_instruments(now_ns)
+        if now_ns > 0 and self._pending_close_subs:
+            close_ttl_ns = 15 * 60 * 1_000_000_000
+            stale_close_cids = [
+                cid
+                for cid, (win_end_ns, _, _) in self._pending_close_subs.items()
+                if now_ns >= win_end_ns + close_ttl_ns
+            ]
+            for cid in stale_close_cids:
+                _, up_id, dn_id = self._pending_close_subs.pop(cid)
+                self._safe_unsubscribe_instrument_close(up_id)
+                self._safe_unsubscribe_instrument_close(dn_id)
         if now_ns <= 0 or not self._windows:
             return
         expired = [
@@ -1601,8 +1681,17 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
 
             self._safe_unsubscribe_quotes(ctx.up_instrument_id)
             self._safe_unsubscribe_quotes(ctx.down_instrument_id)
-            self._safe_unsubscribe_instrument_close(ctx.up_instrument_id)
-            self._safe_unsubscribe_instrument_close(ctx.down_instrument_id)
+            if ctx.resolved_winner is not None:
+                self._safe_unsubscribe_instrument_close(ctx.up_instrument_id)
+                self._safe_unsubscribe_instrument_close(ctx.down_instrument_id)
+            else:
+                # Keep InstrumentClose subscribed briefly (15m TTL) so delayed Polymarket
+                # on-chain resolution events can still arrive and promote twap_close rows.
+                self._pending_close_subs[cid] = (
+                    sm.window_end_ns,
+                    ctx.up_instrument_id,
+                    ctx.down_instrument_id,
+                )
             self._windows.pop(cid, None)
             self._inst_to_window.pop(ctx.up_instrument_id, None)
             self._inst_to_window.pop(ctx.down_instrument_id, None)
@@ -1887,11 +1976,41 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 self._provisional_volume_usdc = max(0.0, self._provisional_volume_usdc - cost)
                 self._shadow_volume_usdc += cost
         elif mode == "PAPER" and self._demoted_to_paper and not shadow:
-            if changed:
+            if promoted:
+                self._shift_wl_pnl(
+                    wins_attr="_demoted_provisional_wins",
+                    losses_attr="_demoted_provisional_losses",
+                    pnl_attr="_demoted_provisional_pnl",
+                    old_pnl=old_pnl,
+                    new_pnl=0.0,
+                )
                 self._shift_wl_pnl(
                     wins_attr="_demoted_paper_wins",
                     losses_attr="_demoted_paper_losses",
                     pnl_attr="_demoted_paper_pnl",
+                    old_pnl=0.0,
+                    new_pnl=new_pnl,
+                )
+                cost = float(res.get("total_cost") or 0.0)
+                if cost > 0.0:
+                    self._demoted_provisional_volume_usdc = max(
+                        0.0, self._demoted_provisional_volume_usdc - cost
+                    )
+                    self._demoted_paper_volume_usdc += cost
+            elif changed:
+                is_still_prov = new_source == PROVISIONAL_RESOLUTION_SOURCE
+                self._shift_wl_pnl(
+                    wins_attr=(
+                        "_demoted_provisional_wins" if is_still_prov else "_demoted_paper_wins"
+                    ),
+                    losses_attr=(
+                        "_demoted_provisional_losses"
+                        if is_still_prov
+                        else "_demoted_paper_losses"
+                    ),
+                    pnl_attr=(
+                        "_demoted_provisional_pnl" if is_still_prov else "_demoted_paper_pnl"
+                    ),
                     old_pnl=old_pnl,
                     new_pnl=new_pnl,
                 )
@@ -1975,6 +2094,16 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             return max(0.14, min(self._DUST_ASK_FLOOR, cfg_floor))
         return self._DUST_ASK_FLOOR
 
+    def _allows_minimum_trial(
+        self, start_ns: int, intent: OrderIntent, shares: float, price: float,
+    ) -> bool:
+        """Enforce limits after venue rounding and skip windows already open at restart."""
+        return self._trial_price_cap is None or (
+            intent == OrderIntent.BUILD and shares == 5.0
+            and 0.20 <= price <= self._trial_price_cap
+            and (not self._is_live_clock() or start_ns >= self._trial_started_ns)
+        )
+
     def _live_taker_blocked_by_dust_ask(self, ctx: _WindowContext, action: PlaceTakerBuy) -> bool:
         """Refuse a live BUY whose visible ask is already a dust print."""
         book = ctx.book_up if action.outcome == "Up" else ctx.book_dn
@@ -2021,6 +2150,11 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 winner,
                 source="onchain_instrument_close",
             )
+            pending_sub = self._pending_close_subs.pop(cond_id, None)
+            if pending_sub is not None:
+                _, up_id, dn_id = pending_sub
+                self._safe_unsubscribe_instrument_close(up_id)
+                self._safe_unsubscribe_instrument_close(dn_id)
 
     def on_position_closed(self, event: PositionClosed) -> None:
         """Reconcile live window results when Nautilus settles an expired binary option."""
@@ -2293,6 +2427,32 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 har_tracker=self._har_mr_tracker,
             )
 
+        if self.params.strategy_type == "multi_horizon_15m":
+            from poly_mm.multi_horizon_15m import (
+                MultiHorizon15mParams,
+                MultiHorizon15mStateMachine,
+            )
+
+            mh_overrides: dict[str, Any] = {
+                "interval_mins": self.params.interval_mins,
+                "taker_fee_theta": self.params.taker_fee_theta,
+                "taker_slip_cap": self.params.taker_slip_cap,
+                "min_order_shares": max(1.0, self.params.min_order_shares or 5.0),
+                "default_equity_usdc": self.params.paper_initial_bankroll_usdc,
+                "min_merge_shares": max(1.0, self.params.min_merge_shares),
+            }
+            if self.params.multi_horizon_15m:
+                mh_overrides.update(self.params.multi_horizon_15m)
+            mh_params = MultiHorizon15mParams(**mh_overrides)
+            return MultiHorizon15mStateMachine(  # type: ignore[return-value]
+                condition_id=condition_id,
+                window_start_ns=window_start_ns,
+                window_end_ns=window_end_ns,
+                params=mh_params,
+                har_tracker=self._har_mr_tracker,
+                cross_asset_monitor=self._cross_asset_monitor,
+            )
+
         if self.params.strategy_type == "regime_mm":
             from poly_mm.regime_mm import RegimeAdaptiveMMParams, RegimeAdaptiveMMStateMachine
 
@@ -2408,7 +2568,13 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 sm.set_spot_open(resolved_anchor, clean=clean_anchor)
             elif (
                 self.params.execution_family
-                in ("btc_1h_har_mr", "convex_reversal", "regime_mm", "apex_alpha")
+                in (
+                    "btc_1h_har_mr",
+                    "convex_reversal",
+                    "regime_mm",
+                    "apex_alpha",
+                    "multi_horizon_15m",
+                )
                 and "clean" in inspect.signature(sm.set_spot_open).parameters
             ):
                 # Never inject dirty mid-window fallback; rely on exact bar/TWAP seeding
@@ -2600,6 +2766,11 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     and sm.window_start_ns <= ts_ns <= sm.window_start_ns + 10_000_000_000
                 ):
                     canon_px: float | None = None
+                    if self._trend_distance or self._persistent_v4:
+                        end_ms = sm.window_start_ns // 1_000_000
+                        weighted, covered = self._spot_twap.interval_stats(end_ms - 60_000, end_ms)
+                        if covered >= 60.0:
+                            sm.distance_anchor = weighted / covered
                     if self.params.twap_window_sec > 0.0:
                         canon_px = self._spot_twap.twap(
                             end_ms=sm.window_start_ns // 1_000_000,
@@ -2677,8 +2848,10 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         prev_top = ctx.book_up if outcome == "Up" else ctx.book_dn
         if outcome == "Up":
             ctx.book_up = top
+            ctx.last_up_quote_ns = ts_ns
         else:
             ctx.book_dn = top
+            ctx.last_dn_quote_ns = ts_ns
         ctx.last_poly_quote_ns = ts_ns
         if self._is_live_clock():
             wall_now_ns = time.time_ns()
@@ -2736,6 +2909,9 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                     and sm.active_order is None
                     and elapsed_eval_ns < 100_000_000
                 ):
+                    record_change = getattr(sm, "record_l1_change", None)
+                    if callable(record_change):
+                        record_change(ts_ns, ctx.book_up, ctx.book_dn)
                     self._maybe_record_market_tape(ctx, ts_ns)
                     return
             ctx.last_poly_eval_ns = ts_ns
@@ -2878,11 +3054,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
         latency_ms: float | None = None,
         adverse_inflight: bool = False,
     ) -> None:
-        if (
-            not self._is_live_strategy()
-            or self._store is None
-            or not self.params.record_market_tape
-        ):
+        if not self._is_live_strategy() or self._store is None:
             return
         (
             btc_mid,
@@ -2974,6 +3146,8 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
             if ctx.last_poly_quote_ns > 0
             else None
         )
+        if book_age_ms is not None and book_age_ms <= 0.0 and ctx.last_poly_lag_ms > 0.0:
+            book_age_ms = float(ctx.last_poly_lag_ms)
         spot_lag_ms = float(self._last_spot_lag_ms) if self._use_binance_feed else None
         entry_regime = str(
             getattr(ctx.sm, "entry_regime", None)
@@ -3629,6 +3803,19 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 )
                 px = self._make_price(inst_id, action.max_price)
                 qty = self._make_qty(inst_id, action.shares)
+                v4_lock = (
+                    self._persistent_v4 and action.intent == OrderIntent.TP_LOCK
+                    and ctx.sm.v4_lock_allowed(action.outcome, qty.as_double(), px.as_double())
+                    and (not self._is_live_clock()
+                         or ctx.sm.window_start_ns >= self._trial_started_ns)
+                )
+                if (self._trial_price_cap is not None and not v4_lock
+                        and not self._allows_minimum_trial(
+                        ctx.sm.window_start_ns, action.intent, qty.as_double(), px.as_double(),
+                    )
+                ):
+                    ctx.sm._record_blocked("minimum_trial_guard")
+                    continue
                 order = self.order_factory.limit(
                     instrument_id=inst_id,
                     order_side=OrderSide.BUY,
@@ -3988,13 +4175,22 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 winner=winner,
                 ts_ns=self._now_ns(),
             )
+        is_provisional = resolution_source == PROVISIONAL_RESOLUTION_SOURCE
         if total_cost > 0.0 or sm.maker_fills + sm.taker_fills > 0:
-            self._demoted_paper_volume_usdc += total_cost
-            if net_pnl > 1e-6:
-                self._demoted_paper_wins += 1
-            elif net_pnl < -1e-6:
-                self._demoted_paper_losses += 1
-            self._demoted_paper_pnl += net_pnl
+            if is_provisional:
+                self._demoted_provisional_volume_usdc += total_cost
+                if net_pnl > 1e-6:
+                    self._demoted_provisional_wins += 1
+                elif net_pnl < -1e-6:
+                    self._demoted_provisional_losses += 1
+                self._demoted_provisional_pnl += net_pnl
+            else:
+                self._demoted_paper_volume_usdc += total_cost
+                if net_pnl > 1e-6:
+                    self._demoted_paper_wins += 1
+                elif net_pnl < -1e-6:
+                    self._demoted_paper_losses += 1
+                self._demoted_paper_pnl += net_pnl
         if self._store is not None:
             self._store.record_window_result(
                 mode="PAPER",
@@ -4013,7 +4209,7 @@ class BuyOnlyFavoriteMMStrategy(Strategy):
                 total_fees=sm.total_fees,
                 payout=payout,
                 net_pnl=net_pnl,
-                cumulative_pnl=self._demoted_paper_pnl,
+                cumulative_pnl=self._demoted_paper_pnl + self._demoted_provisional_pnl,
                 maker_fills=sm.maker_fills,
                 taker_fills=sm.taker_fills,
                 flips=sm.flips,

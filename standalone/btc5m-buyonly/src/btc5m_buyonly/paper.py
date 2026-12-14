@@ -507,6 +507,42 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                 )
             )
 
+    def _finish_entry(self, cid: str, now: int, status: str) -> None:
+        """Record terminal timing for both filled and missed BUILD orders."""
+        watch = self._entry_watch
+        super()._finish_entry(cid, now, status)
+        if not watch or watch.cid != cid:
+            return
+        payload = {
+            "condition_id": watch.condition_id,
+            "order_id": cid,
+            "status": status,
+            "outcome": watch.outcome,
+            "limit": watch.limit,
+            "fair_up": watch.fair_up,
+            "submitted_ns": watch.submitted_ns,
+            "accept_ms": (
+                (watch.accepted_ns - watch.submitted_ns) / _NS_PER_MS if watch.accepted_ns else None
+            ),
+            "first_fill_event_ms": (
+                (watch.first_fill_event_ns - watch.submitted_ns) / _NS_PER_MS
+                if watch.first_fill_event_ns else None
+            ),
+            "first_fill_received_ms": (
+                (watch.first_fill_received_ns - watch.submitted_ns) / _NS_PER_MS
+                if watch.first_fill_received_ns else None
+            ),
+            "terminal_ms": (now - watch.submitted_ns) / _NS_PER_MS,
+            "cancel_intent_to_terminal_ms": (
+                (now - watch.cancel_intent_ns) / _NS_PER_MS if watch.cancel_intent_ns else None
+            ),
+            "timed_out": watch.timed_out,
+        }
+        try:
+            self._emit_event("BUILD_TERMINAL", payload)
+        except OSError as exc:
+            self.log.warning(f"Paper BUILD timing write failed for {cid}: {exc}")
+
     def on_order_filled(self, event: OrderFilled) -> None:
         """Record paper fill telemetry from native ``SandboxExecutionClient`` events."""
         cid = event.client_order_id.value
@@ -659,6 +695,11 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
                 else:
                     still_mk.append(mk)
             self._pending_markouts = still_mk
+
+    def _report_entry(self, ctx: _WindowContext, *, complete: bool) -> None:
+        trace = ctx.sm.entry_trace
+        if trace:
+            self._emit_event("ENTRY_DIAGNOSTICS", trace.summary(ctx.sm, complete))
 
     def _on_window_expiring(self, ctx: _WindowContext, now_ns: int) -> None:
         """Settle window PnL right before ``BuyOnlyFavoriteMMStrategy`` prunes it."""
@@ -854,6 +895,10 @@ class PaperBuyOnlyMMStrategy(BuyOnlyFavoriteMMStrategy):
             "flat_windows": self.ledger.flat_windows,
             "resolved_by_exchange": self.ledger.resolved_by_exchange,
             "orders_submitted": metrics["orders_submitted"],
+            "entry_route": self.params.entry_guard.route if self.params.entry_guard else None,
+            "entry_unresolved": metrics["entry_unresolved"],
+            "rtt_paused": metrics["rtt_paused"],
+            "rtt_pause_trips": metrics["rtt_pause_trips"],
             "sell_orders_submitted": self.ledger.sell_orders_submitted,
             "rejected_post_only": metrics["rejected_post_only"],
             "maker_fills": self.ledger.maker_fills,

@@ -214,6 +214,7 @@ def compute_dynamic_sizing(
         "convex_reversal",
         "regime_mm",
         "apex_alpha",
+        "multi_horizon_15m",
     ):
         if params.execution_family in (
             "twap_endgame",
@@ -221,6 +222,7 @@ def compute_dynamic_sizing(
             "convex_reversal",
             "regime_mm",
             "apex_alpha",
+            "multi_horizon_15m",
         ):
             sl_on = False
             sub_cfg: dict[str, object] = {}
